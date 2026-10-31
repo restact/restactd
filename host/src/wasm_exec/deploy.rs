@@ -520,8 +520,8 @@ impl WasmtimeExecutor {
             prior_rec
                 .as_ref()
                 .map(|r| {
-                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
-                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                    // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name)).cloned().collect()
                 })
                 .unwrap_or_default();
 
@@ -823,8 +823,8 @@ impl WasmtimeExecutor {
             prior_rec
                 .as_ref()
                 .map(|r| {
-                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
-                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                    // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name)).cloned().collect()
                 })
                 .unwrap_or_default();
 

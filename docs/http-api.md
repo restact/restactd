@@ -98,7 +98,7 @@ Boundaries:
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
-  through the data plane (every other is a reserved system field — `400`):
+  through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
@@ -127,7 +127,9 @@ Boundaries:
   (they aren't part of a concrete object's representation).
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
   read or written through the data plane or `get-at`, and no verb can be deployed or invoked under
-  an `@` segment.
+  an `@` segment. A property name beginning `@` is reserved like one beginning `$`: a `PUT` member,
+  a secrets-mount `PUT` member, a verb write and a declaration with such a name are refused, and
+  reads never return one.
 - **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
   percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
   `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
@@ -375,7 +377,7 @@ methods. The conventional (RECOMMENDED, not required) names:
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the

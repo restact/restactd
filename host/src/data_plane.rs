@@ -406,11 +406,11 @@ pub(crate) fn data_plane_op(
                     // than silently stripped, so a confused/malicious client
                     // never sees a PARTIAL success (e.g. `value` rotated but
                     // `$policy` silently dropped).
-                    if obj.keys().any(|k| k.starts_with('$')) {
+                    if obj.keys().any(|k| crate::wasm_exec::props::is_reserved_property(k)) {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
+                            "'$'- and '@'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
                             object_path,
                         );
                     }
@@ -527,13 +527,13 @@ pub(crate) fn data_plane_op(
                         }
                     }
                 }
-                // Every other `$`-prefixed name is a reserved system field,
+                // Every other `$`- or `@`-prefixed name is in a reserved namespace,
                 // host-managed and not client-writable (ADR-0023 / §13).
-                if k.starts_with('$') {
+                if crate::wasm_exec::props::is_reserved_property(k) {
                     return problem(
                         StatusCode::BAD_REQUEST,
                         "invalid-input",
-                        format!("'{k}' is a reserved system field and cannot be set"),
+                        format!("'{k}' is in a reserved namespace and cannot be set"),
                         object_path,
                     );
                 }

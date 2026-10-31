@@ -48,7 +48,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
 - `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
-  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves six
+  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves five
   top-level directories of the process's working directory read-only. Idempotent, no argument,
   no disabling counterpart — **off is the default**, so those paths are ordinary free
   custom-route territory unless this is called. The stock binary reads

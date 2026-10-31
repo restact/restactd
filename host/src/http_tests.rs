@@ -6841,7 +6841,7 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
 /// proving the fixture CAN disclose.
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    const SAFE_DIRS: &[&str] = &["spec/decisions", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE_DIRS: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let tree = tempfile::tempdir().expect("fixture repo tree");
     for dir in SAFE_DIRS {
         std::fs::create_dir_all(tree.path().join(dir)).unwrap();
@@ -6850,6 +6850,18 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
             format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
         )
         .unwrap();
+    }
+    // `spec/` exists in the tree but is not safelisted: 404 even with the site on.
+    std::fs::create_dir_all(tree.path().join("spec/decisions")).unwrap();
+    std::fs::write(tree.path().join("spec/decisions/README.md"), "# Fixture spec-decisions marker\n").unwrap();
+    {
+        let app = crate::build_router_rooted(fresh_state(), Vec::new(), true, false, Some(tree.path().to_path_buf()));
+        let (status, _h, body) = adr0106_send(app, "GET", "/spec/decisions/README.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "/spec/decisions/README.md must 404 even with the site on");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("Fixture spec-decisions marker"),
+            "spec content must never be served"
+        );
     }
     for dir in SAFE_DIRS {
         let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
@@ -14069,6 +14081,32 @@ async fn secret_mount_put_dollar_member_alongside_value_is_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // Nothing was created by the refused attempt.
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+/// An `@`-prefixed member is reserved like a `$` one: it may not accompany `value` on the same
+/// PUT (refused outright, nothing created), and a value-less mount PUT carrying one is refused as
+/// the ordinary object write it is. A declared `@x` once reached the mediated PUT and stored an
+/// `@`-named attribute.
+#[tokio::test]
+async fn secret_mount_put_at_member_is_refused_with_or_without_value() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, body) in [
+        ("value + @x", serde_json::json!({"value": "x", "@x": "y"})),
+        ("value + @x null", serde_json::json!({"value": "x", "@x": null})),
+        ("@x alone", serde_json::json!({"@x": "y"})),
+        ("@x null alone", serde_json::json!({"@x": null})),
+    ] {
+        let (status, text) = put_json_body(&st, &uri, &alice, body.to_string().as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {text}");
+        assert!(text.contains("invalid-input"), "{label}: {text}");
+        // Nothing was created by the refused attempt.
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "{label}: object exists");
+    }
+    // Control: the same mediated create without an `@` member succeeds.
+    let ok = serde_json::json!({"value": "x"}).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::NO_CONTENT);
 }
 
 /// R1: a non-JSON (blob) PUT on a mount path is refused.

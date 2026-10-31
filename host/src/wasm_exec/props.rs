@@ -26,18 +26,11 @@ pub(crate) enum Deny {
     Refused { code: String, detail: String },
 }
 
-/// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).
+/// `$`- and `@`-prefixed names are RESERVED (concepts.md §13, e.g. `$owner`).
 /// The host manages them; they are never readable or writable by a guest verb or
-/// a data-plane client, and never appear in an object's representation.
+/// a data-plane client, never declarable, and never appear in an object's
+/// representation. One rule for every path that reserves property names.
 pub(crate) fn is_reserved_property(name: &str) -> bool {
-    name.starts_with('$')
-}
-
-/// The names a verb's write capability (`set`, `set-at`, `set-at-if`) refuses:
-/// both reserved namespaces, `$` and `@`. The draft's Object Data Access text for
-/// `set-at` says the call refuses "the reserved (`@`/`$`) namespaces"; the data
-/// plane and the read paths reserve `$` only, so they keep `is_reserved_property`.
-pub(crate) fn is_reserved_write_name(name: &str) -> bool {
     name.starts_with('$') || name.starts_with('@')
 }
 
@@ -90,8 +83,8 @@ pub(crate) fn prop_write_check(
     shared: &BTreeMap<String, String>,
     name: &str,
 ) -> Result<bool, Deny> {
-    if is_reserved_write_name(name) {
-        return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
+    if is_reserved_property(name) {
+        return Err(Deny::Forbidden(format!("'{name}' is in a reserved namespace")));
     }
     match props.get(name) {
         Some(p) => {
@@ -143,8 +136,7 @@ mod tests {
     #[test]
     fn reserved_property_detects_dollar_prefix() {
         assert!(is_reserved_property("$owner"));
-        assert!(!is_reserved_property("@x"));
-        assert!(is_reserved_write_name("@x") && is_reserved_write_name("$x") && !is_reserved_write_name("x"));
+        assert!(is_reserved_property("@x") && is_reserved_property("$x") && !is_reserved_property("x"));
         assert!(!is_reserved_property("owner"));
         assert!(!is_reserved_property("document"));
     }
