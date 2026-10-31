@@ -4,6 +4,11 @@ Work through this list before a restactd host takes traffic from anyone you do n
 
 A host with no authentication configured is intentionally open: every caller is the same `anonymous` principal and owns every verb and object, so anyone can replace or delete anything. That is fine on localhost and wrong anywhere else.
 
+## Version
+
+- [ ] Pin what you run. Deploy an exact release (`VERSION` from a release archive, or a container image by digest such as `ghcr.io/stackumi/restactd@sha256:<digest>`), not `latest`. Verify the download against `checksums.txt` first. See [Install](../start/install.md) and [Released images](docker.md#released-images).
+- [ ] Confirm it. `restactd --version` prints the build line (version and commit, and the runner hashes a release build pins) without starting the server; the same line is the first thing a running host prints.
+
 ## Network and identity
 
 - [ ] Bind deliberately. `RESTACT_BIND` defaults to `127.0.0.1:8080`. Set `0.0.0.0:8080` (the Docker image already does) only when something in front of the host controls who can reach it. See [Run with Docker](docker.md#run-it).

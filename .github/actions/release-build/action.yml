@@ -1,0 +1,29 @@
+name: Release build
+description: >
+  Build and package one release target (restact#485). Runs the release scripts, so a local run
+  (make release-local) and a CI run execute the same code. Must run after actions/checkout, and
+  after the runners are downloaded to dist/runners (the build bakes their hashes in) and the conformance
+  fixtures to dist/fixtures; scripts/release/build-target.sh builds, packages and smokes the target.
+inputs:
+  target:
+    description: the Rust target triple
+    required: true
+  version:
+    description: the release version (no leading v), stamped into the binaries
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        extra-target: ${{ inputs.target }}
+    - name: build, package and smoke
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        VERSION: ${{ inputs.version }}
+        RUNNERS_DIR: dist/runners
+        FIXTURES_DIR: dist/fixtures
+        # Under the runner's work tree: ARC's dind daemon shares only that and /tmp, so a $HOME cache mount would be empty and root-owned.
+        RESTACT_RELEASE_WORK: ${{ runner.temp }}/release-work
+      run: scripts/release/build-target.sh "$TARGET" "$VERSION"

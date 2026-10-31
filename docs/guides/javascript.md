@@ -65,7 +65,7 @@ A verb is a function or an action. A function has no side effects, is called wit
    {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
    ```
 
-What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log LogLevel::Info] greeting Ada`.
+What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log info] greeting Ada`.
 
 ## Return structured data
 
@@ -140,6 +140,7 @@ The `obj` object has these methods:
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
+| `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |

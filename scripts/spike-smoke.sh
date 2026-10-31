@@ -474,12 +474,12 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
   check_code_any "js infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/jb:loop?input=x"
   # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
-  # request (a wasm StackOverflow trap -> 500, since QuickJS's own stack check does
+  # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
   # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
   # taking down the host. The security property is "bounded + host survives", which
   # the follow-up liveness check asserts.
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
-  check_code_any "js deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS HEAP BOMB is contained and the host survives it. Until now nothing
   # asserted this for the SCRIPT tier at all — the "memory bomb denied -> 507"
@@ -579,13 +579,13 @@ if [ -f "$PYRUNNER" ]; then
         pass' "$M?verb=pb:loop&kind=function&lang=text/x-python"
   check_code_any "py infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/pb:loop?input=x"
   # Unbounded recursion is bounded and CONTAINED. Unlike the JS runner (a wasm
-  # StackOverflow trap -> 500), monty's own recursion limit raises a catchable
-  # RecursionError first, so this surfaces as script-error (422) — still 422|500.
+  # StackOverflow trap -> 507), monty's own recursion limit raises a catchable
+  # RecursionError first, so this surfaces as script-error (422) — still 422|507.
   check_code "deploy pr:rec (unbounded recursion)"   201 -X POST -H "$PY" --data-binary 'def invoke(i):
     def r(n):
         return r(n+1)+1
     return r(0)' "$M?verb=pr:rec&kind=function&lang=text/x-python&$WALL"
-  check_code_any "py deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/pr:rec?input=x"
+  check_code_any "py deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGPY="${TMPDIR:-/tmp}/restact-big.py"
@@ -602,6 +602,18 @@ check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
 check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
+# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is still 400.
+check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
+check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
+check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
+check_body "null rule: a was set"                  '"a":"9"' -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: b is removed"              '"b"'     -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: no null is stored"         'null'    -X GET "$B/v1/nullrule/1"
+check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"nope":null}' "$B/v1/nullrule/1"
+check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
+check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
+check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
+check_code "PUT non-null non-string still 400"     400 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 # Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
 # Anonymous owns things/1, so it is the manager and reads the effective $policy;
@@ -637,6 +649,35 @@ check_body "GET /v1?prefix=things/ lists things/1"    '"things/1"' -X GET "$B/v1
 check_nbody "GET /v1?prefix=nothing-here/ omits it"   '"things/1"' -X GET "$B/v1?prefix=nothing-here/"
 check_code "GET /v1?prefix=/things/ (leading slash) -> 400"  400 -X GET "$B/v1?prefix=/things/"
 check_code "GET /v1?prefix=things (no trailing slash) -> 400" 400 -X GET "$B/v1?prefix=things"
+
+# restact#750: an object path with a `.` or `..` segment, literal or percent-encoded, is a 400
+# invalid-input on every method and in the listing prefix; names that only contain dots stay valid.
+# --path-as-is keeps curl from squashing the literal `../` before it leaves the client.
+say "Dot segments in an object path are refused (restact#750)"
+for P in "dots750/../x" "dots750/./x" "dots750/%2e%2e/x" "dots750/%2E%2E/x" "dots750/%2e%2E/x" "dots750/%2e/x" "dots750/x/.." "dots750/x/%2e%2e"; do
+  check_code "PUT /v1/$P -> 400" 400 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_body "PUT /v1/$P is invalid-input" "invalid-input" --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_code "GET /v1/$P -> 400" 400 --path-as-is "$B/v1/$P"
+  check_code "DELETE /v1/$P -> 400" 400 --path-as-is -X DELETE "$B/v1/$P"
+  check_code "PATCH /v1/$P -> 400" 400 --path-as-is -X PATCH -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_code "OPTIONS /v1/$P -> 400" 400 --path-as-is -X OPTIONS "$B/v1/$P"
+  check_code "POST /v1/$P:go -> 400" 400 --path-as-is -X POST "$B/v1/$P:go"
+done
+for Q in "dots750/../" "dots750/./" "dots750/%2e%2e/" "../" "%2E%2E/"; do
+  check_code "GET /v1?prefix=$Q -> 400" 400 --path-as-is -X GET "$B/v1?prefix=$Q"
+done
+for N in "a.b" "..." ".hidden" "x..y"; do
+  check_code "control: PUT /v1/dots750ok/$N -> 204" 204 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/dots750ok/$N"
+  check_code "control: GET /v1/dots750ok/$N -> 200" 200 --path-as-is "$B/v1/dots750ok/$N"
+done
+check_code "control: GET /v1?prefix=dots750ok/.../ -> 200" 200 -X GET "$B/v1?prefix=dots750ok/.../"
+# A verb deployed at a dot-segment or `@` object route is refused, and nothing is deployed (#750, #766).
+for V in "dots750dep/..:go" "dots750dep/.:go" "dots750dep/../{id}:go" "@shared:put" "@shared/dots750dep/{id}:put"; do
+  check_code "deploy $V -> 400" 400 --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+  check_body "deploy $V is invalid-input" "invalid-input" --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+done
+check_code "management GET /v1/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/v1/dots750dep/..:go/code"
+check_code "invoke on an @ object path -> 400" 400 -X POST "$B/v1/dots750dep/@x:go"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm

@@ -134,7 +134,7 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// F-PORT (ADR-0100 C.10, review-C10.md N-1): hands the child a literal
+    /// F-PORT (ADR-0100 C.10, the review N-1): hands the child a literal
     /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
     /// harness -- and reads the REAL port the OS chose off the child's own
     /// post-bind boot line (`bound_port::wait_for_bound_port`), the same

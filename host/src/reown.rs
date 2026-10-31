@@ -46,7 +46,7 @@ pub(crate) fn check_pair(from: &str, to: &str) -> Result<(), String> {
 }
 
 /// Is `p` a data-plane object path (ADR-0111 D3)? Not: a leading `/`, a `v1` prefix, a `:` (a
-/// verb segment), an `@` reserved topic, `..` or an empty segment, or anything at or under the
+/// verb segment), an `@` reserved topic, a `.` or `..` or an empty segment, or anything at or under the
 /// reserved delegation paths.
 pub(crate) fn is_object_path(p: &str) -> bool {
     if p.is_empty() || p.contains(':') {
@@ -59,7 +59,7 @@ pub(crate) fn is_object_path(p: &str) -> bool {
     if segs.peek() == Some(&"v1") {
         return false;
     }
-    segs.all(|s| !s.is_empty() && s != ".." && !s.starts_with('@'))
+    segs.all(|s| !s.is_empty() && s != ".." && s != "." && !s.starts_with('@'))
 }
 
 /// The reason text for a path that is not a data-plane object path.

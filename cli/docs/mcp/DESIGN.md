@@ -204,7 +204,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
@@ -535,8 +535,8 @@ bridge does with it.
 The hard question this milestone had to answer empirically, not just design on paper: can a
 Streamable HTTP handler see the `Authorization` header of the *specific* HTTP request that
 delivered a given MCP call, when many calls share one long-lived `Mcp-Session-Id`? Answered by a
-throwaway spike (branch `m4-spike`, not merged) before any production code landed — full writeup
-in `.superpowers/sdd/m4-spike-report.md`. The mechanism, confirmed against rmcp 2.1.0's actual
+throwaway spike (branch `m4-spike`, not merged) before any production code landed.
+The mechanism, confirmed against rmcp 2.1.0's actual
 source and a live PoC transcript:
 
 1. `StreamableHttpService` (`rmcp::transport::streamable_http_server::tower`) splits every POST to

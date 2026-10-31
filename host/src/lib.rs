@@ -51,7 +51,7 @@ mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
-// into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
+// into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod checkpoint;
 mod compile_cache;
@@ -74,8 +74,10 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod install_layout;
 mod invoke;
-// ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
+mod runner_pin;
+// ADR-0095 part 2: the `llm` typed-connector's real dispatch —
 // resolves + validates the D2 connector record, builds the
 // `anthropic-messages/v1` wire request, and sends it through `egress`'s own
 // D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
@@ -86,6 +88,8 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+#[cfg(test)]
+mod install_layout_tests;
 #[cfg(test)]
 mod page_token_tests;
 #[cfg(test)]
@@ -139,6 +143,8 @@ mod wasm_exec;
 #[cfg(test)]
 mod require_artifact;
 #[cfg(test)]
+mod bootstrap_allowlist_tests;
+#[cfg(test)]
 mod grants_tests;
 #[cfg(test)]
 mod schedule_delete_tests;
@@ -176,6 +182,12 @@ mod fault_store_tests;
 mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
+// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+#[cfg(test)]
+mod put_null_tests;
+// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+#[cfg(test)]
+mod object_remove_tests;
 #[cfg(test)]
 mod transport_guard_tests;
 #[cfg(test)]
@@ -187,6 +199,10 @@ mod ownership_tests;
 mod ijson_tests;
 #[cfg(test)]
 mod ancestry_guard_tests;
+#[cfg(test)]
+mod secret_slot_path_tests;
+#[cfg(test)]
+mod dot_segment_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
@@ -211,6 +227,12 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
+#[cfg(test)]
+mod stack_overflow_tests;
+/// A damaged object index under process isolation: the worker still opens.
+#[cfg(test)]
+mod worker_damaged_index_tests;
 /// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
 #[cfg(test)]
 mod verb_unlinkable_tests;
@@ -334,7 +356,7 @@ struct Backends {
 /// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
 /// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
 /// `restore` all word it this way.
-pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the `restactd-full` download or the `-full` image, or build with `--features postgres`, or unset RESTACT_DATABASE_URL";
 
 /// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
 /// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
@@ -894,7 +916,7 @@ impl HostBuilder {
                 // subscriber exists, where an event would be lost, not merely
                 // routed differently (`telemetry` is `pub`, and an embedder MAY
                 // install its own subscriber first, so "no subscriber exists" is
-                // not always true — review-B6-c6.md m-3b).
+                // not always true).
                 eprintln!("restact: register_route ignored — invalid HTTP method {method:?}");
                 return self;
             }
@@ -1110,7 +1132,10 @@ fn configure_host() -> HostBuilder {
             let (rows, _next) = rc
                 .exec
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
-                .map_err(|e| RouteError::new(500, e.to_string()))?;
+                .map_err(|e| match e {
+                    crate::PageTokenError::StoreUnavailable => RouteError::new(503, e.to_string()),
+                    _ => RouteError::new(500, e.to_string()),
+                })?;
             let body = serde_json::json!({
                 "subject": resource,
                 "objectCount": rows.len(),
@@ -1225,6 +1250,9 @@ pub fn run_default() -> anyhow::Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+    // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
+    // deleted or replaced later cannot flip an installed host to a checkout.
+    let _ = install_layout::layout();
     // ADR-0100 D1: install the process's one `tracing` subscriber first
     // thing — before the worker/server split below — so an embedder that
     // never calls `telemetry::init` itself still gets it (and one that
@@ -1338,7 +1366,7 @@ async fn serve(
     // for the same reason. (`select_fs_coordinator`'s own lock-establishment
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
-    // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
+    // is not cited as a same-reason precedent here.)
     if governed_creation_refused() {
         std::process::exit(1);
     }
@@ -1554,7 +1582,7 @@ async fn serve(
         wexec.set_secrets_backend(backend);
     }
     // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
-    // from its original later position (T24b.71) so the boot-verified config can
+    // from its original later position so the boot-verified config can
     // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
     // just above) BEFORE the executor is moved into the `Executor` arc below —
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
@@ -1567,7 +1595,7 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
-    // ADR-0095 (T24b.71): wire the SAME `EgressConfig` into the engine so
+    // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
     // `set_secrets_backend`'s own comment: unreachable there, since `llm.complete`
@@ -1896,7 +1924,7 @@ async fn serve(
         }
         None => None,
     };
-    // `egress` was computed earlier (T24b.71 moved it up, see the comment there)
+    // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
@@ -1977,6 +2005,18 @@ async fn serve(
         // field, so the advert can never drift from the behavior.
         egress,
     });
+
+    // The install layout (release.md 5.1) is fixed for the process; say which one this is before
+    // the bootstrap reads it through `BootPaths::from_env`.
+    match install_layout::layout() {
+        install_layout::Layout::Installed { share } => println!("layout: installed (share {})", share.display()),
+        install_layout::Layout::Checkout { cwd, why } => {
+            println!("layout: checkout (cwd {})", cwd.display());
+            if let Some(why) = why {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: install layout is checkout: {why}");
+            }
+        }
+    }
 
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
@@ -2406,8 +2446,8 @@ pub(crate) fn build_router_rooted(
     router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
     // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
     // access to in-repo docs (the OpenAPI
-    // extension, ADRs, examples, conformance) so the static site's
-    // `../spec/decisions/`, `../openapi/`, etc. links resolve same-origin. Safelisted
+    // extension, examples, conformance, WIT) so the static site's
+    // `../openapi/`, `../conformance/`, etc. links resolve same-origin. Safelisted
     // top-level dirs only, with canonicalized containment. Mounted only when
     // the site is on; a site-less host gets `site::not_found`, the SAME
     // problem+json shape `repo_doc` already gives for any path outside its
@@ -3171,7 +3211,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_with_object_cap(&dir, object_cap)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
@@ -3851,8 +3891,7 @@ pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: Status
         // is `RESTACT_LOG=error` hiding this exact line) — it is NOT exempt
         // from that; ON TOP OF that filter, this call only happens at all
         // when `RESTACT_ACCESS_LOG` is itself on (`access_log_enabled()`
-        // above), which the other converted lines have no equivalent of
-        // (review-B6-c6.md m-3c).
+        // above), which the other converted lines do not have.
         tracing::info!(
             target: telemetry::facade::TARGET_ACCESS,
             method,
@@ -4359,6 +4398,26 @@ async fn handle_v1_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // An object path with a `.` or `..` segment is not addressable: refused before any other
+    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
+    // the path. A `:verb` request is judged on the object part only.
+    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
+    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path has a '.' or '..' segment".into(),
+            "",
+        );
+    }
+    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path uses the reserved '@' namespace".into(),
+            "",
+        );
+    }
     let (obj, rest) = match path.rsplit_once(':') {
         Some(x) => x,
         None => {
@@ -4539,7 +4598,12 @@ async fn handle_v1_inner(
             // accessor is VERB invocation, which is refused for a sub-token
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
-            if state.accessor_dispatch && principal.sub_scope.is_none() {
+            //
+            // NEVER on a secrets-mount path, for any method (ADR-0087 D4/R1): no
+            // guest holds a slot's value and the visible surface is the native one,
+            // so an accessor deployed at the slot pattern or at an ancestor is not
+            // consulted and the data plane serves the request.
+            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path) {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).

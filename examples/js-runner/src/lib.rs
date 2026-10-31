@@ -18,7 +18,8 @@
 //! The user writes `function invoke(input) { ... }`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
@@ -99,7 +100,7 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
     // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
     // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
     // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
-    // only the error shape is coarser (host-fault `trap`/500, not `script-error`).
+    // only the error shape is coarser (`memory-limit`/507, not `script-error`).
     rt.set_max_stack_size(512 * 1024);
     Ok(rt)
 }
@@ -183,8 +184,8 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 /// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
-/// `undefined`, when the connector's meter tier reports none (T24b.71/.72:
-/// tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// `undefined`, when the connector's meter tier reports none
+/// (tier 0, or a connector with no `pricing`) — same "structural fact, not an
 /// absent property" reasoning as `page.cursor` and `obj.path()` above.
 struct JsCompletion(llm::Completion);
 
@@ -429,6 +430,20 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.remove / obj.removeAt → the object-remove feature: remove a data property of the
+    // bound object / of another object (same authority and errors as set / setAt).
+    obj.set(
+        "remove",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
     // write (gated as the caller) + object-graph introspection.
     obj.set(
@@ -504,10 +519,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3,
-    // T24b.73): ONE bounded, synchronous, text-only model completion through a
+    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
-    // runner build from T24b.73 on (the runner's world is the SUPERSET
+    // runner build from the `llm` import on (the runner's world is the SUPERSET
     // `plugin-object-compose-event-llm`), exactly like `publish`/`obj.*` — a
     // script on an OLDER runner build (bound to a verb deployed before this
     // change) sees no `llm` global at all, since that runner's own compiled

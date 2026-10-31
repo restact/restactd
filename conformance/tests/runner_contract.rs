@@ -286,3 +286,81 @@ fn verb_description_check_fails_each_mangling() {
         );
     }
 }
+
+// ---- T7: fixtures next to the binary (release.md 4.2, 16.9) -----------------------------------
+
+/// Run a COPY of the runner placed at `<root>/bin/restact-conformance`, so `<exe>/../share/...` is
+/// under the test's control. Fixtures are the four env vars removed by `run_conformance`'s baseline.
+fn run_installed(base: &str, root: &std::path::Path, env: &[(&str, &str)]) -> stub::Report {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("restact-conformance");
+    std::fs::copy(env!("CARGO_BIN_EXE_restact-conformance"), &exe).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    for k in ["RESTACT_FIX_DEMO", "RESTACT_FIX_WC", "RESTACT_FIX_NET", "RESTACT_FIX_COUNTER", "RESTACT_CONFORMANCE_NO_SETUP"] {
+        cmd.env_remove(k);
+    }
+    cmd.env("RESTACT_BASE_URL", base).current_dir(root);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
+    let mut out = cmd.output();
+    for _ in 0..50 {
+        if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        out = cmd.output();
+    }
+    stub::report_from(out.unwrap())
+}
+
+fn fixture_tree(root: &std::path::Path) {
+    let d = root.join("share/restact-conformance/fixtures");
+    std::fs::create_dir_all(&d).unwrap();
+    for f in ["demo.wasm", "word_count.wasm", "netizen.wasm"] {
+        std::fs::write(d.join(f), b"\0asm\x0d\0\x01\0").unwrap();
+    }
+}
+
+#[test]
+fn t7_fixtures_next_to_the_binary_are_found_when_the_env_is_unset() {
+    let root = tempfile::tempdir().unwrap();
+    fixture_tree(root.path());
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_installed(&srv.base, root.path(), &[]);
+    assert!(
+        !rep.stderr.contains("fixture path env RESTACT_FIX_DEMO is not set"),
+        "with <exe>/../share/restact-conformance/fixtures/demo.wasm present the demo fixture must be found: {}",
+        rep.dump()
+    );
+    assert!(
+        !rep.stderr.contains("skipping fixture setup"),
+        "fixture setup must not be skipped when the installed fixtures exist: {}",
+        rep.dump()
+    );
+}
+
+#[test]
+fn t7_an_explicit_variable_wins_over_the_installed_fixture() {
+    let root = tempfile::tempdir().unwrap();
+    fixture_tree(root.path());
+    let srv = bare_server(discovery_doc(json!([])));
+    let missing = root.path().join("nope.wasm");
+    let rep = run_installed(&srv.base, root.path(), &[("RESTACT_FIX_DEMO", missing.to_str().unwrap())]);
+    assert!(
+        rep.stderr.contains("RESTACT_FIX_DEMO") && rep.stderr.contains("unreadable"),
+        "an explicit (even broken) RESTACT_FIX_DEMO must win, not fall back to the installed fixture: {}",
+        rep.dump()
+    );
+}
+
+#[test]
+fn t7_without_variables_or_installed_fixtures_the_checks_still_skip() {
+    let root = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_installed(&srv.base, root.path(), &[]);
+    assert_ne!(rep.code, Some(2), "{}", rep.dump());
+    assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "{}", rep.dump());
+}

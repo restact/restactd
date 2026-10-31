@@ -39,7 +39,7 @@ pub(crate) struct CapturedSpan {
 /// other field — this layer draws no distinction) and the capture-local id
 /// of its nearest enclosing span, if it was emitted inside one.
 ///
-/// `target`/`level` (review-B6-c7b.md n-8: added for the `native.rs:221`
+/// `target`/`level` (n-8: added for the `native.rs:221`
 /// in-crate pin, which needs both, not just the message text) come from the
 /// event's own `Metadata`, never a field -- `level` renders via
 /// `tracing::Level`'s `Display` ("ERROR"/"WARN"/"INFO"/…, matching the JSON

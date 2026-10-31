@@ -1,0 +1,68 @@
+//! `obj-remove-probe` — a test-only verb that drives the `object` capability from a script:
+//! the input is one command per line, the output one result line per command. A refused
+//! call renders as `ERR:<code>:<message>` and the script goes on, so a test can read the
+//! refusal a verb sees. `fail` ends the invocation with a trap-style error.
+//!
+//!   set <name> <value>                -> ok
+//!   get <name>                        -> value | <none>
+//!   rm <name>                         -> ok            (object.remove)
+//!   setat <path> <name> <value>       -> ok
+//!   getat <path> <name>               -> value | <none>
+//!   rmat <path> <name>                -> ok            (object.remove-at)
+//!   setatif <path> <name> <value> <expected|->  -> ok  (`-` is expected = none)
+//!   shape                             -> props=[..]
+//!   fail                              -> the invocation returns an error
+//!
+//! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
+//! and does not build against a `wit/object.wit` that lacks `remove` and `remove-at`.
+#[allow(warnings)]
+mod bindings;
+
+use bindings::rest_act::plugin::object;
+use bindings::{Guest, InvocationError, Payload};
+
+struct Component;
+
+fn line_err(e: object::InvocationError) -> String {
+    format!("ERR:{}:{}", e.code, e.message)
+}
+
+fn unit(r: Result<(), object::InvocationError>) -> String {
+    match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => line_err(e),
+    }
+}
+
+impl Guest for Component {
+    fn invoke(input: Payload) -> Result<Payload, InvocationError> {
+        let s = String::from_utf8(input)
+            .map_err(|_| InvocationError { code: "invalid-input".into(), message: "not UTF-8".into() })?;
+        let mut out: Vec<String> = Vec::new();
+        for line in s.lines().filter(|l| !l.trim().is_empty()) {
+            let w: Vec<&str> = line.split(' ').collect();
+            let arg = |i: usize| w.get(i).copied().unwrap_or("");
+            let res = match w[0] {
+                "set" => unit(object::set(arg(1), arg(2))),
+                "get" => object::get(arg(1)).unwrap_or_else(|| "<none>".into()),
+                "rm" => unit(object::remove(arg(1))),
+                "setat" => unit(object::set_at(arg(1), arg(2), arg(3))),
+                "getat" => object::get_at(arg(1), arg(2)).unwrap_or_else(|| "<none>".into()),
+                "rmat" => unit(object::remove_at(arg(1), arg(2))),
+                "setatif" => {
+                    let expected = if arg(4) == "-" { None } else { Some(arg(4)) };
+                    unit(object::set_at_if(arg(1), arg(2), arg(3), expected))
+                }
+                "shape" => format!("props=[{}]", object::shape().properties.join(",")),
+                "fail" => {
+                    return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() })
+                }
+                other => format!("ERR:invalid-input:unknown command {other}"),
+            };
+            out.push(res);
+        }
+        Ok(out.join("\n").into_bytes())
+    }
+}
+
+bindings::export!(Component with_types_in bindings);

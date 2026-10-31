@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
-[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the conceptual model.
+[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
 The specification (draft, concepts, presentation verbs, registries) is the separate repo
-stackumi/restact-specs. Its checkout sits beside the main checkout, so from any worktree it is
+stackumi/restact (named restact-specs until 2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
 agent files write it as `restact-specs/<file>`.
 
@@ -14,7 +14,7 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cach
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
 extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0071 with
-`query`, and ADR-0080 with `path`) —
+`query`, ADR-0080 with `path`, and ADR-0127 with `remove`/`remove-at`, feature `object-remove`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
 (`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /v1` uses,
@@ -106,6 +106,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
+./scripts/remove-test.sh        # property removal: a null PUT member (feature put-null-removes) and the verb tier's remove/remove-at (feature object-remove) in Wasm, JS and Python: authority, final, $policy, restart, both backends (ADR-0127)
 ./scripts/object-parity-test.sh # object-capability parity: a verb's bound set/get decide against stored state like the data plane and the commit, inherited bound get, read-set holder, both backends and both consistency levels
 ./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
@@ -115,16 +116,16 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
-./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
+./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
 make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
-(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds + publishes it to the private GHCR
-package `ghcr.io/stackumi/restactd` on `v*` release tags only (`linux/amd64`; `latest` tracks
-the latest release). `workflow_dispatch` runs a build-only validation without pushing.
+(`make docker-build-core` omits them). `.github/workflows/docker.yml` is a `workflow_dispatch`-only build and
+structure/boot check on ARC; it never pushes. `.github/workflows/release.yml` builds and publishes the
+release images to `ghcr.io/stackumi/restactd` on `v*` tags.
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's
@@ -186,8 +187,9 @@ features and runs against any compliant server.
   public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
   comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
-  SDK and its vendored copy, both runners, the examples, conformance, docs and cheat-sheets, plus a
-  restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
+  SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
+  `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
+  stackumi/restact PR; main never holds a half-migrated state. Additions stay additive (a new function,
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
   binds the superset world.
@@ -259,7 +261,7 @@ features and runs against any compliant server.
   Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
   assistant) on behalf of Chris Byrd".
 - **Standard changes escalate.** A change to the draft or a registry (a PR to
-  stackumi/restact-specs), to `wit/`, or to the x-restact schema needs Chris's approval, and so
+  stackumi/restact), to `wit/`, or to the x-restact schema needs Chris's approval, and so
   does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when Chris asks for a board review.
 - **Docs move with the code.** A change that alters behaviour, a configuration surface, or an architectural seam

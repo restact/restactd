@@ -74,7 +74,7 @@ pub use native::NativeCtx;
 #[allow(unused_imports)]
 pub use native::NativeVerbSpec;
 pub use types::*;
-// ADR-0095 amendment §8's budget plane (`budget.rs`, T24b.72) drives its two-writer
+// ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
 // CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
@@ -95,7 +95,7 @@ use frame::{
     frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
 pub(crate) use frame::resolve_source_validate_wall_ms;
-use props::{is_reserved_property, prop_read, prop_write_check, Deny};
+use props::{is_reserved_property, is_reserved_write_name, prop_read, prop_write_check, Deny};
 
 // The host binds the SUPERSET world (host + compose + object + event + llm), so
 // it can instantiate verbs built against any of `plugin`, `plugin-compose`,
@@ -105,11 +105,11 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
 // linked — deny-by-default falls out for free. ADR-0095 renamed the bound
 // superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm` (T24b.70) — additive, so every
+// `plugin-object-compose-event-llm` — additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
-    path: "../wit",
+    path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error. This import, and only it, is trappable.
     imports: { "rest-act:plugin/object.query": trappable },
@@ -275,7 +275,7 @@ pub(crate) struct ExecCtx {
     /// `governed_creation` above, so a verb-tier create is judged identically
     /// wherever it executes.
     egress_connector_prefix: Option<String>,
-    /// ADR-0095 (T24b.71): the boot-verified mediated-egress config, so
+    /// ADR-0095: the boot-verified mediated-egress config, so
     /// `host::llm::complete` (reached from `llm::Host::complete`, a wasm host
     /// binding) can send THROUGH the same `egress::send` machinery
     /// `RouteContext::mediated_call` uses — one execution path, never a second
@@ -297,7 +297,7 @@ impl ExecCtx {
         self.coordinator.lock_for(key)
     }
 
-    // ---- ADR-0095 (T24b.71): narrow accessors for `host::llm::complete` ----
+    // ---- ADR-0095: narrow accessors for `host::llm::complete` ----
     // -------------------------------------------------------------------
     // `llm::Host::complete` (below, in this same file) runs INSIDE a wasm
     // invocation — it holds an `ExecCtx`, never an `AppState` (that type lives
@@ -324,7 +324,7 @@ impl ExecCtx {
     /// The object's owner (`$owner`), or `None` if unset / the object has no
     /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
-    /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
+    /// amendment §8's budget plane (`budget.rs`): [`resolve_budget`]
     /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
     /// equality check (B1), and only ever holds an `ExecCtx` (the same
     /// `host::llm::complete` seam this accessor block exists for).
@@ -366,7 +366,7 @@ impl ExecCtx {
     }
 
     /// The boot-verified mediated-egress config (ADR-0094 D8) — `Some` only
-    /// once `serve()` has wired it in (`set_egress_config`, T24b.71); `None`
+    /// once `serve()` has wired it in (`set_egress_config`); `None`
     /// when the feature does not exist on this host, exactly like
     /// `AppState.egress`.
     pub(crate) fn egress_config(&self) -> Option<&Arc<crate::egress::EgressConfig>> {
@@ -854,7 +854,7 @@ struct HostState {
     /// request — read D3 literally, a hook IS a new invocation tree, so this
     /// is precedent-matching (the fuel `pool` above has the identical
     /// property), not a defect. What actually closes the CROSS-TREE spend is
-    /// T24b.72's budget plane (shared per connector, across every tree).
+    /// the budget plane (shared per connector, across every tree).
     llm_calls: Arc<AtomicU32>,
     /// restact#266: the host's own `delegation-bound` refusal of THIS invocation tree,
     /// if any -- the detail the host wrote when it refused a stamped authority switch
@@ -1039,10 +1039,20 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     return Ok(());
                 }
             };
+            // A name written but absent from `src` is a buffered removal (ADR-0127 D5).
+            let mut changed = false;
             for name in written {
-                if let Some(v) = src.get(name) {
-                    fresh.insert(name.clone(), v.clone());
+                match src.get(name) {
+                    Some(v) => {
+                        fresh.insert(name.clone(), v.clone());
+                        changed = true;
+                    }
+                    None => changed |= fresh.remove(name).is_some(),
                 }
+            }
+            // A commit that changed nothing stores nothing (ADR-0127 D5).
+            if !changed {
+                return Ok(());
             }
             // restact#450: the per-object size caps on the merged result, as the
             // bound arm does; over them the write drops (best-effort).
@@ -1088,6 +1098,11 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
+                    // ADR-0127 D5: a commit whose every write is a removal of a property that
+                    // is not stored has no effect: it creates nothing and records no trace.
+                    if !d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n)) {
+                        return Ok(());
+                    }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the mediated PUT or a stamped, manage-gated write
@@ -1190,9 +1205,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // later `prop:` ACL. Phase 2 folds the admitted pairs in.
                     let mut written: Vec<&String> = d.wrote_instance.iter().collect();
                     written.sort();
-                    let mut admitted: Vec<(String, String)> = Vec::new();
+                    let mut admitted: Vec<(String, Option<String>)> = Vec::new();
                     for name in written {
-                    if let Some(v) = d.instance_attrs.get(name) {
+                    {
+                        // `None` is a buffered removal; one of a property that is not stored
+                        // is no effect (ADR-0127 D5).
+                        let v = d.instance_attrs.get(name);
+                        if v.is_none() && !fresh.contains_key(name) {
+                            continue;
+                        }
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
                         // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
                         // buffered `object.set` checked `final` against the stale
@@ -1266,7 +1287,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             }
                             continue;
                         }
-                        admitted.push((name.clone(), v.clone()));
+                        admitted.push((name.clone(), v.cloned()));
                     }
                 }
                 // Rule (restact#612): a refused write records no provenance,
@@ -1277,7 +1298,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     return Ok(());
                 }
                 for (n, v) in admitted {
-                    fresh.insert(n, v);
+                    match v {
+                        Some(v) => {
+                            fresh.insert(n, v);
+                        }
+                        None => {
+                            fresh.remove(&n);
+                        }
+                    }
                 }
                 // ADR-0111 D1 / restact#254 F1: a bound `set` that CREATES the object
                 // records the frame's principal as owner, exactly as a foreign
@@ -1463,7 +1491,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(BTreeMap<String, String>, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<(BTreeMap<String, String>, bool, bool)> = Vec::with_capacity(pending.len());
     let committed = ctx.coordinator.with_locks(&keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -1491,6 +1519,20 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 .written
                 .iter()
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
+                .collect();
+            // A written name with no buffered value is a removal (ADR-0127 D5). A key whose
+            // write set holds no set and no removal of a stored property has no effect: it
+            // is not stored, stamped or hooked, and no gate runs for it.
+            let removed: Vec<&String> = p.written.iter().filter(|n| !p.src.contains_key(*n)).collect();
+            if incoming.is_empty() && !removed.iter().any(|n| merged.contains_key(*n)) {
+                staged.push((merged, created, false));
+                continue;
+            }
+            // Authority sees each removed name as a member being written.
+            let authz: BTreeMap<String, String> = incoming
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(removed.iter().map(|n| ((*n).clone(), String::new())))
                 .collect();
             if let Some(op) = p.object_path {
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
@@ -1526,7 +1568,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             op,
                             principal,
                             &merged,
-                            &incoming,
+                            &authz,
                             &effective,
                             data::WriteFlags::default(),
                         )
@@ -1584,6 +1626,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
+                for n in &removed {
+                    merged.remove(*n);
+                }
                 if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
@@ -1601,13 +1646,16 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
+                for n in &removed {
+                    merged.remove(*n);
+                }
                 // restact#450: the component-private `@shared/<def>` state is
                 // size-capped like every other object.
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
                 }
             }
-            staged.push((merged, created));
+            staged.push((merged, created, true));
         }
         // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
         // PostgreSQL this is a single transaction, so the multi-key commit is atomic
@@ -1617,7 +1665,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         let batch: Vec<(String, BTreeMap<String, String>)> = pending
             .iter()
             .zip(&staged)
-            .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
+            .filter(|(_, (_, _, effective))| *effective)
+            .map(|(p, (merged, _, _))| (p.key.clone(), merged.clone()))
             .collect();
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
@@ -1662,7 +1711,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // write via `object.set`/`set-at` and re-enter the lock). Only when the whole set
     // actually persisted (Phase A validation passed AND Phase B committed).
     if committed.is_ok() {
-        for (p, (_, created)) in pending.iter().zip(&staged) {
+        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
+            if !*effective {
+                continue;
+            }
             if let Some(op) = p.object_path {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
@@ -1755,7 +1807,15 @@ impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
         let escaped_message = crate::egress::escape_for_audit(&message);
         let escaped_route = crate::egress::escape_field(&self.route_pattern);
-        let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
+        // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
+        let level = match level {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
+        let line = format!("[guest {escaped_route} log {level}] {escaped_message}");
         let tenant = self.invoker.label();
         match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
             crate::guest_log::GuestLogAdmit::Admitted => {
@@ -1980,7 +2040,7 @@ impl HostState {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(&name) {
+        if is_reserved_write_name(&name) {
             return Err(ie(
                 "forbidden",
                 format!("'{name}' is a reserved system field"),
@@ -2135,6 +2195,120 @@ impl HostState {
             return Err(invoke_error_to_ie(e));
         }
         buf.attrs.insert(name.clone(), value);
+        buf.wrote.insert(name);
+        Ok(())
+    }
+}
+
+impl HostState {
+    /// Buffer a FOREIGN `remove-at` under atomic-invocation (ADR-0127 D5): the same early
+    /// gates and write-authorization core as [`Self::buffer_foreign_set`], run against the
+    /// buffered snapshot; the removal is recorded as a tombstone (written, absent from the
+    /// overlay) and commits with the rest of the write set.
+    fn buffer_foreign_remove(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+        if !is_addressable_object_path(&path) {
+            return Err(ie(
+                "forbidden",
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        if is_reserved_write_name(&name) {
+            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        }
+        if crate::secrets::is_mount_reserved_member(
+            self.ctx.secrets_mount_pattern.as_deref(),
+            &path,
+            &name,
+        ) {
+            return Err(ie(
+                "forbidden",
+                format!("'{name}' is reserved on the secrets mount at '{path}'"),
+            ));
+        }
+        let ctx = self.ctx.clone();
+        let mut incoming = BTreeMap::new();
+        incoming.insert(name.clone(), String::new());
+        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &incoming) {
+            return Err(invoke_error_to_ie(e));
+        }
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if !d.foreign.contains_key(&path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(&path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(&path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                }
+            };
+            d.foreign.insert(
+                path.clone(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let buf = match d.foreign.get_mut(&path) {
+            Some(b) => b,
+            None => return Err(ie("internal", "foreign write buffer missing".into())),
+        };
+        // D1 step 4: an object stored in the invocation's view (the snapshot plus its writes).
+        if buf.stored.is_empty() && buf.wrote.is_empty() {
+            return Err(ie("not-found", "object not found".into()));
+        }
+        // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
+        // a free path, which for a removal is `not-found`.
+        {
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
+            // ownerless legacy object under a non-admitting anchor is refused here, as `set-at`
+            // answers, rather than discarding the whole write set at the commit gate.
+            let checked = ctx
+                .check_creation_gate(&path, &buf.stored, &self.principal, false)
+                .and_then(|()| effective.require_resolved())
+                .and_then(|()| {
+                data::check_object_write(
+                    &ctx.registry,
+                    &path,
+                    &self.principal,
+                    &buf.stored,
+                    &incoming,
+                    &effective,
+                    data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                )
+                .map_err(|e| {
+                    if matches!(e, InvokeError::Forbidden(_))
+                        && !buf.stored.is_empty()
+                        && !effective.allows_read(&self.principal)
+                    {
+                        InvokeError::NotFound
+                    } else {
+                        e
+                    }
+                })
+            });
+            if let Err(e) = checked {
+                return Err(object_write_error_to_ie(e));
+            }
+        }
+        // D1 step 6: a `final` property that is set.
+        if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+            return Err(ie("property-final", m));
+        }
+        buf.attrs.remove(&name);
         buf.wrote.insert(name);
         Ok(())
     }
@@ -2398,6 +2572,145 @@ impl rest_act::plugin::object::Host for HostState {
             .map_err(object_write_error_to_ie)
     }
 
+    fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+        // D1 step 1: the `object` grant.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // D1 step 2: function purity. Nothing is buffered.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
+        if is_reserved_write_name(&name) {
+            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        }
+        let decision = {
+            let d = match self.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
+            if crate::secrets::is_mount_reserved_member(
+                self.ctx.secrets_mount_pattern.as_deref(),
+                &d.object_path,
+                &name,
+            ) {
+                return Err(ie(
+                    "forbidden",
+                    format!("'{name}' is reserved on the secrets mount at '{}'", d.object_path),
+                ));
+            }
+            // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
+            // invocation's view; a `shared` name of this verb's own state needs none.
+            let own_shared = matches!(
+                self.ctx.registry.resolve_property(&d.object_path, &name),
+                Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
+            );
+            let in_view = !d.stored_instance.is_empty() || !d.wrote_instance.is_empty();
+            if !own_shared && !in_view {
+                return Err(ie("not-found", "object not found".into()));
+            }
+            // D1 step 5: the authority a `set` of the same name needs. At an existing object
+            // the caller may not read, a removal's free-path answer is always `not-found`
+            // (step 4), so EVERY refusal maps to it; the verb's own `shared` names keep the
+            // authority decision itself, which is the same at both paths.
+            let hidden_existing = !own_shared
+                && !d.pending_create
+                && d.stored_instance.contains_key("$owner")
+                && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
+            if hidden_existing {
+                self.ctx
+                    .buffered_prop_write_decide(
+                        &d.object_path,
+                        &d.stored_instance,
+                        &d.shared_attrs,
+                        &d.def_path,
+                        &self.principal,
+                        &name,
+                        d.pending_create,
+                    )
+                    .map_err(|_| Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+            } else {
+                self.ctx.buffered_prop_write_check(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &self.principal,
+                    &name,
+                    d.pending_create,
+                )
+            }
+        };
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        match decision {
+            Ok(true) => {
+                d.shared_attrs.remove(&name);
+                d.wrote_shared.insert(name);
+                Ok(())
+            }
+            Ok(false) => {
+                // D1 step 6: a `final` property that is set.
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
+                // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
+                d.instance_attrs.remove(&name);
+                d.wrote_instance.insert(name);
+                Ok(())
+            }
+            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
+            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
+        }
+    }
+
+    fn remove_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // A `remove-at` of the verb's own bound object is `remove`.
+        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+        if is_bound {
+            return self.remove(name);
+        }
+        if self.ctx.atomic_invocation {
+            return self.buffer_foreign_remove(path, name);
+        }
+        self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
+        // The removal may have exposed an ancestor's value to an `inherit` property of the
+        // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
+        if let Some(d) = self.data.as_mut() {
+            d.inherited.remove(&name);
+            d.inherit_checked.remove(&name);
+        }
+        Ok(())
+    }
+
     fn set_at_if(
         &mut self,
         path: String,
@@ -2466,14 +2779,16 @@ impl rest_act::plugin::object::Host for HostState {
             Some(d) => d.object_path.clone(),
             None => return empty_object_shape(),
         };
-        object_shape_to_wit(self.ctx.object_shape(&object_path, &self.principal))
+        let shape = self.ctx.object_shape(&object_path, &self.principal);
+        object_shape_to_wit(shape)
     }
 
     fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
         if !self.effective.data || !is_addressable_object_path(&path) {
             return empty_object_shape();
         }
-        object_shape_to_wit(self.ctx.object_shape(&path, &self.principal))
+        let shape = self.ctx.object_shape(&path, &self.principal);
+        object_shape_to_wit(shape)
     }
 
     fn get_bytes(&mut self) -> Option<(String, Vec<u8>)> {
@@ -2663,8 +2978,8 @@ impl rest_act::plugin::event::Host for HostState {
     }
 }
 
-/// D7/D4.1/C2, collapsed into ONE pure precedence check — the T24b.70 review's
-/// I-3 fix, order revised by the T24b.73 review's I-1 fix. Three independent
+/// D7/D4.1/C2, collapsed into ONE pure precedence check — a review's
+/// I-3 fix, order revised by a later review's I-1 fix. Three independent
 /// predicates (worker isolation, function purity, capability grant) used to
 /// be three separate `if` statements in `llm::Host::complete`'s body; nothing
 /// pinned that WORKER came first, and a review mutation moving it LAST still
@@ -2673,7 +2988,7 @@ impl rest_act::plugin::event::Host for HostState {
 /// 1. **Worker (D7) first** — a worker frame must never spend, whatever else
 ///    is true; a frame that is simultaneously in a worker, a function, AND
 ///    ungranted must still receive `typed-call-unavailable-under-isolation`,
-///    never a later code. Normative because T24b.71/.72 insert a policy read
+///    never a later code. Normative because the budget and policy planes insert a policy read
 ///    and a budget debit between "worker" and everything else — get the
 ///    order wrong and a worker frame spends money before it refuses (mirrors
 ///    [ADR-0094] D2.2's `mediated_call_inner`, `host/src/egress.rs`).
@@ -2717,7 +3032,7 @@ fn llm_refusal(
         // for `Function` kind, before `granted` is even consulted, which is
         // why it must sit ahead of the `!granted` arm below rather than after
         // it (an earlier revision of this comment had it the other way
-        // around and called this arm unreachable for source verbs; T24b.73's
+        // around and called this arm unreachable for source verbs; the
         // real-guest tests (http_tests.rs's ADR-0095 part 4 section) showed
         // that ordering produces the wrong D8 code — `forbidden`, not
         // `forbidden-side-effect` — for a source function/view).
@@ -2765,7 +3080,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 // arm is the sole D4.1 producer, firing unconditionally for `Function` kind
 // regardless of the grant), refused under process isolation (D7), refused
 // past the D3 per-tree call cap, and otherwise dispatched for real through
-// `crate::llm::complete` (T24b.71) — the SAME `egress::send` machinery a
+// `crate::llm::complete` — the SAME `egress::send` machinery a
 // mediated HTTP call uses, never a second HTTP path.
 impl rest_act::plugin::llm::Host for HostState {
     fn complete(
@@ -2779,14 +3094,14 @@ impl rest_act::plugin::llm::Host for HostState {
         // `RESTACT_WORKER` globally (which would race every other test under
         // `cargo test`'s default parallelism).
         //
-        // T24b.71 re-review N-1: this ONE line — the env read itself, not
+        // Re-review N-1: this ONE line — the env read itself, not
         // `llm_refusal`'s pure `in_worker` predicate — was unpinned; a
         // mutation hardcoding `false` here left the in-process suite green
         // (the call-site tests all call `complete_inner` directly). Closed
-        // by T24b.73's real subprocess test,
+        // by a real subprocess test,
         // `process_exec::tests::llm_complete_refuses_under_process_isolation_from_a_real_js_guest`,
         // which spawns a REAL worker with `RESTACT_WORKER` genuinely set —
-        // verified by mutation at the T24b.74 merge: the same X3 mutation
+        // verified by mutation: the same X3 mutation
         // (hardcode `false`) now fails that test with
         // `mediated-egress-unavailable` instead of the expected
         // `typed-call-unavailable-under-isolation`, because a real worker
@@ -2813,7 +3128,7 @@ impl HostState {
     ) -> std::result::Result<rest_act::plugin::llm::Completion, InvocationError> {
         // D7/C2/D4, in that PINNED order (I-3) — before the per-tree cap or
         // the adapter/send machinery. This is D7's own normative clause:
-        // BEFORE any policy read, budget reserve, or I/O — T24b.72 is about
+        // BEFORE any policy read, budget reserve, or I/O — the budget plane is about
         // to insert a budget debit into this exact window, so this ordering
         // is load-bearing, not incidental.
         if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.kind, &self.verb) {
@@ -2979,6 +3294,7 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
                 code: "invalid-input".into(),
                 detail: "query cursor is not one this host issued for this query and caller".into(),
             },
+            PageTokenError::StoreUnavailable => InvokeError::Unavailable(e.to_string()),
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -2986,6 +3302,9 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
         return match trap {
             wasmtime::Trap::Interrupt => InvokeError::Timeout,
             wasmtime::Trap::OutOfFuel => InvokeError::OutOfFuel,
+            // The wasm stack is bounded guest memory: unbounded recursion is the verb
+            // exhausting its memory, answered `memory-limit` (507) like a heap overrun.
+            wasmtime::Trap::StackOverflow => InvokeError::OutOfMemory,
             _ => InvokeError::Trap(format!("{trap:?}")),
         };
     }
@@ -3146,6 +3465,11 @@ fn invoke_core(
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
+    // A concrete object part that is not addressable (a `.`/`..` or `@` segment) names nothing;
+    // the empty root path stays valid.
+    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+        return Err(InvokeError::NotFound);
+    }
     // resolve_def_route yields the DEFINITION path (the pattern, e.g.
     // `counters/{id}` — the object a `shared` data property's single value
     // is stored against) AND the full route, rendered from the registry
@@ -3824,7 +4148,7 @@ impl WasmtimeExecutor {
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
-    /// T24b.71), AFTER the executor already exists — mirrors
+    /// AFTER the executor already exists — mirrors
     /// [`set_secrets_backend`](Self::set_secrets_backend) exactly, including
     /// its worker caveat: never called for a worker's own executor, and moot
     /// there anyway since `llm.complete` refuses under a worker (D7) before
@@ -4111,7 +4435,7 @@ mod llm_seam_tests {
         assert_eq!(e.code, "typed-call-unavailable-under-isolation");
     }
 
-    /// The T24b.70 review's I-3 fix, pinned directly: a frame that is
+    /// A review's I-3 fix, pinned directly: a frame that is
     /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
     /// receive `typed-call-unavailable-under-isolation` — never
     /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
@@ -4195,7 +4519,7 @@ mod llm_seam_tests {
 /// constructed directly (the `wasm_exec/deploy.rs:326` throwaway-frame
 /// pattern), against a REAL `ExecCtx` (a real deployed `llm` connector, a
 /// real secrets backend, a real loopback stub) — this needs no guest
-/// component and does not wait on T24b.73.
+/// component.
 #[cfg(test)]
 mod llm_call_site_tests {
     use std::io::{Read, Write};
@@ -4323,7 +4647,7 @@ mod llm_call_site_tests {
         secret.insert("$policy".to_string(), OWNER_ONLY.to_string());
         secret.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
 
-        // T24b.74 merge (B into A): T24b.72's real `resolve_budget` reads
+        // The real `resolve_budget` reads
         // PAST presence into the named root's own `<budget>/state` — this
         // fixture predates that plane and only satisfied presence; seed a
         // minimal, well-formed state object exactly like `llm.rs`'s own
@@ -4416,7 +4740,7 @@ mod llm_call_site_tests {
     /// egress-quota test seam `egress.rs`'s own suite uses:
     /// `Quotas::egress_usage`, debited only by `crate::llm`'s own `meter()`,
     /// which `dispatch` never reaches once `complete_inner` refuses first).
-    /// N-4 (T24b.71 re-review): renamed from `..._before_any_READ_budget_
+    /// N-4: renamed from `..._before_any_READ_budget_
     /// or_send` — the harness has no object/policy read counter, so no
     /// assertion here ever observed a "read"; only the ledger debit and the
     /// connection count are checked.

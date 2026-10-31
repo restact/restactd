@@ -90,7 +90,7 @@
 //! (`[hook …] not fired: {e}`) and `registrations.rs:613`
 //! (`firing failed: {e}`) is already multi-line (a QuickJS stack trace), so
 //! a guest `throw new Error("x\nfatal: y")` would print a line starting
-//! `fatal: y` in TEXT mode -- same class as review-B6-c7a.md m-5's
+//! `fatal: y` in TEXT mode -- same class as the review m-5's
 //! `restact.guest.boot` echo. Both sites now route `e.to_string()` through
 //! `escape_for_audit` (closes the newline vector to one line; leaves spaces
 //! alone, since nothing follows this field) before the log line is built --
@@ -255,7 +255,7 @@ impl HostProc {
         h
     }
 
-    /// F-PORT (ADR-0100 C.10, review-C10.md N-1): hands the child a literal
+    /// F-PORT (ADR-0100 C.10, the review N-1): hands the child a literal
     /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
     /// harness -- and reads the REAL port the OS chose off the child's own
     /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
@@ -779,7 +779,7 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md -- B-2 (ADR-0100 D10):
+// Review -- B-2 (ADR-0100 D10):
 // the P-1 fix at these two sites (`management.rs:668`, `wasm_exec.rs:807-
 // 808`/`:1048-1049`) scrubs only a NAMED value via a targeted
 // `.replace(known_value, esc)` -- but `{e}`'s own `Display` can carry a
@@ -883,15 +883,26 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
-/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` writes the
-/// state file, then its index `write_atomic` rename onto a non-empty
-/// directory fails -- as root too (a `chmod` fixture would not).
+/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` reads the
+/// index before it writes anything, and that read fails (EISDIR) -- as root
+/// too (a `chmod` fixture would not) -- so the write is refused and nothing
+/// lands.
 fn block_the_object_index(data_dir: &Path) {
     let oj = data_dir.join("objects.json");
     if oj.exists() {
         std::fs::remove_file(&oj).expect("remove objects.json");
     }
     std::fs::create_dir_all(oj.join("blocker")).expect("objects.json as a non-empty dir");
+}
+
+/// The index fault a blocked `objects.json` raises, os-error masked: the store
+/// refuses to read a damaged index and names the file (an operator-visible host
+/// path, the same one the boot refusal names), never the caller's path.
+fn blocked_index_fault(data_dir: &Path) -> String {
+    format!(
+        "{} cannot be read (Is a directory (os error #)); the file was left untouched",
+        data_dir.join("objects.json").display()
+    )
 }
 
 /// `wasm_exec.rs:824` -- `put_attrs` failed for the caller's path.
@@ -910,7 +921,10 @@ fn sec_p1_persist_failed_is_one_escaped_record() {
     ));
     assert_one_escaped_record(
         &stderr,
-        &format!("warning: object-data persist failed for '{FORGED_PATH_ESC}': Is a directory (os error #)"),
+        &format!(
+            "warning: object-data persist failed for '{FORGED_PATH_ESC}': {}",
+            blocked_index_fault(&host.data_dir)
+        ),
         true,
     );
 }
@@ -922,11 +936,13 @@ fn sec_p1_persist_failed_ordinary_path_byte_identical() {
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     block_the_object_index(&host.data_dir);
     assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
-    let expected =
-        "warning: object-data persist failed for 'things/plain': Is a directory (os error #)";
-    let stderr = host.stderr_when(|s| has_masked_line(s, expected));
+    let expected = format!(
+        "warning: object-data persist failed for 'things/plain': {}",
+        blocked_index_fault(&host.data_dir)
+    );
+    let stderr = host.stderr_when(|s| has_masked_line(s, &expected));
     assert!(
-        has_masked_line(&stderr, expected),
+        has_masked_line(&stderr, &expected),
         "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
     );
 }
@@ -1286,9 +1302,9 @@ fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
 
 /// `management.rs:663` -- the DEPLOYER's route names an absent object
 /// (`RESTACT_OBJECT_BINDING=auto-create`) and minting it fails.
-fn auto_create_failure(route: &str, stem: &str) -> String {
+fn auto_create_failure(route: &str, stem: &str) -> (String, String) {
     let Some(runner) = js_runner() else {
-        return String::new();
+        return (String::new(), String::new());
     };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
@@ -1300,7 +1316,9 @@ fn auto_create_failure(route: &str, stem: &str) -> String {
         503,
         "a failed auto-create materialization rolls the deploy back and returns its error"
     );
-    host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"))
+    let fault = blocked_index_fault(&host.data_dir);
+    let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"));
+    (stderr, fault)
 }
 
 #[test]
@@ -1308,13 +1326,15 @@ fn sec_p1_auto_create_failed_is_one_escaped_record() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = auto_create_failure(
+    let (stderr, fault) = auto_create_failure(
         "ac/x\nfatal c7sforged:go",
         "warning: auto-create object 'ac/x",
     );
     assert_one_escaped_record(
         &stderr,
-        "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: Is a directory (os error #)",
+        &format!(
+            "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
+        ),
         true,
     );
 }
@@ -1324,11 +1344,12 @@ fn sec_p1_auto_create_failed_ordinary_path_byte_identical() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
-    let expected =
-        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: Is a directory (os error #)";
+    let (stderr, fault) = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
+    let expected = format!(
+        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
+    );
     assert!(
-        has_masked_line(&stderr, expected),
+        has_masked_line(&stderr, &expected),
         "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
     );
 }
@@ -1592,7 +1613,7 @@ fn escapes(text: &str, value: &str) -> bool {
 /// the SAME statement-scope as the call -- not merely somewhere in the
 /// 40-line prelude window. RED now: no such site escapes anything.
 ///
-/// review-B6-c7b-sec.md m-3: a plain "any `let` in the window" scan is
+/// Review m-3: a plain "any `let` in the window" scan is
 /// maskable -- a SIBLING branch's own escaping `let` (for the SAME value
 /// name, e.g. `wasm_exec.rs`'s "final property" and "racing undeclared
 /// write" arms both rebind `name`/`object_path_esc`) sits inside the same
@@ -1604,7 +1625,7 @@ fn escapes(text: &str, value: &str) -> bool {
 /// block, so this correctly excludes it while every real site's own `let`
 /// (always in the same block, at most a few comment lines above its call)
 /// is still found before any such boundary.
-/// review-B6-c7b-sec.md Round 2, R2-m1: a plain "some escaping `let` for
+/// Review Round 2, R2-m1: a plain "some escaping `let` for
 /// `value` exists somewhere in the nearest scope" check (round 1's
 /// `escaping_let_in_same_scope`, since removed) never checks that the CALL
 /// actually interpolates THAT let's own binding. A call can still be fed
@@ -1636,7 +1657,7 @@ fn escaping_let_binding_in_same_scope(prelude: &str, value: &str) -> Option<Stri
 /// mentions `object_path` (the shorter, UNESCAPED source value MUT-J feeds
 /// raw), AND a binding `target` is never satisfied by `rec.target` (the
 /// shorter, UNESCAPED raw field access MUT-M feeds instead of the escaped
-/// local variable of the same name -- review-B6-c7b-sec.md R3-m3: a `.` is
+/// local variable of the same name -- the review R3-m3: a `.` is
 /// not an identifier character, so the OLD boundary check alone treated
 /// `.target` as a standalone match for `target`, and `contains_identifier`
 /// accepted a raw field read as if it were the escaped binding).
@@ -1657,7 +1678,7 @@ fn contains_identifier(text: &str, name: &str) -> bool {
 
 /// The part of a `tracing::LEVEL!(…)` call's text AFTER its format-string
 /// literal's closing quote -- i.e. the trailing, comma-separated argument
-/// list. review-B6-c7b-sec.md R3-m3 (second half): every one of these calls
+/// list. the review R3-m3 (second half): every one of these calls
 /// opens with `target: …` (and sometimes other keyword parameters) BEFORE
 /// the format string, so a plain [`contains_identifier`] scan over the
 /// WHOLE call text matches the macro's OWN `target:` keyword itself for
@@ -1686,7 +1707,7 @@ fn args_after_message(call: &str) -> &str {
     &call[i.min(call.len())..]
 }
 
-/// review-B6-c7b-sec.md R3-m3, reproduced synthetically (no real source
+/// Review R3-m3, reproduced synthetically (no real source
 /// file needed) -- MUT-M's exact shape: a `target: …` keyword parameter
 /// BEFORE the format string, and a raw `rec.target` field read AFTER it,
 /// standing in for the escaped local `target` binding the mutation deletes.
@@ -1809,7 +1830,7 @@ fn oidc_reject(jwks_url: &str, json: bool) -> String {
 /// `sentinel` is nowhere in `stderr` (text or JSON), while the line keyed
 /// by `prefix` IS there (the same-payload presence control).
 fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json: bool) -> String {
-    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28, review-hardening.md):
+    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28):
     // the LEAK check runs BEFORE the presence check now, not after. Every
     // caller's `assert!`/`panic!` stops at the FIRST failure, so under the
     // old ordering a compound break (the presence line missing AND a
@@ -1902,7 +1923,7 @@ fn sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo() {
     );
 }
 
-/// review-B6-c7b-sec.md m-2, RE-PINNED for Round 2's R2-B1 ruling (2026-09-24):
+/// Review m-2, RE-PINNED for Round 2's R2-B1 ruling (2026-09-24):
 /// the round-1 wording here claimed "(c) host and path stay", which is the
 /// OPPOSITE of the ruling -- a scheme-less URL has no real host at all
 /// (`url::Url` parses "c7ru:SENTINEL@…" as cannot-be-a-base, no host), so
@@ -1921,7 +1942,7 @@ fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo
     );
 }
 
-/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stderr error-line
+/// Review Round 2, R2-B1: live proof at the stderr error-line
 /// surface for a missing scheme colon (`url::Url::parse` fails outright --
 /// `RelativeUrlWithoutBase`).
 #[test]
@@ -1986,7 +2007,7 @@ fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md -- B-1 (ADR-0100 D10):
+// Review -- B-1 (ADR-0100 D10):
 // `redact_url_in`'s raw-string replace only matches the userinfo's
 // UNENCODED spelling. `ureq`'s `Transport` error `Display` always
 // reproduces `url::Url`'s serialization of the request URL, which
@@ -2119,11 +2140,11 @@ fn sec_p3_jwks_parse_error_never_quotes_a_body_value() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// B-1 -- the OIDC/JWKS success banner (review-B6-c7b.md B-1, `lib.rs:1110-
+// B-1 -- the OIDC/JWKS success banner (B-1, `lib.rs:1110-
 // 1114`, stdout): printed the configured issuer and JWKS URL VERBATIM,
 // userinfo included, on every successful OIDC boot -- no request, no
 // rejection needed; the banner fires as soon as config validation passes.
-// Live proof (review-B6-c7b.md): `RESTACT_OIDC_JWKS_URL=http://c7buser:
+// Live proof: `RESTACT_OIDC_JWKS_URL=http://c7buser:
 // C7BREV-SENTINEL-PW@127.0.0.1:1/jwks` printed the password on stdout.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -2186,7 +2207,7 @@ fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
 /// Presence control, GREEN both before and after: no userinfo anywhere ->
 /// today's bytes, byte for byte (the default header, `authorization`,
 /// included).
-/// review-B6-c7b-sec.md m-2: `redact_url`'s authority scan ends at the
+/// Review m-2: `redact_url`'s authority scan ends at the
 /// first `/`/`?`/`#` -- an UNENCODED one of those bytes inside the
 /// userinfo itself (legal in a raw, not-yet-percent-encoded env value)
 /// shortens `userinfo_prefix`'s authority slice before the closing `@`,
@@ -2241,7 +2262,7 @@ fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_question_mark_in_the_
     );
 }
 
-/// review-B6-c7b-sec.md Round 2, R2-B1: originally live proof at the stdout
+/// Review Round 2, R2-B1: originally live proof at the stdout
 /// banner surface for an unencoded slash inside the password
 /// (`InvalidPort`). RE-TARGETED for F1, same mechanism as the two tests
 /// above: this URL also fails `url::Url::parse` outright, so
@@ -2258,7 +2279,7 @@ fn sec_r2b1_insecure_jwks_url_boot_error_never_carries_an_unencoded_slash_in_the
     );
 }
 
-/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stdout banner
+/// Review Round 2, R2-B1: live proof at the stdout banner
 /// surface for the ruling's own "@ unaccounted for" example -- a JWKS URL
 /// that parses fine (host "u") but never recognizes any userinfo, even
 /// though it carries a raw '@'.
@@ -2352,8 +2373,7 @@ mod openbao {
     }
 
     const BOOT_CHECK: &str = "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: ";
-    /// ADR-0100 D2 (
-    /// `.superpowers/sdd/observability-2026-09/brief-hardening-impl.md`):
+    /// ADR-0100 D2:
     /// the fatal line userinfo now gets refused with, before
     /// `parse_openbao_url`/any network call below can ever run.
     const USERINFO_REFUSED: &str = "fatal: RESTACT_SECRETS_URL carries userinfo";
@@ -2399,7 +2419,7 @@ mod openbao {
         assert_absent_with_presence(&stderr, "SENTINELUSER", USERINFO_REFUSED, false);
     }
 
-    /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the secrets fatal
+    /// Review Round 2, R2-B1: live proof at the secrets fatal
     /// line -- NOT `CANNOT_OPEN` (that path never fires for these: `vault+
     /// https`/`s3` are neither `file:` nor `http(s)://`, so `secrets.rs`'s
     /// scheme dispatcher takes the `FatalUnknownScheme` arm first, which
@@ -2419,7 +2439,7 @@ mod openbao {
         );
     }
 
-    /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the secrets
+    /// Review Round 2, R2-B1: live proof at the secrets
     /// unknown-scheme fatal for an unencoded slash inside an s3-scheme
     /// password (`InvalidPort`).
     #[test]
@@ -2613,7 +2633,7 @@ mod openbao {
     /// Runtime: a caller's secret write reaches the stub, which answers 403
     /// with a body. That error rides the 503 `detail` to the CALLER.
     ///
-    /// review-B6-c7b-sec.md m-4 (ADR-0100 D10): this
+    /// Review m-4 (ADR-0100 D10): this
     /// test used to ALSO assert `!stderr.contains("SENTINEL-BODY")` on the
     /// `secrets-audit` line -- a barrier that can never fail, because the
     /// runtime write path never puts `{e}` on that line at all (it carries
@@ -2692,8 +2712,12 @@ fn listing_store_error(content: &[u8], sentinel: &str, json: bool) {
     let host = HostProc::start_at(dir.path(), env);
     let (status, body) = host.get_with("/v1", None);
     assert_eq!(
-        status, 200,
-        "the listing fails closed to a short page: {body}"
+        status, 503,
+        "a store error fails the listing as 503, not a short page: {body}"
+    );
+    assert!(
+        body.contains("unavailable"),
+        "the problem document names the `unavailable` type: {body}"
     );
     assert!(
         !body.contains(sentinel),
@@ -2738,9 +2762,16 @@ fn verb_query_store_error(content: &[u8], sentinel: &str) {
     );
     let (status, body) = host.post("f2q:go", "");
     assert_eq!(
-        (status, body.as_str()),
-        (200, "n=0"),
-        "presence control: the verb ran its query"
+        status, 503,
+        "a store error fails the verb's query as 503 `unavailable`: {body}"
+    );
+    assert!(
+        body.contains("unavailable"),
+        "the problem document names the `unavailable` type: {body}"
+    );
+    assert!(
+        !body.contains(sentinel),
+        "the verb's HTTP response never carries the stored value: {body}"
     );
     let stderr = host.stderr_when(|s| s.contains("store_error"));
     assert_absent_with_presence(

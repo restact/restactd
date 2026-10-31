@@ -13,7 +13,7 @@
 //! (`egress-busy`, ADR-0094 D9's existing code, reused).
 //!
 //! This module is self-contained: it knows nothing about the `llm` typed
-//! interface, connector records, or pricing. `llm.rs` (T24b.71/.72's seam) calls
+//! interface, connector records, or pricing. `llm.rs` (its seam) calls
 //! [`resolve_budget`] once per invocation, [`reserve`] before dispatch,
 //! [`reconcile`] after (on every path — success, timeout, upstream error, scrub
 //! failure), and [`tier2_usd_micros`] to turn a tier-2 usage block plus the
@@ -60,7 +60,7 @@ fn is_owner_only(list: &[String]) -> bool {
 /// A decimal-integer string → `u128`. Rejects empty, non-digit, and anything
 /// `u128::from_str` would (overflow, a leading `+`/`-`) — "usable" per §8's
 /// resolve-time check, never defaulted. `pub(crate)` so `llm.rs`'s connector
-/// validator (T24b.72) parses `estimateUsdMicrosPerCall`/`pricing.*` with the
+/// validator parses `estimateUsdMicrosPerCall`/`pricing.*` with the
 /// SAME "usable decimal-integer string" rule this module's own resolve-time
 /// checks use — one parser, not two.
 pub(crate) fn parse_dec(s: &str) -> Option<u128> {
@@ -87,14 +87,14 @@ fn set_dec(map: &mut Map<String, Value>, key: &str, v: u128) {
     map.insert(key.to_string(), Value::String(v.to_string()));
 }
 
-/// C1 (T24b.72 fix round 1): `spentUsdMicros += (actual − banked)`,
+/// C1: `spentUsdMicros += (actual − banked)`,
 /// saturating in BOTH directions (M-1: every accrual member is store-supplied
 /// and this host runs no `[profile] overflow-checks` override, so a release
 /// build wraps silently on overflow — `saturating_add`/`saturating_sub`
 /// throughout this module cost nothing and turn a wrap into a clamp). Used
 /// exactly once, on the "this reservation was already folded" branch of
 /// [`reconcile`]/[`release`]: `fold_expired` already banked `banked` as
-/// spent (r-1, T24b.72 fix round 4 — the fold's row consultation, m-3, can
+/// spent (r-1, fix round 4 — the fold's row consultation, m-3, can
 /// make this a DIFFERENT, smaller number than the reservation's original
 /// `estimate`; `banked` is always what actually landed in `spentUsdMicros`,
 /// never what was merely held in `reservedUsdMicros`), so only the DELTA
@@ -115,7 +115,7 @@ fn attr_dec(attrs: &BTreeMap<String, String>, key: &str) -> Option<u128> {
     attrs.get(key).and_then(|s| parse_dec(s))
 }
 
-/// T24b.72 fix round 2 (I-1/I-4/m-1/m-3): a row past which no further host
+/// A row past which no further host
 /// write on this plane may ever land — either it went through the one real
 /// [`reconcile`] (`reconciledAt`) or it was [`release`]d before ever sending
 /// (`releasedAt`). A `folded`/`foldedAt` row is deliberately NOT terminal by
@@ -126,7 +126,7 @@ fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
     attrs.contains_key("reconciledAt") || attrs.contains_key("releasedAt")
 }
 
-/// r-1 (T24b.72 fix round 4): `totals.foldedReservations[seq]` records BOTH
+/// r-1: `totals.foldedReservations[seq]` records BOTH
 /// figures the fold knew — `estimate` (what was HELD in `reservedUsdMicros`,
 /// always the reservation's own original estimate) and `banked` (what the
 /// fold actually moved INTO `spentUsdMicros` — the row's own settled figure
@@ -142,7 +142,7 @@ fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
 /// the only thing left to correct is `spentUsdMicros`, against the figure
 /// that actually landed there.
 ///
-/// s-5 (T24b.72 re-review 4): each entry serializes to **62 bytes**
+/// s-5: each entry serializes to **62 bytes**
 /// (measured, PR6'), so within one fold horizon (`3 ×
 /// RESTACT_EGRESS_MAX_WALL_MS`) the size of `foldedReservations` — like
 /// `openReservations` before it — is bounded by `ceilingCalls` when the
@@ -526,7 +526,7 @@ pub(crate) fn reserve(
 /// reconcile, whether or not a fold already banked this reservation's
 /// estimate as a placeholder (item 4).
 ///
-/// n-1/n-3 (T24b.72 fix round 3): idempotency is decided ENTIRELY from the
+/// n-1/n-3: idempotency is decided ENTIRELY from the
 /// state THE TOTALS CAS ITSELF COMMITS — never from the row, which may be
 /// absent (a crash between the reserve's totals CAS and its row write, or
 /// this reconcile's own retry racing a row that was never born) or whose own
@@ -535,7 +535,7 @@ pub(crate) fn reserve(
 /// still carries the seq — the normal path; (2) absent, but
 /// `foldedReservations` carries it — a fold already banked its own settled
 /// figure as spend, so apply only the `actual − banked` correction (r-1,
-/// T24b.72 fix round 4) and consume that entry; (3) neither — already
+/// fix round 4) and consume that entry; (3) neither — already
 /// reconciled, already released, or the folded entry aged past the prune
 /// horizon (a documented, estimate-bounded loss of the row's own
 /// completion, never of money; §8) — a no-op on totals. This call then
@@ -545,7 +545,7 @@ pub(crate) fn reserve(
 /// these two calls still completes the row even though totals already
 /// landed (arm 3, that retry).
 ///
-/// r-2 (T24b.72 fix round 4): restores round 2's I-2 upfront terminal-row
+/// r-2: restores round 2's I-2 upfront terminal-row
 /// check — deleted in round 3 when idempotency moved onto totals-committed
 /// state (n-1/n-3, above) — IN ADDITION to those three arms, not instead of
 /// them. A row that already carries `reconciledAt` or `releasedAt` means
@@ -611,9 +611,9 @@ pub(crate) fn reconcile(
 }
 
 /// [`reconcile`]'s totals half, factored out so the "totals land, THEN the
-/// row" ordering (n-2, T24b.72 fix round 3) is a real code boundary a test
+/// row" ordering is a real code boundary a test
 /// can call directly to simulate a crash between the two, not just a
-/// comment. Prunes `foldedReservations` first (r-4, T24b.72 fix round 4 —
+/// comment. Prunes `foldedReservations` first (r-4, fix round 4 —
 /// every totals-CAS writer prunes, not just [`reserve`]'s fold pass), then
 /// three arms, all decided from ONE read of `totals`:
 /// 1. `openReservations[seq]` present — today's normal path: move the
@@ -707,7 +707,7 @@ fn reconcile_totals(
     }
 }
 
-/// T24b.72 fix round 3: `totals.foldedReservations` entries older than the
+/// `totals.foldedReservations` entries older than the
 /// fold horizon (`fold_after_ms` — the same `3 × RESTACT_EGRESS_MAX_WALL_MS`
 /// constant `fold_expired` itself uses) past their own `foldedAt` are
 /// removed. Called from inside [`fold_expired`], unconditionally, before
@@ -740,13 +740,13 @@ fn prune_folded_reservations(env: &mut Map<String, Value>, now_ms: u128, fold_af
 /// Fold every `openReservations` entry whose `reservedAt + fold_after_ms ≤
 /// now_ms`: move its `usdMicros` from reserved to spent on root and subject,
 /// remove the entry, and record it in `foldedReservations[seq] :=
-/// {estimate, banked, foldedAt}` (T24b.72 fix round 3, `banked` added by
+/// {estimate, banked, foldedAt}` (`banked` added by
 /// r-1/fix round 4) so a LATER reconcile/release can still apply the right
 /// correction even with no row to consult. Returns the folded `(seq,
 /// principal, usdMicros)` triples so the caller can best-effort-stamp their
 /// rows once the totals CAS has landed.
 ///
-/// m-3 (T24b.72 fix round 2): normally an expiring entry's own conservative
+/// m-3: normally an expiring entry's own conservative
 /// ESTIMATE is the figure to bank — but if its row is ALREADY terminal
 /// ([`row_is_terminal`]), the row already carries the true, settled figure
 /// (typically `0` for a [`release`] whose totals-compensation write then
@@ -758,7 +758,7 @@ fn prune_folded_reservations(env: &mut Map<String, Value>, now_ms: u128, fold_af
 /// unconditionally) — never by the settled figure, which can now be a
 /// different, smaller number (e.g. a released row settles at `0` while `500`
 /// was held); only `spentUsdMicros`/the row stamp use the settled figure.
-/// r-1 (T24b.72 fix round 4): `foldedReservations[seq]` records BOTH figures
+/// r-1: `foldedReservations[seq]` records BOTH figures
 /// — `estimate` (the ORIGINAL held figure, what `reserve` set aside) AND
 /// `banked` (what THIS call actually added to `spentUsdMicros` — `usd`,
 /// which m-3 can make a DIFFERENT, smaller number than `estimate`). A later
@@ -832,7 +832,7 @@ fn fold_expired(
         put_obj(env, "openReservations", open_mut);
     }
     {
-        // T24b.72 fix round 3, corrected by r-1 (fix round 4): record each
+        // Corrected by r-1 (fix round 4): record each
         // newly-folded entry so a later reconcile/release can apply the
         // right correction from totals-committed state alone (n-1/n-3) —
         // `estimate` is always the ORIGINAL held figure (what
@@ -934,7 +934,7 @@ fn birth_row(
 /// entry. `nextLedgerSeq` is NOT rolled back — the sequence is consumed,
 /// never reused.
 ///
-/// n-1/n-3 (T24b.72 fix round 3), corrected by r-1/r-5 (fix round 4): the
+/// n-1/n-3, corrected by r-1/r-5 (fix round 4): the
 /// SAME three arms as [`reconcile_totals`], decided from one read of
 /// `totals`, never from the row, and pruning `foldedReservations` first
 /// (r-4 — every totals-CAS writer prunes):
@@ -1046,7 +1046,7 @@ fn release_reservation(
     }
 }
 
-/// I5 (T24b.72 fix round 1): the compensating path for a PRE-SEND failure —
+/// I5: the compensating path for a PRE-SEND failure —
 /// secret resolution, or anything else that can fail strictly after
 /// [`reserve`] opens a reservation (and births its row) but strictly before
 /// the first byte of the request leaves the socket. Such a call never
@@ -1060,7 +1060,7 @@ fn release_reservation(
 /// post-parse reconcile never runs for a call that never reaches
 /// [`BudgetPlane`] at all.
 ///
-/// m-3 (T24b.72 fix round 2): the row lands FIRST, deliberately — the other
+/// m-3: the row lands FIRST, deliberately — the other
 /// order (totals first, row second) leaves a row with NO revisit path at all
 /// if the row write then fails: `release_reservation` already removed the
 /// `openReservations` entry, so `fold_expired` never looks at this seq
@@ -1103,7 +1103,7 @@ pub(crate) fn release(
 /// billing it. Idempotent and tolerant exactly like [`update_row`] — a
 /// missing row (the birth itself never landed) or an already-terminal one
 /// (a concurrent fold or reconcile beat this release to it) is a no-op,
-/// never an error. m-2 (T24b.72 fix round 2): `calls: "0"` alongside
+/// never an error. m-2: `calls: "0"` alongside
 /// `usdMicros: "0"` — [`release_reservation`] decrements `totals.calls` for
 /// this reservation (no call ever happened), so the row must agree, not
 /// still claim the `calls: "1"` its birth wrote.
@@ -1155,7 +1155,7 @@ fn release_row(
 /// against a genuine concurrent reconcile or release (`412`), is tolerated —
 /// the totals side has already landed either way (§8 step 4).
 ///
-/// I-1 (T24b.72 fix round 2): this NEVER sets `reconciledAt` — a folded row
+/// I-1: this NEVER sets `reconciledAt` — a folded row
 /// is a placeholder, not final. Exactly one later [`reconcile`] still applies
 /// to it (item 3), overwriting `usdMicros`/`estimate`/token counts with the
 /// real usage and setting `reconciledAt` for the first time. Before this fix
@@ -1577,7 +1577,7 @@ mod tests {
         let end1 = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end1, "spentUsdMicros"), 200, "first reconcile bills the real usage");
 
-        // I-2 (T24b.72 fix round 2, the reviewer's PE probe): a second
+        // I-2 (the reviewer's PE probe): a second
         // reconcile attempt for the SAME reservation (a retry — the caller
         // never saw the first call's own success) must be a true no-op on
         // BOTH the row and totals, for ANY `actual` — not only when it
@@ -1609,7 +1609,7 @@ mod tests {
         );
     }
 
-    /// I-1 (T24b.72 fix round 2, the reviewer's PD probe): a reservation that
+    /// I-1 (the reviewer's PD probe): a reservation that
     /// was already folded (its estimate banked as a PLACEHOLDER, its row
     /// stamped `folded`/`foldedAt`, no `reconciledAt`) must still receive its
     /// one real reconcile — the row ends up with the REAL usage, not stuck at
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(row.get("folded").map(String::as_str), Some("true"), "the fold's own stamp is carried, not erased");
     }
 
-    /// C1 (T24b.72 fix round 1, reviewer's reproduction): a reservation that
+    /// C1 (reviewer's reproduction): a reservation that
     /// has already been folded (its `openReservations` entry removed, its
     /// estimate already banked from reserved to spent) must be reconciled
     /// exactly ONCE for real money. Before the fix, `reconcile` applied its
@@ -1682,7 +1682,7 @@ mod tests {
         );
     }
 
-    /// I1 (T24b.72 fix round 1): the row's birth `$policy`/`$owner` — ADR-0087's
+    /// I1: the row's birth `$policy`/`$owner` — ADR-0087's
     /// birth idiom, and §8's "the birth `$policy`, owner-only mutability …
     /// unchanged" sentence — had ZERO test surface before this. Pinned by
     /// reading the row back through the host's ordinary `object_owner`/
@@ -1736,7 +1736,7 @@ mod tests {
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
-    /// M-2 (T24b.72 fix round 1): the review's Mutation M5 (`> cu` → `>= cu`
+    /// M-2: the review's Mutation M5 (`> cu` → `>= cu`
     /// at `budget.rs:334`) SURVIVED all existing tests — only the N+1 case
     /// (`reserve_refuses_root_usd_ceiling`) was covered. An estimate exactly
     /// AT the ceiling must be admitted, not refused.
@@ -1753,14 +1753,14 @@ mod tests {
         assert_eq!(r.estimate_usd_micros, 1_000);
     }
 
-    /// I-3 delta 4 (T24b.72 fix round 2): the HOST's own admission formula
+    /// I-3 delta 4: the HOST's own admission formula
     /// already reads `spent + reserved + estimate` against the ceiling — this
     /// pins it with a LIVE reservation already open, not just spent history.
     /// (The consumer's own writer omitting `reservedUsdMicros` from its own
-    /// admission check is a SEPARATE defect, dispatched to T24b.72e — this
+    /// admission check is a SEPARATE defect, dispatched separately — this
     /// test only verifies and pins the host's own half.)
     ///
-    /// n-4 (T24b.72 fix round 3): the SAME property, for the SUB-ceiling's
+    /// n-4: the SAME property, for the SUB-ceiling's
     /// own `s_reserved` term — a live per-subject reservation must count
     /// against `subCeilings[principal]` too, not just that subject's spend
     /// history. Root headroom is left wide open here so only the sub-ceiling
@@ -1900,7 +1900,7 @@ mod tests {
         let open = end.get("openReservations").and_then(Value::as_object);
         assert!(open.map(|o| !o.contains_key("1")).unwrap_or(true), "folded entry removed from openReservations");
 
-        // I-1 (T24b.72 fix round 2): a folded row is NOT final — it carries
+        // I-1: a folded row is NOT final — it carries
         // `folded`/`foldedAt` and the banked estimate, but NEVER
         // `reconciledAt`. That field is reserved for the one real reconcile
         // still to come.
@@ -1927,7 +1927,7 @@ mod tests {
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 250, "accounting lands even with the row absent");
     }
 
-    /// m-3 (T24b.72 fix round 2): a "crash between `release`'s two writes" —
+    /// m-3: a "crash between `release`'s two writes" —
     /// the row lands (`release_row`) but the totals compensation write
     /// (`release_reservation`) never runs (simulated here by calling the two
     /// halves directly and skipping the second, rather than through
@@ -1979,7 +1979,7 @@ mod tests {
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 0);
     }
 
-    /// n-1 (T24b.72 fix round 3), the reviewer's probe P1 promoted to a
+    /// n-1, the reviewer's probe P1 promoted to a
     /// shipped test: a `reconcile` that ARRIVES A SECOND TIME after the row
     /// is gone — the row write failed, or was never attempted, or the row
     /// was pruned/deleted by something else — must be idempotent on the
@@ -2138,7 +2138,7 @@ mod tests {
         assert!(open.map(|o| o.is_empty()).unwrap_or(true));
     }
 
-    // ---- release/reconcile ordering and idempotency (T24b.72 fix round 3) --
+    // ---- release/reconcile ordering and idempotency --
 
     /// n-2: [`release`]'s row-FIRST order, pinned by making `release_row`'s
     /// own write genuinely fail (a row governed by someone else's `$policy`,
@@ -2495,7 +2495,7 @@ mod tests {
     /// updates on EITHER side and that the race actually produced `412`s
     /// (real contention, not just serialized no-ops).
     ///
-    /// I4 (T24b.72 fix round 1): the review traced one observed
+    /// I4: the review traced one observed
     /// `concurrency_a2` flake (~1/45 runs at load ≈ 14–17) to 12
     /// embedder-writer threads BUSY-SPINNING (no yield, no backoff) against
     /// 12 host-reserve threads each given only a 5s wall budget, on a
@@ -2640,11 +2640,11 @@ mod tests {
         run_concurrency_pair(set_at_if_write);
     }
     // ======================================================================
-    // T24b.72 fix round 4 — new pinning tests (r-1/r-2 probes, r-3/r-4
+    // Fix round 4 — new pinning tests (r-1/r-2 probes, r-3/r-4
     // mutation-pinning) plus the STRUCTURAL sequence-property test.
     // ======================================================================
 
-    /// r-1 + r-2 (T24b.72 fix round 4), PR1: after a release whose row write
+    /// r-1 + r-2, PR1: after a release whose row write
     /// landed but totals compensation was lost to a concurrent fold (the
     /// fold self-heals by consulting the now-terminal row, banking `0`, not
     /// the held `500`), a caller's retry of the SAME release must be a pure
@@ -2794,7 +2794,7 @@ mod tests {
         );
     }
 
-    /// PR4a (s-3, T24b.72 re-review 4): the mirror of PR2/PR8 —
+    /// PR4a: the mirror of PR2/PR8 —
     /// release-after-reconcile, no fold involved. A full `reconcile()`
     /// already consumed `openReservations[seq]` (arm 1: `reserved -= 500`,
     /// `spent += 200`) and marked the row `Terminal(200)`; a `release()`
@@ -2842,7 +2842,7 @@ mod tests {
         );
     }
 
-    /// PR4b (s-3, T24b.72 re-review 4): release-after-reconcile AFTER a
+    /// PR4b: release-after-reconcile AFTER a
     /// fold banked the estimate first — a fold banks 500 as a placeholder
     /// spend (r-1), the reconcile's arm 2 corrects it to the real 200
     /// (`spent -= (banked − actual)` since `actual < banked`) and consumes
@@ -3111,7 +3111,7 @@ mod tests {
         );
     }
 
-    /// s-1 (T24b.72 re-review 4, "Re-review 4 (d73a071)"): the prune call
+    /// s-1 (re-review 4): the prune call
     /// INSIDE `fold_expired` itself (`budget.rs:765`, reached only through
     /// `reserve`) had zero test surface — the other two writers' prune
     /// calls (`reconcile_totals`, `release_reservation`) are pinned above
@@ -3204,7 +3204,7 @@ mod tests {
     }
 
     /// The independent oracle for the STRUCTURAL sequence-property test
-    /// (T24b.72 fix round 4). A plain, hand-derived mirror of amendment §8's
+    /// A plain, hand-derived mirror of amendment §8's
     /// rules — it never calls any function under test. Running aggregates
     /// (`spent`, `reserved`, `calls`, per-subject) plus the two auxiliary
     /// maps (`open`, `folded`) needed to decide which of the three arms
@@ -3493,7 +3493,7 @@ mod tests {
             let estimate = estimates[idx];
             let principal = principal_of[idx].clone();
 
-            // s-2 (T24b.72 re-review 4): UNCONDITIONAL — the original
+            // s-2: UNCONDITIONAL — the original
             // same-kind restriction (reconcile-kind slots could only ever
             // draw 0/2 again, release-kind only 1/3) meant a slot could
             // never see BOTH a reconcile and a release, so r-2's own
@@ -3642,7 +3642,7 @@ mod tests {
         }
     }
 
-    /// STRUCTURAL (T24b.72 fix round 4): 320 deterministically seeded random
+    /// STRUCTURAL: 320 deterministically seeded random
     /// sequences (seeds `0..320`), each over 1-6 reservations, exercised
     /// against the independent oracle above. Was RED on 243d32e — the
     /// r-1 bug surfaces almost immediately; see task-t72-report.md's

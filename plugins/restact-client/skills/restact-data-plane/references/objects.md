@@ -9,8 +9,8 @@ curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
 - `PUT` **merges** the string-valued fields you send into the object (it does
-  not replace the whole object). Values are **strings** — booleans/numbers you
-  store come back as `"true"` / `"3"`.
+  not replace the whole object), and a `null` member **removes** that property
+  (feature `put-null-removes`; same authority as setting it). Values are **strings**: a number or boolean member is `400`, so send `"3"`, not `3`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
 - Per-property write ACLs and `final` (write-once) are honored per field.
@@ -40,7 +40,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/v1/rooms/lobby"
 ```
 
-Any other `$`/`@` field in a `PUT` → `400` (reserved). `shared`-scoped
+Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
@@ -114,6 +115,7 @@ or `strict`) the delete **cascades to every verb anchored at the object**
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
+On a secrets-mount path no method dispatches to an accessor.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).
