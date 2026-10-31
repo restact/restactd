@@ -289,7 +289,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
 | [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
 | [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
-| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
+| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, [performance](docs/operate/performance.md), troubleshooting |
 | [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |

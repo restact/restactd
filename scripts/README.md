@@ -44,7 +44,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | `persistence-test.sh` | Durable content-addressed store: an uploaded verb + its module survive a host restart ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `isolation-test.sh` | The per-request process-isolation backend (`RESTACT_ISOLATION=process`, [ADR-0019](../spec/decisions/0019-process-isolation-backend.md)). |
-| `bench-invoke.sh` | Informational micro-benchmark of the invocation hot path (ApacheBench). **Not** pass/fail. |
+| `bench-invoke.sh` | Informational benchmark of latency, cold start and memory per language tier (`oha`). **Not** pass/fail. |
 
 The conformance suite is the executable definition of "compliant"; the others target the reference
 host specifically. Extend `spike-smoke.sh` (fast, local) and the conformance suite whenever observable
