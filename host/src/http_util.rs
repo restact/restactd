@@ -73,7 +73,10 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
         Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
-        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "no verb deployed".into()),
+        // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0136 D7).
+        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "not found".into()),
+        // The route resolves to no verb (ADR-0136 D1): a fixed host sentence, nothing interpolated.
+        VerbNotDeployed => (StatusCode::NOT_FOUND, "verb-not-deployed".into(), "no verb deployed".into()),
         // A guest-returned error: when the guest faithfully propagates a
         // sub-invocation's host failure, its code is reserved — honor the
         // matching status; application codes fall back to 422.
@@ -141,7 +144,7 @@ fn restact_status(code: &str) -> StatusCode {
         "unsupported-consistency" => StatusCode::NOT_IMPLEMENTED,     // 501
         "conflict" | "property-final" | "ancestor-claim" => StatusCode::CONFLICT, // 409
         "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
-        "not-found" => StatusCode::NOT_FOUND,                          // 404
+        "not-found" | "verb-not-deployed" => StatusCode::NOT_FOUND,    // 404
         // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
         // ADR-0094 D9: the mediated outbound call's taxonomy. Each code maps to

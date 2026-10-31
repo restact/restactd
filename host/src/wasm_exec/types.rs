@@ -485,8 +485,13 @@ pub enum InvokeError {
     BudgetExhausted,
     /// A composition rule was violated (undeclared edge, cycle, depth/fan-out).
     Composition(String),
-    /// The requested verb is not deployed.
+    /// An object or an unaddressable route was not found (never an absent verb: see
+    /// [`Self::VerbNotDeployed`]).
     NotFound,
+    /// The route resolves to no verb definition (ADR-0136), so no verb ran for it. Minted only by
+    /// the host's own resolution; a verb that ran never passes it up (`invoke_core` answers it
+    /// `not-found`).
+    VerbNotDeployed,
     /// The guest returned a structured error.
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
@@ -541,7 +546,8 @@ impl std::fmt::Display for InvokeError {
             InvokeError::OutOfFuel => write!(f, "CPU budget exhausted"),
             InvokeError::BudgetExhausted => write!(f, "shared request compute budget exhausted"),
             InvokeError::Composition(m) => write!(f, "composition error: {m}"),
-            InvokeError::NotFound => write!(f, "no verb deployed"),
+            InvokeError::NotFound => write!(f, "not found"),
+            InvokeError::VerbNotDeployed => write!(f, "no verb deployed"),
             InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),

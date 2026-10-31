@@ -356,15 +356,36 @@ def host_code(e):                            # -> str | None
     return m.split("\u0001")[2] if m.startswith("\u0001restact-host-error\u0001") else None
 ```
 
-Two rules follow from how the runners work ([js-runner](../examples/js-runner/src/lib.rs) and
-[py-runner](../examples/py-runner/src/lib.rs) mirror each other):
+The runners read the tag from the message of the exception that finally propagates, whatever built
+it ([js-runner](../examples/js-runner/src/lib.rs) and [py-runner](../examples/py-runner/src/lib.rs)
+mirror each other). A script can therefore return any code, as a Rust verb can: rethrowing the
+original exception, or an `Error` built from its `message`, keeps the code and the status that goes
+with it, and a message that carries a tag you wrote yourself is reported under that code. An
+exception without a tag is reported as `script-error`.
 
-- Rethrow the original exception, never a replacement. Only the final propagating exception is
-  inspected, so wrapping a host error in a new one downgrades its structured code (`forbidden`,
-  403) to a generic `script-error`. That stops a swallowed host error from leaking its detail to a
-  caller, and it also means `throw new Error(e.message)` loses the mapping.
-- Do not construct the tag yourself. A script-thrown message that only looks tagged is still
-  reported as `script-error`; the host honors the sentinel only on errors it raised.
+Three codes are asserted by the host, and a verb cannot use them to say something about itself:
+
+- `delegation-bound` and `verb-unlinkable` are honoured from a verb only when the host recorded the
+  refusal in the same request.
+- `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
+  ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
+  every level of a composition.
+
+When a verb composes another only if one is deployed (a veto, an extension point), catch the call
+and treat `verb-not-deployed`, and only that code, as absence. Any other failure, `not-found`
+included, can come from a deployed verb that refused, so it is a refusal:
+
+```js
+try {
+  compose(String(id) + ":accept", proposal);   // a veto that returns normally accepts
+} catch (e) {
+  if (hostCode(e) !== "verb-not-deployed") throw e;   // any other failure refuses the change
+}
+```
+
+A target built from input should be validated first. A well-formed route is answered truthfully
+as absent, and a target with a `.`, `..`, `@` or empty path segment is answered `not-found`, which
+refuses.
 
 Rust verbs are unaffected. In Rust the error crossing the WIT boundary is a structured
 `invocation-error` record, so `e.code` is a real field and the

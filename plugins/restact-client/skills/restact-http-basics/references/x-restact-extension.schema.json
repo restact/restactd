@@ -90,6 +90,7 @@
         "prop-matchers",
         "readers-matchers",
         "compose-patterns",
+        "verb-not-deployed",
         "runs-as-owner",
         "schedules",
         "verb-subscriptions",

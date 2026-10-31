@@ -57,6 +57,8 @@ log(LogLevel::Debug, "msg");           // also Info / Warn / Error / Trace
 ```rust
 use restact_sdk::compose;
 let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
+// An undeployed target is Err(Error { code: "verb-not-deployed", .. }); only that code means
+// absent, any other failure (not-found included) is a refusal.
 ```
 
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):

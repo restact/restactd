@@ -189,7 +189,36 @@ async fn direct(w: &W) {
     let vv = format!("vv{c}");
     w.must_deploy(&at, &format!("{c}b1:{vv}"), "kind=action&exec=public", r#"function invoke(i){ return "bound"; }"#).await;
     vnd(&post(w, Some(&bt), &format!(":{vv}"), "").await, "B1 an unbound route does not find a bound verb");
-    w.must_deploy(&at, &format!(":{vv}"), "kind=action&exec=public", r#"function invoke(i){ return "root"; }"#).await;
+    // A root-scope verb is the operator's to deploy over HTTP, so it is planted through the executor.
+    w.st.exec
+        .deploy_source(
+            &format!(":{vv}"),
+            br#"function invoke(i){ return "root"; }"#,
+            crate::wasm_exec::DeployOptions {
+                kind: crate::wasm_exec::VerbKind::Action,
+                limits: crate::wasm_exec::Limits::default(),
+                allowed_calls: Default::default(),
+                source_media_type: "text/javascript".to_string(),
+                policy: crate::policy::Policy {
+                    owner: "alice".to_string(),
+                    read: vec![crate::policy::Subject::Owner],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+                grant_compose: false,
+                grant_data: false,
+                grant_event: false,
+                grant_llm: false,
+                produces: None,
+                description: None,
+                runs_as_owner: false,
+                invoker_grant: false,
+                paused: false,
+                deployed_by: Some("alice".to_string()),
+                stamp: Default::default(),
+            },
+        )
+        .expect("plant the root verb");
     let r = post(w, Some(&bt), &format!(":{vv}"), "").await;
     assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "root"), "B1 control: the root verb runs once deployed");
 
@@ -213,7 +242,9 @@ async fn direct(w: &W) {
     for tail in [format!("{c}/@b:nosuch"), format!("@host{c}:nosuch")] {
         for method in ["GET", "POST"] {
             let r = rq(w, method, &format!("/v1/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-            not_found(&r, &format!("H3 {method} {tail}"));
+            // The HTTP edge refuses an `@` segment before resolution (400 invalid-input, pinned by
+            // `dot_segment_tests`); what matters here is that it is never the new code.
+            assert_eq!((r.status, rc(&r).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "H3 {method} {tail}: {}", r.text);
         }
     }
 
@@ -415,10 +446,9 @@ async fn no_oracle(w: &W) {
     let norm = |r: &Resp, o: &str| -> (StatusCode, String, String, String) {
         (r.status, rc(r), r.json["detail"].as_str().unwrap_or("").replace(o, "<O>"), r.json["restact_verb"].as_str().unwrap_or("").to_string())
     };
-    for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch"), ("POST", ":nosuch"), ("GET", ":nosuch")] {
-        let a = rq(w, method, &format!("/v1/{private}/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-        let b = rq(w, method, &format!("/v1/{never}/{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
-        // `/{obj}/:nosuch` is not an unbound route; the pair is the same either way.
+    for (method, tail) in [("POST", "/x:nosuch"), ("GET", "/x:nosuch"), ("POST", ":nosuch"), ("GET", ":nosuch")] {
+        let a = rq(w, method, &format!("/v1/{private}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
+        let b = rq(w, method, &format!("/v1/{never}{tail}"), Some(&bt), Some("text/plain"), &[], "").await;
         assert_eq!(norm(&a, &private), norm(&b, &never), "D4 {method} {tail}: an unreadable object and a never-stored path answer alike: {} / {}", a.text, b.text);
         assert_eq!(rc(&a), "verb-not-deployed", "D4 {method} {tail}: {}", a.text);
         assert!(!a.text.contains("topsecret"), "{}", a.text);
@@ -515,7 +545,7 @@ async fn composition(w: &W) {
 
     // C4: an unaddressable target is `not-found`, never "absent". A composer that builds `<id>:accept`
     // from an attacker's id must be made to refuse, not to skip the guard.
-    for bad in ["@host", "x/@y", "x/./y"] {
+    for bad in ["/@host", "x/@y", "x/./y"] {
         let r = report(bt.clone(), format!("{c}{bad}:accept")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(r.text.starts_with("caught:not-found:"), "C4 {bad}: an unaddressable target is not-found: {}", r.text);
@@ -543,10 +573,11 @@ async fn composition(w: &W) {
 
     // C5 before C6: a FUNCTION composer's absent declared target is absent, not a side-effect refusal;
     // a deployed ACTION is the side-effect refusal (C6 control, passes today).
-    w.must_deploy(&at, &format!("{c}act:run"), "kind=action&exec=public", r#"function invoke(i){ return "ran"; }"#).await;
     let fsrc = |target: &str| format!(r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{target}", "p"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#);
     w.must_deploy(&at, &format!("{c}fc:f"), &format!("kind=function&exec=public&calls={c}fc:absentact"), &fsrc(&format!("{c}fc:absentact"))).await;
     w.must_deploy(&at, &format!("{c}fc2:f"), &format!("kind=function&exec=public&calls={c}act:run"), &fsrc(&format!("{c}act:run"))).await;
+    // The action is deployed after the function: deploy refuses a function that declares a call to a deployed action.
+    w.must_deploy(&at, &format!("{c}act:run"), "kind=action&exec=public", r#"function invoke(i){ return "ran"; }"#).await;
     let r = get(w, Some(&bt), &format!("{c}fc2:f")).await;
     assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:forbidden-side-effect"), "C6 control: a function calling a deployed action");
     let r = get(w, Some(&bt), &format!("{c}fc:f")).await;

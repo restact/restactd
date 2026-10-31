@@ -4655,6 +4655,7 @@ async fn handle_v1_inner(
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
+                        let resp = accessor_undeployed_to_not_found(resp, &route).await;
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
@@ -4952,6 +4953,26 @@ fn collect_request_headers(
             v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
         })
         .collect()
+}
+
+/// ADR-0136 A3: the accessor resolved at the dispatch pre-check and was undeployed before the call
+/// ran. The bare path named no verb, so the caller gets the data plane's `404 not-found`, never
+/// `verb-not-deployed`.
+async fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
+    if resp.status() != StatusCode::NOT_FOUND {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), route);
+    };
+    let absent = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .is_some_and(|v| v["restact_code"] == "verb-not-deployed");
+    if absent {
+        return problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), route);
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// The representation accessors a bare-object HTTP method may dispatch to, in

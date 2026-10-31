@@ -1227,20 +1227,12 @@ impl Executor for ProcessExecutor {
         // request), so it gets its own span rather than sharing the
         // in-process backend's. `None` (an undeployed route) leaves this
         // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `NotFound`-equivalent
-        // `Remote{status:404,..}` needs no route/kind/tier fields to report.
-        // A code fix that short-circuits here
-        // (mirroring `WasmtimeExecutor::invoke`'s `resolve_def_route(...)
-        // .ok_or(..)?`) was considered and REJECTED — it would change this
-        // call's returned error from `Remote{status:404,..}` (today's real,
-        // load-bearing shape, pinned by `worker_invocation_round_trips_
-        // through_real_host_binary`'s "An unknown route → Remote 404"
-        // assertion below, which this task is not authorised to touch) to a
-        // bare `InvokeError::NotFound`. See the ADR's corrected sentence
-        // (D4, near "Executor::invoke seam") for the documented mechanism
-        // this leaves in place: the worker DOES still spawn for an
-        // undeployed route today, and its own `restact.worker{exit=ok}`
-        // span sits under `restact.auth` with no `restact.invoke` sibling.
+        // `restact.worker` span; the eventual `Remote{status:404,"verb-not-deployed"}` (ADR-0136
+        // D7) needs no route/kind/tier fields to report. Short-circuiting here, as
+        // `WasmtimeExecutor::invoke` does, was rejected: the worker's answer is the contract
+        // `worker_invocation_round_trips_through_real_host_binary` pins, and the worker still
+        // spawns for an undeployed route, its own `restact.worker{exit=ok}` span sitting under
+        // `restact.auth` with no `restact.invoke` sibling.
         let info = self.inner.verb_info(route);
         // ADR-0100 D4: mirror
         // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
@@ -1323,6 +1315,15 @@ impl Executor for ProcessExecutor {
         // verb's whole fuel limit: a run cut off outside wasm is never free.
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
         // the limit is a charge, not consumption.
+        // ADR-0136 D7: the parent never takes a worker's word over its own registry. A worker's
+        // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
+        // racing a deploy gets the fail-closed `not-found`.
+        let result = match result {
+            Err(InvokeError::Remote { status: 404, code, detail }) if code == "verb-not-deployed" && info.is_some() => {
+                Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail })
+            }
+            other => other,
+        };
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit(&label, charged_fuel);
         if let Some(span) = &span {

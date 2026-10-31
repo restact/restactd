@@ -509,7 +509,7 @@ fn register_native_composer(exec: &WasmtimeExecutor) {
 }
 
 #[test]
-fn native_compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
+fn native_compose_refuses_dot_and_at_segment_targets_as_not_found() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     register_native_composer(&exec);
@@ -521,10 +521,10 @@ fn native_compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
     };
     assert_eq!(go("natc/ok/1:put"), "ok", "control: an ordinary target composes");
     assert!(!store.get_attrs("natc/ok/1").unwrap().is_empty(), "control: the target ran");
-    let reference = go("nomatch/x:put");
-    assert_ne!(reference, "ok", "reference: an unresolved target is an error");
+    assert_eq!(go("nomatch/x:put"), "verb-not-deployed", "reference: a well-formed target that resolves to no verb");
+    // ADR-0136 C4: an unaddressable target is `not-found`, never "nothing is deployed there".
     for target in ["natc/../x:put", "natc/./x:put", "natc/@x:put"] {
-        assert_eq!(go(target), reference, "compose {target}");
+        assert_eq!(go(target), "not-found", "compose {target}");
         let obj = target.trim_end_matches(":put");
         assert!(store.get_attrs(obj).unwrap().is_empty(), "nothing stored at {obj}");
     }

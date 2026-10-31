@@ -135,8 +135,7 @@ Boundaries:
   `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
   `404` or `405` and does not echo the path. The `:verb/<property>` management routes and verb
   deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
-  such a path as they refuse an `@` segment, and a compose target with one answers as a target that
-  resolves to no verb; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
+  such a path as they refuse an `@` segment, and a compose target with one answers `not-found`; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
@@ -497,6 +496,19 @@ the presentation verbs in [the REST:ACT specification](https://github.com/stacku
 
 ## Cross-cutting semantics
 
+A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
+the fixed detail `no verb deployed`, for every method and every caller. Resolution reads only the
+deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
+so the answer says nothing about which objects exist. Other checks keep their place: a `.` or `..`
+segment is `400`, a bad credential is `401`/`403`, and a wrong method on a deployed verb is `405`.
+A route with an `@` or empty segment, and a bare path that names no verb, are plain `404 not-found`.
+The host advertises the feature `verb-not-deployed` in `service.features`.
+
+A verb that ran never produces the code for its caller. When a verb returns `verb-not-deployed`, or
+passes it up from a call it made, the caller of that verb gets `404 not-found` with the same
+message. A composing verb can therefore read `verb-not-deployed`, and only that, as "nothing is
+deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+
 ### Errors — RFC 9457 Problem Details
 
 Errors use `application/problem+json` with REST:ACT extension members (`restact_code`,
@@ -508,7 +520,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and an undeclared call edge) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
-| `404` | no such verb/property/resolution |
+| `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
