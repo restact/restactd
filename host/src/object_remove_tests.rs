@@ -1367,3 +1367,120 @@ async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_se
         assert!(!out[3].contains('c'), "[{n}] the buffered set is invisible: {out:?}");
     }
 }
+
+// ---- restact#784: the shared write core refuses a verb's removal of a reserved name ----
+//
+// The capability layer (`remove`, `remove-at`, `buffer_foreign_remove`, `object_remove_at`) refuses a
+// reserved name first. The write core must refuse it too, so that losing the capability check cannot let a
+// verb remove a `$policy` the invoking caller could already rewrite (ADR-0127 D4 is the DATA plane's
+// `"$policy": null`). The write core is shared by both executor backends and a black-box suite cannot reach
+// it past the capability check, so these are unit tests that call it directly, over every store backend.
+
+fn removing(name: &str) -> std::collections::BTreeSet<String> {
+    std::iter::once(name.to_string()).collect()
+}
+
+/// The write core, called as the verb tier calls it (`verb_remove = true`).
+fn core_verb_remove(fx: &Fx, who: &str, path: &str, name: &str) -> Result<bool, InvokeError> {
+    fx.exec.ctx().write_object_props_as(
+        path,
+        &principal(who),
+        std::collections::BTreeMap::new(),
+        &removing(name),
+        true,
+        None,
+        crate::ancestry_guard::CreateOrigin::VerbFrame,
+        0,
+    )
+}
+
+fn assert_reserved_namespace_refusal(r: Result<bool, InvokeError>, name: &str, ctx: &str) {
+    match r {
+        Err(InvokeError::Forbidden(m)) => {
+            assert_eq!(m, format!("'{name}' is in a reserved namespace"), "{ctx}: the capability check's message")
+        }
+        other => panic!("{ctx}: expected Forbidden(\"'{name}' is in a reserved namespace\"), got {other:?}"),
+    }
+}
+
+/// A verb removal of `$policy` / `$owner` is refused by the core, the object is untouched, and an absent
+/// object answers the same (the refusal precedes any store read).
+#[tokio::test]
+async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let (o, absent) = (fx.p("c784"), fx.p("c784-absent"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        let before = fx.stored(&o).expect("stored");
+        assert!(before.contains_key("$policy"), "[{n}] control: a policy is stored");
+        for name in ["$policy", "$owner"] {
+            // alice owns the object, so she could remove its `$policy` through the data plane; `$owner` is refused the same.
+            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &o, name), name, &format!("[{n}] existing, {name}"));
+            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &absent, name), name, &format!("[{n}] absent, {name}"));
+        }
+        assert_eq!(fx.stored(&o).expect("stored"), before, "[{n}] the object is untouched");
+        assert!(fx.stored(&absent).is_none(), "[{n}] nothing was created");
+    }
+}
+
+/// Every other `$`- or `@`-prefixed name is refused the same way.
+#[tokio::test]
+async fn vr784_core_refuses_a_verb_removal_of_any_reserved_prefix() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("c784p");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let before = fx.stored(&o).expect("stored");
+        for name in ["$anything", "@x", "@shared", "$blob"] {
+            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &o, name), name, &format!("[{n}] {name}"));
+        }
+        assert_eq!(fx.stored(&o).expect("stored"), before, "[{n}] the object is untouched");
+    }
+}
+
+/// Control: an ordinary name is removed by the same entry, so the refusal is by name, not by entry.
+#[tokio::test]
+async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("c784o");
+        fx.seed(&o, json!({"a":"1","b":"2"})).await;
+        core_verb_remove(&fx, "alice", &o, "a").unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert_eq!(fx.members(&o).await, json!({"b":"2"}), "[{n}]");
+    }
+}
+
+/// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
+#[tokio::test]
+async fn vr784_data_plane_policy_null_still_removes_the_policy() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("c784d");
+        fx.seed(&o, json!({"a":"1"})).await;
+        assert!(fx.stored(&o).expect("stored").contains_key("$policy"), "[{n}] control: a policy is stored");
+        fx.exec
+            .ctx()
+            .write_object_props_as(
+                &o,
+                &principal("alice"),
+                std::collections::BTreeMap::new(),
+                &removing("$policy"),
+                false,
+                None,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+        assert!(!fx.stored(&o).expect("stored").contains_key("$policy"), "[{n}] the policy is removed");
+        // And over HTTP, the same removal.
+        let o2 = fx.p("c784d2");
+        fx.seed(&o2, json!({"a":"1"})).await;
+        let r = fx.put(&fx.alice, &o2, r#"{"$policy":null}"#).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        assert!(!fx.stored(&o2).expect("stored").contains_key("$policy"), "[{n}] PUT null removes the policy");
+    }
+}

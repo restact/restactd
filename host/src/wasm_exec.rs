@@ -999,6 +999,21 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     let _ = persist_object_data_checked(ctx, d, principal);
 }
 
+/// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
+/// comes from a verb's `remove` / `remove-at`, so one naming a `$`- or `@`-prefixed property is
+/// refused with the capability's own error and none of its buffered writes commit.
+fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeError> {
+    let scopes = [(&d.wrote_instance, &d.instance_attrs), (&d.wrote_shared, &d.shared_attrs)]
+        .into_iter()
+        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs)));
+    for (written, src) in scopes {
+        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n)) {
+            return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
+        }
+    }
+    Ok(())
+}
+
 /// Persist an object-data verb's buffered writes (called only on a successful
 /// invocation). Each storage key is locked *briefly* — reload, apply just the
 /// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
@@ -1007,9 +1022,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
 /// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks): the
+/// the commit's creation of an object (the race backstop for the call-time checks), or when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784): the
 /// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+    // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
+    // reserved name is refused before anything commits, on both commit paths.
+    refuse_reserved_tombstones(d)?;
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
         return persist_atomic(ctx, d, principal);
@@ -3966,6 +3985,7 @@ fn invoke_native(
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
+                        InvokeError::Forbidden(m) => ie("forbidden", m),
                         other => ie("trap", other.to_string()),
                     });
                 }
