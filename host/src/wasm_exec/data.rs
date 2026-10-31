@@ -918,7 +918,12 @@ filled: delete and recreate the slot as the anchor owner"
             }
             // The value lives only in the backend: drop any `value` member stored before the
             // mount was configured.
+            // A binary reference stored before the mount was configured goes the same way; the
+            // content-addressed bytes stay, as after any overwrite that drops `$blob`.
             fresh.remove("value");
+            for k in ["$blob", "$blob-type", "$blob-size"] {
+                fresh.remove(k);
+            }
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1934,6 +1939,14 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
+        // ADR-0087 R1: a binary value is never stored on a secrets-mount path, by any caller.
+        if self.is_secret_mount_path(path) {
+            return Err(InvokeError::Remote {
+                status: 400,
+                code: "invalid-input".into(),
+                detail: "a binary (non-JSON) PUT is refused on a secrets mount path".into(),
+            });
+        }
         // ADR-0126 D3: the runners read a content type that starts with the host-error tag
         // as a refusal, so stored data must never be able to carry a control character.
         if content_type.chars().any(char::is_control) {
@@ -2111,6 +2124,10 @@ impl ExecCtx {
         if !self.object_read_allowed(path, &attrs, principal) {
             return Ok(None);
         }
+        // A secrets-mount slot never serves binary content, whatever it stored before the mount.
+        if self.is_secret_mount_path(path) {
+            return Ok(None);
+        }
         let Some(sha) = attrs.get("$blob") else { return Ok(None) };
         let ct = attrs
             .get("$blob-type")
@@ -2204,7 +2221,8 @@ impl ExecCtx {
                 ObjectRepr::Absent
             }
         };
-        if attrs.contains_key("$blob") {
+        // A mount slot answers as one with no blob: the JSON branch below.
+        if attrs.contains_key("$blob") && !self.is_secret_mount_path(path) {
             // Binary: the object-level read gate, exactly as `object_get_blob`
             // (own `$policy.read`, else a governing anchor's, else default).
             if !self.object_read_allowed(path, &attrs, principal) {
@@ -3002,7 +3020,9 @@ impl ExecCtx {
         if current.is_empty() {
             return None;
         }
-        if let Some(sha) = current.get("$blob") {
+        // A mount slot never serves binary content, so its write-side ETag is the GET's
+        // representation ETag, whatever it stored before the mount.
+        if let Some(sha) = current.get("$blob").filter(|_| !self.is_secret_mount_path(object_path)) {
             return self
                 .object_read_allowed(object_path, current, principal)
                 .then(|| format!("\"{sha}\""));

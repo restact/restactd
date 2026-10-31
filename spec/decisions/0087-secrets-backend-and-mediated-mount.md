@@ -231,7 +231,9 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     the only writer and the visible surface is the native one. A `value` member stored at a mount
     path before the mount was configured is never returned by a read path, is never inherited by
     a descendant, and never orders a query page (while a mount is configured, ordering by `value`
-    falls back to path order); the next mediated write drops it.
+    falls back to path order); the next mediated write drops it. Binary content stored at a mount path
+    before the mount was configured is likewise never served by any read path, and the next mediated
+    write drops its reference.
 R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing events):
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
