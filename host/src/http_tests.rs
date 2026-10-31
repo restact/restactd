@@ -26831,3 +26831,202 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
         "orderBy value ranked the slot by its stored value: {out}"
     );
 }
+
+// ---- a binary value stored at a slot before the mount existed -------------------------------------
+//
+// A slot's content lives only in the backend, so a `$blob` reference written before the mount was
+// configured must be neither served by any read path nor kept by the next mediated write (the same
+// rule a pre-mount `value` member already follows).
+
+const PRE_MOUNT_BLOB: &[u8] = b"\x89PNG\r\n\x1a\nPRE-MOUNT-BLOB-BYTES";
+
+/// A state whose mount covers `ws/w1/secrets/*`, with a `$blob` already stored at `path`, planted
+/// straight in the store the way a pre-mount binary PUT would have left it. Returns the store and
+/// the executor handle so a test can read the executor-level surface the verb tier and native
+/// `get_bytes` funnel through.
+fn state_with_pre_mount_blob(path: &str) -> (Arc<AppState>, Arc<MemStore>, Arc<WasmtimeExecutor>) {
+    let store = Arc::new(MemStore::new());
+    let sha = crate::store::sha256_hex(PRE_MOUNT_BLOB);
+    store.put_blob(&sha, PRE_MOUNT_BLOB).unwrap();
+    let attrs: std::collections::BTreeMap<String, String> = [
+        ("$blob".to_string(), sha),
+        ("$blob-type".to_string(), "image/png".to_string()),
+        ("$blob-size".to_string(), PRE_MOUNT_BLOB.len().to_string()),
+        ("$owner".to_string(), "alice".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    store.put_attrs(path, &attrs).unwrap();
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let exec = Arc::new(exec);
+    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    (st, store, exec)
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Data-plane `GET` of a mount path never serves the stored bytes, under any `Accept`, and its ETag
+/// can neither be learned nor used: a conditional `GET` with the content-hash ETag is not a `304`.
+#[tokio::test]
+async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let sha_etag = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    for accept in [None, Some("image/png"), Some("*/*")] {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{MOUNT_PATH}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"));
+        if let Some(a) = accept {
+            b = b.header(header::ACCEPT, a);
+        }
+        let (s, h, body) = send(&st, b.body(Body::empty()).unwrap()).await;
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(!contains_bytes(&body, b"PRE-MOUNT-BLOB-BYTES"), "{accept:?}: bytes served: {s}");
+        assert!(!ct.starts_with("image/png"), "{accept:?}: served as the blob's content type: {ct}");
+        assert_ne!(
+            h.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(sha_etag.as_str()),
+            "{accept:?}: the content-hash ETag is an oracle for the hidden bytes"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("$blob"), "{accept:?}: reference leaked");
+    }
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::IF_NONE_MATCH, sha_etag)
+        .body(Body::empty())
+        .unwrap();
+    let (s, _h, _b) = send(&st, req).await;
+    assert_ne!(s, StatusCode::NOT_MODIFIED, "a blob ETag still validates on a mount path");
+}
+
+/// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
+/// (`object_get_blob`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+/// path, for the owner too.
+#[tokio::test]
+async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
+    use crate::executors::{Executor, ObjectRepr};
+    let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice).is_none(), "get-bytes served the blob");
+    assert!(
+        !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
+        "the data plane's representation read is still binary"
+    );
+}
+
+/// The next mediated write drops the stored `$blob` reference (and its siblings), and nothing
+/// binary is readable afterwards.
+#[tokio::test]
+async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
+    use crate::executors::Executor;
+    let (st, store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"rotated"}"#).await, StatusCode::NO_CONTENT);
+    let attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    for k in ["$blob", "$blob-type", "$blob-size"] {
+        assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");
+    }
+    let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice_p).is_none());
+    let (s, out) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
+}
+
+/// Guard: a blob outside the mount is untouched by any of this.
+#[tokio::test]
+async fn blob_outside_the_mount_is_still_served() {
+    use crate::executors::Executor;
+    let path = "ws/w1/pages/logo";
+    let (st, _store, exec) = state_with_pre_mount_blob(path);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+    assert_eq!(body, PRE_MOUNT_BLOB);
+    let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert_eq!(Executor::object_get_blob(&*exec, path, &alice_p).map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
+}
+
+/// The `If-Match`/`If-None-Match` answers on a slot are those of a mount object with no blob: the
+/// slot's own GET ETag validates a write, and the blob's content hash is just a non-matching tag.
+async fn mount_slot_conditional_put(hdr: Option<(&'static str, String)>, use_get_etag: bool) -> StatusCode {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (_s, h, _b) = send(&st, req).await;
+    let get_etag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut b = Request::builder()
+        .method("PUT")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if use_get_etag {
+        b = b.header(header::IF_MATCH, get_etag);
+    } else if let Some((n, v)) = hdr {
+        b = b.header(n, v);
+    }
+    let (s, _h, _b) = send(&st, b.body(Body::from(r#"{"note":"x"}"#)).unwrap()).await;
+    s
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_if_match_with_the_get_etag_succeeds() {
+    assert_eq!(mount_slot_conditional_put(None, true).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match() {
+    let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    assert_eq!(
+        mount_slot_conditional_put(Some(("if-match", sha)), false).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match() {
+    let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    assert_eq!(
+        mount_slot_conditional_put(Some(("if-none-match", sha)), false).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// The executor refuses to store a binary value on a mount path whoever calls it (the embedding
+/// seam included), with the data plane's answer.
+#[tokio::test]
+async fn executor_object_put_blob_is_refused_on_a_mount_path() {
+    use crate::executors::Executor;
+    let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
+    assert!(
+        matches!(&r, Err(crate::wasm_exec::InvokeError::Remote { status: 400, code, .. }) if code == "invalid-input"),
+        "{r:?}"
+    );
+    assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
+    let ok = Executor::object_put_blob(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None);
+    assert!(ok.is_ok(), "{ok:?}");
+}

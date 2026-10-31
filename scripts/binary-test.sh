@@ -31,8 +31,11 @@ cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 start_host() {  # start_host [extra KEY=VAL env...]
-  stop_host; [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary.XXXXXX")"
+  stop_host
+  if [ -z "${KEEP_DATA:-}" ]; then
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary.XXXXXX")"
+  fi
   env RESTACT_DATA_DIR="$DATA" RESTACT_MAX_BLOB_BYTES=1048576 "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -258,6 +261,53 @@ else
     script_matrix "process-isolation" py RESTACT_ISOLATION=process
   fi
 fi
+
+# A binary value stored at a slot path BEFORE a secrets mount covers it is never served afterwards
+# and the next mediated write drops its reference. Same data dir, restarted with the mount; both
+# backends; the HTTP GET and (when obj-probe is built) the verb tier's get-bytes / get-bytes-at.
+mount_matrix() {  # mount_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Pre-mount binary value on a secrets mount path — $label"
+  local sdir sfile tok slot=ws/w1/secrets/k other=ws/w1/pages/logo
+  sdir="$(mktemp -d "$TMP/secrets.XXXXXX")"; chmod 700 "$sdir"; sfile="$sdir/secrets.json"
+  printf '{}' > "$sfile"; chmod 600 "$sfile"
+  tok="$(mint alice)"
+  start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
+  printf 'PRE-MOUNT-PNG-BYTES' > "$TMP/pre.png"
+  code "[$label] (no mount yet) PUT binary at the future slot" 204 -X PUT -H "Authorization: Bearer $tok" \
+       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$slot"
+  code "[$label] (no mount yet) PUT binary at a non-mount path" 204 -X PUT -H "Authorization: Bearer $tok" \
+       -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$other"
+  body "[$label] (no mount yet) the slot serves its bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_SECRETS_URL="file:$sfile" \
+       RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' "$@" || return
+  nbody "[$label] GET of the slot never serves the pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  nbody "[$label] GET (Accept: image/png) never serves them" 'PRE-MOUNT-PNG-BYTES' -H 'Accept: image/png' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  local h; h="$(curl -gs -o /dev/null -D - -H "Authorization: Bearer $tok" "$B/v1/$slot" | tr -d '\r')"
+  case "$h" in *'content-type: image/png'*) bad "[$label] the slot is still answered as image/png";; *) ok "[$label] the slot is not answered as image/png";; esac
+  # A slot answers as a mount object with no blob: its metadata representation carries the usual
+  # weak representation ETag, never the blob's content hash.
+  local bsha; bsha="$(sha256sum "$TMP/pre.png" | cut -d' ' -f1)"
+  case "$h" in *"$bsha"*) bad "[$label] the slot GET carries a content-hash ETag";; *) ok "[$label] the slot GET carries no blob ETag";; esac
+  # The slot holds only reserved members, so its representation is empty: the ETag is that of a
+  # blob-less object with no readable members.
+  local want_etag; want_etag="etag: \"$(printf '{}' | sha256sum | cut -d' ' -f1)\""
+  case "$h" in *"$want_etag"*) ok "[$label] the slot ETag is a blob-less object's";; *) bad "[$label] the slot ETag differs from a blob-less object's ($h)";; esac
+  body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$other"
+  if [ -n "$OP" ]; then
+    code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/v1/modules?verb=$slot:probe&kind=action&$WALL"
+    body "[$label] VERB get-bytes on the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary 'bytes' "$B/v1/$slot:probe"
+    code "[$label] deploy $other:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/v1/modules?verb=$other:probe&kind=action&$WALL"
+    body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/v1/$other:probe"
+    body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/v1/$other:probe"
+  fi
+  code "[$label] a mediated PUT of the slot" 204 -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"rotated"}' "$B/v1/$slot"
+  nbody "[$label] after the mediated PUT: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  nbody "[$label] after the mediated PUT: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/v1/$slot"
+  stop_host; rm -rf "$DATA"; DATA=
+}
+mount_matrix "in-process"
+mount_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # Per-tenant STORAGE quota (ADR-0053, RESTACT_QUOTA_STORAGE_BYTES): a blob is metered
 # against a dedicated storage dimension (not fuel), checked BEFORE the write → over-cap
