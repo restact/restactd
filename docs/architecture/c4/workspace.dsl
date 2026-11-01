@@ -52,6 +52,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
+                    canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
@@ -168,6 +169,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_ancestry_audit_wasm_exec = restactd.host.ancestry_audit -> restactd.host.wasm_exec "uses" "" "Minor"
         r_ancestry_guard_app_state = restactd.host.ancestry_guard -> restactd.host.app_state "uses" "" "Minor"
         r_ancestry_guard_auth = restactd.host.ancestry_guard -> restactd.host.auth "uses" "" "Minor"
+        r_ancestry_guard_store = restactd.host.ancestry_guard -> restactd.host.store "uses" "" "Minor"
         r_app_state_coordinator = restactd.host.app_state -> restactd.host.coordinator "uses" "" "Minor"
         r_app_state_executors = restactd.host.app_state -> restactd.host.executors "uses" "" "Minor"
         r_app_state_shared_state = restactd.host.app_state -> restactd.host.shared_state "uses" "" "Minor"
@@ -253,6 +255,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_auth = restactd.host.llm -> restactd.host.auth "uses" "" "Minor"
         r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
+        r_llm_store = restactd.host.llm -> restactd.host.store "uses" "" "Minor"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
@@ -482,6 +485,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
+            exclude r_ancestry_guard_store
             exclude r_budget_egress
             exclude r_budget_store
             exclude r_egress_store
@@ -546,27 +550,28 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.ancestry_guard
             include restactd.host.bootstrap
             include restactd.host.budget
+            include restactd.host.canonical_json
             include restactd.host.checkpoint
             include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
-            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
             exclude r_ancestry_audit_store
             exclude r_ancestry_audit_wasm_exec
+            exclude r_ancestry_guard_store
             exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
-            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
+            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.install_layout
@@ -578,9 +583,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
-            include restactd.host.provenance
             include restactd.host.store
             exclude r_egress_store
+            exclude r_events_store
+            exclude r_llm_store
             exclude r_page_token_store
             autoLayout tb
         }
@@ -588,6 +594,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
