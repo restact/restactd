@@ -26732,4 +26732,10 @@ async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
     let anon = crate::auth::Principal::anonymous();
     let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
     assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
+    // (c) the two manage gates (ADR-0060 D3) deny the same way.
+    let r = exec.ctx().authorize_governed_policy_write("t815i/anc/new", &anon);
+    assert!(r.is_err(), "governed $policy write under a non-string-owner anchor must be refused, got {r:?}");
+    let cur = store.get_attrs("t815i/anc").unwrap();
+    let r = exec.ctx().authorize_marked_self_policy_rewrite("t815i/anc", &cur, &anon);
+    assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
 }

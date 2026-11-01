@@ -2969,6 +2969,11 @@ impl ExecCtx {
                     return Err("an ancestor's stored $policy is malformed".to_string());
                 }
                 if crate::store::object_policy_marked_inherit(raw) {
+                    // ADR-0135 D6: a marked anchor's non-string `$owner` is malformed too, so every
+                    // gate (data plane AND bound-verb creation) answers the same 503, never "anonymous".
+                    if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
+                        return Err("an ancestor's stored $owner is malformed".to_string());
+                    }
                     return Ok(Some((anc, a_attrs)));
                 }
                 // Unmarked ancestor policy → governs only itself; keep walking.
@@ -3039,9 +3044,9 @@ impl ExecCtx {
         own_attrs: &'a crate::store::Attrs,
         anchor: Option<AnchorRecord>,
     ) -> EffectivePolicy<'a> {
-        // ADR-0135 D6: a non-string `$owner` (own or anchor's) is a corrupt record, not "anonymous".
-        let non_string_owner = |a: &crate::store::Attrs| a.get("$owner").is_some_and(|v| !v.is_string());
-        if non_string_owner(own_attrs) || anchor.as_ref().is_some_and(|(_, a)| non_string_owner(a)) {
+        // ADR-0135 D6: a non-string own `$owner` is a corrupt record, not "anonymous" (an anchor's
+        // is refused by `nearest_marked_anchor` before it gets here).
+        if own_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
             return EffectivePolicy::unresolvable(own_attrs);
         }
         if let Some(raw) = own_attrs.get("$policy") {

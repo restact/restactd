@@ -576,7 +576,7 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
-    let connector_owner = ctx.object_owner(&req.connector).ok_or_else(|| {
+    let connector_owner = ctx.object_owner(&req.connector).filter(|o| o != crate::store::UNMATCHABLE_OWNER).ok_or_else(|| {
         EgressError::new(
             budget::BUDGET_UNCONFIGURED,
             format!(
