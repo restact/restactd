@@ -3347,15 +3347,16 @@ impl ExecCtx {
             }
             return Ok(());
         };
-        let owner = a_attrs.str_of("$owner").unwrap_or("anonymous");
+        // ADR-0135 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
+        let owner = acl_owner_of(&a_attrs, None);
         let policy = crate::store::object_policy_from_attrs(&a_attrs);
-        if policy.allows_write_ctx(principal, owner, Some(&a_attrs)) {
+        if policy.allows_write_ctx(principal, &owner, Some(&a_attrs)) {
             return Ok(());
         }
         // Denied. Mirror the read gate's oracle-avoidance: if the writer also may
         // not READ under the anchor, return NotFound (indistinguishable from an
         // empty namespace); otherwise a truthful Forbidden.
-        if policy.allows_read_ctx(principal, owner, Some(&a_attrs)) {
+        if policy.allows_read_ctx(principal, &owner, Some(&a_attrs)) {
             Err(InvokeError::Forbidden(format!(
                 "'{}' may not create objects under governed prefix '{anchor}'",
                 principal.label()
@@ -3387,11 +3388,11 @@ impl ExecCtx {
         let Some((anchor, a_attrs)) = anchor else {
             return Ok(false); // ungoverned → ADR-0031 write-gated `$policy` stands.
         };
-        let anchor_owner = a_attrs.str_of("$owner").unwrap_or("anonymous");
+        let anchor_owner = acl_owner_of(&a_attrs, None); // D6: non-string → matches no caller
         // Manage = the implicit owner-only rule (ADR-0060 D3) against the anchor's
         // owner. Reuse `Subject::Owner` so the anonymous-owner special case matches
         // the rest of the codebase.
-        if crate::policy::Subject::Owner.matches_ctx(principal, anchor_owner, Some(&a_attrs)) {
+        if crate::policy::Subject::Owner.matches_ctx(principal, &anchor_owner, Some(&a_attrs)) {
             Ok(true)
         } else {
             Err(InvokeError::Forbidden(format!(
@@ -3434,8 +3435,8 @@ impl ExecCtx {
         if !crate::store::object_policy_marked_inherit(raw) {
             return Ok(false); // unmarked → ADR-0031 write-gated `$policy` stands.
         }
-        let owner = current.str_of("$owner").unwrap_or("anonymous");
-        if crate::policy::Subject::Owner.matches_ctx(principal, owner, Some(current)) {
+        let owner = acl_owner_of(current, None); // D6: non-string → matches no caller
+        if crate::policy::Subject::Owner.matches_ctx(principal, &owner, Some(current)) {
             Ok(true)
         } else {
             Err(InvokeError::Forbidden(format!(

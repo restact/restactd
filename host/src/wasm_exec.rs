@@ -323,7 +323,8 @@ impl ExecCtx {
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no
-    /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
+    /// data; [`crate::store::UNMATCHABLE_OWNER`] when it is stored as a non-string
+    /// (ADR-0135 D6, matches no caller). Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
     /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
     /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-

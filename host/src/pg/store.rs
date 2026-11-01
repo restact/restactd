@@ -719,8 +719,9 @@ impl Store for PgStore {
             // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, (c) the
             // ADR-0135 D4 `CASE jsonb_typeof(..)` expressions (rank/text/number/boolean),
             // built only from constant keywords and counter-built `$n` placeholders, and
-            // (d) the cursor's rank `{r}`, a `u8` that comes from the AEAD-authenticated
-            // page token (range-checked 1..=5 on open), never from a raw request byte.
+            // (d) the cursor's rank `{r}`, a `u8` formatted as decimal digits (safe whatever
+            // its source: the AEAD page token range-checks it 1..=5, an embedder's
+            // `Cursor::with_rank` is still only a byte).
             // EVERY caller-supplied string (the prefix and its upper bound, the predicate key
             // AND value, both cursor components, the limit) reaches Postgres through
             // `query.bind(..)`, never through the string. No caller-controlled byte is

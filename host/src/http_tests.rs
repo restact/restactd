@@ -26695,3 +26695,41 @@ async fn issue_815_non_string_dollar_members_fail_closed() {
     let b = String::from_utf8_lossy(&b).to_string();
     assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
 }
+
+/// D6 under policy inheritance (ADR-0062): a marked anchor whose stored `$owner` is a non-string
+/// (seeded through the store) governs its children as "no owner matches", never as `anonymous`.
+/// The anchor's owner-only read denies a stranger, and the creation gate (ADR-0085 `write:["owner"]`)
+/// refuses an anonymous creating write under it through the embedding seam.
+#[tokio::test]
+async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_policy_inheritance(true);
+    let exec = Arc::new(exec);
+    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    store
+        .put_attrs(
+            "t815i/anc",
+            &std::collections::BTreeMap::from([
+                ("$owner".to_string(), serde_json::json!(5)),
+                ("$policy".to_string(), serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["owner"]}"#)),
+            ]),
+        )
+        .unwrap();
+    store
+        .put_attrs("t815i/anc/child", &std::collections::BTreeMap::from([("secret".to_string(), serde_json::json!("SECRET815"))]))
+        .unwrap();
+
+    // (a) an anonymous read of a child with no `$policy` of its own is governed by the anchor and denied.
+    let anon_get = Request::builder().method("GET").uri("/v1/t815i/anc/child").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon_get).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read under a non-string-owner anchor leaked: {s} {b}");
+
+    // (b) the creation gate itself (the verb-side `obj.set` path reaches it with no effective-policy
+    // check in front, `creation_gate_at_call`): an anonymous creating write under the anchor is refused.
+    let anon = crate::auth::Principal::anonymous();
+    let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
+    assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
+}

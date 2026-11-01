@@ -249,6 +249,9 @@ pub(crate) fn resolve_budget(
     // both carry their own `$policy` (D1 rule 1 for the connector, D6's
     // write-authority rule for `state`, checked below), so this is a plain
     // string comparison, no anchor walk.
+    if owner == crate::store::UNMATCHABLE_OWNER {
+        return Err(unconfigured(format!("the budget at {state_path:?} carries a non-string `$owner`")));
+    }
     if owner != connector_owner {
         return Err(unconfigured(format!(
             "the budget at {state_path:?} is owned by {owner:?}, not the connector's own owner {connector_owner:?}"
