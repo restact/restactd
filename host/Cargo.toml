@@ -83,6 +83,8 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # tree transitively (via tokio-stream / axum).
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
+# RFC 8785 number formatting (shortest round-trip digits, ties to even as ES6 requires); already in the tree via serde_json.
+ryu = "1"
 serde_json = "1"
 # Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
 # `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained

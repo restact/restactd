@@ -10,7 +10,7 @@
 //! is not atomic. A store error part-way stops the run with the counts already done in
 //! [`Progress`], and a retry finishes the move (the `from` filter skips what already moved).
 
-use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 
 use serde_json::{json, Value};
 
@@ -174,7 +174,7 @@ pub(crate) fn move_object_owner(
         if fresh.is_empty() || owner_of(&fresh) != from {
             return Ok(());
         }
-        fresh.insert("$owner".to_string(), to.to_string());
+        fresh.insert("$owner".to_string(), to.into());
         // ADR-0111 D8 item 7 / ADR-0109 D10: an object reown is a committed `$owner` mutation,
         // so `updated.subject` is the operator and there is no `actor`.
         crate::provenance::stamp(&mut fresh, Some(updated_by), None, false);
@@ -195,8 +195,8 @@ pub(crate) fn move_object_owner(
     }
 }
 
-fn owner_of(attrs: &BTreeMap<String, String>) -> String {
-    attrs.get("$owner").cloned().unwrap_or_else(|| "anonymous".to_string())
+fn owner_of(attrs: &crate::store::Attrs) -> String {
+    attrs.str_of("$owner").unwrap_or("anonymous").to_string()
 }
 
 /// The registry side of a verb move: the server passes its executor, the command a store-only

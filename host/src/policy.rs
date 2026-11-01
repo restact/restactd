@@ -370,7 +370,7 @@ impl Subject {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         match self {
             Subject::Public => true,
@@ -537,7 +537,7 @@ impl PropAcl {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -545,7 +545,7 @@ impl PropAcl {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -608,7 +608,7 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -616,7 +616,7 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -624,7 +624,7 @@ impl ObjectPolicy {
         &self,
         p: &Principal,
         owner: &str,
-        attrs: Option<&std::collections::BTreeMap<String, String>>,
+        attrs: Option<&crate::store::Attrs>,
     ) -> bool {
         self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
@@ -828,7 +828,7 @@ mod tests {
         let m = Subject::parse("prop:for");
         let bob = principal(Some("bob"), &[], &[], &[]);
         let mut attrs = BTreeMap::new();
-        attrs.insert("for".to_string(), "bob".to_string());
+        attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
         // The named subject matches; others (and anonymous) do not.
         assert!(m.matches_ctx(&bob, "alice", Some(&attrs)));
         assert!(!m.matches_ctx(&principal(Some("carol"), &[], &[], &[]), "alice", Some(&attrs)));
@@ -839,7 +839,7 @@ mod tests {
         assert!(!m.matches(&bob, "alice"));
         // Exact, single-value match only: a list-ish value is not split.
         let mut multi = BTreeMap::new();
-        multi.insert("for".to_string(), "bob,carol".to_string());
+        multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
     }
 
@@ -847,7 +847,7 @@ mod tests {
     fn prop_matcher_in_prop_acl_and_object_policy() {
         use std::collections::BTreeMap;
         let mut attrs = BTreeMap::new();
-        attrs.insert("for".to_string(), "bob".to_string());
+        attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
         let bob = principal(Some("bob"), &[], &[], &[]);
         let carol = principal(Some("carol"), &[], &[], &[]);
         let acl = PropAcl { read: vec![Subject::parse("prop:for")], write: vec![Subject::Owner] };

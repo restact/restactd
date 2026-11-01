@@ -21,6 +21,7 @@
 //! carries.
 
 use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -111,8 +112,8 @@ fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: 
 
 /// A top-level `<b>/state` property (owner-written configuration, never inside
 /// `totals`) as a decimal-integer string.
-fn attr_dec(attrs: &BTreeMap<String, String>, key: &str) -> Option<u128> {
-    attrs.get(key).and_then(|s| parse_dec(s))
+fn attr_dec(attrs: &crate::store::Attrs, key: &str) -> Option<u128> {
+    attrs.str_of(key).and_then(parse_dec)
 }
 
 /// T24b.72 fix round 2 (I-1/I-4/m-1/m-3): a row past which no further host
@@ -122,7 +123,7 @@ fn attr_dec(attrs: &BTreeMap<String, String>, key: &str) -> Option<u128> {
 /// this test: `fold_expired` only ever banks a reservation's ESTIMATE as a
 /// placeholder, and exactly one later `reconcile` still applies to it,
 /// overwriting the placeholder with the real usage (amendment §8 items 3/4).
-fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
+fn row_is_terminal(attrs: &crate::store::Attrs) -> bool {
     attrs.contains_key("reconciledAt") || attrs.contains_key("releasedAt")
 }
 
@@ -181,15 +182,15 @@ fn put_obj(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
 /// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `None` when the map, the
 /// entry, or the field is absent/unusable — bounded by the root ceiling only.
-fn subject_ceiling(attrs: &BTreeMap<String, String>, principal: &str) -> Option<u128> {
-    let raw = attrs.get("subCeilings")?;
+fn subject_ceiling(attrs: &crate::store::Attrs, principal: &str) -> Option<u128> {
+    let raw = attrs.str_of("subCeilings")?;
     let v: Value = serde_json::from_str(raw).ok()?;
     let entry = v.as_object()?.get(principal)?.as_object()?;
     json_dec(entry, "ceilingUsdMicros")
 }
 
-fn parse_totals(attrs: &BTreeMap<String, String>) -> Result<Map<String, Value>, InvokeError> {
-    let raw = attrs.get("totals").ok_or_else(|| unconfigured("`totals` is absent"))?;
+fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
+    let raw = attrs.str_of("totals").ok_or_else(|| unconfigured("`totals` is absent"))?;
     let v: Value = serde_json::from_str(raw).map_err(|_| unconfigured("`totals` is not valid JSON"))?;
     v.as_object().cloned().ok_or_else(|| unconfigured("`totals` is not a JSON object"))
 }
@@ -468,7 +469,7 @@ pub(crate) fn reserve(
         }
 
         let mut incoming = BTreeMap::new();
-        incoming.insert("totals".to_string(), serialize_totals(&env)?);
+        incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
         match exec.write_object_props_pre(
             &budget.state_path,
             &owner_principal,
@@ -693,7 +694,7 @@ fn reconcile_totals(
         }
 
         let mut incoming = BTreeMap::new();
-        incoming.insert("totals".to_string(), serialize_totals(&env)?);
+        incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
         match exec.write_object_props_pre(
             &budget.state_path,
             owner_principal,
@@ -799,7 +800,7 @@ fn fold_expired(
             let usd = exec
                 .read_object(&row_path, owner_principal)
                 .filter(row_is_terminal)
-                .and_then(|row| row.get("usdMicros").and_then(|s| parse_dec(s)))
+                .and_then(|row| row.str_of("usdMicros").and_then(parse_dec))
                 .unwrap_or(held);
             expired.push((seq_str.clone(), principal, held, usd));
         }
@@ -914,17 +915,17 @@ fn birth_row(
     let policy_json = serde_json::to_string(&policy)
         .map_err(|e| InvokeError::Trap(format!("the row's birth `$policy` failed to serialize: {e}")))?;
     let mut incoming = BTreeMap::new();
-    incoming.insert("$policy".to_string(), policy_json);
-    incoming.insert("kind".to_string(), "verb-llm".to_string());
-    incoming.insert("principal".to_string(), req.principal.clone());
-    incoming.insert("connector".to_string(), req.connector.clone());
-    incoming.insert("verb".to_string(), req.verb.clone());
-    incoming.insert("calls".to_string(), "1".to_string());
-    incoming.insert("usdMicros".to_string(), req.estimate_usd_micros.to_string());
-    incoming.insert("meterTier".to_string(), req.meter_tier.to_string());
-    incoming.insert("estimate".to_string(), "true".to_string());
-    incoming.insert("cacheState".to_string(), "unknown".to_string());
-    incoming.insert("reservedAt".to_string(), now_ms.to_string());
+    incoming.insert("$policy".to_string(), serde_json::Value::from(policy_json));
+    incoming.insert("kind".to_string(), serde_json::Value::from("verb-llm".to_string()));
+    incoming.insert("principal".to_string(), serde_json::Value::from(req.principal.clone()));
+    incoming.insert("connector".to_string(), serde_json::Value::from(req.connector.clone()));
+    incoming.insert("verb".to_string(), serde_json::Value::from(req.verb.clone()));
+    incoming.insert("calls".to_string(), serde_json::Value::from("1".to_string()));
+    incoming.insert("usdMicros".to_string(), serde_json::Value::from(req.estimate_usd_micros.to_string()));
+    incoming.insert("meterTier".to_string(), serde_json::Value::from(req.meter_tier.to_string()));
+    incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
+    incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
+    incoming.insert("reservedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
     exec.write_object_props_pre(&row_path, owner_principal, incoming, None).map(|_| ())
 }
 
@@ -1032,7 +1033,7 @@ fn release_reservation(
         }
 
         let mut incoming = BTreeMap::new();
-        incoming.insert("totals".to_string(), serialize_totals(&env)?);
+        incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
         match exec.write_object_props_pre(
             &budget.state_path,
             owner_principal,
@@ -1131,12 +1132,12 @@ fn release_row(
         }
         let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
-        incoming.insert("usdMicros".to_string(), "0".to_string());
-        incoming.insert("calls".to_string(), "0".to_string());
-        incoming.insert("estimate".to_string(), "true".to_string());
-        incoming.insert("cacheState".to_string(), "unknown".to_string());
-        incoming.insert("released".to_string(), "true".to_string());
-        incoming.insert("releasedAt".to_string(), now_ms.to_string());
+        incoming.insert("usdMicros".to_string(), serde_json::Value::from("0".to_string()));
+        incoming.insert("calls".to_string(), serde_json::Value::from("0".to_string()));
+        incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
+        incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
+        incoming.insert("released".to_string(), serde_json::Value::from("true".to_string()));
+        incoming.insert("releasedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
         match exec.write_object_props_pre(
             &row_path,
             owner_principal,
@@ -1177,10 +1178,10 @@ fn stamp_folded_rows(
         }
         let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
-        incoming.insert("usdMicros".to_string(), usd.to_string());
-        incoming.insert("estimate".to_string(), "true".to_string());
-        incoming.insert("folded".to_string(), "true".to_string());
-        incoming.insert("foldedAt".to_string(), now_ms.to_string());
+        incoming.insert("usdMicros".to_string(), serde_json::Value::from(usd.to_string()));
+        incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
+        incoming.insert("folded".to_string(), serde_json::Value::from("true".to_string()));
+        incoming.insert("foldedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
         let _ = exec.write_object_props_pre(
             &row_path,
             owner_principal,
@@ -1223,19 +1224,19 @@ fn update_row(
         }
         let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
-        incoming.insert("usdMicros".to_string(), actual.to_string());
+        incoming.insert("usdMicros".to_string(), serde_json::Value::from(actual.to_string()));
         let (estimate_flag, cache_state) = match outcome {
             ReconcileOutcome::Tier2 { input_tokens, output_tokens, cache_read_tokens, .. } => {
-                incoming.insert("inputTokens".to_string(), input_tokens.to_string());
-                incoming.insert("outputTokens".to_string(), output_tokens.to_string());
-                incoming.insert("cacheReadTokens".to_string(), cache_read_tokens.to_string());
+                incoming.insert("inputTokens".to_string(), serde_json::Value::from(input_tokens.to_string()));
+                incoming.insert("outputTokens".to_string(), serde_json::Value::from(output_tokens.to_string()));
+                incoming.insert("cacheReadTokens".to_string(), serde_json::Value::from(cache_read_tokens.to_string()));
                 ("false", if *cache_read_tokens > 0 { "warm" } else { "cold" })
             }
             _ => ("true", "unknown"),
         };
-        incoming.insert("estimate".to_string(), estimate_flag.to_string());
-        incoming.insert("cacheState".to_string(), cache_state.to_string());
-        incoming.insert("reconciledAt".to_string(), now_ms.to_string());
+        incoming.insert("estimate".to_string(), serde_json::Value::from(estimate_flag.to_string()));
+        incoming.insert("cacheState".to_string(), serde_json::Value::from(cache_state.to_string()));
+        incoming.insert("reconciledAt".to_string(), serde_json::Value::from(now_ms.to_string()));
         match exec.write_object_props_pre(
             &row_path,
             owner_principal,
@@ -1279,11 +1280,11 @@ mod tests {
     /// Seed `<root>/state` with an owner-only-governed `$policy` plus whatever
     /// extra top-level/`totals` attrs the caller supplies (already-string-valued
     /// — the seed writes exactly what a real embedder would).
-    fn seed_state(exec: &WasmtimeExecutor, root: &str, owner: &str, extra: BTreeMap<String, String>) {
+    fn seed_state(exec: &WasmtimeExecutor, root: &str, owner: &str, extra: crate::store::Attrs) {
         let p = owner_p(owner);
         let policy = json!({"read": ["public"], "write": ["owner"], "delete": ["owner"]});
         let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), policy.to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from(policy.to_string()));
         attrs.extend(extra);
         exec.object_put(&format!("{root}/state"), &p, attrs, None).expect("seed state");
     }
@@ -1331,7 +1332,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let err = resolve_budget(e.ctx(), Some("ws/b"), "bob").expect_err("owner mismatch");
         assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
@@ -1344,8 +1345,8 @@ mod tests {
         let p = owner_p("alice");
         let anchor_policy = json!({"read": ["public"], "write": ["owner"], "delete": ["owner"], "inherit": true});
         let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), anchor_policy.to_string());
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
+        attrs.insert("$policy".to_string(), serde_json::Value::from(anchor_policy.to_string()));
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
         e.object_put("ws1/budget/state", &p, attrs, None).expect("seed marked-anchor state");
         assert!(resolve_budget(e.ctx(), Some("ws1/budget"), "alice").is_ok());
 
@@ -1355,7 +1356,7 @@ mod tests {
             &e,
             "ws2/nested/budget",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         assert!(resolve_budget(e.ctx(), Some("ws2/nested/budget"), "alice").is_ok());
     }
@@ -1366,8 +1367,8 @@ mod tests {
         let p = owner_p("alice");
         let bad = json!({"read": ["public"], "write": ["owner", "sub:alice"], "delete": ["owner"]});
         let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), bad.to_string());
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
+        attrs.insert("$policy".to_string(), serde_json::Value::from(bad.to_string()));
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
         e.object_put("ws/b/state", &p, attrs, None).expect("seed");
         let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("write list not literal owner");
         assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
@@ -1379,8 +1380,8 @@ mod tests {
         let p = owner_p("alice");
         let bad = json!({"read": ["public"], "write": ["owner"], "delete": ["public"]});
         let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), bad.to_string());
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
+        attrs.insert("$policy".to_string(), serde_json::Value::from(bad.to_string()));
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
         e.object_put("ws/b/state", &p, attrs, None).expect("seed");
         let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("delete list not owner-only");
         assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
@@ -1395,8 +1396,8 @@ mod tests {
                 "ws/b",
                 "alice",
                 BTreeMap::from([
-                    ("totals".to_string(), totals_str(&base_totals(0))),
-                    (legacy.to_string(), "0".to_string()),
+                    ("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0)))),
+                    (legacy.to_string(), serde_json::Value::from("0".to_string())),
                 ]),
             );
             let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err(legacy);
@@ -1413,12 +1414,12 @@ mod tests {
 
         // Not JSON.
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), "{not json".to_string())]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from("{not json".to_string()))]));
         assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Not an object.
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), "[1,2,3]".to_string())]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from("[1,2,3]".to_string()))]));
         assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Missing `periodStart`.
@@ -1427,7 +1428,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), json!({"nextLedgerSeq": "1"}).to_string())]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(json!({"nextLedgerSeq": "1"}).to_string()))]),
         );
         assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
@@ -1437,7 +1438,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), json!({"periodStart": "0"}).to_string())]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(json!({"periodStart": "0"}).to_string()))]),
         );
         assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
     }
@@ -1460,7 +1461,7 @@ mod tests {
     #[test]
     fn reserve_then_reconcile_tier0_never_tracks_usd() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("admitted");
         assert_eq!(r.seq, 1);
@@ -1474,18 +1475,18 @@ mod tests {
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
 
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row.get("kind").map(String::as_str), Some("verb-llm"));
-        assert_eq!(row.get("principal").map(String::as_str), Some("bob"));
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
-        assert_eq!(row.get("cacheState").map(String::as_str), Some("unknown"));
+        assert_eq!(row.str_of("kind"), Some("verb-llm"));
+        assert_eq!(row.str_of("principal"), Some("bob"));
+        assert_eq!(row.str_of("usdMicros"), Some("0"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
+        assert_eq!(row.str_of("cacheState"), Some("unknown"));
         assert!(row.contains_key("reconciledAt"));
     }
 
     #[test]
     fn reserve_then_reconcile_tier1_bills_the_estimate() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
         reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500, FOLD_AFTER).expect("reconciles");
@@ -1493,8 +1494,8 @@ mod tests {
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 500);
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("500"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row.str_of("usdMicros"), Some("500"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
     }
 
     #[test]
@@ -1509,7 +1510,7 @@ mod tests {
     #[test]
     fn reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 2, 1_000), WALL, 1_000, FOLD_AFTER).expect("admitted");
         let usd = tier2_usd_micros(100, 40, 10, 3_000_000, 15_000_000, 1_000_000);
@@ -1526,29 +1527,29 @@ mod tests {
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), usd);
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some(usd.to_string().as_str()));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("false"));
-        assert_eq!(row.get("cacheState").map(String::as_str), Some("warm"));
-        assert_eq!(row.get("inputTokens").map(String::as_str), Some("100"));
+        assert_eq!(row.str_of("usdMicros"), Some(usd.to_string().as_str()));
+        assert_eq!(row.str_of("estimate"), Some("false"));
+        assert_eq!(row.str_of("cacheState"), Some("warm"));
+        assert_eq!(row.str_of("inputTokens"), Some("100"));
     }
 
     #[test]
     fn reserve_then_reconcile_tier2_no_usage_block_bills_the_estimate() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 2, 777), WALL, 1_000, FOLD_AFTER).expect("admitted");
         reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier2NoUsage, WALL, 1_500, FOLD_AFTER).expect("reconciles");
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("777"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
-        assert_eq!(row.get("cacheState").map(String::as_str), Some("unknown"));
+        assert_eq!(row.str_of("usdMicros"), Some("777"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
+        assert_eq!(row.str_of("cacheState"), Some("unknown"));
     }
 
     #[test]
     fn reserve_then_reconcile_failed_bills_the_estimate_conservatively() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 333), WALL, 1_000, FOLD_AFTER).expect("admitted");
         reconcile(e.ctx(), &b, r, ReconcileOutcome::Failed, WALL, 1_500, FOLD_AFTER).expect("reconciles");
@@ -1559,7 +1560,7 @@ mod tests {
     #[test]
     fn reconcile_is_idempotent_a_reconciled_row_is_never_rewritten() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 2, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
         let r2 = Reservation { seq: r.seq, ..r.clone() };
@@ -1617,7 +1618,7 @@ mod tests {
     #[test]
     fn reconcile_after_fold_writes_the_row_with_the_real_usage_not_the_folded_estimate() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 2, 500), WALL, 0, FOLD_AFTER).expect("admitted");
         // A later reserve, at/after the fold horizon, folds seq 1: 500 (the
@@ -1644,11 +1645,11 @@ mod tests {
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 200, "corrected down to the real usage");
 
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("200"), "the REAL usage, not the folded estimate");
-        assert_eq!(row.get("estimate").map(String::as_str), Some("false"));
-        assert_eq!(row.get("inputTokens").map(String::as_str), Some("5"));
+        assert_eq!(row.str_of("usdMicros"), Some("200"), "the REAL usage, not the folded estimate");
+        assert_eq!(row.str_of("estimate"), Some("false"));
+        assert_eq!(row.str_of("inputTokens"), Some("5"));
         assert!(row.contains_key("reconciledAt"), "the one real reconcile has now landed");
-        assert_eq!(row.get("folded").map(String::as_str), Some("true"), "the fold's own stamp is carried, not erased");
+        assert_eq!(row.str_of("folded"), Some("true"), "the fold's own stamp is carried, not erased");
     }
 
     /// C1 (T24b.72 fix round 1, reviewer's reproduction): a reservation that
@@ -1660,7 +1661,7 @@ mod tests {
     #[test]
     fn reconcile_after_fold_applies_only_the_correction_not_a_second_charge() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
         // A later reserve, at/after the fold horizon, folds seq 1: 500 moves
@@ -1691,7 +1692,7 @@ mod tests {
     #[test]
     fn ledger_row_is_born_with_state_owner_and_state_read_matchers_write_delete_owner_only() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
 
@@ -1715,8 +1716,8 @@ mod tests {
     fn reserve_refuses_root_call_ceiling() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingCalls".to_string(), "1".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingCalls".to_string(), serde_json::Value::from("1".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("first call admitted");
@@ -1728,8 +1729,8 @@ mod tests {
     fn reserve_refuses_root_usd_ceiling() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 1, 1_001), WALL, 1_000, FOLD_AFTER).expect_err("over root ceiling");
@@ -1744,8 +1745,8 @@ mod tests {
     fn reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 1_000), WALL, 1_000, FOLD_AFTER)
@@ -1771,8 +1772,8 @@ mod tests {
         let mut attrs = BTreeMap::new();
         let mut totals = base_totals(0);
         totals["reservedUsdMicros"] = Value::String("900".to_string());
-        attrs.insert("totals".to_string(), totals.to_string());
-        attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals.to_string()));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         // 0 spent + 900 already reserved + 200 this call's own estimate =
@@ -1792,12 +1793,11 @@ mod tests {
         let mut sub_totals = base_totals(0);
         sub_totals["bySubject"] =
             json!({"bob": {"reservedUsdMicros": "900", "spentUsdMicros": "0"}});
-        sub_attrs.insert("totals".to_string(), sub_totals.to_string());
-        sub_attrs.insert("ceilingUsdMicros".to_string(), "10000000".to_string());
+        sub_attrs.insert("totals".to_string(), serde_json::Value::from(sub_totals.to_string()));
+        sub_attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("10000000".to_string()));
         sub_attrs.insert(
             "subCeilings".to_string(),
-            json!({"bob": {"ceilingUsdMicros": "1000"}}).to_string(),
-        );
+            serde_json::Value::from(json!({"bob": {"ceilingUsdMicros": "1000"}}).to_string()),);
         seed_state(&e, "ws/sub", "alice", sub_attrs);
         let sub_b = resolve_budget(e.ctx(), Some("ws/sub"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &sub_b, req("bob", 1, 200), WALL, 1_000, FOLD_AFTER)
@@ -1812,9 +1812,9 @@ mod tests {
     fn reserve_refuses_subject_sub_ceiling_while_root_has_headroom() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingUsdMicros".to_string(), "1_000_000".replace('_', ""));
-        attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "100"}}).to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1_000_000".replace('_', "")));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({"bob": {"ceilingUsdMicros": "100"}}).to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over subject sub-ceiling");
@@ -1825,9 +1825,9 @@ mod tests {
     fn reserve_admits_a_different_subject_when_root_far_from_exhausted() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingUsdMicros".to_string(), "1000000".to_string());
-        attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "100"}}).to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000000".to_string()));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({"bob": {"ceilingUsdMicros": "100"}}).to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         // carol has no subCeilings entry -> bounded by root only.
@@ -1838,9 +1838,9 @@ mod tests {
     fn reserve_converse_root_exhausted_before_subject() {
         let e = exec();
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
-        attrs.insert("ceilingUsdMicros".to_string(), "100".to_string());
-        attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "1000000"}}).to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("100".to_string()));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({"bob": {"ceilingUsdMicros": "1000000"}}).to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over root, under subject");
@@ -1859,8 +1859,8 @@ mod tests {
         totals["calls"] = Value::String("3".to_string());
         totals["reservedUsdMicros"] = Value::String("50".to_string());
         totals["bySubject"] = json!({"bob": {"spentUsdMicros": "500", "calls": "3", "reservedUsdMicros": "50"}});
-        attrs.insert("totals".to_string(), totals.to_string());
-        attrs.insert("periodSeconds".to_string(), "100".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals.to_string()));
+        attrs.insert("periodSeconds".to_string(), serde_json::Value::from("100".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
 
@@ -1886,7 +1886,7 @@ mod tests {
     #[test]
     fn fold_moves_spend_and_stamps_a_present_row() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         // Reserve at t=0, never reconciled.
         let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -1907,15 +1907,15 @@ mod tests {
         let row1 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
         assert!(!row1.contains_key("reconciledAt"), "a folded row is not yet terminal");
         assert!(row1.contains_key("foldedAt"));
-        assert_eq!(row1.get("folded").map(String::as_str), Some("true"));
-        assert_eq!(row1.get("estimate").map(String::as_str), Some("true"));
-        assert_eq!(row1.get("usdMicros").map(String::as_str), Some("250"), "banked the estimate as a placeholder");
+        assert_eq!(row1.str_of("folded"), Some("true"));
+        assert_eq!(row1.str_of("estimate"), Some("true"));
+        assert_eq!(row1.str_of("usdMicros"), Some("250"), "banked the estimate as a placeholder");
     }
 
     #[test]
     fn fold_moves_spend_even_when_the_row_is_absent() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
         // Delete the row to simulate a crash between the reserve CAS and the row
@@ -1940,7 +1940,7 @@ mod tests {
     #[test]
     fn a_crash_between_releases_two_writes_self_heals_at_the_next_fold_without_double_billing() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
         let owner = owner_p("alice");
@@ -1949,7 +1949,7 @@ mod tests {
         // write never runs.
         release_row(e.ctx(), &b, &owner, r.seq, 0, WALL).expect("row released");
         let row_after_release = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row_after_release.get("released").map(String::as_str), Some("true"));
+        assert_eq!(row_after_release.str_of("released"), Some("true"));
         let mid = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 500, "the totals write never ran — still shows open");
 
@@ -1969,7 +1969,7 @@ mod tests {
     #[test]
     fn fold_leaves_a_young_reservation_untouched() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
         // A reserve just under the fold horizon must not fold it.
@@ -1996,7 +1996,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2046,7 +2046,7 @@ mod tests {
     #[test]
     fn reserve_refuses_egress_busy_once_the_wall_budget_is_exhausted() {
         let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
             .expect_err("a zero wall budget can never win a compare-and-swap");
@@ -2063,7 +2063,7 @@ mod tests {
     #[test]
     fn reserve_retries_through_real_contention_and_still_lands() {
         let e = Arc::new(exec());
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conflicts = Arc::new(AtomicU64::new(0));
@@ -2081,7 +2081,7 @@ mod tests {
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
                         let mut incoming = BTreeMap::new();
-                        incoming.insert("totals".to_string(), serialize_totals(&env).expect("totals serializes"));
+                        incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env).expect("totals serializes")));
                         match e2.object_put("ws/b/state", &p, incoming, Some(crate::Preconditions::if_match_value(&etag))) {
                             Ok(_) => {}
                             Err(InvokeError::PreconditionFailed(_)) => {
@@ -2115,10 +2115,10 @@ mod tests {
         let ledger_anchor_policy =
             json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": true});
         let mut anchor_attrs = BTreeMap::new();
-        anchor_attrs.insert("$policy".to_string(), ledger_anchor_policy.to_string());
+        anchor_attrs.insert("$policy".to_string(), serde_json::Value::from(ledger_anchor_policy.to_string()));
         e.object_put("ws/b/ledger", &admin, anchor_attrs, None).expect("seed ledger anchor");
 
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         e.set_policy_inheritance(true);
         e.set_governed_creation(true);
 
@@ -2158,15 +2158,14 @@ mod tests {
         let mut row_attrs = BTreeMap::new();
         row_attrs.insert(
             "$policy".to_string(),
-            json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": false}).to_string(),
-        );
-        row_attrs.insert("kind".to_string(), "verb-llm".to_string());
-        row_attrs.insert("principal".to_string(), "bob".to_string());
-        row_attrs.insert("calls".to_string(), "1".to_string());
-        row_attrs.insert("usdMicros".to_string(), "500".to_string());
-        row_attrs.insert("estimate".to_string(), "true".to_string());
-        row_attrs.insert("cacheState".to_string(), "unknown".to_string());
-        row_attrs.insert("reservedAt".to_string(), "0".to_string());
+            serde_json::Value::from(json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": false}).to_string()),);
+        row_attrs.insert("kind".to_string(), serde_json::Value::from("verb-llm".to_string()));
+        row_attrs.insert("principal".to_string(), serde_json::Value::from("bob".to_string()));
+        row_attrs.insert("calls".to_string(), serde_json::Value::from("1".to_string()));
+        row_attrs.insert("usdMicros".to_string(), serde_json::Value::from("500".to_string()));
+        row_attrs.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
+        row_attrs.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
+        row_attrs.insert("reservedAt".to_string(), serde_json::Value::from("0".to_string()));
         e.object_put("ws/b/ledger/1", &eve, row_attrs, None)
             .expect("seed a row the budget owner cannot write");
 
@@ -2181,7 +2180,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals.to_string())]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals.to_string()))]),
         );
 
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
@@ -2223,15 +2222,14 @@ mod tests {
         let mut row_attrs = BTreeMap::new();
         row_attrs.insert(
             "$policy".to_string(),
-            json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": false}).to_string(),
-        );
-        row_attrs.insert("kind".to_string(), "verb-llm".to_string());
-        row_attrs.insert("principal".to_string(), "bob".to_string());
-        row_attrs.insert("calls".to_string(), "1".to_string());
-        row_attrs.insert("usdMicros".to_string(), "500".to_string());
-        row_attrs.insert("estimate".to_string(), "true".to_string());
-        row_attrs.insert("cacheState".to_string(), "unknown".to_string());
-        row_attrs.insert("reservedAt".to_string(), "0".to_string());
+            serde_json::Value::from(json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": false}).to_string()),);
+        row_attrs.insert("kind".to_string(), serde_json::Value::from("verb-llm".to_string()));
+        row_attrs.insert("principal".to_string(), serde_json::Value::from("bob".to_string()));
+        row_attrs.insert("calls".to_string(), serde_json::Value::from("1".to_string()));
+        row_attrs.insert("usdMicros".to_string(), serde_json::Value::from("500".to_string()));
+        row_attrs.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
+        row_attrs.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
+        row_attrs.insert("reservedAt".to_string(), serde_json::Value::from("0".to_string()));
         e.object_put("ws/b/ledger/1", &eve, row_attrs, None)
             .expect("seed a row the budget owner cannot write");
 
@@ -2246,7 +2244,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals.to_string())]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals.to_string()))]),
         );
 
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
@@ -2282,7 +2280,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r1 = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2319,7 +2317,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2374,7 +2372,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2416,7 +2414,7 @@ mod tests {
             row_end.contains_key("reconciledAt"),
             "(b) the retry still completes the row"
         );
-        assert_eq!(row_end.get("usdMicros").map(String::as_str), Some("200"));
+        assert_eq!(row_end.str_of("usdMicros"), Some("200"));
     }
 
     // ---- carry-through and enumeration -------------------------------------
@@ -2429,9 +2427,9 @@ mod tests {
         totals["bySubject"] = json!({"alice_sub": {"y": "kept", "spentUsdMicros": "0"}});
         totals["periodStart"] = Value::String("0".to_string());
         let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), totals.to_string());
-        attrs.insert("periodSeconds".to_string(), "10".to_string());
-        attrs.insert("principal".to_string(), "an-owner-convention-field".to_string());
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals.to_string()));
+        attrs.insert("periodSeconds".to_string(), serde_json::Value::from("10".to_string()));
+        attrs.insert("principal".to_string(), serde_json::Value::from("an-owner-convention-field".to_string()));
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
 
@@ -2480,8 +2478,8 @@ mod tests {
         // Enumeration (item d): every top-level member OTHER than `totals` is
         // byte-identical to the seed.
         let final_attrs = e.object_get("ws/b/state", &owner_p("alice")).expect("state readable");
-        assert_eq!(final_attrs.get("periodSeconds").map(String::as_str), Some("10"));
-        assert_eq!(final_attrs.get("principal").map(String::as_str), Some("an-owner-convention-field"));
+        assert_eq!(final_attrs.str_of("periodSeconds"), Some("10"));
+        assert_eq!(final_attrs.str_of("principal"), Some("an-owner-convention-field"));
     }
 
     // ---- concurrency: the host's `object_put`+If-Match vs an embedder's own --
@@ -2519,7 +2517,7 @@ mod tests {
 
     fn run_concurrency_pair(embedder_write: fn(&WasmtimeExecutor, &Principal, u128) -> Result<(), InvokeError>) {
         let e = Arc::new(exec());
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = Arc::new(resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves"));
         // I4: instrumented so the assertion below PROVES contention occurred
         // rather than merely being consistent with it.
@@ -2599,7 +2597,7 @@ mod tests {
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let mut incoming = BTreeMap::new();
-        incoming.insert("totals".to_string(), serialize_totals(&env)?);
+        incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
         // I4 (fix round 1): widen the read-to-write window with a short
         // sleep so this simulated embedder's read/compute/write cycle
         // overlaps the other 15 racing threads' attempts on real wall-clock
@@ -2619,7 +2617,7 @@ mod tests {
     /// the new one, `set-at-if(prev, next)`, retry on `precondition-failed`.
     fn set_at_if_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         let attrs = exec.object_get("ws/b/state", p).expect("state readable");
-        let prev_raw = attrs.get("totals").cloned().expect("totals present");
+        let prev_raw = attrs.str_of("totals").map(String::from).expect("totals present");
         let mut env = parse_totals(&attrs).expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
@@ -2662,7 +2660,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&totals))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&totals)))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let owner = owner_p("alice");
@@ -2713,7 +2711,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&totals))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&totals)))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let owner = owner_p("alice");
@@ -2760,7 +2758,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let owner = owner_p("alice");
@@ -2811,7 +2809,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2856,7 +2854,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -2926,7 +2924,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let owner = owner_p("alice");
@@ -3003,7 +3001,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
@@ -3061,7 +3059,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 100), WALL, 0, FOLD_AFTER).expect("admitted seq 1");
@@ -3127,7 +3125,7 @@ mod tests {
             &e,
             "ws/b",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 100), WALL, 0, FOLD_AFTER).expect("admitted seq 1");
@@ -3432,7 +3430,7 @@ mod tests {
             &e,
             "ws/p",
             "alice",
-            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
         );
         let b = resolve_budget(e.ctx(), Some("ws/p"), "alice").expect("resolves");
         let owner = owner_p("alice");

@@ -29,14 +29,14 @@ fn populated(root: &Path) -> FsStore {
     store.put_blob(&sha, &code).unwrap();
     store.put_deployment(&deployment("docs:count", &sha)).unwrap();
     let mut attrs = BTreeMap::new();
-    attrs.insert("k".to_string(), "v".to_string());
+    attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("things/1", &attrs).unwrap();
     let bin = b"binary object bytes".to_vec();
     let bsha = sha256_hex(&bin);
     store.put_blob(&bsha, &bin).unwrap();
     let mut battrs = BTreeMap::new();
-    battrs.insert("$blob".to_string(), bsha);
-    battrs.insert("$blob-type".to_string(), "application/octet-stream".to_string());
+    battrs.insert("$blob".to_string(), serde_json::Value::from(bsha));
+    battrs.insert("$blob-type".to_string(), serde_json::Value::from("application/octet-stream".to_string()));
     store.put_attrs("blobs/1", &battrs).unwrap();
     store.page_token_key(&[7u8; 32]).unwrap();
     fs::create_dir_all(root.join("locks")).unwrap();

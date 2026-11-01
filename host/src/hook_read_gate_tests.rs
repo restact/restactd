@@ -288,7 +288,7 @@ async fn an_empty_pre_delete_snapshot_skips_the_hook() {
         let empty = std::collections::BTreeMap::new();
         // Control: a non-empty snapshot that admits bob (no `$policy`) fires.
         let mut open = std::collections::BTreeMap::new();
-        open.insert("k".to_string(), "v".to_string());
+        open.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         crate::wasm_exec::fire_hook(gx.exec.ctx(), &obj, "onDelete", payload.clone(), None, Some(&open));
         assert!(gx.fired("del", &obj).await, "control: the hook fires for a readable snapshot: {}", gx.hits_of(&gx.bob, &gx.tag).await);
         let other = format!("{}/8", gx.root());

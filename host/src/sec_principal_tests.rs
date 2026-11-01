@@ -20,6 +20,7 @@
 //! `sp275_`.
 
 use std::path::PathBuf;
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -573,7 +574,7 @@ async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
 
         let obj = uniq("legacy");
         let mut m = std::collections::BTreeMap::new();
-        m.insert("k".to_string(), "legacy".to_string());
+        m.insert("k".to_string(), serde_json::Value::from("legacy".to_string()));
         st.store.put_attrs(&obj, &m).expect("seed ownerless");
         let put = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&tok), &[], Some(json!({"k": "taken"}))).await;
         assert_eq!(put.status, StatusCode::UNAUTHORIZED, "[{n}] {}", put.text);
@@ -668,18 +669,18 @@ fn secrets_state(store: Arc<dyn Store>) -> Arc<AppState> {
 
 fn seed(st: &Arc<AppState>, path: &str, owner: Option<&str>, policy: Option<&str>) {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("k".to_string(), "legacy".to_string());
+    m.insert("k".to_string(), serde_json::Value::from("legacy".to_string()));
     if let Some(o) = owner {
-        m.insert("$owner".to_string(), o.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from(o.to_string()));
     }
     if let Some(p) = policy {
-        m.insert("$policy".to_string(), p.to_string());
+        m.insert("$policy".to_string(), serde_json::Value::from(p.to_string()));
     }
     st.store.put_attrs(path, &m).expect("seed");
 }
 
 fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
-    st.store.get_attrs(path).expect("get_attrs").get("$owner").cloned()
+    st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
 }
 
 const PUBLIC_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"],"inherit":false}"#;

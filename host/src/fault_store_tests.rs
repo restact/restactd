@@ -10,7 +10,7 @@
 //! `injected()` counts the errors actually returned, so a test asserts the fault
 //! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,7 +130,7 @@ impl FaultStore {
 }
 
 impl Store for FaultStore {
-    fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> {
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
         let parked = {
             let mut g = self.park_get.lock().unwrap();
             if g.as_ref().is_some_and(|(path, _)| path == p) { g.take().map(|(_, k)| k) } else { None }
@@ -181,14 +181,14 @@ impl Store for FaultStore {
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn put_attrs(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected put_attrs failure"));
         }
         self.inner.put_attrs(p, a)
     }
-    fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected put_attrs_batch failure"));
@@ -198,7 +198,7 @@ impl Store for FaultStore {
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected put_attrs failure"));

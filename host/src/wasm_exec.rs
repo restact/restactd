@@ -19,6 +19,7 @@
 //! faithful to the frozen §Errors table (Milestone 0).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::store::AttrsExt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -318,7 +319,7 @@ impl ExecCtx {
         self.store
             .get_attrs(object_path)
             .ok()
-            .and_then(|attrs| attrs.get("$policy").cloned())
+            .and_then(|attrs| attrs.str_of("$policy").map(String::from))
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no
@@ -331,7 +332,7 @@ impl ExecCtx {
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
     pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
-        self.store.get_attrs(object_path).ok()?.get("$owner").cloned()
+        self.store.get_attrs(object_path).ok()?.str_of("$owner").map(String::from)
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -608,7 +609,7 @@ pub(crate) fn fire_hook(
     actor: Option<String>,
     // ADR-0120 D8: for `onDelete`, the object's attrs the instant before removal (the
     // read gate cannot read an object that is already gone); `None` for the others.
-    pre_delete_attrs: Option<&std::collections::BTreeMap<String, String>>,
+    pre_delete_attrs: Option<&crate::store::Attrs>,
 ) {
     if !ctx.hooks_enabled {
         return;
@@ -802,7 +803,7 @@ fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
 ) {
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
@@ -938,13 +939,13 @@ struct ObjData {
     /// `get` reads, and what `final` is checked against). Carries the object's
     /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
     /// the SAME whole-object `$policy` gate as the data plane.
-    instance_attrs: BTreeMap<String, String>,
+    instance_attrs: crate::store::Attrs,
     /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
-    stored_instance: BTreeMap<String, String>,
+    stored_instance: crate::store::Attrs,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
-    shared_attrs: BTreeMap<String, String>,
+    shared_attrs: crate::store::Attrs,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -975,10 +976,10 @@ struct ObjData {
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
-    attrs: BTreeMap<String, String>,
+    attrs: crate::store::Attrs,
     /// The snapshot as loaded, never overlaid: the write decision's view (see
     /// `ObjData::stored_instance`).
-    stored: BTreeMap<String, String>,
+    stored: crate::store::Attrs,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
     /// The foreign object did not exist at snapshot time: the writer is its pending
@@ -1022,7 +1023,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
     // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
     // `error` or `restact.wasm=off`.
-    let merge = |key: &str, written: &HashSet<String>, src: &BTreeMap<String, String>| {
+    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| {
         let _ = ctx.coordinator.with_locks(&[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
@@ -1190,7 +1191,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // later `prop:` ACL. Phase 2 folds the admitted pairs in.
                     let mut written: Vec<&String> = d.wrote_instance.iter().collect();
                     written.sort();
-                    let mut admitted: Vec<(String, String)> = Vec::new();
+                    let mut admitted: Vec<(String, serde_json::Value)> = Vec::new();
                     for name in written {
                     if let Some(v) = d.instance_attrs.get(name) {
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
@@ -1285,7 +1286,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if created {
                     fresh
                         .entry("$owner".to_string())
-                        .or_insert_with(|| principal.label().to_string());
+                        .or_insert_with(|| principal.label().to_string().into());
                 }
                 // M1c (restact#295): the per-object size caps, on the merged result
                 // (including the stamped `$owner`), checked before anything is
@@ -1420,7 +1421,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     struct Pending<'a> {
         key: String,
         written: &'a HashSet<String>,
-        src: &'a BTreeMap<String, String>,
+        src: &'a crate::store::Attrs,
         /// `Some(path)` for an OBJECT write (re-validate + lifecycle hooks);
         /// `None` for the component-private `@shared` state (checked at buffer
         /// time; the object gates don't apply).
@@ -1463,7 +1464,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(BTreeMap<String, String>, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<(crate::store::Attrs, bool)> = Vec::with_capacity(pending.len());
     let committed = ctx.coordinator.with_locks(&keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -1487,7 +1488,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             };
             let created = fresh.is_empty();
             let mut merged = fresh;
-            let incoming: BTreeMap<String, String> = p
+            let incoming: crate::store::Attrs = p
                 .written
                 .iter()
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
@@ -1540,7 +1541,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             ctx.egress_connector_prefix.as_deref(),
                             op,
                             created,
-                            incoming.get("$policy").map(String::as_str),
+                            incoming.str_of("$policy"),
                         ) {
                             Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                             None => Ok(()),
@@ -1585,7 +1586,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     merged.insert(n, v);
                 }
                 if created {
-                    merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
+                    merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
@@ -1614,7 +1615,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
         // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
         // keys' write locks are held for the whole body, so no other writer interleaves.
-        let batch: Vec<(String, BTreeMap<String, String>)> = pending
+        let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
             .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
@@ -2001,7 +2002,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         {
             let mut probe = BTreeMap::new();
-            probe.insert(name.clone(), value.clone());
+            probe.insert(name.clone(), serde_json::Value::String(value.clone()));
             if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
@@ -2050,8 +2051,8 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        let mut incoming = BTreeMap::new();
-        incoming.insert(name.clone(), value.clone());
+        let mut incoming = crate::store::Attrs::new();
+        incoming.insert(name.clone(), serde_json::Value::String(value.clone()));
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
         // + object-level write gate on the EFFECTIVE policy (own/inherited/
         // default). A verb never writes `$policy`, so `policy_write_authorized=
@@ -2126,15 +2127,15 @@ impl HostState {
         }
         // Size caps against the candidate post-merge view.
         let mut candidate = buf.attrs.clone();
-        candidate.insert(name.clone(), value.clone());
+        candidate.insert(name.clone(), serde_json::Value::String(value.clone()));
         // M1b: a create also stamps `$owner` at commit; count it now.
         if buf.pending_create && !candidate.contains_key("$owner") {
-            candidate.insert("$owner".to_string(), self.principal.label().to_string());
+            candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         if let Err(e) = data::check_object_size(&candidate) {
             return Err(invoke_error_to_ie(e));
         }
-        buf.attrs.insert(name.clone(), value);
+        buf.attrs.insert(name.clone(), serde_json::Value::String(value));
         buf.wrote.insert(name);
         Ok(())
     }
@@ -2196,7 +2197,7 @@ impl rest_act::plugin::object::Host for HostState {
                 {
                     d.inherit_checked.insert(name.clone());
                     if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), hv);
+                        d.inherited.insert(name.clone(), (hv.0, crate::store::value_text(&hv.1)));
                     }
                 }
             }
@@ -2259,7 +2260,7 @@ impl rest_act::plugin::object::Host for HostState {
                 if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((&name, &value))) {
                     return Err(invoke_error_to_ie(e));
                 }
-                d.shared_attrs.insert(name.clone(), value);
+                d.shared_attrs.insert(name.clone(), serde_json::Value::String(value));
                 d.wrote_shared.insert(name);
                 Ok(())
             }
@@ -2310,7 +2311,7 @@ impl rest_act::plugin::object::Host for HostState {
                         return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
                     }
                 }
-                d.instance_attrs.insert(name.clone(), value);
+                d.instance_attrs.insert(name.clone(), serde_json::Value::String(value));
                 d.wrote_instance.insert(name);
                 Ok(())
             }
@@ -2547,7 +2548,7 @@ impl rest_act::plugin::object::Host for HostState {
                     path: o.path,
                     // `BTreeMap` iteration order — the pairs cross the boundary sorted
                     // by name, so a guest sees a deterministic shape.
-                    properties: o.readable.into_iter().collect(),
+                    properties: o.readable.iter().map(|(k, v)| (k.clone(), crate::store::value_text(v))).collect(),
                     order_value: o.order_value,
                 })
                 .collect(),
@@ -3527,7 +3528,7 @@ fn load_object_snapshot(
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
                 if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), hv);
+                    inherited.insert(p.name.clone(), (hv.0, crate::store::value_text(&hv.1)));
                 }
             }
         }
@@ -4300,22 +4301,21 @@ mod llm_call_site_tests {
     fn executor_with(port: u16) -> Arc<WasmtimeExecutor> {
         let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
         let mut connector = BTreeMap::new();
-        connector.insert("$owner".to_string(), "alice".to_string());
-        connector.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        connector.insert("kind".to_string(), "llm".to_string());
-        connector.insert("provider".to_string(), "anthropic-messages/v1".to_string());
-        connector.insert("destination".to_string(), destination);
-        connector.insert("secretRefs".to_string(), format!(r#"["{SECRET}"]"#));
+        connector.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        connector.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        connector.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+        connector.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
+        connector.insert("destination".to_string(), serde_json::Value::from(destination));
+        connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{SECRET}"]"#)));
         connector.insert(
             "models".to_string(),
-            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string()),);
         let budget_path = "ws/1/budgets/default".to_string();
-        connector.insert("budget".to_string(), budget_path.clone());
+        connector.insert("budget".to_string(), serde_json::Value::from(budget_path.clone()));
         let mut secret = BTreeMap::new();
-        secret.insert("$owner".to_string(), "alice".to_string());
-        secret.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        secret.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
+        secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        secret.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        secret.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
 
         // T24b.74 merge (B into A): T24b.72's real `resolve_budget` reads
         // PAST presence into the named root's own `<budget>/state` — this
@@ -4324,12 +4324,11 @@ mod llm_call_site_tests {
         // `budget_state()` helper, so a real admitted call actually reaches
         // the stub instead of refusing `budget-unconfigured`.
         let mut budget_state = BTreeMap::new();
-        budget_state.insert("$owner".to_string(), "alice".to_string());
-        budget_state.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        budget_state.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        budget_state.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
         budget_state.insert(
             "totals".to_string(),
-            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
 
         let store = Arc::new(MemStore::new());
         store.put_attrs(CONN, &connector).expect("seed connector");
@@ -4627,17 +4626,17 @@ mod script_blob_read_tests {
         let (store, exec) = setup();
         // Non-binary: a JSON object.
         let mut json = BTreeMap::new();
-        json.insert("name".to_string(), "alice".to_string());
+        json.insert("name".to_string(), serde_json::Value::from("alice".to_string()));
         store.put_attrs("users/alice", &json).unwrap();
         // Unreadable: alice-only read policy on a over-cap blob, with the size recorded.
         let mut seed = BTreeMap::new();
-        seed.insert("$owner".to_string(), "alice".to_string());
-        seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+        seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
         store.put_attrs("media/private", &seed).unwrap();
         put(&exec, "media/private", CAP + 1);
         // An over-cap size recorded on an object with no blob at all.
         let mut sized = BTreeMap::new();
-        sized.insert("$blob-size".to_string(), (CAP + 1).to_string());
+        sized.insert("$blob-size".to_string(), serde_json::Value::from((CAP + 1).to_string()));
         store.put_attrs("media/sizeonly", &sized).unwrap();
 
         let mut st = script(&exec, "bob", Some("media/private"));

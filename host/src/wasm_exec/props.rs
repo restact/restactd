@@ -7,7 +7,7 @@
 //! must not hold a store lock across a guest run, to avoid deadlock — see
 //! `ObjData` / `persist_object_data` in the parent module).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::auth::Principal;
 use crate::policy::{PropScope, PropertyDef};
@@ -48,8 +48,8 @@ pub(crate) fn prop_read(
     props: &HashMap<String, PropertyDef>,
     principal: &Principal,
     owner: &str,
-    instance: &BTreeMap<String, String>,
-    shared: &BTreeMap<String, String>,
+    instance: &crate::store::Attrs,
+    shared: &crate::store::Attrs,
     name: &str,
 ) -> Option<String> {
     if is_reserved_property(name) {
@@ -64,9 +64,9 @@ pub(crate) fn prop_read(
                 return None;
             }
             let map = if p.scope == PropScope::Shared { shared } else { instance };
-            map.get(name).cloned().or_else(|| p.default.clone())
+            map.get(name).map(crate::store::value_text).or_else(|| p.default.clone())
         }
-        None => instance.get(name).cloned(),
+        None => instance.get(name).map(crate::store::value_text),
     }
 }
 
@@ -78,8 +78,8 @@ pub(crate) fn prop_write_check(
     props: &HashMap<String, PropertyDef>,
     principal: &Principal,
     owner: &str,
-    instance: &BTreeMap<String, String>,
-    shared: &BTreeMap<String, String>,
+    instance: &crate::store::Attrs,
+    shared: &crate::store::Attrs,
     name: &str,
 ) -> Result<bool, Deny> {
     if is_reserved_property(name) {
@@ -141,11 +141,11 @@ mod tests {
 
     #[test]
     fn prop_read_honors_reserved_scope_and_acl() {
-        let mut instance = BTreeMap::new();
-        instance.insert("doc".to_string(), "hi".to_string());
-        instance.insert("$owner".to_string(), "alice".to_string());
-        let mut shared = BTreeMap::new();
-        shared.insert("count".to_string(), "5".to_string());
+        let mut instance = crate::store::Attrs::new();
+        instance.insert("doc".to_string(), serde_json::Value::from("hi".to_string()));
+        instance.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        let mut shared = crate::store::Attrs::new();
+        shared.insert("count".to_string(), serde_json::Value::from("5".to_string()));
         let anon = Principal::anonymous();
         let alice = Principal { subject: Some("alice".into()), ..Default::default() };
         let empty: HashMap<String, PropertyDef> = HashMap::new();
@@ -167,8 +167,8 @@ mod tests {
     fn prop_read_falls_back_to_declared_default() {
         // ADR-0031: a declared property with no stored value reads its default;
         // a stored value (an override) shadows it; an undeclared property has none.
-        let instance: BTreeMap<String, String> = BTreeMap::new();
-        let shared: BTreeMap<String, String> = BTreeMap::new();
+        let instance: crate::store::Attrs = crate::store::Attrs::new();
+        let shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
         let mut withdef = pdef("aura", PropScope::Instance, false, Subject::Public, Subject::Public);
         withdef.default = Some("an unremarkable aura".to_string());
@@ -180,7 +180,7 @@ mod tests {
         );
         // a stored value overrides the default
         let mut over = instance.clone();
-        over.insert("aura".to_string(), "a rosy glow".to_string());
+        over.insert("aura".to_string(), serde_json::Value::from("a rosy glow".to_string()));
         assert_eq!(
             prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_deref(),
             Some("a rosy glow")
@@ -196,8 +196,8 @@ mod tests {
 
     #[test]
     fn prop_write_check_enforces_reserved_scope_acl_final() {
-        let instance: BTreeMap<String, String> = BTreeMap::new();
-        let mut shared: BTreeMap<String, String> = BTreeMap::new();
+        let instance: crate::store::Attrs = crate::store::Attrs::new();
+        let mut shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
         let empty: HashMap<String, PropertyDef> = HashMap::new();
 
@@ -213,7 +213,7 @@ mod tests {
         assert!(matches!(prop_write_check(&op, &anon, "alice", &instance, &shared, "k"), Err(Deny::Forbidden(_))));
         // final + already present → property-final.
         let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
-        shared.insert("once".to_string(), "set".to_string());
+        shared.insert("once".to_string(), serde_json::Value::from("set".to_string()));
         assert!(matches!(prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"), Err(Deny::PropertyFinal(_))));
     }
 }

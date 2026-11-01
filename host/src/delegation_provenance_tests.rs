@@ -360,8 +360,8 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
         let (alice, at, _bob, _bt) = pair();
         let o = uniq("legacy");
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
-        attrs.insert("$owner".to_string(), alice.clone());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        attrs.insert("$owner".to_string(), serde_json::Value::from(alice.clone()));
         w.store.put_attrs(&o, &attrs).expect("legacy object");
         // Control (passes today): the object is readable.
         assert_eq!(w.req("GET", &format!("/v1/{o}"), Some(&at), None).await.status, StatusCode::OK);

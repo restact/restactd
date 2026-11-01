@@ -3,6 +3,7 @@
 //! itself is `ExecCtx::admit_creation` (`wasm_exec/ancestry.rs`).
 
 use axum::http::HeaderMap;
+use crate::store::AttrsExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
@@ -99,8 +100,8 @@ pub(crate) fn operator_origin(
 
 /// Whether an anchor object's stored attributes name `def_owner` as its owner. An absent object has
 /// none. The guard's orphan test and the ancestry audit (ADR-0118 D11) share it.
-pub(crate) fn anchor_owned_by(attrs: &std::collections::BTreeMap<String, String>, def_owner: &str) -> bool {
-    attrs.get("$owner").map(String::as_str) == Some(def_owner)
+pub(crate) fn anchor_owned_by(attrs: &crate::store::Attrs, def_owner: &str) -> bool {
+    attrs.str_of("$owner") == Some(def_owner)
 }
 
 /// The one detail text of every refusal; `x` is escaped for a single line.

@@ -35,6 +35,7 @@
 //! not weaken): see `task-5-tests-report.md`.
 
 use std::path::PathBuf;
+use crate::store::AttrsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -3633,7 +3634,7 @@ async fn m4_the_delegated_label_does_not_leak_onto_a_schedule_firing() {
     assert!(!fired.is_empty(), "the schedule fired: {:?}", layer.spans());
     for s in fired {
         assert_eq!(
-            s.fields.get(crate::telemetry::facade::CALLER_KIND).map(String::as_str),
+            s.fields.str_of(crate::telemetry::facade::CALLER_KIND),
             Some("user"),
             "a schedule firing inherited a delegated label: {:?}",
             s.fields
@@ -3662,7 +3663,7 @@ async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
     assert!(spans.len() >= 2, "root + hop: {:?}", layer.spans());
     for s in &spans {
         assert_eq!(
-            s.fields.get(crate::telemetry::facade::CALLER_KIND).map(String::as_str),
+            s.fields.str_of(crate::telemetry::facade::CALLER_KIND),
             Some("delegated"),
             "{:?}",
             s.fields

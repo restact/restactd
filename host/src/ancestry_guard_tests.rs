@@ -16,6 +16,7 @@
 //! computes, so the "off" cells keep their meaning.
 
 use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -137,19 +138,19 @@ fn tag() -> String {
 
 fn seed(st: &Arc<AppState>, path: &str, owner: Option<&str>) {
     let mut m = BTreeMap::new();
-    m.insert("k".to_string(), "v".to_string());
+    m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     if let Some(o) = owner {
-        m.insert("$owner".to_string(), o.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from(o.to_string()));
     }
     st.store.put_attrs(path, &m).expect("seed");
 }
 
 fn seed_open(st: &Arc<AppState>, path: &str, owner: Option<&str>) {
     let mut m = BTreeMap::new();
-    m.insert("k".to_string(), "v".to_string());
-    m.insert("$policy".to_string(), OPEN_WRITE.to_string());
+    m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+    m.insert("$policy".to_string(), serde_json::Value::from(OPEN_WRITE.to_string()));
     if let Some(o) = owner {
-        m.insert("$owner".to_string(), o.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from(o.to_string()));
     }
     st.store.put_attrs(path, &m).expect("seed");
 }
@@ -159,7 +160,7 @@ fn exists(st: &Arc<AppState>, path: &str) -> bool {
 }
 
 fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
-    st.store.get_attrs(path).expect("get_attrs").get("$owner").cloned()
+    st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
 }
 
 async fn call(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, headers: &[(&str, &str)], ctype: Option<&str>, body: &str) -> R {
@@ -1059,7 +1060,7 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();
         for _ in 0..100 {
-            seen = st.store.get_attrs(&mk).expect("get_attrs").get("r").cloned().unwrap_or_default();
+            seen = st.store.get_attrs(&mk).expect("get_attrs").str_of("r").map(String::from).unwrap_or_default();
             if !seen.is_empty() {
                 break;
             }

@@ -5,7 +5,6 @@
 //! in-process implementation without touching the HTTP layer. Each method
 //! forwards to the inherent implementation in the sibling modules.
 
-use std::collections::BTreeMap;
 
 use super::*;
 use crate::executors::Executor;
@@ -214,7 +213,7 @@ impl Executor for WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<crate::store::Attrs> {
         WasmtimeExecutor::object_get(self, object_path, principal)
     }
     fn object_get_repr(
@@ -228,7 +227,7 @@ impl Executor for WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming, pre)
@@ -237,7 +236,7 @@ impl Executor for WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
@@ -298,7 +297,7 @@ impl Executor for WasmtimeExecutor {
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,
-        attrs: &std::collections::BTreeMap<String, String>,
+        attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> bool {
         WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
@@ -352,7 +351,7 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, pre)
@@ -362,7 +361,7 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {

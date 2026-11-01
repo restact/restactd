@@ -155,7 +155,7 @@ pub(crate) fn list_objects_op(
                 let mut values = serde_json::Map::new();
                 for name in names {
                     if let Some(v) = o.readable.get(name) {
-                        values.insert(name.clone(), serde_json::Value::String(v.clone()));
+                        values.insert(name.clone(), v.clone());
                     }
                 }
                 entry["values"] = serde_json::Value::Object(values);

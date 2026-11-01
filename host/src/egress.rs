@@ -47,6 +47,7 @@
 //!   suite, and the ADR's move to `accepted`.
 
 use std::sync::Arc;
+use crate::store::AttrsExt;
 
 use base64::Engine as _;
 
@@ -1837,7 +1838,7 @@ fn splice_request(
 pub(crate) fn resolve_secret_refs<'a>(
     secrets_mount: Option<&str>,
     secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
-    object_read: impl Fn(&str, &Principal) -> Option<std::collections::BTreeMap<String, String>>,
+    object_read: impl Fn(&str, &Principal) -> Option<crate::store::Attrs>,
     connector: &str,
     secret_refs: &'a [String],
     principal: &Principal,
@@ -1876,7 +1877,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // names this reference gets nothing, because the reference does not name
         // theirs. Byte-for-byte, with no normalization on either side.
         let bound = record
-            .get("connectors")
+            .str_of("connectors")
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .and_then(|v| {
                 v.as_array()
@@ -2376,7 +2377,7 @@ pub(crate) fn connector_policy(
 fn validate_record(
     cfg: &EgressConfig,
     connector: &str,
-    record: &std::collections::BTreeMap<String, String>,
+    record: &crate::store::Attrs,
     request_path: &str,
 ) -> Result<ConnectorRecord, EgressError> {
     let invalid = |rule: &str, why: String| {
@@ -2388,7 +2389,7 @@ fn validate_record(
     // ADR-0095's typed connectors are reached through their own typed
     // interface, never this untyped surface. Until it lands, a `kind` other than
     // the explicit `"http"` is refused here rather than half-honored.
-    if let Some(kind) = record.get("kind") {
+    if let Some(kind) = record.str_of("kind") {
         if kind != "http" {
             return Err(EgressError::new(
                 CONNECTOR_TYPED_NOT_HTTP,
@@ -2408,7 +2409,7 @@ fn validate_record(
     // `secretRefs` + `splice`: present iff the other is, on an untyped
     // connector. The splice templates are the ONLY places a placeholder is
     // honored; the substitution itself is T24b.21's.
-    let secret_refs: Vec<String> = match record.get("secretRefs") {
+    let secret_refs: Vec<String> = match record.str_of("secretRefs") {
         None => Vec::new(),
         Some(raw) => {
             let v: serde_json::Value = serde_json::from_str(raw)
@@ -2432,7 +2433,7 @@ fn validate_record(
             out
         }
     };
-    let splice = record.get("splice");
+    let splice = record.str_of("splice");
     match (secret_refs.is_empty(), splice) {
         (false, None) => {
             return Err(invalid(
@@ -2495,7 +2496,7 @@ fn validate_record(
         }
     }
     // `pathPrefixes`: absent = any path on the destination.
-    if let Some(raw) = record.get("pathPrefixes") {
+    if let Some(raw) = record.str_of("pathPrefixes") {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
         let arr = v
@@ -2532,7 +2533,7 @@ fn validate_record(
         max_response_bytes: cfg.ceilings.max_response_bytes,
         timeout_ms: cfg.ceilings.max_wall_ms,
     };
-    if let Some(raw) = record.get("limits") {
+    if let Some(raw) = record.str_of("limits") {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("limits", "`limits` is not JSON".into()))?;
         let obj = v
@@ -2587,7 +2588,7 @@ fn validate_record(
 /// typed `llm` connector validation (`host::llm`).
 pub(crate) fn parse_destination(
     connector: &str,
-    record: &std::collections::BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<Destination, EgressError> {
     let invalid = |rule: &str, why: String| {
         EgressError::new(
@@ -2596,7 +2597,7 @@ pub(crate) fn parse_destination(
         )
     };
     let raw = record
-        .get("destination")
+        .str_of("destination")
         .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
     let dest: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
@@ -3803,22 +3804,22 @@ mod tests {
     /// A connector object's stored attribute map: the born-governed baseline
     /// (owner alice, own owner-only `$policy`, one valid destination) with
     /// `extra` merged over it. A `""` value REMOVES a member.
-    fn connector(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn connector(extra: &[(&str, &str)]) -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("destination".to_string(), DESTINATION.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("destination".to_string(), serde_json::Value::from(DESTINATION.to_string()));
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
     }
 
-    fn state_with(objects: &[(&str, BTreeMap<String, String>)]) -> Arc<AppState> {
+    fn state_with(objects: &[(&str, crate::store::Attrs)]) -> Arc<AppState> {
         state_with_exec(objects).0
     }
 
@@ -3827,7 +3828,7 @@ mod tests {
     /// 2) that is not part of the `dyn Executor` trait object `AppState.exec`
     /// erases it to.
     fn state_with_exec(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         let store = Arc::new(MemStore::new());
         for (path, attrs) in objects {
@@ -4195,7 +4196,7 @@ mod tests {
     fn a_connector_governed_only_by_an_inherited_anchor_is_ungoverned() {
         // A marked governing anchor above it makes the object readable, but an
         // inherited `read` is never a use-grant (D1 rule 2 / D3).
-        let anchor: BTreeMap<String, String> = [
+        let anchor: crate::store::Attrs = [
             ("$owner".to_string(), "alice".to_string()),
             (
                 "$policy".to_string(),
@@ -4204,7 +4205,7 @@ mod tests {
             ),
         ]
         .into_iter()
-        .collect();
+        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
         let st = state_with(&[("ws/1", anchor), (CONN, connector(&[("$policy", "")]))]);
         refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
     }
@@ -4623,20 +4624,19 @@ mod tests {
 
     /// A secret reference object under the mount: owner alice, owner-only read,
     /// and (by default) bound back to [`CONN`] through its `connectors` member.
-    fn secret_obj(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn secret_obj(extra: &[(&str, &str)]) -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("version".to_string(), "1".to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("version".to_string(), serde_json::Value::from("1".to_string()));
         m.insert(
             "connectors".to_string(),
-            format!("[\"{CONN}\"]"),
-        );
+            serde_json::Value::from(format!("[\"{CONN}\"]")),);
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
@@ -4661,7 +4661,7 @@ mod tests {
         // Every backend entry that lives under the mount also gets its reference
         // OBJECT, bound back to this connector — the two-sided binding is the
         // baseline, and each test breaks exactly the half it is about.
-        let mut objects: Vec<(&str, BTreeMap<String, String>)> =
+        let mut objects: Vec<(&str, crate::store::Attrs)> =
             vec![(CONN, connector(&c)), (SECRET, secret_obj(secret_extra))];
         for (key, _) in entries {
             if *key != SECRET && crate::secrets::mount_matches(MOUNT, key) {
@@ -4737,9 +4737,9 @@ mod tests {
         // D4.2: the splice must never become a second way to read an ordinary
         // object's members.
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("connectors".to_string(), format!("[\"{CONN}\"]"));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("connectors".to_string(), serde_json::Value::from(format!("[\"{CONN}\"]")));
         let backend = CountingBackend::new(&[("ws/1/plain/key", SENTINEL)]);
         let st = state_with(&[
             (
@@ -5260,7 +5260,7 @@ mod tests {
             .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
             .collect();
         assert_eq!(
-            headers.get("mcp-session-id").map(String::as_str),
+            headers.str_of("mcp-session-id"),
             Some("abc"),
             "mcp-session-id must reach the caller unmodified: {headers:?}"
         );
@@ -6000,7 +6000,7 @@ mod tests {
 
     /// A host whose executor carries ADR-0094 D6's egress caps.
     fn state_with_egress_caps(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
         calls: Option<u64>,
     ) -> Arc<AppState> {
         state_with_egress_caps_and_exec(objects, calls).0
@@ -6009,7 +6009,7 @@ mod tests {
     /// Like [`state_with_egress_caps`], but also returns the concrete
     /// executor (R2, fix round 3) so a test can read the egress ledger.
     fn state_with_egress_caps_and_exec(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
         calls: Option<u64>,
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         let store = Arc::new(MemStore::new());
@@ -6530,7 +6530,7 @@ mod tests {
             .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
             .collect();
         assert_eq!(
-            headers.get("content-type").map(String::as_str),
+            headers.str_of("content-type"),
             Some("text/event-stream"),
             "a header value must never lose bytes to the truncation trim: {headers:?}"
         );

@@ -55,8 +55,10 @@ fn is_script_capable_media_type(ct: &str) -> bool {
 /// (BTreeMap-ordered) JSON. Stable for a given stored state + caller view, so it
 /// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
 /// concurrency on the data plane (ADR-0013 `conditional` level).
-pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
-    let canonical = serde_json::to_vec(attrs).unwrap_or_default();
+pub(crate) fn object_etag(attrs: &crate::store::Attrs) -> String {
+    // RFC 8785 bytes (ADR-0135 D2): for an all-string map these equal serde_json's output.
+    let canonical = crate::canonical_json::canonical_json(&serde_json::Value::Object(attrs.clone().into_iter().collect()))
+        .unwrap_or_default();
     format!("\"{}\"", crate::store::sha256_hex(&canonical))
 }
 
@@ -65,7 +67,7 @@ pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) ->
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
 pub(crate) fn if_match_satisfied(
-    current: &Option<std::collections::BTreeMap<String, String>>,
+    current: &Option<crate::store::Attrs>,
     want: &str,
 ) -> bool {
     match current {
@@ -238,10 +240,7 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
-                    let map: serde_json::Map<String, serde_json::Value> = attrs
-                        .into_iter()
-                        .map(|(k, v)| (k, serde_json::Value::String(v)))
-                        .collect();
+                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
                     let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
@@ -421,7 +420,7 @@ pub(crate) fn data_plane_op(
                         }
                         match v.as_str() {
                             Some(s) => {
-                                other.insert(k.clone(), s.to_string());
+                                other.insert(k.clone(), s.into());
                             }
                             None => {
                                 return problem(
@@ -490,7 +489,7 @@ pub(crate) fn data_plane_op(
                             object_path,
                         );
                     }
-                    incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
+                    incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
                     continue;
                 }
                 // `$owner` is the second client-writable reserved field, but ownership
@@ -499,7 +498,7 @@ pub(crate) fn data_plane_op(
                 if k == "$owner" {
                     match v.as_str().map(str::trim) {
                         Some(s) if !s.is_empty() => {
-                            incoming.insert(k.clone(), s.to_string());
+                            incoming.insert(k.clone(), s.into());
                             continue;
                         }
                         _ => {
@@ -524,7 +523,7 @@ pub(crate) fn data_plane_op(
                 }
                 match v.as_str() {
                     Some(s) => {
-                        incoming.insert(k.clone(), s.to_string());
+                        incoming.insert(k.clone(), s.into());
                     }
                     None => {
                         return problem(

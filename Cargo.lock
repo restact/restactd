@@ -2677,6 +2677,7 @@ dependencies = [
  "rmcp",
  "rustix",
  "rustls",
+ "ryu",
  "serde",
  "serde-saphyr",
  "serde_json",

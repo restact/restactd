@@ -18,6 +18,7 @@
 //!   write-heavy).
 
 use std::collections::{HashMap, VecDeque};
+use crate::store::AttrsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -122,7 +123,7 @@ pub struct Event {
     /// reaches the wire (the client-visible payload stays `{event, object,
     /// subject}`, unchanged).
     #[serde(skip, default)]
-    pub delete_pre_attrs: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+    pub delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
 }
 
 struct Topic {
@@ -319,7 +320,7 @@ fn event_bytes(ev: &Event) -> usize {
     let snapshot = ev
         .delete_pre_attrs
         .as_ref()
-        .map(|m| m.iter().map(|(k, v)| k.len() + v.len() + EVENT_OVERHEAD).sum::<usize>())
+        .map(|m| m.iter().map(|(k, v)| k.len() + crate::store::value_size(v) + EVENT_OVERHEAD).sum::<usize>())
         .unwrap_or(0);
     event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
 }
@@ -722,7 +723,7 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        pre_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+        pre_attrs: std::sync::Arc<crate::store::Attrs>,
     ) -> Event {
         self.publish_inner(topic, name, data, Some(pre_attrs), false)
     }
@@ -732,7 +733,7 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        delete_pre_attrs: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+        delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
         by_verb: bool,
     ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
@@ -988,7 +989,7 @@ impl DurableLog {
             Err(_) => return,
         };
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("log".to_string(), json);
+        attrs.insert("log".to_string(), json.into());
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_EVENTS,
@@ -1015,7 +1016,7 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
         Err(_) => return VecDeque::new(),
     };
     attrs
-        .get("log")
+        .str_of("log")
         .and_then(|s| serde_json::from_str::<Vec<Event>>(s).ok())
         .map(VecDeque::from)
         .unwrap_or_default()
@@ -1194,7 +1195,7 @@ mod tests {
         use std::collections::BTreeMap;
         let bus = EventBus::new();
         let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
         let snapshot = std::sync::Arc::new(attrs);
         let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, snapshot.clone());
         assert!(
@@ -1327,7 +1328,7 @@ mod tests {
         }
         // The persisted `@events/log` itself is bounded (JSON overhead included), not only the
         // ring a reopen rebuilds from it.
-        let persisted = store.get_attrs(DURABLE_KEY).unwrap().get("log").map(|l| l.len()).unwrap_or(0);
+        let persisted = store.get_attrs(DURABLE_KEY).unwrap().str_of("log").map(|l| l.len()).unwrap_or(0);
         assert!(
             persisted <= RING_BUDGET + RING_BUDGET / 8,
             "the persisted log is {persisted} bytes; budget is {RING_BUDGET}"
@@ -1368,7 +1369,7 @@ mod tests {
         e.data.len()
             + e.name.len()
             + e.topic.len()
-            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()).unwrap_or(0)
+            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len() + crate::store::value_size(v)).sum::<usize>()).unwrap_or(0)
     }
 
     #[test]
@@ -1387,8 +1388,8 @@ mod tests {
     #[test]
     fn the_ring_budget_counts_the_delete_snapshot() {
         let bus = EventBus::new();
-        let snap: std::collections::BTreeMap<String, String> =
-            [("k".to_string(), "v".repeat(512 * 1024))].into_iter().collect();
+        let snap: crate::store::Attrs =
+            [("k".to_string(), "v".repeat(512 * 1024))].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
         for _ in 0..256 {
             bus.publish_delete("evb/del", "onDelete", "{}", std::sync::Arc::new(snap.clone()));
         }

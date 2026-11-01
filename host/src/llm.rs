@@ -69,7 +69,7 @@
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
 //!   is T24b.74's, unchanged since T24b.70.
 
-use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -851,7 +851,7 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
 /// optional `models`/`pathPrefixes`.
 fn validate_llm_record(
     connector: &str,
-    record: &BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<LlmConnectorRecord, LlmError> {
     let invalid = |rule: &str, why: String| {
         EgressError::new(
@@ -859,7 +859,7 @@ fn validate_llm_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    match record.get("kind").map(String::as_str) {
+    match record.str_of("kind") {
         Some("llm") => {}
         Some(other) => {
             return Err(EgressError::new(
@@ -882,7 +882,7 @@ fn validate_llm_record(
     }
     let destination = egress::parse_destination(connector, record)?;
     let provider = record
-        .get("provider")
+        .str_of("provider")
         .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
     // Fix round 1 (I-3): D2's table and the LLM Providers registry's
     // own Notes (added by THIS commit) draw a two-arm distinction —
@@ -891,7 +891,7 @@ fn validate_llm_record(
     // has exactly one row, so every non-`anthropic-messages/v1` value is
     // UNREGISTERED, not merely unimplemented, and the wrong code was being
     // returned for it.
-    let Some(registered) = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider.as_str()) else {
+    let Some(registered) = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider) else {
         return Err(EgressError::new(
             egress::EGRESS_CONNECTOR_INVALID,
             format!(
@@ -954,7 +954,7 @@ fn validate_llm_record(
             ),
         ));
     }
-    let (models_default, models_allowed) = match record.get("models") {
+    let (models_default, models_allowed) = match record.str_of("models") {
         None => (None, None),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
@@ -985,7 +985,7 @@ fn validate_llm_record(
     // touch every existing untyped-connector call site for a risk that is
     // specific to concatenation, not containment.
     let path_prefix = record
-        .get("pathPrefixes")
+        .str_of("pathPrefixes")
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| {
             v.as_array()
@@ -1015,10 +1015,10 @@ fn validate_llm_record(
     // (`budget.rs`) validates the ROOT itself; this validator only rejects a
     // MALFORMED member, never resolves anything against the store.
     let budget = record
-        .get("budget")
+        .str_of("budget")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let meter_tier: u8 = match record.get("meterTier").map(String::as_str) {
+    let meter_tier: u8 = match record.str_of("meterTier") {
         None | Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
@@ -1029,7 +1029,7 @@ fn validate_llm_record(
             ))
         }
     };
-    let estimate_usd_micros_per_call = match record.get("estimateUsdMicrosPerCall") {
+    let estimate_usd_micros_per_call = match record.str_of("estimateUsdMicrosPerCall") {
         None if meter_tier == 0 => None,
         None => {
             return Err(invalid(
@@ -1048,7 +1048,7 @@ fn validate_llm_record(
             )
         })?),
     };
-    let pricing = match record.get("pricing") {
+    let pricing = match record.str_of("pricing") {
         None if meter_tier < 2 => None,
         None => {
             return Err(invalid(
@@ -1096,9 +1096,9 @@ fn validate_llm_record(
 
 fn parse_secret_refs(
     invalid: &impl Fn(&str, String) -> LlmError,
-    record: &BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<Vec<String>, LlmError> {
-    match record.get("secretRefs") {
+    match record.str_of("secretRefs") {
         None => Ok(Vec::new()),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
@@ -1493,41 +1493,40 @@ mod tests {
     /// owner-only `$policy`, `kind:"llm"`, a registered `provider`, one
     /// `secretRefs` entry (NO `splice`), and `models` — with `extra` merged
     /// over it.
-    fn llm_connector(port: u16, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn llm_connector(port: u16, extra: &[(&str, &str)]) -> crate::store::Attrs {
         let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("kind".to_string(), "llm".to_string());
-        m.insert("provider".to_string(), ANTHROPIC_MESSAGES_V1.to_string());
-        m.insert("destination".to_string(), destination);
-        m.insert("secretRefs".to_string(), format!(r#"["{SECRET}"]"#));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+        m.insert("provider".to_string(), serde_json::Value::from(ANTHROPIC_MESSAGES_V1.to_string()));
+        m.insert("destination".to_string(), serde_json::Value::from(destination));
+        m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{SECRET}"]"#)));
         m.insert(
             "models".to_string(),
-            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-                .to_string(),
-        );
+            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
+                .to_string()),);
         // I-4 (T24b.71): D2 requires SOME `budget` member present (an
         // object PATH). T24b.72's real budget plane reads PAST presence —
         // reserve/reconcile/release resolve this path's state — so the
         // fixture now names a real budget root every test's state seeds,
         // not a fixed placeholder no code reads past.
-        m.insert("budget".to_string(), BUDGET.to_string());
+        m.insert("budget".to_string(), serde_json::Value::from(BUDGET.to_string()));
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
     }
 
-    fn secret_obj() -> BTreeMap<String, String> {
+    fn secret_obj() -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
         m
     }
 
@@ -1536,14 +1535,13 @@ mod tests {
     /// ceilings configured (so no test here hits `budget-exhausted` unless it
     /// seeds one itself — that matrix lives in `budget::tests` and this
     /// module's own D6 integration tests).
-    fn budget_state() -> BTreeMap<String, String> {
+    fn budget_state() -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
         m.insert(
             "totals".to_string(),
-            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
         m
     }
 
@@ -1589,7 +1587,7 @@ mod tests {
             if v.is_empty() {
                 budget.remove(*k);
             } else {
-                budget.insert((*k).to_string(), (*v).to_string());
+                budget.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         store
@@ -1703,7 +1701,7 @@ mod tests {
         let listener = Listener::start(ok_reply(r#"{}"#));
         let store = Arc::new(MemStore::new());
         let mut connector = llm_connector(listener.port(), &[]);
-        connector.insert("secretRefs".to_string(), format!(r#"["{secret_path}"]"#));
+        connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{secret_path}"]"#)));
         store.put_attrs(CONN, &connector).expect("seed connector");
         store
             .put_attrs(&secret_path, &secret_obj())
@@ -2119,7 +2117,7 @@ mod tests {
         let listener = Listener::start(ok_reply(r#"{}"#));
         let store = Arc::new(MemStore::new());
         let mut connector = llm_connector(listener.port(), &[]);
-        connector.insert("budget".to_string(), String::new());
+        connector.insert("budget".to_string(), serde_json::Value::from(String::new()));
         store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -2427,7 +2425,7 @@ mod tests {
     // ---- (D6) the budget plane, end to end through a real stub -------------
     // ---- (ADR-0095 amendment §8, T24b.72) -----------------------------------
 
-    fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> BTreeMap<String, String> {
+    fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> crate::store::Attrs {
         exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice())
             .expect("ledger row exists")
     }
@@ -2436,7 +2434,7 @@ mod tests {
         let attrs = exec
             .object_get(&format!("{BUDGET}/state"), &alice())
             .expect("state readable");
-        serde_json::from_str(attrs.get("totals").expect("totals present")).expect("totals parses")
+        serde_json::from_str(attrs.str_of("totals").expect("totals present")).expect("totals parses")
     }
 
     /// A connector with no `budget` at all refuses `budget-unconfigured`
@@ -2527,7 +2525,7 @@ mod tests {
         let exec = executor_with(listener.port(), &[]);
         complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("principal").map(String::as_str), Some("bob"));
+        assert_eq!(row.str_of("principal"), Some("bob"));
         let totals = budget_totals(&exec);
         let by_subject = totals.get("bySubject").and_then(Value::as_object).expect("bySubject");
         assert_eq!(
@@ -2551,7 +2549,7 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 0);
         assert!(resp.usage.estimated_usd_micros.is_none());
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"));
+        assert_eq!(row.str_of("usdMicros"), Some("0"));
     }
 
     /// Tier 1: the response reports the connector's own conservative
@@ -2569,8 +2567,8 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 1);
         assert_eq!(resp.usage.estimated_usd_micros, Some(777));
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("777"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row.str_of("usdMicros"), Some("777"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
     }
 
     /// Tier 2 with a real usage block: the response reports the RECONCILED
@@ -2601,10 +2599,10 @@ mod tests {
         assert_eq!(resp.usage.estimated_usd_micros, Some(expected as u64));
         assert_ne!(expected, 1000, "the reconciled figure must differ from the pre-send estimate");
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some(expected.to_string().as_str()));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("false"));
-        assert_eq!(row.get("cacheState").map(String::as_str), Some("warm"));
-        assert_eq!(row.get("inputTokens").map(String::as_str), Some("100"));
+        assert_eq!(row.str_of("usdMicros"), Some(expected.to_string().as_str()));
+        assert_eq!(row.str_of("estimate"), Some("false"));
+        assert_eq!(row.str_of("cacheState"), Some("warm"));
+        assert_eq!(row.str_of("inputTokens"), Some("100"));
     }
 
     /// Tier 2 with NO usage block in the response: reconciles at the
@@ -2630,8 +2628,8 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 2);
         assert_eq!(resp.usage.estimated_usd_micros, Some(555));
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("555"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row.str_of("usdMicros"), Some("555"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
     }
 
     /// A post-send failure (an upstream error status) still reconciles — at
@@ -2648,7 +2646,7 @@ mod tests {
             .expect_err("5xx refuses");
         assert_eq!(err.code, LLM_UPSTREAM_ERROR);
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("321"));
+        assert_eq!(row.str_of("usdMicros"), Some("321"));
         assert!(row.contains_key("reconciledAt"), "reconciled, not left open for the fold");
         let totals = budget_totals(&exec);
         assert_eq!(
@@ -2730,9 +2728,9 @@ mod tests {
             "the release decremented calls too — no call ever happened"
         );
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"), "the row is released, not billed at the estimate");
-        assert_eq!(row.get("released").map(String::as_str), Some("true"));
-        assert_eq!(row.get("calls").map(String::as_str), Some("0"), "m-2: the row must agree with totals.calls");
+        assert_eq!(row.str_of("usdMicros"), Some("0"), "the row is released, not billed at the estimate");
+        assert_eq!(row.str_of("released"), Some("true"));
+        assert_eq!(row.str_of("calls"), Some("0"), "m-2: the row must agree with totals.calls");
         // I-4 (T24b.72 fix round 2): a released row's terminal timestamp is
         // `releasedAt`, distinct from a real reconcile's `reconciledAt`.
         assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
