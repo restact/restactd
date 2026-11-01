@@ -2652,10 +2652,12 @@ mod openbao {
 /// (`invalid type: string "…", expected a map`).
 const STORED_STRING: &[u8] = br#""SENTINEL-STORED""#;
 const STORED_STRING_SENTINEL: &str = "SENTINEL-STORED";
-/// A wrong-typed NUMBER where a string belongs: serde quotes it too
-/// (``invalid type: integer `…`, expected a string``). The c7a lesson: a
+/// A wrong-typed NUMBER where the map belongs: serde quotes it too
+/// (``invalid type: integer `…`, expected a map``). The c7a lesson: a
 /// string-only fix passed every pin until a numeric fixture was added.
-const STORED_NUMBER: &[u8] = br#"{"k":8675309424242}"#;
+/// (`{"k":<number>}` is no longer corrupt: a number is a valid property
+/// value under ADR-0135, so the fixture is a bare top-level number.)
+const STORED_NUMBER: &[u8] = br#"8675309424242"#;
 const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 
 /// A store dir whose `objects.json` lists `path`, with `path`'s state file
