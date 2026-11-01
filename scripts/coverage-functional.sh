@@ -34,7 +34,7 @@ command -v cargo-llvm-cov >/dev/null 2>&1 || {
 # and any process it spawns (the isolation worker) emits its own profraw too. Capture
 # show-env to a FILE and source that — `source <(...)` raced a broken pipe and only
 # partially applied the env, leaving the build un-instrumented.
-ENVFILE="$(mktemp)"
+ENVFILE="$(mktemp "${TMPDIR:-/tmp}/coverage-functional.XXXXXX")"
 cargo llvm-cov show-env --export-prefix > "$ENVFILE" || { echo "cargo llvm-cov show-env failed" >&2; exit 2; }
 # shellcheck source=/dev/null
 source "$ENVFILE"

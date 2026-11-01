@@ -329,7 +329,7 @@ chmod 600 "$CFG"
 LURL="http://127.0.0.1:$LISTEN_PORT/mcp"
 h_post() { # <json> [bearer] [sid] -> RC, BODY, HDRS
   local hdr args out
-  hdr=$(mktemp)
+  hdr=$(mktemp "${TMPDIR:-/tmp}/m11-context.XXXXXX")
   args=(-sS -D "$hdr" -X POST "$LURL" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -w $'\n%{http_code}' --data-binary "$1")
   [ -n "${2:-}" ] && args+=(-H "Authorization: Bearer $2")
   [ -n "${3:-}" ] && args+=(-H "mcp-session-id: $3")

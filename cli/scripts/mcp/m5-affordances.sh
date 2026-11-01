@@ -109,7 +109,7 @@ BROKEN_JS='function invoke( { return'
 assert_openapi_startup_fails_fast() {
   local openapi_val="$1" label="$2"
   local fifo badrc
-  fifo=$(mktemp -u)
+  fifo=$(mktemp -u "${TMPDIR:-/tmp}/m5-affordances.XXXXXX")
   mkfifo "$fifo"
   exec 3<>"$fifo"
   timeout 5 env RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$openapi_val" \
@@ -412,7 +412,7 @@ run_suite() {
   # text would NOT do — most such strings are valid YAML as a plain string scalar, making the
   # assert hinge on YAML-parser leniency rather than on D1's config-error contract.
   local garbage_file
-  garbage_file=$(mktemp)
+  garbage_file=$(mktemp "${TMPDIR:-/tmp}/m5-affordances.XXXXXX")
   printf '%s' '{garbage' >"$garbage_file"
   assert_openapi_startup_fails_fast "$garbage_file" "$garbage_file (unparseable file)"
   rm -f "$garbage_file"

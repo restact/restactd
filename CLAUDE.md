@@ -80,6 +80,9 @@ one.
   global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, else curl's glob expansion mangles it. `restact` (docs/cli.md) sends it as written.
+- **Scripts give `mktemp` a template under `${TMPDIR:-/tmp}`** (`mktemp -d "${TMPDIR:-/tmp}/<name>.XXXXXX"`).
+  Bare `mktemp` ignores `TMPDIR` on macOS and uses the per-user Darwin temp folder, which a sandboxed
+  session cannot write (`mkdtemp failed ... Operation not permitted`); `TMPDIR` is the only place it can (restact#823).
 
 ## Build / run / test
 

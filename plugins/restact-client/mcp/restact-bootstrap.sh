@@ -179,7 +179,7 @@ for a in json.load(sys.stdin).get("assets", []):
 download_asset() {
   local tag="$1" asset="$2" dest="$3" tmp token asset_id
   if command -v gh >/dev/null 2>&1; then
-    tmp="$(mktemp -d)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/restact-bootstrap.XXXXXX")"
     log "downloading $asset via gh release download ($REPO $tag)"
     if gh release download "$tag" --repo "$REPO" --pattern "$asset" --dir "$tmp" >&2 \
       && [ -f "$tmp/$asset" ] && mv "$tmp/$asset" "$dest"; then

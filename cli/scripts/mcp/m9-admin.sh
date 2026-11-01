@@ -116,7 +116,7 @@ run_default_round() {
 
 run_flags_round() {
   say "M9 — flags set: gated tools and arguments appear; host_features echoes discovery"
-  FILE_ROOT=$(mktemp -d)
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-admin.XXXXXX")
   start_host "$HOSTENV" || exit 1
   mcp_start RESTACT_MCP_HOST_URL="$BASE" \
     RESTACT_MCP_ALLOW_VERB_ADMIN=1 RESTACT_MCP_ALLOW_REGISTRATIONS=true \

@@ -12,7 +12,7 @@ UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
 FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-update-restact-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 PINS="$TMP/restact-pins.env"
 

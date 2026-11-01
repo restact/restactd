@@ -113,7 +113,7 @@ PY
     export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}}"
     manifest="$(cd "$CW" && pwd)/Cargo.toml"
     wsdir="$(dirname "$(cd "$CW" && cargo locate-project --workspace --message-format plain 2>/dev/null)")"
-    jsonlog="$(mktemp)"; errlog="$(mktemp)"
+    jsonlog="$(mktemp "${TMPDIR:-/tmp}/check-unsafe.XXXXXX")"; errlog="$(mktemp "${TMPDIR:-/tmp}/check-unsafe.XXXXXX")"
     # Offline mode is not used: a cold registry (CI's first run after a Cargo.toml change) must fetch. The
     # compile is expected to exit non-zero (the one allow becomes E0453), so the exit code is
     # ignored and the JSON is what proves cargo reached the crate (restact#403).

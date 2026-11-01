@@ -7,7 +7,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 watch="$here/quickjs-watch.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-watch-selftest.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
