@@ -615,7 +615,8 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge string-valued properties into an object's data, ACL/`final`-gated.
+    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
+    /// typed values land (ADR-0135 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,

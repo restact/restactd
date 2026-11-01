@@ -332,7 +332,10 @@ impl ExecCtx {
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
     pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
-        self.store.get_attrs(object_path).ok()?.str_of("$owner").map(String::from)
+        match self.store.get_attrs(object_path).ok()?.get("$owner")? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+        }
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with

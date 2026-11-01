@@ -28,7 +28,6 @@
 //! `restact_code` as everywhere else.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -693,7 +692,7 @@ async fn deleg_snapshot_is_captured_and_recaptured() {
         assert_eq!(s.roles, vec!["user", "admin"], "[{n}]");
         assert_eq!(s.groups, vec!["eng", "oncall"], "[{n}]");
         assert_eq!(s.scopes, vec!["read", "write"], "[{n}]");
-        assert_eq!(s.claims.str_of("dept"), Some("eng"), "[{n}]");
+        assert_eq!(s.claims.get("dept").map(String::as_str), Some("eng"), "[{n}]");
         assert!(!s.roles.iter().chain(&s.groups).any(|x| x.contains("bob")), "[{n}] nothing of the actor joins the snapshot");
 
         // A label-only PATCH from a NARROWER credential re-captures (replaces).

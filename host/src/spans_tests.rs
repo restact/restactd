@@ -34,7 +34,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
-use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -435,7 +434,7 @@ async fn adr0106_embedder_get_slash_records_http_route() {
     let servers = layer.spans_named("http.server");
     assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        servers[0].fields.str_of("http.route"),
+        servers[0].fields.get("http.route").map(String::as_str),
         Some("/"),
         "an embedder's GET / must record http.route=\"/\""
     );
@@ -468,7 +467,7 @@ async fn http_server_span_is_router_wide_for_the_object_collection_route() {
         layer.spans()
     );
     assert_eq!(
-        servers[0].fields.str_of("http.route"),
+        servers[0].fields.get("http.route").map(String::as_str),
         Some("/v1"),
         "got {:?}",
         servers[0].fields
@@ -510,7 +509,7 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
         layer.spans()
     );
     assert_eq!(
-        servers[0].fields.str_of("http.route"),
+        servers[0].fields.get("http.route").map(String::as_str),
         Some("/operations/{id}"),
         "got {:?}",
         servers[0].fields
@@ -590,8 +589,8 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     let kickoffs: Vec<_> = servers
         .iter()
         .filter(|s| {
-            s.fields.str_of("http.request.method") == Some("POST")
-                && s.fields.str_of("http.route") == Some("/v1/{*path}")
+            s.fields.get("http.request.method").map(String::as_str) == Some("POST")
+                && s.fields.get("http.route").map(String::as_str) == Some("/v1/{*path}")
         })
         .collect();
     assert_eq!(
@@ -608,8 +607,8 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     let polls: Vec<_> = servers
         .iter()
         .filter(|s| {
-            s.fields.str_of("http.request.method") == Some("GET")
-                && s.fields.str_of("http.route") == Some("/operations/{id}")
+            s.fields.get("http.request.method").map(String::as_str) == Some("GET")
+                && s.fields.get("http.route").map(String::as_str) == Some("/operations/{id}")
         })
         .collect();
     assert!(
@@ -700,7 +699,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
         layer.spans()
     );
     assert_eq!(
-        servers[0].fields.str_of("http.route"),
+        servers[0].fields.get("http.route").map(String::as_str),
         Some("/v1/modules"),
         "got {:?}",
         servers[0].fields
@@ -787,7 +786,7 @@ async fn http_request_method_falls_back_to_other_for_a_non_standard_method() {
     let servers = layer.spans_named("http.server");
     assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        servers[0].fields.str_of("http.request.method"),
+        servers[0].fields.get("http.request.method").map(String::as_str),
         Some("_OTHER"),
         "a non-standard HTTP method must record semconv's `_OTHER`, never the caller's raw bytes \
          verbatim; got {:?}",
@@ -953,7 +952,7 @@ async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
     let servers = layer.spans_named("http.server");
     assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        servers[0].fields.str_of("server.address"),
+        servers[0].fields.get("server.address").map(String::as_str),
         Some("example.test:8080"),
         "got {:?}",
         servers[0].fields
@@ -985,19 +984,19 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        auths[0].fields.str_of("restact.auth.mechanism"),
+        auths[0].fields.get("restact.auth.mechanism").map(String::as_str),
         Some("hs256"),
         "a presented HS256 bearer must record restact.auth.mechanism=hs256; got {:?}",
         auths[0].fields
     );
     assert_eq!(
-        auths[0].fields.str_of("restact.caller.kind"),
+        auths[0].fields.get("restact.caller.kind").map(String::as_str),
         Some("user"),
         "got {:?}",
         auths[0].fields
     );
     assert_eq!(
-        auths[0].fields.str_of("enduser.id"),
+        auths[0].fields.get("enduser.id").map(String::as_str),
         Some("alice"),
         "enduser.id must be the raw authenticated subject on success (D4); got {:?}",
         auths[0].fields
@@ -1027,7 +1026,7 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        auths[0].fields.str_of("restact.auth.mechanism"),
+        auths[0].fields.get("restact.auth.mechanism").map(String::as_str),
         Some("trusted-header"),
         "got {:?}",
         auths[0].fields
@@ -1056,7 +1055,7 @@ async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
     );
     // Paired presence: caller.kind IS there, and says anonymous.
     assert_eq!(
-        auths[0].fields.str_of("restact.caller.kind"),
+        auths[0].fields.get("restact.caller.kind").map(String::as_str),
         Some("anonymous"),
         "got {:?}",
         auths[0].fields
@@ -1087,7 +1086,7 @@ async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path(
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.verb.route"),
+        invokes[0].fields.get("restact.verb.route").map(String::as_str),
         Some("spans/{id}:x"),
         "must record the DEFINING pattern, never the concrete instance path; got {:?}",
         invokes[0].fields
@@ -1111,7 +1110,7 @@ async fn invoke_outcome_is_ok_on_success() {
 
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(invokes[0].fields.str_of("restact.invoke.outcome"), Some("ok"));
+    assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
 #[tokio::test]
@@ -1132,7 +1131,7 @@ async fn invoke_outcome_is_verb_error_on_a_thrown_guest_exception() {
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.invoke.outcome"),
+        invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
         Some("verb-error"),
         "a guest-thrown exception must map to the closed enum's verb-error, never the raw \
          message; got {:?}",
@@ -1161,7 +1160,7 @@ async fn invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.invoke.outcome"),
+        invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
         Some("policy-denied"),
         "got {:?}",
         invokes[0].fields
@@ -1181,7 +1180,7 @@ async fn invoke_outcome_is_fuel_exhausted_on_a_busy_loop() {
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.invoke.outcome"),
+        invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
         Some("fuel-exhausted"),
         "got {:?}",
         invokes[0].fields
@@ -1230,11 +1229,11 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     // name "restact.invoke"), so this compares span ids directly.
     let depth0 = invokes
         .iter()
-        .find(|s| s.fields.str_of("restact.invoke.depth") == Some("0"))
+        .find(|s| s.fields.get("restact.invoke.depth").map(String::as_str) == Some("0"))
         .expect("a depth=0 restact.invoke span");
     let depth1 = invokes
         .iter()
-        .find(|s| s.fields.str_of("restact.invoke.depth") == Some("1"))
+        .find(|s| s.fields.get("restact.invoke.depth").map(String::as_str) == Some("1"))
         .expect("a depth=1 restact.invoke span");
     assert_eq!(
         depth1.parent,
@@ -1297,7 +1296,7 @@ async fn egress_call_records_unvalidated_connector_on_the_validate_refusal_arm()
     let calls = layer.spans_named("restact.egress.call");
     assert_eq!(calls.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        calls[0].fields.str_of("restact.connector"),
+        calls[0].fields.get("restact.connector").map(String::as_str),
         Some("__unvalidated__"),
         "the validate refusal arm must record the fixed sentinel, never the caller's bytes; \
          got {:?}",
@@ -1360,7 +1359,7 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
     let events = layer.events();
     let probe = events
         .iter()
-        .find(|e| e.fields.str_of("marker") == Some("carry_over_probe_event"))
+        .find(|e| e.fields.get("marker").map(String::as_str) == Some("carry_over_probe_event"))
         .unwrap_or_else(|| panic!("probe event was not captured; captured events: {events:?}"));
     assert_eq!(
         probe.parent_span,
@@ -1402,14 +1401,14 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
     assert!(
         !events
             .iter()
-            .any(|e| e.fields.str_of("probe") == Some("rmcp_probe_debug")),
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_debug")),
         "a target=\"rmcp::service\" event at DEBUG must never be captured (export_filter is a \
          target allowlist, not a level floor): {events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|e| e.fields.str_of("probe") == Some("rmcp_probe_info")),
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_info")),
         "a target=\"rmcp::service\" event at INFO must ALSO never be captured — raising level \
          alone must never admit third-party instrumentation: {events:?}"
     );
@@ -1448,14 +1447,14 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
     assert!(
         events
             .iter()
-            .any(|e| e.fields.str_of("probe") == Some("registrations_probe")),
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("registrations_probe")),
         "an event targeted restact.registrations must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
     assert!(
         events
             .iter()
-            .any(|e| e.fields.str_of("probe") == Some("events_probe")),
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("events_probe")),
         "an event targeted restact.events must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
@@ -1484,7 +1483,7 @@ fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibl
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_reg_probe"),
         "restact.guest.registrations carries guest-authored text and must never pass \
@@ -1519,7 +1518,7 @@ fn export_filter_admits_the_cluster_2_store_target() {
 
     let events = layer.events();
     assert!(
-        events.iter().any(|e| e.fields.str_of("probe") == Some("store_probe")),
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("store_probe")),
         "an event targeted restact.store must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
@@ -1544,7 +1543,7 @@ fn export_filter_admits_the_cluster_2_store_pg_target() {
 
     let events = layer.events();
     assert!(
-        events.iter().any(|e| e.fields.str_of("probe") == Some("store_pg_probe")),
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("store_pg_probe")),
         "an event targeted restact.store.pg must be admitted by export_filter's \
          \"restact.\"-prefix rule: {events:?}"
     );
@@ -1574,7 +1573,7 @@ fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact
 
     let events = layer.events();
     assert!(
-        !events.iter().any(|e| e.fields.str_of("probe") == Some("guest_log_probe")),
+        !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_probe")),
         "an event targeted \"restact.guest\" (D6's reserved guest-log target) must be \
          excluded from export_filter by NAME, never admitted merely because it is \
          \"restact.\"-prefixed; captured: {events:?}"
@@ -1618,14 +1617,14 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
         assert!(
             events
                 .iter()
-                .any(|e| e.fields.str_of("probe") == Some("sibling_control_probe")),
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
             "positive control: a sibling restact.-targeted event must be captured, or this \
              test's negative assertion below would be vacuous; captured: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| e.fields.str_of("probe") == Some("guest_log_sub_target_probe")),
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
             "an event targeted \"restact.guest.log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
@@ -1653,14 +1652,14 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
         assert!(
             events
                 .iter()
-                .any(|e| e.fields.str_of("probe") == Some("sibling_control_probe")),
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
             "positive control: a sibling restact.-targeted event must be captured, or this \
              test's negative assertion below would be vacuous; captured: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| e.fields.str_of("probe") == Some("guest_log_sub_target_probe")),
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
             "an event targeted \"restact.guest_log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
@@ -2061,7 +2060,7 @@ async fn battery_request_body_and_verb_result_never_leak() {
     // Paired presence: the outcome IS recorded.
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "paired presence: expected one restact.invoke span; captured: {:?}", layer.spans());
-    assert_eq!(invokes[0].fields.str_of("restact.invoke.outcome"), Some("ok"));
+    assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
 #[tokio::test]
@@ -2082,7 +2081,7 @@ async fn battery_guest_error_message_never_leaks() {
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "paired presence: expected one restact.invoke span; captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.invoke.outcome"),
+        invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
         Some("verb-error"),
         "paired presence: the closed enum value IS there"
     );
@@ -2106,7 +2105,7 @@ async fn battery_guest_log_line_never_leaks() {
     assert_sentinel_absent_every_form(&haystack, "GUEST-LOG-LINE-SENTINEL-2233", "guest log line");
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "paired presence: expected one restact.invoke span; captured: {:?}", layer.spans());
-    assert_eq!(invokes[0].fields.str_of("restact.invoke.outcome"), Some("ok"));
+    assert_eq!(invokes[0].fields.get("restact.invoke.outcome").map(String::as_str), Some("ok"));
 }
 
 #[tokio::test]
@@ -2128,7 +2127,7 @@ async fn battery_concrete_object_path_never_leaks() {
     let invokes = layer.spans_named("restact.invoke");
     assert_eq!(invokes.len(), 1, "paired presence: expected one restact.invoke span; captured: {:?}", layer.spans());
     assert_eq!(
-        invokes[0].fields.str_of("restact.verb.route"),
+        invokes[0].fields.get("restact.verb.route").map(String::as_str),
         Some("battery/{id}:x"),
         "paired presence: the PATTERN is there"
     );
@@ -2349,7 +2348,7 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
     assert!(!policies.is_empty(), "expected at least one restact.policy span; captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("allow"),
         "got {:?}",
         last.fields
@@ -2395,13 +2394,13 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
     );
     assert_eq!(
-        last.fields.str_of("restact.policy.reason"),
+        last.fields.get("restact.policy.reason").map(String::as_str),
         Some("policy"),
         "got {:?}",
         last.fields
@@ -2434,13 +2433,13 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
     );
     assert_eq!(
-        last.fields.str_of("restact.policy.reason"),
+        last.fields.get("restact.policy.reason").map(String::as_str),
         Some("sub-token-scope"),
         "got {:?}",
         last.fields
@@ -2530,13 +2529,13 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
     );
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
     );
     assert_eq!(
-        last.fields.str_of("restact.policy.reason"),
+        last.fields.get("restact.policy.reason").map(String::as_str),
         Some("object-binding"),
         "got {:?}",
         last.fields
@@ -2582,9 +2581,9 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
     let policies = layer.spans_named("restact.policy");
     assert!(!policies.is_empty(), "the binding gate must record a restact.policy span; captured: {:?}", layer.spans());
     let last = policies.last().unwrap();
-    assert_eq!(last.fields.str_of("restact.policy.decision"), Some("deny"), "got {:?}", last.fields);
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
     assert_eq!(
-        last.fields.str_of("restact.policy.reason"),
+        last.fields.get("restact.policy.reason").map(String::as_str),
         Some("policy"),
         "the true reason is a policy denial, not object-binding; got {:?}",
         last.fields
@@ -2635,7 +2634,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     );
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
@@ -2673,7 +2672,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
     );
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
@@ -2721,7 +2720,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
     );
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
@@ -2765,7 +2764,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
     );
     let last = policies.last().unwrap();
     assert_eq!(
-        last.fields.str_of("restact.policy.decision"),
+        last.fields.get("restact.policy.decision").map(String::as_str),
         Some("deny"),
         "got {:?}",
         last.fields
@@ -2852,7 +2851,7 @@ async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
         )
     });
     assert_eq!(
-        verb_policy.fields.str_of("restact.policy.decision"),
+        verb_policy.fields.get("restact.policy.decision").map(String::as_str),
         Some("allow"),
         "got {:?}",
         verb_policy.fields
@@ -2878,8 +2877,8 @@ async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id()
 
     let ops = layer.spans_named("restact.store.op");
     assert_eq!(ops.len(), 1, "one store.op span per GET; captured: {:?}", layer.spans());
-    assert_eq!(ops[0].fields.str_of("restact.store.backend"), Some("fs"), "got {:?}", ops[0].fields);
-    assert_eq!(ops[0].fields.str_of("restact.store.op"), Some("get"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("get"), "got {:?}", ops[0].fields);
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (GET)");
 }
 
@@ -2895,8 +2894,8 @@ async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id()
 
     let ops = layer.spans_named("restact.store.op");
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(ops[0].fields.str_of("restact.store.backend"), Some("fs"), "got {:?}", ops[0].fields);
-    assert_eq!(ops[0].fields.str_of("restact.store.op"), Some("put"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("put"), "got {:?}", ops[0].fields);
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (PUT)");
 }
 
@@ -2913,9 +2912,9 @@ async fn store_op_records_cas_for_an_if_match_gated_write() {
 
     let ops = layer.spans_named("restact.store.op");
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(ops[0].fields.str_of("restact.store.backend"), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
     assert_eq!(
-        ops[0].fields.str_of("restact.store.op"),
+        ops[0].fields.get("restact.store.op").map(String::as_str),
         Some("cas"),
         "an If-Match-gated write must record the cas op, not put (D4's closed enum); got {:?}",
         ops[0].fields
@@ -2935,8 +2934,8 @@ async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_i
 
     let ops = layer.spans_named("restact.store.op");
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(ops[0].fields.str_of("restact.store.backend"), Some("fs"), "got {:?}", ops[0].fields);
-    assert_eq!(ops[0].fields.str_of("restact.store.op"), Some("delete"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("delete"), "got {:?}", ops[0].fields);
     assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (DELETE)");
 }
 
@@ -2953,12 +2952,12 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
 
     let ops = layer.spans_named("restact.store.op");
     assert!(
-        ops.iter().any(|o| o.fields.str_of("restact.store.op") == Some("list")),
+        ops.iter().any(|o| o.fields.get("restact.store.op").map(String::as_str) == Some("list")),
         "expected a restact.store.op span with op=list for GET /v1; captured: {:?}",
         layer.spans()
     );
     assert!(
-        ops.iter().all(|o| o.fields.str_of("restact.store.backend") == Some("fs")),
+        ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")),
         "got {ops:?}"
     );
     assert_sentinel_absent_every_form(
@@ -3448,7 +3447,7 @@ async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(
-        auths[0].fields.str_of("restact.agent.turn_id"),
+        auths[0].fields.get("restact.agent.turn_id").map(String::as_str),
         Some("turn-ABC_123"),
         "a valid X-Restact-Turn-Id from a non-anonymous caller must be recorded VERBATIM (D4/D8, \
          orchestrator ruling on the header name); got {:?}",
@@ -3483,7 +3482,7 @@ async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
         auths[0].fields
     );
     // Paired presence: auth is otherwise recorded normally.
-    assert_eq!(auths[0].fields.str_of("restact.caller.kind"), Some("user"));
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"));
 }
 
 #[tokio::test]
@@ -3545,7 +3544,7 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
          resolved to a non-anonymous principal'); got {:?}",
         auths[0].fields
     );
-    assert_eq!(auths[0].fields.str_of("restact.caller.kind"), Some("anonymous"));
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("anonymous"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -3645,7 +3644,7 @@ fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
     tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, probe = "egress_probe", "probe");
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("mgmt_probe"),
         "an event targeted restact.mgmt must be admitted by export_filter's \"restact.\"-prefix \
@@ -3678,7 +3677,7 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
     tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, probe = "host_egress_probe", "probe");
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_audit_egress_probe"),
         "restact.guest.audit.egress carries caller-authored text and must never pass \
@@ -3744,7 +3743,7 @@ fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("wasm_probe"),
         "an event targeted restact.wasm must be admitted by export_filter's \"restact.\"-prefix \
@@ -3794,7 +3793,7 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_probe_via_const"),
         "restact.guest (via the real facade::TARGET_GUEST constant) must never pass \
@@ -3856,7 +3855,7 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
     tracing::warn!(target: "restact.auth", probe = "auth_probe_literal", "probe");
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("boot_probe_literal"),
         "an event targeted restact.boot must be admitted by export_filter's \"restact.\"-prefix \
@@ -3906,7 +3905,7 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_consta
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("boot_probe_const"),
         "restact.boot (via the real facade::TARGET_BOOT constant) must be admitted: {events:?}"
@@ -3943,7 +3942,7 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_auth_probe"),
         "restact.guest.auth rides the restact.guest. prefix D6/D4 exclude wholesale and must \
@@ -3981,7 +3980,7 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal() {
     tracing::error!(target: "restact.secrets", probe = "secrets_probe_literal", "probe");
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("secrets_probe_literal"),
         "an event targeted restact.secrets must be admitted by export_filter's \"restact.\"- \
@@ -4010,7 +4009,7 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         seen("secrets_probe_const"),
         "restact.secrets (via the real facade::TARGET_SECRETS constant) must be admitted: \
@@ -4039,7 +4038,7 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_lite
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_audit_secrets_probe_literal"),
         "restact.guest.audit.secrets rides the restact.guest. prefix D6/D4 exclude wholesale \
@@ -4070,7 +4069,7 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant(
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_audit_secrets_probe_const"),
         "restact.guest.audit.secrets (via the real facade::TARGET_GUEST_AUDIT_SECRETS constant) \
@@ -4097,7 +4096,7 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_si
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_boot_probe"),
         "restact.guest.boot rides the restact.guest. prefix D6/D4 exclude wholesale and must \
@@ -4126,7 +4125,7 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
     );
 
     let events = layer.events();
-    let seen = |p: &str| events.iter().any(|e| e.fields.str_of("probe") == Some(p));
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
     assert!(
         !seen("guest_boot_probe_const"),
         "restact.guest.boot (via the real facade::TARGET_GUEST_BOOT constant) must never pass \
@@ -4159,7 +4158,7 @@ async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() 
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
-    assert_eq!(auths[0].fields.str_of("restact.caller.kind"), Some("user"), "control: {:?}", auths[0].fields);
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"), "control: {:?}", auths[0].fields);
     for k in ["restact.auth.actor", "restact.auth.grant_id"] {
         assert!(!auths[0].fields.contains_key(k), "control: an ordinary request records no `{k}`: {:?}", auths[0].fields);
     }
@@ -4170,10 +4169,10 @@ async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() 
     let auths = layer.spans_named("restact.auth");
     assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
     let f = &auths[0].fields;
-    assert_eq!(f.str_of("restact.caller.kind"), Some("delegated"), "D9: {f:?}");
-    assert_eq!(f.str_of("restact.auth.actor"), Some(bob.as_str()), "D9: {f:?}");
-    assert_eq!(f.str_of("restact.auth.grant_id"), Some(gid.as_str()), "D9: {f:?}");
-    assert_eq!(f.str_of("enduser.id"), Some(alice.as_str()), "the subject stays the end user: {f:?}");
+    assert_eq!(f.get("restact.caller.kind").map(String::as_str), Some("delegated"), "D9: {f:?}");
+    assert_eq!(f.get("restact.auth.actor").map(String::as_str), Some(bob.as_str()), "D9: {f:?}");
+    assert_eq!(f.get("restact.auth.grant_id").map(String::as_str), Some(gid.as_str()), "D9: {f:?}");
+    assert_eq!(f.get("enduser.id").map(String::as_str), Some(alice.as_str()), "the subject stays the end user: {f:?}");
 }
 
 /// D9: a REFUSED delegated token (revoked grant) records no actor/grant id as if
@@ -4192,14 +4191,14 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
         let (layer, _g) = install_capture();
         assert_eq!(crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await.status, StatusCode::OK);
         let a = layer.spans_named("restact.auth");
-        assert_eq!(a[0].fields.str_of("restact.caller.kind"), Some("delegated"), "{:?}", a[0].fields);
+        assert_eq!(a[0].fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "{:?}", a[0].fields);
     }
     assert_eq!(crate::grants_tests::call(&st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&crate::grants_tests::token(&alice)), None).await.status, StatusCode::NO_CONTENT);
     let (layer, _g) = install_capture();
     let r = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
     for a in layer.spans_named("restact.auth") {
-        assert_ne!(a.fields.str_of("restact.caller.kind"), Some("delegated"), "a refused token is not a delegated caller: {:?}", a.fields);
+        assert_ne!(a.fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "a refused token is not a delegated caller: {:?}", a.fields);
         assert!(!a.fields.contains_key("restact.auth.actor"), "{:?}", a.fields);
     }
 }
@@ -4219,7 +4218,7 @@ async fn refused_request_records_one_http_server_span() {
     let servers = layer.spans_named("http.server");
     assert_eq!(servers.len(), 1, "exactly one http.server span; captured: {:?}", layer.spans());
     assert_eq!(
-        servers[0].fields.str_of("http.response.status_code"),
+        servers[0].fields.get("http.response.status_code").map(String::as_str),
         Some("403"),
         "the refusal must be recorded on the span; got {:?}",
         servers[0].fields

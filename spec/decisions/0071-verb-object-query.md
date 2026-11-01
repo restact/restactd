@@ -216,6 +216,8 @@ multiple of 64 bytes. Under path order (effective `order_by` none) the order val
 that field is left empty and opening restores it from the path; a non-empty one there is refused.
 The stored 32 bytes are the AEAD key, with no derivation step.
 
+Superseded in part by ADR-0135 D4: new tokens carry version `0x02`, whose plaintext prepends a one-byte type rank (1 to 5) before `u32be(len(order_value))`; the layout above is the `0x01` format, which still opens (rank 1, a string order value).
+
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
 opt(lp(key) ‖ lp(value)) ‖ opt(subject)`, where `lp` is a u32be length prefix and `opt` is `0x00`

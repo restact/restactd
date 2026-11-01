@@ -79,7 +79,7 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 /// is owned by `anonymous`, or by anyone but `$3`; the first foreign row (by path) wins, else the
 /// `n = $4` row means the bound was reached.
 #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
-pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, attrs->>'$owner' AS owner, ($3::text IS NULL OR (attrs->>'$owner') IS NULL OR (attrs->>'$owner') = 'anonymous' OR (attrs->>'$owner') <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
+pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +254,7 @@ impl PgStore {
             if let [(key, owner, value)] = rows.as_slice() {
                 let updated = sqlx::query(
                     "UPDATE object_attrs SET attrs = $2 \
-                     WHERE object_path = $1 AND attrs->>'$owner' IS NOT DISTINCT FROM $3::text",
+                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text",
                 )
                 .bind(key)
                 .bind(value)
@@ -269,7 +269,7 @@ impl PgStore {
             let mut tx = pool.begin().await.map_err(to_io)?;
             let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
             let stored: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT object_path, attrs->>'$owner' FROM object_attrs WHERE object_path = ANY($1) \
+                "SELECT object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) FROM object_attrs WHERE object_path = ANY($1) \
                  ORDER BY object_path FOR UPDATE",
             )
             .bind(&keys)
@@ -589,7 +589,7 @@ impl Store for PgStore {
             // One statement: the row goes and its owner's count is credited together.
             let before: Option<i64> = sqlx::query_scalar(
                 "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING attrs->>'$owner' AS owner) \
+                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner) \
                  UPDATE object_counts c SET n = GREATEST(c.n - 1, 0) \
                  WHERE c.owner = (SELECT owner FROM gone) \
                  RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
@@ -636,8 +636,8 @@ impl Store for PgStore {
             sqlx::query("DELETE FROM object_counts").execute(&mut *tx).await.map_err(to_io)?;
             sqlx::query(
                 "INSERT INTO object_counts (owner, n) \
-                 SELECT attrs->>'$owner', count(*) FROM object_attrs \
-                 WHERE attrs->>'$owner' IS NOT NULL GROUP BY 1",
+                 SELECT (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), count(*) FROM object_attrs \
+                 WHERE (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT NULL GROUP BY 1",
             )
             .execute(&mut *tx)
             .await
@@ -716,10 +716,12 @@ impl Store for PgStore {
             // string (`SqlSafeStr`). Audit, for `build_query`: the only pieces ever
             // concatenated into `sql` are (a) `$n` placeholder names built from the
             // length of the `binds` vector, never from input, (b) the constant operator
-            // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, and (c)
-            // `order_expr`, which is either the literal `object_path` or
-            // `coalesce(attrs->>$n, '')` -- again a counter-built placeholder. EVERY
-            // caller-supplied value (the prefix and its upper bound, the predicate key
+            // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, (c) the
+            // ADR-0135 D4 `CASE jsonb_typeof(..)` expressions (rank/text/number/boolean),
+            // built only from constant keywords and counter-built `$n` placeholders, and
+            // (d) the cursor's rank `{r}`, a `u8` that comes from the AEAD-authenticated
+            // page token (range-checked 1..=5 on open), never from a raw request byte.
+            // EVERY caller-supplied string (the prefix and its upper bound, the predicate key
             // AND value, both cursor components, the limit) reaches Postgres through
             // `query.bind(..)`, never through the string. No caller-controlled byte is
             // interpolated, so there is nothing here to escape.

@@ -26624,6 +26624,23 @@ async fn issue_815_data_plane_still_refuses_non_string_members() {
     }
 }
 
+/// The embedding seam keeps `Attrs` signatures but the write core refuses a non-string value until
+/// #816 lifts it (ADR-0135 D8 step 1): nothing stores `5` to be read back as "5".
+#[tokio::test]
+async fn issue_815_route_executor_object_put_refuses_non_string_values() {
+    let st = auth_state();
+    let re = crate::RouteExecutor { inner: st.exec.clone() };
+    let anon = crate::auth::Principal::anonymous();
+    for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
+        let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
+        match r {
+            Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+            other => panic!("[{v}] expected invalid-input, got {other:?}"),
+        }
+    }
+    assert!(re.object_get("t815/route", &anon).is_none(), "nothing stored");
+}
+
 /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
 /// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
 #[tokio::test]
@@ -26670,4 +26687,11 @@ async fn issue_815_non_string_dollar_members_fail_closed() {
         Some(&serde_json::json!("SECRET815")),
         "the hijack write must not land"
     );
+
+    // `Subject::Owner` must not match an anonymous caller when `$owner` is a non-string.
+    seed("t815/anon", serde_json::json!(5), Some(serde_json::json!(r#"{"read":["owner"]}"#)));
+    let anon = Request::builder().method("GET").uri("/v1/t815/anon").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
 }

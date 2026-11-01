@@ -376,7 +376,6 @@ impl WasmtimeExecutor {
         // of who governs it.
         let owner = attrs
             .str_of("$owner")
-            
             .unwrap_or("anonymous")
             .to_string();
         // Gate on the EFFECTIVE write policy (manage authority) regardless of the
@@ -1182,8 +1181,9 @@ impl ExecCtx {
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
         let mut cur = cursor;
         let mut scanned = 0usize;
-        // (order_value, path) of the last candidate examined — the resume point if capped.
+        // (rank, order_value, path) of the last candidate examined — the resume point if capped.
         let mut last_seen: Option<(u8, String, String)> = None;
+        let pred = predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         let mut capped = false;
         'fetch: loop {
             let q = crate::store::Query {
@@ -1264,8 +1264,8 @@ impl ExecCtx {
                         continue;
                     }
                 }
-                if let Some((k, v)) = predicate {
-                    if !crate::store::pred_matches(&readable, k, v) {
+                if let Some(p) = &pred {
+                    if !p.matches(&readable) {
                         continue;
                     }
                 }
@@ -1778,6 +1778,14 @@ impl ExecCtx {
             is_addressable_object_path(object_path),
             "write_object_props: unaddressable path"
         );
+        // #816 lifts this: ADR-0135 D8 step 1 (the WIT boundary is still string-typed, so a
+        // non-string must not be stored and read back as its text).
+        if incoming.values().any(|v| !v.is_string()) {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "a property value must be a string until typed values land (ADR-0135 D8)".into(),
+            });
+        }
         // The write-authorization core lives in `check_object_write` (shared with
         // the atomic-invocation buffered/commit paths, ADR-0046).
         // Was-created (ADR-0035): true iff the object had NO stored data before this
@@ -2863,7 +2871,7 @@ impl ExecCtx {
         if current.is_empty() {
             return None;
         }
-        if let Some(sha) = current.get("$blob") {
+        if let Some(sha) = current.str_of("$blob") {
             return self
                 .object_read_allowed(object_path, current, principal)
                 .then(|| format!("\"{sha}\""));
@@ -3031,6 +3039,11 @@ impl ExecCtx {
         own_attrs: &'a crate::store::Attrs,
         anchor: Option<AnchorRecord>,
     ) -> EffectivePolicy<'a> {
+        // ADR-0135 D6: a non-string `$owner` (own or anchor's) is a corrupt record, not "anonymous".
+        let non_string_owner = |a: &crate::store::Attrs| a.get("$owner").is_some_and(|v| !v.is_string());
+        if non_string_owner(own_attrs) || anchor.as_ref().is_some_and(|(_, a)| non_string_owner(a)) {
+            return EffectivePolicy::unresolvable(own_attrs);
+        }
         if let Some(raw) = own_attrs.get("$policy") {
             // restact#205: an unparseable own `$policy` denies (ADR-0062 amendment);
             // it no longer defaults to `read=[public]`. A non-string one is unparseable (D6).
@@ -3617,8 +3630,9 @@ fn data_member_object_grant(
 /// only at commit, C1) — `creator`, the invocation's effective writer who becomes the
 /// owner, is supplied by the caller. Callers pass `Some` ONLY for a creating write.
 pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -> String {
-    match attrs.str_of("$owner") {
-        Some(o) => o.to_string(),
+    match attrs.get("$owner") {
+        Some(serde_json::Value::String(o)) => o.clone(),
+        Some(_) => crate::store::UNMATCHABLE_OWNER.to_string(),
         None => creator.unwrap_or("anonymous").to_string(),
     }
 }
@@ -3972,8 +3986,8 @@ pub(crate) fn check_object_size_stamped(
     let mut bytes: usize = base
         .iter()
         .filter(|(k, _)| !host_owned(k) && !replaced(k))
-        .map(|(k, v)| k.len() + crate::store::value_size(v))
-        .sum();
+        .map(|(k, v)| k.len().saturating_add(crate::store::value_size(v)))
+        .fold(0usize, usize::saturating_add);
     if let Some((n, v)) = extra {
         if !host_owned(n) {
             keys += 1;
@@ -5261,6 +5275,57 @@ mod tests {
                 .put_attrs(&format!("{prefix}{i:04}"), &attrs)
                 .expect("seed row");
         }
+    }
+
+    /// ADR-0135 D4/D7: typed rows seeded through the store order by type rank then value, page
+    /// across the rank boundary through SEALED tokens both ways, filter by canonical equality over
+    /// the READABLE view, and cross the string-typed boundary as canonical text.
+    #[test]
+    fn typed_rows_order_page_filter_and_read_as_canonical_text() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        let rows: [(&str, serde_json::Value); 7] = [
+            ("s", serde_json::json!("a")),
+            ("n2", serde_json::json!(2)),
+            ("n3", serde_json::json!(3)),
+            ("n10", serde_json::json!(10)),
+            ("b", serde_json::json!(true)),
+            ("arr", serde_json::json!([1])),
+            ("obj", serde_json::json!({"a": 1})),
+        ];
+        for (name, v) in &rows {
+            let attrs = BTreeMap::from([
+                ("$owner".to_string(), serde_json::json!("anonymous")),
+                ("v".to_string(), v.clone()),
+            ]);
+            exec.ctx.store.put_attrs(&format!("tv/{name}"), &attrs).expect("seed");
+        }
+        let asc = ["tv/s", "tv/n2", "tv/n3", "tv/n10", "tv/b", "tv/arr", "tv/obj"];
+        for (descending, want) in [(false, asc.to_vec()), (true, asc.iter().rev().copied().collect())] {
+            let (mut got, mut tok) = (Vec::new(), None::<String>);
+            loop {
+                let (page, next) = exec
+                    .query_objects("tv/", Some("v"), descending, None, 2, tok.as_deref(), &anon)
+                    .expect("page");
+                assert!(page.len() <= 2);
+                got.extend(page.into_iter().map(|r| r.path));
+                match next {
+                    Some(t) => tok = Some(t),
+                    None => break,
+                }
+            }
+            assert_eq!(got, want, "descending={descending}");
+        }
+        // Equality over the readable view: the number 3 matches the literal `3` and nothing else.
+        let (page, _) = exec.query_objects("tv/", None, false, Some(("v", "3")), 10, None, &anon).expect("filter");
+        assert_eq!(page.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["tv/n3"]);
+        // The string-typed boundary: canonical text for a typed value, verbatim for a string.
+        assert_eq!(exec.ctx.object_get_at("tv/arr", "v", &anon).as_deref(), Some("[1]"));
+        assert_eq!(exec.ctx.object_get_at("tv/n10", "v", &anon).as_deref(), Some("10"));
+        assert_eq!(exec.ctx.object_get_at("tv/s", "v", &anon).as_deref(), Some("a"));
+        let (page, _) = exec.query_objects("tv/obj", None, false, None, 10, None, &anon).expect("one");
+        assert_eq!(crate::store::value_text(&page[0].readable["v"]), r#"{"a":1}"#);
     }
 
     /// The binding is CHUNK-CAPABLE BY CONSTRUCTION: the host clamps every call to
@@ -7095,14 +7160,14 @@ mod tests {
         assert_eq!(
             policies[0]
                 .fields
-                .str_of("restact.policy.decision")
+                .get("restact.policy.decision").map(String::as_str)
                 ,
             Some("deny")
         );
         assert_eq!(
             policies[0]
                 .fields
-                .str_of("restact.policy.reason")
+                .get("restact.policy.reason").map(String::as_str)
                 ,
             Some("policy")
         );
@@ -7139,7 +7204,7 @@ mod tests {
             assert_eq!(
                 policies[0]
                     .fields
-                    .str_of("restact.policy.decision")
+                    .get("restact.policy.decision").map(String::as_str)
                     ,
                 Some(want)
             );
@@ -7183,7 +7248,7 @@ mod tests {
         );
         assert!(
             policies.iter().all(
-                |p| p.fields.str_of("restact.policy.decision") == Some("allow")
+                |p| p.fields.get("restact.policy.decision").map(String::as_str) == Some("allow")
             ),
             "every restact.policy span on a SUCCESSFUL delete must be an allow decision; \
              got {policies:?}"

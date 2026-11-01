@@ -320,7 +320,7 @@ fn event_bytes(ev: &Event) -> usize {
     let snapshot = ev
         .delete_pre_attrs
         .as_ref()
-        .map(|m| m.iter().map(|(k, v)| k.len() + crate::store::value_size(v) + EVENT_OVERHEAD).sum::<usize>())
+        .map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v)).saturating_add(EVENT_OVERHEAD)).fold(0usize, usize::saturating_add))
         .unwrap_or(0);
     event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
 }
@@ -1369,7 +1369,7 @@ mod tests {
         e.data.len()
             + e.name.len()
             + e.topic.len()
-            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len() + crate::store::value_size(v)).sum::<usize>()).unwrap_or(0)
+            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v))).fold(0usize, usize::saturating_add)).unwrap_or(0)
     }
 
     #[test]

@@ -2386,10 +2386,19 @@ fn validate_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
+    // ADR-0135 D6: a host-read member is a string. A non-string one is refused like an
+    // unparseable string, never read as absent (which would mean "any path" / "server ceilings").
+    let member = |key: &str, rule: &str| -> Result<Option<&str>, EgressError> {
+        match record.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(invalid(rule, format!("`{key}` is not a string"))),
+        }
+    };
     // ADR-0095's typed connectors are reached through their own typed
     // interface, never this untyped surface. Until it lands, a `kind` other than
     // the explicit `"http"` is refused here rather than half-honored.
-    if let Some(kind) = record.str_of("kind") {
+    if let Some(kind) = member("kind", "connector-kind")? {
         if kind != "http" {
             return Err(EgressError::new(
                 CONNECTOR_TYPED_NOT_HTTP,
@@ -2409,7 +2418,7 @@ fn validate_record(
     // `secretRefs` + `splice`: present iff the other is, on an untyped
     // connector. The splice templates are the ONLY places a placeholder is
     // honored; the substitution itself is T24b.21's.
-    let secret_refs: Vec<String> = match record.str_of("secretRefs") {
+    let secret_refs: Vec<String> = match member("secretRefs", "secret-refs")? {
         None => Vec::new(),
         Some(raw) => {
             let v: serde_json::Value = serde_json::from_str(raw)
@@ -2496,7 +2505,7 @@ fn validate_record(
         }
     }
     // `pathPrefixes`: absent = any path on the destination.
-    if let Some(raw) = record.str_of("pathPrefixes") {
+    if let Some(raw) = member("pathPrefixes", "path-prefixes")? {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
         let arr = v
@@ -2533,7 +2542,7 @@ fn validate_record(
         max_response_bytes: cfg.ceilings.max_response_bytes,
         timeout_ms: cfg.ceilings.max_wall_ms,
     };
-    if let Some(raw) = record.str_of("limits") {
+    if let Some(raw) = member("limits", "limits")? {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("limits", "`limits` is not JSON".into()))?;
         let obj = v
@@ -4404,6 +4413,24 @@ mod tests {
         }
     }
 
+    /// ADR-0135 D6: a typed (non-string) host-read member is refused like an unparseable string,
+    /// never read as absent ("any path" / "server ceilings" / "http").
+    #[test]
+    fn a_non_string_host_read_member_is_refused_not_read_as_absent() {
+        for (member, rule, value) in [
+            ("kind", "connector-kind", serde_json::json!(5)),
+            ("secretRefs", "secret-refs", serde_json::json!(["ws/1/secrets/key"])),
+            ("pathPrefixes", "path-prefixes", serde_json::json!(["/v1"])),
+            ("limits", "limits", serde_json::json!({"maxRequestBytes": "1024"})),
+        ] {
+            let mut rec = connector(&[]);
+            rec.insert(member.to_string(), value);
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, rule);
+        }
+    }
+
     #[test]
     fn a_well_formed_credentialed_connector_validates_and_reaches_the_splice() {
         // The D1 record validates — and the call then dies at D4.2, because
@@ -5260,7 +5287,7 @@ mod tests {
             .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
             .collect();
         assert_eq!(
-            headers.str_of("mcp-session-id"),
+            headers.get("mcp-session-id").map(String::as_str),
             Some("abc"),
             "mcp-session-id must reach the caller unmodified: {headers:?}"
         );
@@ -6530,7 +6557,7 @@ mod tests {
             .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
             .collect();
         assert_eq!(
-            headers.str_of("content-type"),
+            headers.get("content-type").map(String::as_str),
             Some("text/event-stream"),
             "a header value must never lose bytes to the truncation trim: {headers:?}"
         );

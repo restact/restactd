@@ -479,6 +479,28 @@ fn a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value() {
     }
 }
 
+#[test]
+fn page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6() {
+    let key = PageTokenKey::from_bytes(&[5; 32]);
+    for rank in 2..=5u8 {
+        let c = Cursor::with_rank("7", "p/1", rank);
+        let tok = key.seal(TokenPlane::Query, &id(), &c).unwrap();
+        assert_eq!(key.open(TokenPlane::Query, &id(), &tok).unwrap(), c, "rank {rank}");
+    }
+    for rank in [0u8, 6] {
+        let tok = key.seal(TokenPlane::Query, &id(), &Cursor::with_rank("7", "p/1", rank)).unwrap();
+        assert!(key.open(TokenPlane::Query, &id(), &tok).is_err(), "rank {rank} must be refused");
+    }
+}
+
+#[test]
+fn canonical_json_is_total_over_out_of_range_integers() {
+    assert_eq!(cj(&json!(u64::MAX)), "18446744073709551615");
+    assert_eq!(cj(&json!(i64::MIN)), "-9223372036854775808");
+    // Only the normalizer refuses.
+    assert!(normalize_value(json!(u64::MAX)).is_err());
+}
+
 // ---- 7. D6: readers fail closed on a non-string `$` member ---------------------------------
 
 #[test]

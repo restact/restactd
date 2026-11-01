@@ -10,7 +10,6 @@
 //! is not atomic. A store error part-way stops the run with the counts already done in
 //! [`Progress`], and a retry finishes the move (the `from` filter skips what already moved).
 
-use crate::store::AttrsExt;
 
 use serde_json::{json, Value};
 
@@ -196,7 +195,11 @@ pub(crate) fn move_object_owner(
 }
 
 fn owner_of(attrs: &crate::store::Attrs) -> String {
-    attrs.str_of("$owner").unwrap_or("anonymous").to_string()
+    match attrs.get("$owner") {
+        None => "anonymous".to_string(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => crate::store::UNMATCHABLE_OWNER.to_string(),
+    }
 }
 
 /// The registry side of a verb move: the server passes its executor, the command a store-only

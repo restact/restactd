@@ -34,18 +34,9 @@ impl AttrsExt for Attrs {
         self.get(key).and_then(serde_json::Value::as_str)
     }
 }
-#[cfg(test)]
-impl AttrsExt for BTreeMap<String, String> {
-    fn str_of(&self, key: &str) -> Option<&str> {
-        self.get(key).map(String::as_str)
-    }
-}
-#[cfg(test)]
-impl AttrsExt for HashMap<String, String> {
-    fn str_of(&self, key: &str) -> Option<&str> {
-        self.get(key).map(String::as_str)
-    }
-}
+/// The owner a non-string `$owner` resolves to (ADR-0135 D6): it contains a control character, which
+/// no subject may carry, so it equals no caller and `Subject::Owner` matches nobody, anonymous included.
+pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 
 /// A value as text for the string-typed WIT boundary: a string verbatim, anything else its canonical
 /// JSON (ADR-0135 D7). No path stores a non-string yet, so this is the identity in practice.
@@ -677,18 +668,30 @@ pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
 }
 
 /// The ADR-0135 D4 equality filter: a string matches its literal byte for byte; any other value
-/// matches when the literal parses as JSON and the canonical forms are equal.
-pub(crate) fn pred_matches(attrs: &Attrs, key: &str, literal: &str) -> bool {
-    use serde_json::Value;
-    match attrs.get(key) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => s == literal,
-        Some(v) => {
-            let Ok(parsed) = serde_json::from_str::<Value>(literal) else { return false };
-            let Ok(want) = crate::canonical_json::normalize_value(parsed).and_then(|p| crate::canonical_json::canonical_json(&p)) else {
-                return false;
-            };
-            crate::canonical_json::canonical_json(v).is_ok_and(|have| have == want)
+/// matches when the literal parses as JSON and the canonical forms are equal. The literal is
+/// parsed once per query, not per row.
+pub(crate) struct PredMatcher<'a> {
+    key: &'a str,
+    literal: &'a str,
+    /// Canonical form of the literal read as JSON, `None` when it is not valid JSON.
+    want: Option<Vec<u8>>,
+}
+
+impl<'a> PredMatcher<'a> {
+    pub(crate) fn new(key: &'a str, literal: &'a str) -> Self {
+        let want = serde_json::from_str::<serde_json::Value>(literal)
+            .ok()
+            .and_then(|p| crate::canonical_json::normalize_value(p).ok())
+            .and_then(|p| crate::canonical_json::canonical_json(&p).ok());
+        Self { key, literal, want }
+    }
+
+    pub(crate) fn matches(&self, attrs: &Attrs) -> bool {
+        use serde_json::Value;
+        match attrs.get(self.key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => s == self.literal,
+            Some(v) => self.want.as_deref().is_some_and(|w| crate::canonical_json::canonical_json(v).is_ok_and(|have| have == w)),
         }
     }
 }
@@ -775,7 +778,7 @@ pub struct QueryObject {
     pub order_rank: u8,
 }
 
-/// An opaque keyset cursor: the `(order_value, path)` of the last row returned.
+/// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0135 D4).
 /// `order_value` is the row's `order_by` property value (or its path when
 /// `order_by` is `None`); `path` is the stable tiebreaker. `#[non_exhaustive]` (it's
 /// part of the 0.x embedding surface) — an embedder reconstructing a cursor from a
@@ -982,10 +985,11 @@ fn query_path_ordered_resume(
             None => return query_full_prefix_scan(index, q, get_attrs),
         };
         let cur_path = cur_path.as_str();
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
             let attrs = get_attrs(path)?;
-            if let Some((k, v)) = &q.predicate {
-                if !pred_matches(&attrs, k, v) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }
@@ -999,13 +1003,14 @@ fn query_path_ordered_resume(
             Some(c) => Bound::Excluded(c.path.as_str()),
             None => Bound::Included(prefix),
         };
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((lower, Bound::Unbounded)) {
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
             let attrs = get_attrs(path)?;
-            if let Some((k, v)) = &q.predicate {
-                if !pred_matches(&attrs, k, v) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }
@@ -1032,13 +1037,14 @@ fn query_full_prefix_scan(
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let mut rows: Vec<QueryRow> = Vec::new();
+    let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
         let attrs = get_attrs(path)?;
-        if let Some((k, v)) = &q.predicate {
-            if !pred_matches(&attrs, k, v) {
+        if let Some(p) = &pred {
+            if !p.matches(&attrs) {
                 continue;
             }
         }
@@ -1420,13 +1426,14 @@ pub trait Store: Send + Sync {
     /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in self.list_objects()? {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
             let attrs = self.get_attrs(&path)?;
-            if let Some((k, v)) = &q.predicate {
-                if !pred_matches(&attrs, k, v) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }

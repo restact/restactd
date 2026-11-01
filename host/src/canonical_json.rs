@@ -61,6 +61,28 @@ pub(crate) fn canonical_json(v: &Value) -> Result<Vec<u8>, CanonicalError> {
     Ok(out.into_bytes())
 }
 
+/// [`canonical_json`] of an attribute map, without cloning it into a `Value` first.
+pub(crate) fn canonical_json_map(m: &std::collections::BTreeMap<String, Value>) -> Vec<u8> {
+    let mut out = String::new();
+    write_map(m.iter().map(|(k, v)| (k.as_str(), v)).collect(), &mut out);
+    out.into_bytes()
+}
+
+fn write_map(mut entries: Vec<(&str, &Value)>, out: &mut String) {
+    entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    out.push('{');
+    for (i, (k, x)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_string(k, out);
+        out.push(':');
+        // Infallible by construction: `write_value` only errors for NaN/inf, which a `Value` cannot hold.
+        let _ = write_value(x, out);
+    }
+    out.push('}');
+}
+
 fn write_value(v: &Value, out: &mut String) -> Result<(), CanonicalError> {
     match v {
         Value::Null => out.push_str("null"),
@@ -77,22 +99,7 @@ fn write_value(v: &Value, out: &mut String) -> Result<(), CanonicalError> {
             }
             out.push(']');
         }
-        Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-            out.push('{');
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_string(k, out);
-                out.push(':');
-                if let Some(x) = o.get(k) {
-                    write_value(x, out)?;
-                }
-            }
-            out.push('}');
-        }
+        Value::Object(o) => write_map(o.iter().map(|(k, v)| (k.as_str(), v)).collect(), out),
     }
     Ok(())
 }
@@ -116,15 +123,11 @@ fn write_string(s: &str, out: &mut String) {
 }
 
 fn write_number(n: &Number, out: &mut String) -> Result<(), CanonicalError> {
-    if let Some(i) = n.as_i64() {
-        if i.unsigned_abs() > MAX_SAFE as u64 {
-            return err("integer outside +-(2^53-1)");
-        }
-        out.push_str(&i.to_string());
+    // Total over every integer (digits as is): `normalize_value` is the one place a value is
+    // refused, so a size or ETag computation can never fall back to a sentinel.
+    if n.is_i64() || n.is_u64() {
+        out.push_str(&n.to_string());
         return Ok(());
-    }
-    if n.is_u64() {
-        return err("integer outside +-(2^53-1)");
     }
     let f = n.as_f64().filter(|f| f.is_finite());
     let Some(f) = f else { return err("non-finite number") };
