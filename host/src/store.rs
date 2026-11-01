@@ -21,11 +21,11 @@ use crate::policy::{
 };
 use crate::sync::LockExt;
 
-/// An object's attribute map: property name to typed JSON value (ADR-0135).
+/// An object's attribute map: property name to typed JSON value (ADR-0136).
 pub type Attrs = BTreeMap<String, serde_json::Value>;
 
 /// String view of an attribute: a non-string member reads as absent, so every `$` reader fails
-/// closed on a typed value instead of coercing it (ADR-0135 D6).
+/// closed on a typed value instead of coercing it (ADR-0136 D6).
 pub trait AttrsExt {
     fn str_of(&self, key: &str) -> Option<&str>;
 }
@@ -34,12 +34,12 @@ impl AttrsExt for Attrs {
         self.get(key).and_then(serde_json::Value::as_str)
     }
 }
-/// The owner a non-string `$owner` resolves to (ADR-0135 D6): it contains a control character, which
+/// The owner a non-string `$owner` resolves to (ADR-0136 D6): it contains a control character, which
 /// no subject may carry, so it equals no caller and `Subject::Owner` matches nobody, anonymous included.
 pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 
 /// A value as text for the string-typed WIT boundary: a string verbatim, anything else its canonical
-/// JSON (ADR-0135 D7). No path stores a non-string yet, so this is the identity in practice.
+/// JSON (ADR-0136 D7). No path stores a non-string yet, so this is the identity in practice.
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
@@ -48,7 +48,7 @@ pub fn value_text(v: &serde_json::Value) -> String {
 }
 
 /// Bytes a value counts toward `MAX_OBJECT_BYTES`: a string's UTF-8 length, else its canonical JSON
-/// length (ADR-0135 D6).
+/// length (ADR-0136 D6).
 pub fn value_size(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::String(s) => s.len(),
@@ -661,13 +661,13 @@ pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
         Some(serde_json::Value::String(raw)) => serde_json::from_str::<ObjectPolicyRecord>(raw)
             .map(|r| r.to_policy())
             .unwrap_or_default(),
-        // ADR-0135 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
+        // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
         Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
         None => ObjectPolicy::default(),
     }
 }
 
-/// The ADR-0135 D4 equality filter: a string matches its literal byte for byte; any other value
+/// The ADR-0136 D4 equality filter: a string matches its literal byte for byte; any other value
 /// matches when the literal parses as JSON and the canonical forms are equal. The literal is
 /// parsed once per query, not per row.
 pub(crate) struct PredMatcher<'a> {
@@ -778,7 +778,7 @@ pub struct QueryObject {
     pub order_rank: u8,
 }
 
-/// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0135 D4).
+/// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0136 D4).
 /// `order_value` is the row's `order_by` property value (or its path when
 /// `order_by` is `None`); `path` is the stable tiebreaker. `#[non_exhaustive]` (it's
 /// part of the 0.x embedding surface) — an embedder reconstructing a cursor from a
@@ -786,7 +786,7 @@ pub struct QueryObject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Cursor {
-    /// A string value verbatim; any other value its canonical JSON text (ADR-0135 D4).
+    /// A string value verbatim; any other value its canonical JSON text (ADR-0136 D4).
     pub order_value: String,
     pub path: String,
     /// D4 type rank of `order_value` (see [`order_key`]); `1` (string) unless built by the engine.

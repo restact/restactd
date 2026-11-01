@@ -486,7 +486,7 @@ pub trait Executor: Send + Sync {
     }
 
     /// The object's owner (`$owner`), or `None` if unset / no data, or
-    /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0135 D6). Host-side ACL
+    /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
     fn object_owner(&self, object_path: &str) -> Option<String>;
 

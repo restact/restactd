@@ -2676,7 +2676,7 @@ const STORED_STRING_SENTINEL: &str = "SENTINEL-STORED";
 /// (``invalid type: integer `…`, expected a map``). The c7a lesson: a
 /// string-only fix passed every pin until a numeric fixture was added.
 /// (`{"k":<number>}` is no longer corrupt: a number is a valid property
-/// value under ADR-0135, so the fixture is a bare top-level number.)
+/// value under ADR-0136, so the fixture is a bare top-level number.)
 const STORED_NUMBER: &[u8] = br#"8675309424242"#;
 const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 

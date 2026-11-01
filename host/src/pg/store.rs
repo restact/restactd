@@ -134,7 +134,7 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
             sql.push_str(&format!(" AND object_path ~<~ {hi}"));
         }
     }
-    // ADR-0135 D4: the sort key is (type rank, within-rank value, path); `K` is the order-by
+    // ADR-0136 D4: the sort key is (type rank, within-rank value, path); `K` is the order-by
     // property name, bound once. Rank 1 is strings and absent, 2 numbers, 3 booleans, 4/5 containers.
     let ord_k = q.order_by.as_ref().map(|col| ph(&mut binds, BindValue::Text(col.clone())));
     let (rank, txt, num, bol) = match &ord_k {
@@ -716,7 +716,7 @@ impl Store for PgStore {
             // concatenated into `sql` are (a) `$n` placeholder names built from the
             // length of the `binds` vector, never from input, (b) the constant operator
             // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, (c) the
-            // ADR-0135 D4 `CASE jsonb_typeof(..)` expressions (rank/text/number/boolean),
+            // ADR-0136 D4 `CASE jsonb_typeof(..)` expressions (rank/text/number/boolean),
             // built only from constant keywords and counter-built `$n` placeholders, and
             // (d) the cursor's rank `{r}`, a `u8` formatted as decimal digits (safe whatever
             // its source: the AEAD page token range-checks it 1..=5, an embedder's

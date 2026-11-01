@@ -1,10 +1,10 @@
 //! RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values
-//! (ADR-0135 D2). The canonical bytes are what the ETag, the equality filter and the keyset
+//! (ADR-0136 D2). The canonical bytes are what the ETag, the equality filter and the keyset
 //! cursor compare, so two hosts agree on them.
 
 use serde_json::{Number, Value};
 
-/// Largest integer magnitude a property value may carry: 2^53 - 1 (ADR-0135 D2).
+/// Largest integer magnitude a property value may carry: 2^53 - 1 (ADR-0136 D2).
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 #[derive(Debug, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-//! restact#815 / ADR-0135 D8 step 1: typed property values in the host, no WIT change and no
+//! restact#815 / ADR-0136 D8 step 1: typed property values in the host, no WIT change and no
 //! observable HTTP change. These are written first: they do not compile until the
 //! `canonical_json` module exists and the store's attribute map is a
 //! `BTreeMap<String, serde_json::Value>`.

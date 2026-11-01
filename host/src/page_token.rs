@@ -18,7 +18,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
 use crate::store::{Cursor, Store};
 
-/// Version 0x01 carried a string order value; 0x02 adds the D4 type rank before it (ADR-0135).
+/// Version 0x01 carried a string order value; 0x02 adds the D4 type rank before it (ADR-0136).
 const VERSION: u8 = 0x02;
 const VERSION_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;

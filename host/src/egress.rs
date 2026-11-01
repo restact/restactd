@@ -2385,7 +2385,7 @@ fn validate_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    // ADR-0135 D6: a host-read member is a string. A non-string one is refused like an
+    // ADR-0136 D6: a host-read member is a string. A non-string one is refused like an
     // unparseable string, never read as absent (which would mean "any path" / "server ceilings").
     let member = |key: &str, rule: &str| -> Result<Option<&str>, EgressError> {
         match record.get(key) {
@@ -4412,7 +4412,7 @@ mod tests {
         }
     }
 
-    /// ADR-0135 D6: a typed (non-string) host-read member is refused like an unparseable string,
+    /// ADR-0136 D6: a typed (non-string) host-read member is refused like an unparseable string,
     /// never read as absent ("any path" / "server ceilings" / "http").
     #[test]
     fn a_non_string_host_read_member_is_refused_not_read_as_absent() {

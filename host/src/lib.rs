@@ -93,7 +93,7 @@ mod preconditions;
 mod install_layout_tests;
 #[cfg(test)]
 mod page_token_tests;
-/// restact#815 (ADR-0135 D8 step 1): typed property values in the host.
+/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
 #[cfg(test)]
 mod typed_values_tests;
 #[cfg(test)]
@@ -641,7 +641,7 @@ impl RouteExecutor {
         self.inner.object_get(path, principal)
     }
     /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
-    /// typed values land (ADR-0135 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,

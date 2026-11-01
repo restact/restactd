@@ -49,14 +49,14 @@ fn is_script_capable_media_type(ct: &str) -> bool {
 /// returns the object's stored representation as a JSON object (the properties
 /// the caller may read); `PUT` merges a JSON object of string-valued properties,
 /// honoring per-property write ACL and `final`. Values are strings until typed
-/// values land (ADR-0135 D8). Object-level ownership/policy is intentionally minimal in v1
+/// values land (ADR-0136 D8). Object-level ownership/policy is intentionally minimal in v1
 /// (reads filtered by per-property ACL; undeclared properties are public).
 /// A weak ETag over an object's representation: the sha256 of its RFC 8785
 /// canonical JSON. Stable for a given stored state + caller view, so it
 /// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
 /// concurrency on the data plane (ADR-0013 `conditional` level).
 pub(crate) fn object_etag(attrs: &crate::store::Attrs) -> String {
-    // RFC 8785 bytes (ADR-0135 D2): for an all-string map these equal serde_json's output.
+    // RFC 8785 bytes (ADR-0136 D2): for an all-string map these equal serde_json's output.
     // `canonical_json` is total (it never refuses a value), so every state gets its own hash.
     let canonical = crate::canonical_json::canonical_json_map(attrs);
     format!("\"{}\"", crate::store::sha256_hex(&canonical))

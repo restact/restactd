@@ -26353,7 +26353,7 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 }
 
 // =========================================================================
-// restact#815 (ADR-0135 D6, D8 step 1): typed values in the store, no observable change
+// restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
 // ==================================================================
 /// A regression pin, not a new behaviour: in #815 the data plane STILL refuses a non-string
 /// member with `400 invalid-input` and stores nothing. #816 lifts this refusal and flips this test.
@@ -26384,7 +26384,7 @@ async fn issue_815_data_plane_still_refuses_non_string_members() {
 }
 
 /// The embedding seam keeps `Attrs` signatures but the write core refuses a non-string value until
-/// #816 lifts it (ADR-0135 D8 step 1): nothing stores `5` to be read back as "5".
+/// #816 lifts it (ADR-0136 D8 step 1): nothing stores `5` to be read back as "5".
 #[tokio::test]
 async fn issue_815_route_executor_object_put_refuses_non_string_values() {
     let st = auth_state();

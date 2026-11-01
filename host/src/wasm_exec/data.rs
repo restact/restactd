@@ -1883,12 +1883,12 @@ impl ExecCtx {
             is_addressable_object_path(object_path),
             "write_object_props: unaddressable path"
         );
-        // #816 lifts this: ADR-0135 D8 step 1 (the WIT boundary is still string-typed, so a
+        // #816 lifts this: ADR-0136 D8 step 1 (the WIT boundary is still string-typed, so a
         // non-string must not be stored and read back as its text).
         if incoming.values().any(|v| !v.is_string()) {
             return Err(InvokeError::Refused {
                 code: "invalid-input".into(),
-                detail: "a property value must be a string until typed values land (ADR-0135 D8)".into(),
+                detail: "a property value must be a string until typed values land (ADR-0136 D8)".into(),
             });
         }
         // The write-authorization core lives in `check_object_write` (shared with
@@ -3123,7 +3123,7 @@ impl ExecCtx {
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
                 // evaluation", never "not an anchor". Fixed text: no record content.
-                // A non-string `$policy` is malformed (ADR-0135 D6).
+                // A non-string `$policy` is malformed (ADR-0136 D6).
                 let Some(raw) = raw.as_str() else {
                     return Err("an ancestor's stored $policy is malformed".to_string());
                 };
@@ -3131,7 +3131,7 @@ impl ExecCtx {
                     return Err("an ancestor's stored $policy is malformed".to_string());
                 }
                 if crate::store::object_policy_marked_inherit(raw) {
-                    // ADR-0135 D6: a marked anchor's non-string `$owner` is malformed too, so every
+                    // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every
                     // gate (data plane AND bound-verb creation) answers the same 503, never "anonymous".
                     if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
                         return Err("an ancestor's stored $owner is malformed".to_string());
@@ -3206,7 +3206,7 @@ impl ExecCtx {
         own_attrs: &'a crate::store::Attrs,
         anchor: Option<AnchorRecord>,
     ) -> EffectivePolicy<'a> {
-        // ADR-0135 D6: a non-string own `$owner` is a corrupt record, not "anonymous" (an anchor's
+        // ADR-0136 D6: a non-string own `$owner` is a corrupt record, not "anonymous" (an anchor's
         // is refused by `nearest_marked_anchor` before it gets here).
         if own_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
             return EffectivePolicy::unresolvable(own_attrs);
@@ -3514,7 +3514,7 @@ impl ExecCtx {
             }
             return Ok(());
         };
-        // ADR-0135 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
+        // ADR-0136 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
         let owner = acl_owner_of(&a_attrs, None);
         let policy = crate::store::object_policy_from_attrs(&a_attrs);
         if policy.allows_write_ctx(principal, &owner, Some(&a_attrs)) {
@@ -5533,7 +5533,7 @@ mod tests {
         }
     }
 
-    /// ADR-0135 D4/D7: typed rows seeded through the store order by type rank then value, page
+    /// ADR-0136 D4/D7: typed rows seeded through the store order by type rank then value, page
     /// across the rank boundary through SEALED tokens both ways, filter by canonical equality over
     /// the READABLE view, and cross the string-typed boundary as canonical text.
     #[test]
