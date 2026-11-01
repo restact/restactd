@@ -1888,7 +1888,7 @@ impl ExecCtx {
         if incoming.values().any(|v| !v.is_string()) {
             return Err(InvokeError::Refused {
                 code: "invalid-input".into(),
-                detail: "a property value must be a string until typed values land (ADR-0136 D8)".into(),
+                detail: "a property value must be a string".into(),
             });
         }
         // The write-authorization core lives in `check_object_write` (shared with
