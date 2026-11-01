@@ -217,8 +217,8 @@ This is jsonb's type rank. On PostgreSQL it is a `CASE jsonb_typeof(...)` follow
 because shortest round-trip texts preserve the order of the doubles. An all-string collection pages
 exactly as today.
 
-**Cursor.** The sealed plaintext carries the order value's canonical text, under page-token version
-`0x02`. A `0x01` token decodes its order value as a string, so pagination already in flight across
+**Cursor.** The sealed plaintext carries the order value's rank byte (1 to 5, the table above) and
+its canonical text, under page-token version `0x02`; ADR-0071 A2 keeps the `0x01` layout. A `0x01` token decodes its order value as a string, so pagination already in flight across
 the upgrade still resumes. When the order-by property is absent, a row reports `order-value =
 text("")`.
 
