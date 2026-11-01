@@ -26599,3 +26599,83 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
         }
     }
 }
+
+// =========================================================================
+// restact#815 (ADR-0135 D6, D8 step 1): typed values in the store, no observable change
+// =========================================================================
+
+/// A regression pin, not a new behaviour: in #815 the data plane STILL refuses a non-string
+/// member with `400 invalid-input` and stores nothing. #816 lifts this refusal and flips this test.
+#[tokio::test]
+async fn issue_815_data_plane_still_refuses_non_string_members() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (n, body) in [
+        ("number", &br#"{"n":5}"#[..]),
+        ("bool", br#"{"n":true}"#),
+        ("null", br#"{"n":null}"#),
+        ("array", br#"{"n":[1]}"#),
+        ("object", br#"{"n":{"a":1}}"#),
+    ] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/t815/obj")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let b = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {b}");
+        assert!(b.contains("must be a string value"), "[{n}] {b}");
+        assert_eq!(get_as(&st, "/v1/t815/obj", &alice).await.0, StatusCode::NOT_FOUND, "[{n}] nothing stored");
+    }
+}
+
+/// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
+/// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
+#[tokio::test]
+async fn issue_815_non_string_dollar_members_fail_closed() {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let five = mint(r#"{"sub":"5","exp":9999999999}"#);
+    let seed = |path: &str, owner: serde_json::Value, policy: Option<serde_json::Value>| {
+        let mut m: std::collections::BTreeMap<String, serde_json::Value> = std::collections::BTreeMap::from([
+            ("secret".to_string(), serde_json::json!("SECRET815")),
+            ("$owner".to_string(), owner),
+        ]);
+        if let Some(p) = policy {
+            m.insert("$policy".to_string(), p);
+        }
+        store.put_attrs(path, &m).unwrap();
+    };
+    // Control: a well-formed public-read policy is readable by a stranger.
+    seed("t815/ok", serde_json::json!("alice"), Some(serde_json::json!(r#"{"read":["public"]}"#)));
+    let (s, b) = get_as(&st, "/v1/t815/ok", &bob).await;
+    assert!(s == StatusCode::OK && b.contains("SECRET815"), "control must be readable: {s} {b}");
+
+    // A non-string `$policy` is deny-all (as an unparseable string is, restact#205), never public.
+    for (n, bad) in [
+        ("number", serde_json::json!(7)),
+        ("bool", serde_json::json!(true)),
+        ("object", serde_json::json!({"read": ["public"]})),
+        ("array", serde_json::json!(["public"])),
+    ] {
+        let path = format!("t815/pol-{n}");
+        seed(&path, serde_json::json!("alice"), Some(bad));
+        let (s, b) = get_as(&st, &format!("/v1/{path}"), &bob).await;
+        assert!(s != StatusCode::OK && !b.contains("SECRET815"), "[{n}] non-string $policy leaked: {s} {b}");
+    }
+
+    // A non-string `$owner` is no owner: a caller whose subject is the number's text ("5") is not it.
+    seed("t815/own", serde_json::json!(5), None);
+    let s = put_json_as(&st, "/v1/t815/own", &five, br#"{"secret":"hijacked"}"#).await;
+    assert!(!s.is_success(), "a numeric $owner must not be coerced into an owner match, got {s}");
+    assert_eq!(
+        store.get_attrs("t815/own").unwrap().get("secret"),
+        Some(&serde_json::json!("SECRET815")),
+        "the hijack write must not land"
+    );
+}

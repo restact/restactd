@@ -88,6 +88,9 @@ mod page_token;
 mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
+/// restact#815 (ADR-0135 D8 step 1): typed property values in the host.
+#[cfg(test)]
+mod typed_values_tests;
 #[cfg(test)]
 mod store_checkpoint_tests;
 #[cfg(test)]
