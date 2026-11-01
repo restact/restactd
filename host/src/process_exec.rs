@@ -1061,10 +1061,11 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put_origin(object_path, principal, incoming, pre, origin)
+        self.inner.object_put_origin(object_path, principal, incoming, removals, pre, origin)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -1913,7 +1914,7 @@ mod tests {
     /// [`host_binary`]'s once-per-process worker: see that function's doc
     /// comment for why this rebuilds rather than just searching.
     ///
-    /// B-1 layer 2 (review-B6-c6.md): this used to run `cargo build --bin
+    /// B-1 layer 2: this used to run `cargo build --bin
     /// restactd` with NO `--features`, unconditionally. In a single
     /// `cargo test --features postgres --lib --test <some-integration-test>`
     /// invocation, THIS `--lib` helper's own `cargo build` subprocess is a
@@ -1990,7 +1991,7 @@ mod tests {
         candidates.push(repo.join("target/release/restactd"));
         let found = candidates.into_iter().find(|p| p.exists())?;
 
-        // Freshness diagnostic (I-3, re-fixed T24b.73 re-review m-9): the
+        // Freshness diagnostic (I-3): the
         // `cargo build --bin restactd` above is the real freshness
         // guarantee (it rebuilds whenever the crate's own sources moved);
         // this mtime comparison is a DIAGNOSTIC only, not a second
@@ -2262,8 +2263,8 @@ mod tests {
         }
     }
 
-    /// ADR-0095 D7, from a REAL guest under process isolation (T24b.73): the
-    /// gap T24b.71's own module doc named — "nothing yet proves
+    /// ADR-0095 D7, from a REAL guest under process isolation: the
+    /// gap `llm.rs`'s own module doc named — "nothing yet proves
     /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
     /// wasm guest invocation" — closed here for the js-runner path AND the D7
     /// isolation refusal specifically, through the REAL subprocess re-exec
@@ -3672,5 +3673,256 @@ mod tests {
         assert!(pe.quota_exceeded("peer").is_none(), "control: the peer starts within quota");
         let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
         assert!(pe.quota_exceeded("peer").is_some(), "the hook compute the worker reported for the peer is debited");
+    }
+
+    // ---- wasmtime pre-bump pins (N2-N4): the sandbox invariants a bump must not move -------
+
+    /// Reusable tail of a verb component: the world's `invocation-error` type and the `invoke`
+    /// export, lifted from core instance `$i` with `memory`/`realloc` taken from `$mem_inst`.
+    fn lift_invoke(mem_inst: &str) -> String {
+        format!(
+            r#"(type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory {mem_inst} "memory"))
+      (realloc (core func {mem_inst} "realloc"))))"#
+        )
+    }
+
+    /// Both executor backends over one fresh data dir each, with `bytes` deployed at `route`
+    /// (generous wall clock: these are not timing tests). The process backend is NOT skippable
+    /// here: a missing worker binary is a failure, because a skipped worker leg would pass
+    /// vacuously.
+    type PinBackends = (WasmtimeExecutor, tempfile::TempDir, ProcessExecutor, tempfile::TempDir);
+
+    fn pin_backends(route: &str, bytes: &[u8]) -> PinBackends {
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 30_000, ..Limits::default() };
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        let in_dir = tempfile::tempdir().unwrap();
+        // One pooled slot in total: every later instantiation lands on the slot the previous
+        // invocation released, so the in-process N3 leg cannot pass without reusing a slot.
+        let inproc = WasmtimeExecutor::new_single_slot_pool(Arc::new(FsStore::open(in_dir.path()).unwrap())).unwrap();
+        inproc.deploy(route, bytes, o.clone()).expect("deploy in-process");
+        let (pe, pe_dir) = process_executor_with_host()
+            .expect("the restactd worker binary must build: a skipped worker leg is a vacuous pass");
+        pe.deploy(route, bytes, o).expect("deploy under process isolation");
+        (inproc, in_dir, pe, pe_dir)
+    }
+
+    fn tenant(name: &str) -> Principal {
+        Principal { subject: Some(name.to_string()), ..Default::default() }
+    }
+
+    /// N2 (wasmtime 50 drops `cap-primitives`; the filesystem sandbox becomes wasmtime's own
+    /// code): a verb that calls `wasi:filesystem/preopens.get-directories` is handed an EMPTY
+    /// list. The verb replies with the list length as one ASCII digit, so a preopen shows up
+    /// as "1" and a trap or link failure as an error, never as a vacuous pass.
+    const PREOPENS_PROBE: &str = r#"(component
+  (import "wasi:filesystem/types@0.2.6" (instance $types
+    (export "descriptor" (type (sub resource)))))
+  (alias export $types "descriptor" (type $desc))
+  (import "wasi:filesystem/preopens@0.2.6" (instance $pre
+    (alias outer 1 $desc (type $d))
+    (export "get-directories" (func (result (list (tuple (own $d) string)))))))
+  (core module $libc
+    (memory (export "memory") 2)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 16384))
+  (core instance $libc (instantiate $libc))
+  (core func $gd (canon lower (func $pre "get-directories")
+    (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+  (core module $m
+    (import "libc" "memory" (memory 2))
+    (import "host" "get-directories" (func $gd (param i32)))
+    (func (export "invoke") (param i32 i32) (result i32)
+      (call $gd (i32.const 2048))
+      (i32.store (i32.const 4096) (i32.const 0))
+      (i32.store (i32.const 4100) (i32.const 4200))
+      (i32.store (i32.const 4104) (i32.const 1))
+      (i32.store8 (i32.const 4200) (i32.add (i32.const 48) (i32.load (i32.const 2052))))
+      (i32.const 4096)))
+  (core instance $host (export "get-directories" (func $gd)))
+  (core instance $i (instantiate $m (with "libc" (instance $libc)) (with "host" (instance $host))))
+  LIFT)"#;
+
+    #[test]
+    fn n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker() {
+        let bytes = wat::parse_str(PREOPENS_PROBE.replace("LIFT", &lift_invoke("$libc")))
+            .expect("preopens probe is valid WAT");
+        let (inproc, _d1, pe, _d2) = pin_backends("pin:preopens", &bytes);
+        let who = tenant("n2-tenant");
+
+        let out = inproc
+            .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
+            .expect("in-process invoke must link and run the preopens call");
+        assert_eq!(out, b"0", "in-process: get-directories must return an empty list");
+
+        let out = pe
+            .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
+            .expect("worker invoke must link and run the preopens call");
+        assert_eq!(out, b"0", "under process isolation: get-directories must return an empty list");
+    }
+
+    /// N3 (wasmtime 50 fixes a pooling-allocator reset bug that could leak a previous
+    /// instance's bytes through a swapped-out dirty page): linear memory handed to a new
+    /// invocation is all zero, whatever the previous tenant wrote into the slot.
+    ///
+    /// Core ops, all on the first input byte (little-endian u32 fields):
+    ///   'P' off(4) val(1) len(4) grow(4)  grow, `memory.fill(off, val, len)`, reply the byte at `off`
+    ///   'K' off(4) grow(4)                grow, reply the byte at `off`
+    /// `grow` pages are added first so the canary also lands in grown memory, above the 3
+    /// initial pages and the data segment at 8192.
+    const POKE_PEEK: &str = r#"(component
+  (core module $m
+    (memory (export "memory") 3)
+    (data (i32.const 8192) "segment")
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+    (func (export "invoke") (param $p i32) (param $l i32) (result i32)
+      (local $op i32)
+      (local.set $op (i32.load8_u (local.get $p)))
+      (i32.store (i32.const 4096) (i32.const 0))
+      (i32.store (i32.const 4100) (i32.const 4200))
+      (i32.store (i32.const 4104) (i32.const 1))
+      (if (i32.eq (local.get $op) (i32.const 80))
+        (then
+          (drop (memory.grow (i32.load offset=10 (local.get $p))))
+          (memory.fill (i32.load offset=1 (local.get $p))
+                       (i32.load8_u offset=5 (local.get $p))
+                       (i32.load offset=6 (local.get $p)))
+          (i32.store8 (i32.const 4200) (i32.load8_u (i32.load offset=1 (local.get $p))))))
+      (if (i32.eq (local.get $op) (i32.const 75))
+        (then
+          (drop (memory.grow (i32.load offset=5 (local.get $p))))
+          (i32.store8 (i32.const 4200) (i32.load8_u (i32.load offset=1 (local.get $p))))))
+      (i32.const 4096)))
+  (core instance $i (instantiate $m))
+  LIFT)"#;
+
+    fn poke(off: u32, val: u8, len: u32, grow: u32) -> Vec<u8> {
+        let mut v = vec![b'P'];
+        v.extend(off.to_le_bytes());
+        v.push(val);
+        v.extend(len.to_le_bytes());
+        v.extend(grow.to_le_bytes());
+        v
+    }
+
+    fn peek(off: u32, grow: u32) -> Vec<u8> {
+        let mut v = vec![b'K'];
+        v.extend(off.to_le_bytes());
+        v.extend(grow.to_le_bytes());
+        v
+    }
+
+    /// Drive A (tenant 1) then B (tenant 2) `rounds` times through `invoke`. Every A run must
+    /// read its own canary back (so the write demonstrably landed); every B run, a brand new
+    /// instance on whatever slot A just released, must read zero at every canary offset.
+    type InvokeFn<'a> = dyn Fn(&Principal, Vec<u8>) -> Result<Vec<u8>, crate::InvokeError> + 'a;
+
+    fn assert_no_slot_residue(
+        backend: &str,
+        rounds: usize,
+        invoke: &InvokeFn<'_>,
+    ) {
+        let (a, b) = (tenant("n3-tenant-1"), tenant("n3-tenant-2"));
+        // (offset, grown pages needed). The initial offsets all lie inside A's fill [70_000, 160_000); the grown ones inside its grown-memory fill.
+        let in_initial: [u32; 3] = [70_000, 105_000, 150_000];
+        let in_grown: [u32; 2] = [3 * 65_536 + 64, 3 * 65_536 + 4_000];
+        for round in 0..rounds {
+            let canary = 0xA0 + (round as u8 % 16);
+            let r = invoke(&a, poke(70_000, canary, 90_000, 0)).expect("A: poke initial memory");
+            assert_eq!(r, vec![canary], "{backend} round {round}: A's canary must land");
+            let r = invoke(&a, poke(3 * 65_536 + 64, canary, 4_096, 2)).expect("A: poke grown memory");
+            assert_eq!(r, vec![canary], "{backend} round {round}: A's grown-memory canary must land");
+            // A control the runtime would fail loudly if it broke: the data segment is present.
+            let r = invoke(&b, peek(8192, 0)).expect("B: peek data segment");
+            assert_eq!(r, vec![b's'], "{backend} round {round}: control, B sees its own data segment");
+            for off in in_initial {
+                let r = invoke(&b, peek(off, 0)).expect("B: peek initial memory");
+                assert_eq!(r, vec![0], "{backend} round {round}: B read tenant 1's residue at {off}");
+            }
+            for off in in_grown {
+                let r = invoke(&b, peek(off, 2)).expect("B: peek grown memory");
+                assert_eq!(r, vec![0], "{backend} round {round}: B read tenant 1's residue at {off} (grown)");
+            }
+        }
+    }
+
+    #[test]
+    fn n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker() {
+        // In-process leg: the engine's pooling allocator holds exactly ONE component instance
+        // and ONE linear memory (`new_single_slot_pool`), so every instantiation, tenant B's
+        // included, runs on the slot tenant A just released; after the run that memory sits
+        // warm in the pool, which is asserted. Process leg: each invocation is its own worker
+        // process with a fresh pool, so it proves cross-process zeroing (B reads zero), not
+        // slot reuse.
+        let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i")))
+            .expect("poke/peek is valid WAT");
+        let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
+
+        assert_no_slot_residue("in-process", 12, &|who, input| {
+            inproc.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
+        });
+        assert_eq!(inproc.unused_warm_memories(), 1, "the one pooled memory slot was used and released warm");
+        assert_no_slot_residue("process", 2, &|who, input| {
+            pe.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
+        });
+    }
+
+    /// N4: instantiating a module charges fuel for each operator of its extended-const global
+    /// initializers, even with no start function. The probe is the fuel DIFFERENCE between two
+    /// otherwise identical verbs, one with `N4_GLOBALS` such globals and one with none, so the
+    /// (equal) cost of `invoke` itself cancels.
+    const N4_GLOBALS: usize = 300;
+    /// Operators in the initializer expression below.
+    const N4_OPS: u64 = 5;
+    fn const_globals_component(globals: usize) -> Vec<u8> {
+        let g = r#"(global i32 (i32.add (i32.mul (i32.const 3) (i32.const 4)) (i32.const 5)))"#;
+        let src = format!(
+            r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    {}
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+    (func (export "invoke") (param i32 i32) (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  {})"#,
+            g.repeat(globals),
+            lift_invoke("$i")
+        );
+        wat::parse_str(src).expect("const-globals component is valid WAT")
+    }
+
+    #[test]
+    fn n4_instantiation_of_extended_const_globals_is_metered() {
+        let mut o = opts();
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        exec.deploy("pin:noglobals", &const_globals_component(0), o.clone()).expect("deploy light");
+        exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
+        let who = tenant("n4");
+        let fuel = |route: &str| {
+            let (r, f) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
+            r.expect("invoke");
+            f
+        };
+        let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
+        eprintln!("N4 fuel light={light} heavy={heavy}");
+        assert!(light > 0, "control: an invocation always costs something");
+        // Each global's initializer costs one fuel per operator: the globals' share is 1501
+        // (heavy - light) and the heavy total is 1505, which clears N4_GLOBALS * N4_OPS = 1500.
+        let globals = u64::try_from(N4_GLOBALS).unwrap();
+        assert!(
+            heavy.saturating_sub(light) >= globals * N4_OPS,
+            "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
+        );
     }
 }

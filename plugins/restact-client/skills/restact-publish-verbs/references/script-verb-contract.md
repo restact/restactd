@@ -51,6 +51,7 @@ invoker's rights.
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |

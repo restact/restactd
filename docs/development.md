@@ -5,11 +5,11 @@ How to build, run, test and extend restactd. If you are new to the code, read
 
 ## Toolchain
 
-Rust is pinned to an exact version (currently 1.99.0). [`mise.toml`](../mise.toml) is the source
+Rust is pinned to an exact version (currently 1.99.1). [`mise.toml`](../mise.toml) is the source
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
-in `Cargo.toml` is its major.minor. `make check-toolchain-pin` fails if the three disagree.
-To bump Rust, edit all three together and fix what the new clippy reports. CI installs the
+in `Cargo.toml` is its major.minor; the Dockerfile builder stage's `rust:` tag and digest is the fourth site.
+`make check-toolchain-pin` fails if they disagree. To bump Rust, edit all four together and fix what the new clippy reports. CI installs the
 pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
 ```sh
@@ -19,7 +19,7 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
 component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
-(the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
+(the pre-commit secret scan), cargo-deny, shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
@@ -118,7 +118,7 @@ running instance first.
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
-| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
+| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
 The conformance suite is the executable definition of "compliant"; the others target the reference
@@ -186,8 +186,10 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- No prebuilt image is published; build it from a checkout as above. The image targets
-  `linux/amd64`. [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) holds the CI build.
+- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The maintainer steps for cutting a release are in [Releasing](project/releasing.md).
+- The `Dockerfile` build above is for development, and it targets `linux/amd64`.
+  [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
+  Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
 
 ## Pull requests
 
@@ -198,11 +200,27 @@ Test locally with `make ci` and the suites that cover your change, then mark the
 with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
 first, then restactd's own tests and the black-box suites. Each later push runs them again.
 
+In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
+runs, and pull requests, forks included. The self-hosted runners serve only a private repository
+and are not registered to the public one. That registration is the
+control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
+`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) only picks the runner for cost and
+speed, each self-hosted job opens with a step that fails if it finds itself on a non-hosted runner
+outside that private repository (a guard against our own misconfiguration), and `make check-runner-routing`
+keeps the expression and that step in place. The hosted runners are smaller than the self-hosted
+ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
+before treating it as a regression.
+
+A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.
+Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
+executes that code on a GitHub-hosted runner with a read-only token and no secrets.
+
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
-subdirectory or `docs-site/`, most design records in `spec/decisions/`, and top-level Markdown and
-licence files. The top-level `docs/*.md` pages are not on the list, because the host's tests and the
-smoke suite read them, and neither is Markdown elsewhere in the tree.
+subdirectory or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
+top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
+changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
+embeds) and non-Markdown files directly in `docs/` are not on the list.
 
 The otel, PostgreSQL and plugin end-to-end jobs, and the MCP bridge suites inside the `suites` job,
 run only when the change touches what they test.
@@ -215,7 +233,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
   release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
   approval, and a breaking one lands as a single change set across every component built against
-  the package. New
+  the package, including `host/wit/`, the packaged copy the host compiles against; `make
+  check-host-wit` fails when it differs from `wit/`. New
   capabilities arrive as new, individually gated worlds and interfaces. See
   [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend
@@ -262,6 +281,6 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 
 ## Where things live
 
-- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
+- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

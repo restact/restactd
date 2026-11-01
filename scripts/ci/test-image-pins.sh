@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Self-test for scripts/ci/check-image-pins.sh.
+#
+# Contract of the guard under test:
+#   check-image-pins.sh [ROOT]     ROOT defaults to the repo root.
+#   Scans, under ROOT: Dockerfile* (FROM), docker-compose*.yml / compose*.yml (image:),
+#   .github/workflows/*.yml (image:), scripts/**/*.sh and Makefile (the image argument of `docker run`,
+#   `docker pull`, and `*_IMAGE ?=`/`:=` assignments).
+#   Every external image ref must be `name:tag@sha256:<64 hex>` (tag AND digest). Exempt: `scratch`, a
+#   FROM naming an earlier stage, a ref containing `$` (a variable), and a line carrying the marker
+#   `# image-pin: local` (an image built earlier in the same job).
+#   Exit 0 when clean; exit 1 otherwise, printing `file:line: <ref>` per violation.
+# The last row runs the guard on the real tree: it fails until Dockerfile, compose files and scripts pin.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+guard="$here/check-image-pins.sh"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok()  { echo "ok   - $1"; }
+bad() { echo "FAIL - $1"; fail=1; }
+
+[ -x "$guard" ] || { echo "FAIL - $guard is missing or not executable"; exit 1; }
+
+DG="sha256:$(printf 'b%.0s' $(seq 64))"
+n=0
+mk() { n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/scripts"; }
+run() { OUT="$("$guard" "$1" 2>&1)"; RC=$?; }
+verdict() { # want(pass|fail) label needle
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "$3"; then ok "$2: refused, output names $3"
+    else bad "$2: wanted non-zero naming '$3'; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+  fi
+}
+docker_() { # want label needle dockerfile-body
+  mk; printf '%s\n' "$4" > "$D/Dockerfile"; run "$D"; verdict "$1" "$2" "$3"
+}
+compose_() { mk; printf 'services:\n  s:\n    %s\n' "$4" > "$D/docker-compose.yml"; run "$D"; verdict "$1" "$2" "$3"; }
+script_()  { mk; printf '#!/usr/bin/env bash\n%s\n' "$4" > "$D/scripts/x.sh"; run "$D"; verdict "$1" "$2" "$3"; }
+
+# Dockerfile FROM
+docker_ pass "FROM tag+digest"                   ""                 "FROM rust:1.99.1-bookworm@$DG AS builder"
+docker_ pass "FROM --platform, tag+digest"       ""                 "FROM --platform=\$BUILDPLATFORM debian:bookworm-slim@$DG AS runtime"
+docker_ pass "FROM scratch"                      ""                 "FROM scratch"
+docker_ pass "FROM an earlier stage"             ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM builder AS test\nFROM debian:bookworm-slim@%s' "$DG" "$DG")"
+docker_ fail "FROM floating major tag"           "rust:1-bookworm"  "FROM rust:1-bookworm AS builder"
+docker_ fail "FROM tag only"                     "debian:bookworm-slim" "FROM debian:bookworm-slim"
+docker_ fail "FROM digest only (no tag)"         "rust@sha256"      "FROM rust@$DG"
+docker_ fail "FROM untagged"                     "debian"           "FROM debian"
+docker_ fail "FROM --platform, tag only"         "alpine:3.20"      "FROM --platform=linux/amd64 alpine:3.20 AS x"
+docker_ fail "bad second stage after good first" "debian:bookworm-slim" "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM debian:bookworm-slim AS runtime' "$DG")"
+docker_ fail "digest not 64 hex"                 "postgres:16"      "FROM postgres:16@sha256:abc123"
+# The frontend line (`# syntax=docker/dockerfile:...`) is an external image pull: it needs the digest too.
+docker_ fail "syntax= frontend without a digest"        "docker/dockerfile:1.7" "$(printf '# syntax=docker/dockerfile:1.7\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG")"
+docker_ pass "syntax= frontend with a digest"           ""                 "$(printf '# syntax=docker/dockerfile:1.7@%s\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG" "$DG")"
+docker_ pass "no syntax= line"                          ""                 "FROM rust:1.99.1-bookworm@$DG AS builder"
+# *.Dockerfile names (release/build.Dockerfile) are Dockerfiles too.
+mk; mkdir -p "$D/release"; printf 'FROM rust:1-trixie AS runners\n' > "$D/release/x.Dockerfile"; run "$D"; verdict fail "release/x.Dockerfile, floating FROM" "rust:1-trixie"
+mk; mkdir -p "$D/release"; printf 'FROM rust:1.99.1-trixie@%s AS runners\n' "$DG" > "$D/release/x.Dockerfile"; run "$D"; verdict pass "release/x.Dockerfile, pinned FROM" ""
+# compose
+compose_ pass "compose image tag+digest"         ""                 "image: postgres:16@$DG"
+compose_ pass "compose image quoted"             ""                 "image: \"postgres:16@$DG\""
+compose_ fail "compose image tag only"          "postgres:16"      "image: postgres:16"
+compose_ fail "compose image floating"          "busybox:1"        "image: busybox:1"
+compose_ pass "compose local marker"             ""                 "image: restactd:dev # image-pin: local"
+# scripts
+script_ pass "docker run, tag+digest"            ""                 "docker run --rm --network host postgres:16@$DG psql -c x"
+script_ pass "docker run, variable image"        ""                 "docker run --rm \"\$img\" --version"
+script_ pass "docker run, local marker"          ""                 "docker run --rm restactd-check:default --version # image-pin: local"
+script_ fail "docker run, tag only"              "postgres:16"      "docker run -d --name pg -e POSTGRES_PASSWORD=x postgres:16"
+script_ fail "docker run after flags, tag only"  "openbao/openbao:2" "docker run --rm -p 8200:8200 openbao/openbao:2"
+script_ fail "docker pull, tag only"             "busybox:1"        "docker pull busybox:1"
+# Makefile image variable
+mk; printf 'STRUCTURIZR_IMAGE ?= structurizr/structurizr:latest\n' > "$D/Makefile"; run "$D"; verdict fail "Makefile *_IMAGE assignment, floating" "structurizr/structurizr:latest"
+mk; printf 'STRUCTURIZR_IMAGE ?= structurizr/structurizr:2025.11.09@%s\n' "$DG" > "$D/Makefile"; run "$D"; verdict pass "Makefile *_IMAGE assignment, pinned" ""
+# workflow service image
+mk; mkdir -p "$D/.github/workflows"; printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16\n' > "$D/.github/workflows/ci.yml"; run "$D"; verdict fail "workflow service image, tag only" "postgres:16"
+
+# Image refs reached indirectly: an ARG default a FROM uses, COPY --from, a ${VAR:-default} default.
+DG2="sha256:$(printf 'c%.0s' $(seq 64))"
+docker_ fail "FROM \${ARG} whose default is floating"   "rust:1-bookworm"  "$(printf 'ARG B=rust:1-bookworm\nFROM ${B} AS builder')"
+docker_ pass "FROM \${ARG} whose default is pinned"     ""                 "$(printf 'ARG B=rust:1.99.1-bookworm@%s\nFROM ${B} AS builder' "$DG")"
+docker_ pass "ARG default no FROM uses"                  ""                 "$(printf 'ARG GREETING=hello:world\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG")"
+docker_ fail "COPY --from= an external image, tag only"  "alpine:3"         "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=alpine:3 /bin/sh /sh' "$DG")"
+docker_ pass "COPY --from= a pinned image"               ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=alpine:3.20@%s /bin/sh /sh' "$DG" "$DG")"
+docker_ pass "COPY --from= a stage name"                 ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM scratch\nCOPY --from=builder /a /a' "$DG")"
+docker_ pass "COPY --from= a stage index"                ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM scratch\nCOPY --from=0 /a /a' "$DG")"
+compose_ fail "compose image \${X:-default}, floating"   "postgres:16"      'image: ${X:-postgres:16}'
+compose_ pass "compose image \${X:-default}, pinned"     ""                 "image: \${X:-postgres:16@$DG}"
+
+# Indirection shapes the first pass missed: partial interpolation, several names on one ARG, quoted defaults.
+docker_ fail "FROM rust:\${V} with a floating ARG default"    "rust:1-bookworm"  "$(printf 'ARG V=1-bookworm\nFROM rust:${V} AS builder')"
+docker_ pass "FROM rust:\${V}@digest with a pinned-tag default" ""               "$(printf 'ARG V=1.99.1-bookworm\nFROM rust:${V}@%s AS builder' "$DG")"
+docker_ fail "multi-name ARG, floating image default"         "debian:12"        "$(printf 'ARG A=1 C=debian:12\nFROM ${C}')"
+docker_ pass "multi-name ARG, pinned image default"           ""                 "$(printf 'ARG A=1 C=debian:12@%s\nFROM ${C}' "$DG")"
+compose_ fail "compose image double-quoted \${X:-default}, floating" "postgres:17" 'image: "${X:-postgres:17}"'
+compose_ fail "compose image single-quoted \${X:-default}, floating" "redis:7"     "image: '\${X:-redis:7}'"
+compose_ pass "compose image double-quoted \${X:-default}, pinned"   ""            "image: \"\${X:-postgres:17@$DG}\""
+compose_ pass "compose image single-quoted \${X:-default}, pinned"   ""            "image: '\${X:-redis:7@$DG}'"
+
+# Workflows and composite actions: container:, run: lines, action.yml, and the test-* exemption.
+wf_() { # want label needle workflow-body
+  mk; mkdir -p "$D/.github/workflows"; printf '%s\n' "$4" > "$D/.github/workflows/ci.yml"; run "$D"; verdict "$1" "$2" "$3"; }
+wf_ fail "workflow container: scalar, tag only"        "node:20"        "$(printf 'jobs:\n  j:\n    container: node:20\n    steps: []')"
+wf_ pass "workflow container: scalar, pinned"          ""               "$(printf 'jobs:\n  j:\n    container: node:20@%s\n    steps: []' "$DG")"
+wf_ fail "workflow container: image: block, tag only"  "node:20"        "$(printf 'jobs:\n  j:\n    container:\n      image: node:20\n    steps: []')"
+wf_ fail "workflow container: { image: } flow form"    "node:20"        "$(printf 'jobs:\n  j:\n    container: { image: node:20 }\n    steps: []')"
+wf_ fail "workflow run: docker run, tag only"          "postgres:16"    "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm postgres:16 true')"
+wf_ fail "workflow run: | block, docker run tag only"  "postgres:16"    "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          echo hi\n          docker run --rm postgres:16 true')"
+wf_ pass "workflow run: docker run, pinned"            ""               "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm postgres:16@%s true' "$DG")"
+wf_ pass "workflow run: docker run, local marker"      ""               "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm restactd:ci true # image-pin: local')"
+wf_ fail "workflow run: same line WITHOUT the marker"  "restactd:ci"     "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm restactd:ci true')"
+act_() { mk; mkdir -p "$D/.github/actions/x"; printf '%s\n' "$4" > "$D/.github/actions/x/action.yml"; run "$D"; verdict "$1" "$2" "$3"; }
+act_ fail "action.yml run: docker run, tag only"       "postgres:16"    "$(printf 'name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: docker run --rm postgres:16 true')"
+act_ fail "action.yml docker image, tag only"          "alpine:3"       "$(printf 'name: x\nruns:\n  using: docker\n  image: docker://alpine:3')"
+act_ fail "action.yml image: key, tag only"            "node:20"        "$(printf 'name: x\nruns:\n  using: composite\n  steps: []\nimage: node:20')"
+mk; mkdir -p "$D/scripts/lib"; printf '#!/usr/bin/env bash\ndocker run --rm postgres:16 true\n' > "$D/scripts/lib/test-host.sh"; run "$D"
+verdict fail "scripts/lib/test-host.sh is scanned (test-* exemption is narrow)" "postgres:16"
+mk; mkdir -p "$D/scripts/ci"; printf '#!/usr/bin/env bash\ndocker run --rm postgres:16 true\n' > "$D/scripts/ci/test-image-pins.sh"; run "$D"
+verdict pass "scripts/ci/test-image-pins.sh (the self-test's own probes) is exempt" ""
+
+# BuildKit's own image is an external image: `buildx create --driver-opt image=REF` and setup-buildx's
+# `driver-opts: image=REF` must be tag+digest, or the builder floats on moby/buildkit:buildx-stable-1 (PR-3 review I3).
+script_ fail "buildx create --driver-opt image=, tag only"    "moby/buildkit:v0.34.1" 'docker buildx create --name b --driver docker-container --driver-opt image=moby/buildkit:v0.34.1'
+script_ fail "buildx create --driver-opt \"image=\", floating"  "moby/buildkit:buildx-stable-1" 'docker buildx create --name b --driver docker-container --driver-opt "image=moby/buildkit:buildx-stable-1"'
+script_ pass "buildx create --driver-opt image=, tag+digest"  ""                      "docker buildx create --name b --driver docker-container --driver-opt image=moby/buildkit:v0.34.1@$DG"
+script_ pass "buildx create with no image option"             ""                      'docker buildx create --name b --driver docker-container'
+script_ fail "a BUILDKIT_IMAGE assignment, tag only"           "moby/buildkit:v0.34.1" 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1'
+wf_ fail "workflow setup-buildx driver-opts image=, floating" "moby/buildkit:buildx-stable-1" "$(printf 'jobs:\n  j:\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:buildx-stable-1')"
+wf_ pass "workflow setup-buildx driver-opts image=, pinned"   ""                      "$(printf 'jobs:\n  j:\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:v0.34.1@%s' "$DG")"
+
+# One name:tag, one digest across the tree.
+mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"
+verdict fail "same name:tag, two digests in two files" "postgres:16"
+mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
+verdict pass "same name:tag, same digest in two files" ""
+
+# The real tree.
+run "$root"
+[ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \
+  || bad "this repository has unpinned image refs ($(printf '%s' "$OUT" | grep -c .) output lines)"
+
+exit "$fail"

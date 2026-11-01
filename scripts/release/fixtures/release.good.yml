@@ -1,0 +1,199 @@
+# Fixture: the shape release.yml must have (restact#485 T11). Not a live workflow.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A candidate version X.Y.Z to dry-run without publishing
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.p.outputs.version }}
+      prerelease: ${{ steps.p.outputs.prerelease }}
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::wrong runner" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: p
+        env:
+          TAG: ${{ github.ref_name }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = push ]; then scripts/release/preflight.sh --tag "$TAG" >> "$GITHUB_OUTPUT"; else scripts/release/preflight.sh --dispatch-version "$DISPATCH_VERSION" >> "$GITHUB_OUTPUT"; fi
+
+  verify:
+    needs: preflight
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::wrong runner" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make check-version
+      - env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: scripts/release/notes.sh --tag "v$VERSION" --runner-sums runners/SHA256SUMS > notes.md
+      - run: plugins/tools/update-restact-pins.sh --checksums-file checksums.txt --dry-run
+
+  runners:
+    needs: preflight
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::wrong runner" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/build-runners.sh
+      - uses: actions/upload-artifact@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v7.0.0
+        with:
+          name: runners
+          path: dist/runners
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  build-linux-x86_64:
+    needs: [preflight, runners]
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::wrong runner" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-build
+        with:
+          target: x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v7.0.0
+        with:
+          name: build-x86_64-unknown-linux-gnu
+          path: dist
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  build-hosted:
+    needs: [preflight, runners]
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-build
+        with:
+          target: ${{ matrix.target }}
+      - uses: actions/upload-artifact@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v7.0.0
+        with:
+          name: build-${{ matrix.target }}
+          path: dist
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  image:
+    needs: [preflight, runners]
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::wrong runner" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: build both flavours twice and compare digests
+        env:
+          SOURCE_DATE_EPOCH: "1760000000"
+        run: |
+          for flavour in slim full; do
+            docker buildx build -f release/image.Dockerfile --platform linux/amd64 --output "type=oci,dest=a-$flavour.tar,rewrite-timestamp=true" .
+            docker buildx build -f release/image.Dockerfile --platform linux/amd64 --output "type=oci,dest=b-$flavour.tar,rewrite-timestamp=true" .
+            cmp a-$flavour.tar b-$flavour.tar
+          done
+          if [ "$PRIVATE" != true ]; then echo "arm64 (linux/arm64) added on a public repository"; fi
+      - run: scripts/ci/image-structure.sh --release restactd:release-slim
+      - run: scripts/ci/image-boot-smoke.sh --release slim --version 0.1.0 --commit "$GITHUB_SHA" --js-sha x --py-sha y restactd:release-slim
+      - uses: actions/upload-artifact@8d9e4a1c5b7f3a2d6e0c9b8a7f6e5d4c3b2a1f0e # v7.0.0
+        with:
+          name: image-oci
+          path: "*.tar"
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  publish:
+    needs: [preflight, verify, runners, build-linux-x86_64, build-hosted, image]
+    if: ${{ github.event_name == 'push' && !github.event.repository.private && !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - name: create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --draft --title "$TAG" --notes-file notes.md
+          gh release upload "$TAG" dist/*.tar.gz checksums.txt
+      - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-checksums: checksums.txt
+      - name: push the images
+        if: ${{ vars.PUBLISH_APPROVED == 'true' }}
+        run: |
+          docker run --rm -v "$PWD:/w" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:0.1.0
+      - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-name: ghcr.io/stackumi/restactd
+          subject-digest: sha256:0000
+          push-to-registry: true
+      - name: undraft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --draft=false

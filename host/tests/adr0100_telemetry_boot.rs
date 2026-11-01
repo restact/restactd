@@ -628,7 +628,7 @@ fn adr0100_t3iii_guest_log_line_is_byte_identical_baseline() {
     // message would still pass a substring check, which is exactly the
     // regression this pin exists to catch.
     assert_eq!(
-        guest_lines[0], "[guest t3guest:v log LogLevel::Info] hello",
+        guest_lines[0], "[guest t3guest:v log info] hello",
         "the guest-log line must be byte-identical to today's grammar; full stderr:\n{stderr}"
     );
 }
@@ -667,8 +667,7 @@ fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
 // access event's `message` matches the text-format grammar.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// RED today (ADR-0100 B.6 cluster 7a, `.superpowers/sdd/observability-2026-09/
-/// brief-B6-c7a-pins.md`): this test's ONE exemption — "the demo-bootstrap
+/// RED today (ADR-0100 B.6 cluster 7a): this test's ONE exemption — "the demo-bootstrap
 /// warning is a pre-conversion `eprintln!` … removed when B.6 converts
 /// `bootstrap.rs`" — is REMOVED in this commit, ahead of the cluster 7a
 /// implementer converting `bootstrap.rs`. Before that conversion lands,
@@ -979,12 +978,12 @@ fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
 // `GET /v1` is deliberately chosen over the `/v1/{*path}` wildcard: it was
 // originally picked because `http_server_span_middleware` was scoped to the
 // wildcard route only, making a wildcard GET vacuously green. B3
-// (review-B5a.md) later made `http.server` ROUTER-WIDE, so `GET /v1` now
+// later made `http.server` ROUTER-WIDE, so `GET /v1` now
 // gets exactly the same span coverage every other route does — the pin
 // below is a plain regression guard today, not a B.5b RED, but the request
 // choice is kept for continuity with the rest of this file's history.
 //
-// Minor 10 (review-B5-final.md): the hex check accepted UPPERCASE hex
+// Minor 10: the hex check accepted UPPERCASE hex
 // (`is_ascii_hexdigit`, which is true for `A-F` too) even though
 // `telemetry.rs`'s own formatter (`format!("{:x}", …)`) can only ever
 // produce lowercase — a regression to `{:X}` would slip past this pin

@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 44 tokens, and 45 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact-specs) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 44 tokens, and 45 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -49,6 +49,8 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-object-query` | A verb can read a whole ordered, filtered, cursor-paginated page of objects with `query`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
 | `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-remove` | A verb can remove a property with `remove` and `remove-at`, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
+| `put-null-removes` | A `null` member in a `PUT` body removes that property, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binding` | A coupled binding mode is in effect: deploying a verb relates to its object's existence and `DELETE` cascades to every verb anchored at the object. `objectBinding` reports the mode and is always present. | **only under** `auto-create` or `strict`; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |

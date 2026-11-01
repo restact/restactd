@@ -17,15 +17,17 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # hash is its identity — see the committed Cargo.lock) and the runner is
 # SHA-pinnable by the host via RESTACT_PY_RUNNER_SHA. Bumping the version is a
 # deliberate TCB change.
-monty = "=1.1.0"
+monty = "=1.4.0"
 # monty's value, limit and exception types live in monty-types; monty-alloc is
-# the counting global allocator its `max_memory` limit reads. All three are
+# the counting global allocator its `max_memory` limit reads. All four are
 # pinned to the same exact version.
-monty-types = "=1.1.0"
-monty-alloc = "=1.1.0"
+monty-types = "=1.4.0"
+monty-alloc = "=1.4.0"
+# monty requires monty-macros with a caret range; pin it too so all four move together.
+monty-macros = "=1.4.0"
 serde = { version = "1", default-features = false }
 # Renders a returned value to JSON through the runner's own `Json` serializer over
-# monty's value graph (monty 1.1.0 ships no JSON renderer for returned values).
+# monty's value graph (monty 1.4.0 ships no JSON renderer for returned values).
 serde_json = { version = "1", default-features = false, features = ["std", "arbitrary_precision"] }
 
 [lib]
@@ -41,7 +43,7 @@ path = "../../wit"
 # capability a hand-written wasm verb can. Per-verb authority is still gated by
 # allowed_calls + grants + ACLs (same as JS).
 #
-# World bumped to the `llm`-importing superset (ADR-0095, T24b.73) as a
+# World bumped to the `llm`-importing superset (ADR-0095) as a
 # MECHANICAL regen only — no `llm.complete` Python binding is added in this
 # change (the brief's "py-runner may lag" precedent: ADR-0071/0080 already
 # shipped ahead of a py-runner increment). The bump alone is harmless: nothing

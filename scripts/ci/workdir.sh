@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Persistent PR work directory (restact#367 part b; design
-# .superpowers/sdd/ci-review/DESIGN-367b-persistent-workdir.md, section 4).
+# Persistent PR work directory (restact#367 part b).
 #
 #   scripts/ci/workdir.sh attach [--weekly-wipe]
 #

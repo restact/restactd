@@ -9,7 +9,8 @@ set -euo pipefail
 # the pinned toolchain is what gets installed, wherever this script is invoked from.
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# The cargo-component pin lives in one place: the "Install cargo-component (pinned)" step of ci.yml.
+# The cargo-component version is read from the "Install cargo-component (pinned)" step of ci.yml; check-toolchain-pin.sh
+# enforces that the Dockerfile and every ci.yml install carry the same version.
 # `bootstrap.sh --print-ci-pins` prints it, so scripts/ci/test-bootstrap.sh checks the same extraction
 # this script uses. RESTACT_BOOTSTRAP_CI_YML points the read at another file (the test's mutation copies).
 ci_cargo_component_pin() {
@@ -83,28 +84,29 @@ fi
 
 # ---------------------------------------------------------------------------
 # Gate tools, all pinned in mise.toml: gitleaks (the pre-commit scan and `make secrets-scan`),
-# cargo-deny (`make deny`), the shellcheck linter (`make plugins-check`) and node (`make js-test`,
-# scripts/oidc-test.sh). Python's PyYAML and jsonschema serve `make openapi-validate` and
+# cargo-deny (`make deny`), the shellcheck linter (`make plugins-check`), node (`make js-test`,
+# scripts/oidc-test.sh), and actionlint + zizmor (`make workflow-lint`). Python's PyYAML and jsonschema serve `make openapi-validate` and
 # `make plugins-check`.
 # ---------------------------------------------------------------------------
-say "Gate tools (gitleaks, cargo-deny, shellcheck, node)"
+say "Gate tools (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor)"
 if command -v mise >/dev/null 2>&1; then
   mise trust --quiet mise.toml
-  mise install gitleaks cargo-deny shellcheck node
+  mise install gitleaks cargo-deny shellcheck node actionlint zizmor
 else
   echo "    mise not found: install it from https://mise.jdx.dev and re-run, or install the versions"
-  echo "    pinned in mise.toml (gitleaks, cargo-deny, shellcheck, node) by hand."
+  echo "    pinned in mise.toml (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor) by hand."
 fi
 
 # A gate tool counts as present when it is on PATH, because `make deny`, `make js-test` and
 # `make plugins-check` run it from PATH. gitleaks also counts when only mise finds it: the pre-commit
-# hook and `make secrets-scan` resolve it through `mise which`.
+# hook and `make secrets-scan` resolve it through `mise which`; `make workflow-lint` does the same for
+# actionlint and zizmor.
 missing=""
-for t in gitleaks cargo-deny shellcheck node; do
+for t in gitleaks cargo-deny shellcheck node actionlint zizmor; do
   if command -v "$t" >/dev/null 2>&1; then
     echo "    $t: present"
-  elif [ "$t" = gitleaks ] && command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
-    echo "    $t: present (through mise, which is how the hook and make secrets-scan find it)"
+  elif { [ "$t" = gitleaks ] || [ "$t" = actionlint ] || [ "$t" = zizmor ]; } && command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
+    echo "    $t: present (through mise, which is how the hook and the make targets find it)"
   elif command -v mise >/dev/null 2>&1 && mise which "$t" >/dev/null 2>&1; then
     echo "    $t: installed by mise but not on PATH, so make cannot find it"
     echo "    fix: add 'eval \"\$(mise activate bash)\"' to your shell rc (zsh/fish: the matching mise activate),"
@@ -127,13 +129,13 @@ elif ! python3 -m pip --version >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (pip not found for python3; install pip, or the distro packages python3-yaml python3-jsonschema)"
   missing="$missing pyyaml/jsonschema"
 else
-  python3 -m pip install --user --quiet --upgrade pyyaml jsonschema 2>/dev/null \
-    || python3 -m pip install --quiet --upgrade pyyaml jsonschema 2>/dev/null || true
+  python3 -m pip install --user --quiet -r scripts/ci/requirements.txt 2>/dev/null \
+    || python3 -m pip install --quiet -r scripts/ci/requirements.txt 2>/dev/null || true
   if py_ok; then
     echo "    PyYAML + jsonschema: installed"
   else
     echo "    PyYAML + jsonschema: MISSING (pip install failed or was refused, probably an externally managed Python)"
-    echo "    run: python3 -m venv .venv && .venv/bin/pip install pyyaml jsonschema, then put .venv/bin first on PATH"
+    echo "    run: python3 -m venv .venv && .venv/bin/pip install -r scripts/ci/requirements.txt, then put .venv/bin first on PATH"
     echo "    (or: pipx/uv/distro packages python3-yaml python3-jsonschema)"
     missing="$missing pyyaml/jsonschema"
   fi

@@ -4,9 +4,9 @@ Verified against `Dockerfile`, `docker-compose.postgres.yml`, and `docs/configur
 
 ## The image
 
-No prebuilt image is published: build it from a checkout with `make docker-build IMAGE=restactd`
+Build the development image from a checkout with `make docker-build IMAGE=restactd`
 (`linux/amd64`). It is a self-contained multi-stage build: the
-native host + example verbs + both scripting runners, in a slim non-root (uid 10001) image.
+native host + example verbs + both scripting runners, in a slim distroless non-root (uid 65532) image.
 
 **Presets baked in** (override with `-e`):
 
@@ -19,8 +19,21 @@ native host + example verbs + both scripting runners, in a slim non-root (uid 10
 | healthcheck | `restactd healthcheck` (exec form) | Liveness: one GET of `/healthz` on `RESTACT_BIND`. The image has no `curl`. |
 
 The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=false` /
-`WITH_PY=false` build a lighter image whose host simply starts without that tier. A `-pg` image
-variant (built `--build-arg WITH_PG=true`) compiles the PostgreSQL backend.
+`WITH_PY=false` build a lighter image whose host simply starts without that tier.
+`--build-arg WITH_PG=true` (`make docker-build-pg`) compiles the PostgreSQL backend.
+
+### Released images
+
+Releases publish two images to `ghcr.io/stackumi/restactd`, assembled from the release binaries:
+
+| Flavour | Tags |
+|---|---|
+| slim | `X.Y.Z`, `X.Y`, `latest` |
+| full (PostgreSQL, OpenBao, OpenTelemetry) | `X.Y.Z-full`, `X.Y-full`, `full` |
+
+Both run as uid 65532 with `restactd` at `/usr/local/bin/restactd`, the runners under
+`/usr/local/share/restactd/runners/`, data in `/data`, and no `/app`. Slim refuses to start with
+`RESTACT_DATABASE_URL` set and names `-full`; use `-full` for PostgreSQL.
 
 ### Run
 
@@ -35,11 +48,11 @@ docker run -d -p 8080:8080 \
 
 ### The volume-ownership gotcha
 
-> A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (**uid 10001**), or the container **refuses to boot** (a `fatal:` line naming `RESTACT_DATA_DIR`,
+> A **bind-mounted** data dir (`-v ./data:/data`), or a named volume that already holds files owned by
+> another uid, must be writable by the image's non-root user (**uid 65532**), or the container **refuses to boot** (a `fatal:` line naming `RESTACT_DATA_DIR`,
 > then exit — ADR-0100's F-2 amendment, 2026-09-24; it never falls back to in-memory). A
-> **named volume** (`-v restact-data:/data`, as above) inherits the right
-> ownership automatically — prefer it.
+> fresh, empty **named volume** (`-v restact-data:/data`, as above) gets the right ownership
+> automatically — prefer it.
 
 ## PostgreSQL active-active
 

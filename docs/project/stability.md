@@ -1,6 +1,6 @@
 # Stability and versioning
 
-restactd is pre-1.0 and has no tagged release yet. This page says which parts you can build on and which can still change. [Status and roadmap](status.md) gives the short version.
+restactd is pre-1.0. This page says which parts you can build on and which can still change. [Status and roadmap](status.md) gives the short version.
 
 ## What does not break
 

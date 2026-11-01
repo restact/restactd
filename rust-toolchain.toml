@@ -3,6 +3,6 @@
 # callers (CI, contributors without mise). `make check-toolchain-pin` fails unless the two
 # agree and Cargo.toml's `rust-version` is this version's major.minor. Bump all three together.
 [toolchain]
-channel = "1.99.0"
+channel = "1.99.1"
 targets = ["wasm32-wasip2"]
 components = ["rustfmt", "clippy"]

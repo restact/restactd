@@ -408,7 +408,7 @@ impl WasmtimeExecutor {
 
     /// Remove a verb (its `code` property → the verb on that object).
     /// `None` if it didn't exist; `Some(Ok(()))` on success; `Some(Err(_))` if
-    /// the durable store refused the write (I-1, review-F2.md) — the same
+    /// the durable store refused the write (I-1) — the same
     /// `Option<Result<(), DeployError>>` house shape `set_policy`/
     /// `set_properties`/`rollback` already use. The store write happens
     /// FIRST and its error propagates; the registry entry (and the peer
@@ -420,26 +420,11 @@ impl WasmtimeExecutor {
         if !self.ctx.registry.exists_exact_uploaded(op, v) {
             return None;
         }
-        // restact#279 fix round 2: the registry keys by CANONICAL route, but the store
-        // keys by the raw string a deployer sent. Delete EVERY stored record whose
-        // canonical route equals the target's, or a non-canonically keyed plant
-        // (`/:get`, `{zz}:get`) is removed in memory only and returns at restart.
+        // The store keys deployments by the canonical route (the server refuses to boot
+        // on any other layout), so that is the one row to delete.
         let canon = crate::registry::canonical_route(route);
-        let mut doomed: Vec<String> = match self.store.deployments() {
-            Ok(recs) => recs
-                .into_iter()
-                .filter(|r| crate::registry::canonical_route(&r.route) == canon)
-                .map(|r| r.route)
-                .collect(),
-            Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
-        };
-        if !doomed.contains(&canon) {
-            doomed.push(canon.clone());
-        }
-        for r in &doomed {
-            if let Err(e) = self.store.delete_deployment(r) {
-                return Some(Err(DeployError::Io(e.to_string())));
-            }
+        if let Err(e) = self.store.delete_deployment(&canon) {
+            return Some(Err(DeployError::Io(e.to_string())));
         }
         self.ctx.registry.remove_exact(op, v);
         // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
@@ -594,6 +579,9 @@ impl WasmtimeExecutor {
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
+        if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+            return None;
+        }
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
@@ -741,7 +729,7 @@ mod remove_tests {
         }
     }
 
-    /// I-1 (review-F2.md): a refused `remove()` must (a) return an error
+    /// I-1: a refused `remove()` must (a) return an error
     /// rather than the old bare `false`/`true`, (b) leave the verb still
     /// served (the registry entry survives — a caller's next invocation of
     /// the route still resolves), and (c) leave `deployments.json`

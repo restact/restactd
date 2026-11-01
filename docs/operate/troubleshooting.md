@@ -4,6 +4,22 @@ Find the symptom, read the cause, apply the fix. Errors from the HTTP API are `a
 
 ## Startup
 
+### The system glibc is too old
+
+```text
+./restactd: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.28' not found
+```
+
+The Linux release binaries need glibc 2.28 or later. Run them on a newer distribution, or use the [container image](docker.md#released-images), which brings its own libc. `ldd --version` prints the glibc version of the machine.
+
+### macOS refuses to open the binary
+
+The macOS binaries are unsigned and not notarized, so Gatekeeper reports that the developer cannot be verified or that the file is damaged. If the archive came through a browser, clear the quarantine flag on the unpacked directory and run it again:
+
+```sh
+xattr -dr com.apple.quarantine restactd-v0.1.0-aarch64-apple-darwin   # the directory you unpacked
+```
+
 ### Address already in use
 
 ```text
@@ -33,7 +49,7 @@ A host bound beyond loopback must say which `Host` names it answers to. Set `RES
 fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 ```
 
-The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 10001: use a named volume, or `chown 10001 ./data` for a bind mount.
+The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532, so the data directory must be owned by it: a fresh, empty named volume is, and a bind mount or a volume holding files from another uid needs the `chown` in [Run it](docker.md#run-it).
 
 ### The data directory is in use
 
@@ -72,10 +88,10 @@ The fix is to use TLS (`sslmode=require`, or `verify-full` with a CA). For a thr
 If instead the boot log says the database URL is set but the binary was built without the `postgres` feature, the host refuses to start rather than fall back to another store:
 
 ```text
-fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL
+fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the `restactd-full` download or the `-full` image, or build with `--features postgres`, or unset RESTACT_DATABASE_URL
 ```
 
-Rebuild with `--features postgres` (or `make docker-build-pg`), or unset the variable.
+Use the `restactd-full` download or the `-full` image, build with `--features postgres`, or unset the variable.
 
 ### Egress boot refusals
 
@@ -199,7 +215,15 @@ The host started without the scripting tier because the runner component was not
 ./scripts/build-py-runner.sh      # Python runner
 ```
 
-The host looks for them at `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` and `examples/py-runner/…/py_runner.wasm` relative to its working directory; `RESTACT_JS_RUNNER_WASM` and `RESTACT_PY_RUNNER_WASM` override the paths. The Docker image includes both unless built with `make docker-build-core`.
+From a release archive, keep `share/restactd/runners/` next to `bin/` (see [Install](../start/install.md#unpack-and-run)); a `restactd` copied out on its own has no runners and starts without the scripting tiers. An installed binary (one whose directory has a sibling `share/restactd/`) looks only under `share/restactd/runners/` and never in its working directory. A binary run from a source checkout looks at `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` and `examples/py-runner/…/py_runner.wasm` relative to its working directory. `RESTACT_JS_RUNNER_WASM` and `RESTACT_PY_RUNNER_WASM` override the paths; the first boot line (`layout: installed (share …)` or `layout: checkout (cwd …)`) says which rule applied, and a `javascript:` or `python:` line says what happened to each tier. The Docker image includes both unless built with `make docker-build-core`.
+
+A tier can also be off because a runner was refused. If the log says a runner's sha256 does not match its pin, the file at the path is not the one the pin names. A release build pins the runners it shipped with, so a replaced file under `share/restactd/runners/` leaves the tier off: restore the shipped file, or set both `RESTACT_JS_RUNNER_WASM` (or `RESTACT_PY_RUNNER_WASM`) and the matching `RESTACT_JS_RUNNER_SHA` (or `RESTACT_PY_RUNNER_SHA`) to run a different runner. The warning reads:
+
+```text
+warning: JS runner at <path> sha256 is <actual> but this release build pins <expected>; refusing to register (JavaScript tier disabled); to run a different runner set both RESTACT_JS_RUNNER_WASM and RESTACT_JS_RUNNER_SHA
+```
+
+A refused or unreadable runner withdraws the tier: discovery drops the language and a new deploy returns `415`, while verbs already deployed keep running with the runner they were deployed with. That holds on the filesystem store and on PostgreSQL alike. The boot line is `javascript: off (<reason>)` when the tier is gone and `javascript: stored runner kept (<reason>)` only when no pin is set, the default file is absent or cannot be registered, and a stored runner still serves it. If the layout line reads `checkout` for a binary you installed, the executable could not be resolved at start (for example it was replaced while running); the warning above the line gives the reason, and restarting the process fixes it.
 
 ### `422 invalid-source` on a JavaScript or Python upload
 

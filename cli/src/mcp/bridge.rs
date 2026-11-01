@@ -2950,7 +2950,7 @@ mod tests {
 
     const DISCOVERY_WS_ROWCREATE_TEMPLATE: &[u8] = br#"{"service": {}, "verbs": [{"route": "ws/{id}:rowCreate", "verb": {"name": "rowCreate", "kind": "action"}}]}"#;
 
-    /// The T21.47 fix, end to end: discovery advertises the route ONLY as a wildcard
+    /// The wildcard-route fix, end to end: discovery advertises the route ONLY as a wildcard
     /// template (`ws/{id}:rowCreate` — exactly what a real ws-engine host does), but the
     /// caller passes the CONCRETE route it actually wants
     /// (`ws/m11fixture:rowCreate`, matching `scripts/smoke-workspace.sh`'s working
@@ -3033,7 +3033,7 @@ mod tests {
     /// The unknown-route error, once the wildcard-template match ALSO fails, must still
     /// name the route and the discovery source, and now additionally points a caller at
     /// the wildcard-template possibility instead of steering them toward retyping the
-    /// literal template (the exact trap `task-T21.47-verbinvoke-investigation.md`
+    /// literal template (the exact trap this test
     /// documents: the OLD message's "exactly as discovery advertises it" language led
     /// straight to sending the literal `{id}` text).
     #[tokio::test]

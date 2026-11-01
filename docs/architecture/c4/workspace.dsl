@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 49.0.4" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -60,6 +60,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
+                    install_layout = component "install_layout" "Install layout and script-runner lookup." "Rust module" "Component"
                     keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"
                     main = component "main" "Thin binary entry point for the stock restactd server." "Rust module" "Component"
@@ -72,6 +73,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
                     reown = component "reown" "The ownership-recovery engine both doors share: POST /admin/reown ([crate::admin_reown])…" "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
+                    runner_pin = component "runner_pin" "The runner tiers and the runner hashes a release build bakes in." "Rust module" "Component"
                     secrets = component "secrets" "The seam for external secrets backends, and the mediation in front of them." "Rust module" "Component"
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
@@ -116,6 +118,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
+                listen = component "listen" "Subscriptions/listen (2026-07-28): the slots for live listen streams and the tools/list_changed fan-out to them…" "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
@@ -169,6 +172,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_app_state_executors = restactd.host.app_state -> restactd.host.executors "uses" "" "Minor"
         r_app_state_shared_state = restactd.host.app_state -> restactd.host.shared_state "uses" "" "Minor"
         r_bootstrap_auth = restactd.host.bootstrap -> restactd.host.auth "uses" "" "Minor"
+        r_bootstrap_install_layout = restactd.host.bootstrap -> restactd.host.install_layout "uses" "" "Minor"
         r_bootstrap_lib = restactd.host.bootstrap -> restactd.host.lib "uses" "" "Minor"
         r_bootstrap_policy = restactd.host.bootstrap -> restactd.host.policy "uses" "" "Minor"
         r_bootstrap_store = restactd.host.bootstrap -> restactd.host.store "uses" "" "Minor"
@@ -220,6 +224,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_grants_store = restactd.host.grants -> restactd.host.store "uses"
         r_guest_log_sync = restactd.host.guest_log -> restactd.host.sync "uses" "" "Minor"
         r_http_util_wasm_exec = restactd.host.http_util -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
         r_invoke_shared_state = restactd.host.invoke -> restactd.host.shared_state "uses" "" "Minor"
         r_lib_app_state = restactd.host.lib -> restactd.host.app_state "uses" "" "Minor"
@@ -361,6 +366,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.bridge -> mcp.bridge.admin_tools "uses"
         mcp.bridge.bridge -> mcp.bridge.forge "uses"
         mcp.bridge.bridge -> mcp.bridge.guide "uses"
+        mcp.bridge.bridge -> mcp.bridge.listen "uses"
         mcp.bridge.bridge -> mcp.bridge.openapi "uses"
         mcp.bridge.bridge -> mcp.bridge.problem "uses"
         mcp.bridge.bridge -> mcp.bridge.resources "uses"
@@ -545,6 +551,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
+            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -555,13 +562,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
+            include restactd.host.install_layout
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
@@ -570,9 +578,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.store
             exclude r_egress_store
-            exclude r_events_store
             exclude r_page_token_store
             autoLayout tb
         }
@@ -580,10 +588,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
+            include restactd.host.runner_pin
             include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.shared_state

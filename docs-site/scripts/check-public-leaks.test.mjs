@@ -30,9 +30,9 @@ test('embargo: every issue and PR reference is refused, in every form, word-boun
   }
 });
 
-test('embargo: ADR-0120 and ADR-0121, as names and filename prefixes', () => {
-  for (const t of ['ADR-0120', 'see ADR-0121 for', 'spec/decisions/0120-foo.md', '0121-bar.md']) assert.ok(hits(t).length > 0, t);
-  for (const t of ['ADR-01200', '10120-x', '0119-x.md']) assert.deepEqual(hits(t), [], t);
+test('embargo: ADR-0120 and ADR-0121 are refused as ADR ids and decision paths', () => {
+  for (const t of ['ADR-0120', 'see ADR-0121 for', 'spec/decisions/0120-foo.md']) assert.ok(hits(t).length > 0, t);
+  for (const t of ['ADR-01200', '10120-x', '0119-x.md', '0121-bar.md']) assert.deepEqual(hits(t), [], t);
 });
 
 test('embargo: any spec/decisions/ path is a leak', () => {
@@ -41,10 +41,11 @@ test('embargo: any spec/decisions/ path is a leak', () => {
 });
 
 test('embargo: cross-repository references and ADR spellings', () => {
-  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
-    'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121', 'the known gaps', 'a known gap']) {
+  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'stackumi#687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
+    'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121']) {
     assert.ok(hits(t).length > 0, t);
   }
+  for (const t of ['the known gaps', 'a known gap']) assert.deepEqual(hits(t), [], t);
   for (const t of ['HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
     assert.deepEqual(hits(t), [], t);
   }
@@ -55,13 +56,14 @@ test('embargo: the published event-name rule passes now that its fix has shipped
 });
 
 test('embargo: phrases, emails and private hostnames', () => {
-  for (const t of ['a residual risk remains', 'Residual Risk', 'the H5b gap', 'H8 item', 'chris@example.com', 'pathfinder', 'host.tail1234.ts.net', 'join the tailnet', 'mailto:chris@example.com', 'k3d-dev-registry:5050', 'ssh chris@discovery', 'ssh discovery', 'kubectl --context discovery get pods', 'discovery.local']) {
+  for (const t of ['chris@example.com', 'pathfinder', 'host.tail1234.ts.net', 'join the tailnet', 'mailto:chris@example.com', 'k3d-dev-registry:5050', 'ssh chris@discovery', 'ssh discovery', 'kubectl --context discovery get pods', 'discovery.local']) {
     assert.ok(hits(t).length > 0, t);
   }
+  for (const t of ['a residual risk remains', 'Residual Risk', 'the H5b gap', 'H8 item']) assert.deepEqual(hits(t), [], t);
 });
 
-test('embargo: the paging cursor field name is a leak, word-bounded', () => {
-  assert.ok(hits('"next":{"orderValue":"02"}').length > 0);
+test('embargo: the paging cursor field name is not a leak', () => {
+  assert.deepEqual(hits('"next":{"orderValue":"02"}'), []);
   assert.deepEqual(hits('the orderValues are sorted'), []);
 });
 
@@ -83,15 +85,17 @@ test('embargo: design-record ids are refused in every spelling', () => {
   for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
 });
 
-const SHIPPED_ALLOW = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
 const TROUBLE = 'operate/troubleshooting/index.html';
-const scanFile = (rel, text) => scan(text, EMBARGO, SHIPPED_ALLOW, rel);
 
+// A fixture allow list (three quoted server messages, scoped to the troubleshooting page and llms-full.txt) that
+// exercises the allow mechanism independently of what embargo.json ships.
 const MSGS = [
   'is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)',
   'a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.',
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
+const FIXTURE_ALLOW = MSGS.map((text) => ({ file: '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$', text, max: 2, why: 'fixture' }));
+const scanFile = (rel, text) => scan(text, EMBARGO, FIXTURE_ALLOW, rel);
 
 test('allow: the three quoted server messages pass on the troubleshooting page and llms-full.txt only', () => {
   for (const q of MSGS) {
@@ -99,14 +103,13 @@ test('allow: the three quoted server messages pass on the troubleshooting page a
     assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
-  assert.equal(SHIPPED_ALLOW.length, 3);
-  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$'));
   for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
-  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
+  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'a path outside `file` fails');
 });
 
-test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {
-  for (const a of SHIPPED_ALLOW) {
+test('allow: each shipped and fixture text holds only id hits, and none is an embargoed record', () => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
+  for (const a of [...shipped, ...FIXTURE_ALLOW]) {
     const raw = scan(a.text, EMBARGO);
     assert.ok(raw.length > 0 && raw.every((h) => /^ADR/i.test(h.match)), a.text);
     assert.deepEqual(scan(a.text, EMBARGO, [a], TROUBLE), [], a.text);
@@ -131,6 +134,12 @@ test('allow: the same id in other text fails, even on the troubleshooting page',
 });
 
 const ALL = MSGS.map((m) => `<p>${m}</p>`).join('');
+// The shipped patterns with the fixture allow list, for the CLI tests that exercise allow entries.
+const fixtureDeny = () => {
+  const f = path.join(dist({}), 'deny.json');
+  fs.writeFileSync(f, JSON.stringify({ patterns: EMBARGO, allow: FIXTURE_ALLOW }));
+  return f;
+};
 
 test('CLI: an allow entry whose text occurs nowhere fails as stale', () => {
   const d = dist({ 'a.html': 'ok', 'b.html': 'gone here' });
@@ -145,9 +154,6 @@ test('CLI: an allow entry whose text occurs nowhere fails as stale', () => {
   assert.equal(run([{ file: '^nofile$', text: 'gone', why: 'w' }]).status, 1);
   assert.equal(run([{ file: '^b\\.html$', text: 'gone', why: 'w' }]).status, 0);
   assert.equal(run([{ file: '^(?:a|b)\\.html$', text: 'gone', why: 'w' }]).status, 0);
-  const shipped = cli('--dir', dist({ [TROUBLE]: `<p>${MSGS[0]}</p>` }));
-  assert.equal(shipped.status, 1, 'shipped entries missing from the page are stale');
-  assert.match(shipped.stderr, /matched nothing/);
 });
 
 test('CLI: a malformed allow entry exits 2', () => {
@@ -163,13 +169,14 @@ test('CLI: a malformed allow entry exits 2', () => {
 });
 
 test('CLI: ids fail the gate; the troubleshooting contexts pass only at their own path', () => {
+  const deny = fixtureDeny();
   const ok = dist({ [TROUBLE]: ALL, 'index.html': '<p>ADRs and ADR</p>' });
-  assert.equal(cli('--dir', ok).status, 0);
-  assert.equal(cli('--dir', dist({ [TROUBLE]: ALL })).status, 0);
+  assert.equal(cli('--dir', ok, '--denylist', deny).status, 0);
+  assert.equal(cli('--dir', dist({ [TROUBLE]: ALL }), '--denylist', deny).status, 0);
   const bad1 = dist({ [TROUBLE]: `${ALL}<p>see ADR-0117</p>` });
-  assert.equal(cli('--dir', bad1).status, 1);
-  const bad2 = dist({ 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
-  const r = cli('--dir', bad2);
+  assert.equal(cli('--dir', bad1, '--denylist', deny).status, 1);
+  const bad2 = dist({ [TROUBLE]: ALL, 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
+  const r = cli('--dir', bad2, '--denylist', deny);
   assert.equal(r.status, 1);
   assert.match(r.stdout, /http-api\/index\.html: ADR-0071/);
   assert.match(r.stdout, /x\/y\.json: ADR-0117/);
@@ -189,14 +196,14 @@ function dist(files) {
 const cli = (...a) => spawnSync(process.execPath, [CHECK, ...a], { encoding: 'utf8' });
 
 test('CLI: clean tree exits 0', () => {
-  const d = dist({ 'index.html': '<p>The discovery document.</p>', 'a/b.json': '{"x":1}', [TROUBLE]: ALL });
+  const d = dist({ 'index.html': '<p>The discovery document.</p>', 'a/b.json': '{"x":1}', [TROUBLE]: '<p>Host is not allowed</p>' });
   assert.equal(cli('--dir', d).status, 0);
 });
 
 test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; css and js are not scanned', () => {
   const d = dist({
     'index.html': '<p>ok</p>', 'deep/page/index.html': '<p>see #123</p>', 'robots.txt': 'pathfinder',
-    'sitemap.xml': '<a>restact#456</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #123', 'x.css': 'tailscale',
+    'sitemap.xml': '<a>restact#456</a>', 'pagefind/meta.json': '{"t":"tailnet"}', 'app.js': 'pathfinder #123', 'x.css': 'tailscale',
   });
   const r = cli('--dir', d);
   assert.equal(r.status, 1);
@@ -204,7 +211,7 @@ test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; css and js ar
   assert.match(o, /deep\/page\/index\.html: #123/);
   assert.match(o, /robots\.txt: pathfinder/);
   assert.match(o, /sitemap\.xml: restact#456/);
-  assert.match(o, /pagefind\/meta\.json: residual risk/);
+  assert.match(o, /pagefind\/meta\.json: tailnet/);
   assert.doesNotMatch(o, /app\.js|x\.css/);
 });
 

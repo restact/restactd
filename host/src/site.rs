@@ -76,16 +76,17 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
 }
 
 /// Serve a curated repository document so the static site's in-repo links
-/// resolve same-origin (the OpenAPI extension, the ADRs, the examples
-/// and conformance sources). Read-only and confined to a
-/// safelist of top-level directories, with a canonicalized containment check —
-/// a request can never escape the repo root via `..` or a symlink.
+/// resolve same-origin (the OpenAPI extension, the examples, the
+/// conformance sources and the WIT). Read-only and confined to a
+/// safelist of top-level directories, with a canonicalized containment check:
+/// a request can never leave the safelisted directory it names, or the repo
+/// root, via `..` or a symlink.
 ///
 /// `root` is the repository root: `None` is the process
 /// working directory, which is what the host serves from; `Some(root)` lets a
 /// test serve a fixture tree instead of the live repo.
 pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> Response {
-    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
@@ -98,17 +99,19 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
         return nope();
     }
     let rel = rel.trim_end_matches('/');
-    let (target, base) = match &root {
-        Some(r) => (r.join(rel), std::fs::canonicalize(r)),
-        None => (std::path::PathBuf::from(rel), std::env::current_dir()),
+    let (target, root_dir, base) = match &root {
+        Some(r) => (r.join(rel), std::fs::canonicalize(r), std::fs::canonicalize(r.join(first))),
+        None => (std::path::PathBuf::from(rel), std::env::current_dir(), std::fs::canonicalize(first)),
     };
     let canon = match std::fs::canonicalize(&target) {
         Ok(c) => c,
         Err(_) => return nope(),
     };
-    // The resolved path must stay inside the repo root (current working dir by default).
-    match base {
-        Ok(base) if canon.starts_with(&base) => {}
+    // The resolved path must stay inside the safelisted directory it was asked under, so a
+    // symlink there cannot reach an unlisted directory or a file at the root, and that
+    // directory must itself resolve strictly inside the root (current working dir by default).
+    match (root_dir, base) {
+        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && base != root_dir && canon.starts_with(&base) => {}
         _ => return nope(),
     }
     if canon.is_dir() {
@@ -154,7 +157,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 /// A minimal dark-themed listing for a safelisted repository directory (the site
-/// links to a few directory roots, e.g. /openapi/ and /spec/decisions/).
+/// links to a few directory roots, e.g. /openapi/ and /conformance/).
 fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
     let esc = |s: &str| {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -409,8 +412,9 @@ mod tests {
         for (path, why) in [
             ("/", "empty first segment"),
             ("/src/main.rs", "non-safelisted dir"),
-            ("/spec/../Cargo.toml", "traversal segment"),
-            ("/spec/does-not-exist.md", "missing file"),
+            ("/docs/../Cargo.toml", "traversal segment"),
+            ("/docs/does-not-exist.md", "missing file"),
+            ("/spec/decisions/README.md", "spec is not safelisted, even for a file that exists"),
         ] {
             let resp = repo_doc(path.parse().unwrap()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{why}");
@@ -431,6 +435,95 @@ mod tests {
         assert_eq!(body_string(resp).await, "fixture");
         let resp = repo_doc_in(r, "/docs/leak.md".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A symlink in a safelisted dir that resolves elsewhere inside the root (an unlisted
+    /// dir, or a root file) is refused: containment is per safelisted dir, not the root.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_a_symlink_out_of_its_safelisted_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
+        std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::create_dir(root.path().join("wit")).unwrap();
+        std::fs::write(root.path().join("wit/w.wit"), "package x;").unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(root.path().join(to), root.path().join(at)).unwrap();
+        link("spec/decisions/0001-x.md", "docs/adr.md");
+        link("spec", "docs/spec");
+        link("Cargo.toml", "docs/cargo.toml");
+        link("wit/w.wit", "docs/w.wit");
+        let r = Some(root.path().to_path_buf());
+        for path in ["/docs/adr.md", "/docs/spec/decisions/0001-x.md", "/docs/spec", "/docs/cargo.toml", "/docs/w.wit"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} escapes docs/ and must be refused");
+            assert!(!body_string(resp).await.contains("ADR-FIXTURE-CONTENT"), "{path} leaked");
+        }
+        // Control: the target itself is served through its own safelisted dir.
+        let resp = repo_doc_in(r, "/wit/w.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A safelisted dir that is itself a symlink out of the root is refused whole.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_a_safelisted_dir_that_links_out_of_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "OUTSIDE-SECRET").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("docs")).unwrap();
+        let r = Some(root.path().to_path_buf());
+        for path in ["/docs/secret.md", "/docs", "/docs/"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} leaves the root");
+            assert!(!body_string(resp).await.contains("OUTSIDE-SECRET"), "{path} leaked");
+        }
+        // A safelisted dir that resolves to the root itself would reopen every root file.
+        let flat = tempfile::tempdir().unwrap();
+        std::fs::write(flat.path().join("Cargo.toml"), "[package]").unwrap();
+        std::os::unix::fs::symlink(".", flat.path().join("docs")).unwrap();
+        let f = Some(flat.path().to_path_buf());
+        for path in ["/docs/Cargo.toml", "/docs", "/docs/"] {
+            let resp = repo_doc_in(f.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} resolves to the root");
+        }
+    }
+
+    /// A symlink that stays inside its own safelisted dir is still served.
+    #[tokio::test]
+    async fn repo_doc_in_serves_a_symlink_within_its_safelisted_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        std::fs::write(root.path().join("docs/sub/a.md"), "INSIDE").unwrap();
+        std::os::unix::fs::symlink("sub/a.md", root.path().join("docs/alias.md")).unwrap();
+        let resp = repo_doc_in(Some(root.path().to_path_buf()), "/docs/alias.md".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "INSIDE");
+    }
+
+    /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
+    /// same-origin, whether or not the file exists, and its listing is refused too.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_spec_even_when_it_exists() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
+        std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
+        let r = Some(root.path().to_path_buf());
+        // An empty root answers the same paths: the 404 must not differ by whether the file exists.
+        let empty = tempfile::tempdir().unwrap();
+        let e = Some(empty.path().to_path_buf());
+        for path in ["/spec/decisions/0001-x.md", "/spec", "/spec/", "/spec/decisions", "/spec/decisions/"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
+            let body = body_string(resp).await;
+            assert!(!body.contains("ADR-FIXTURE-CONTENT"), "{path} leaked: {body}");
+            let absent = body_string(repo_doc_in(e.clone(), path.parse().unwrap()).await).await;
+            assert_eq!(body, absent, "{path}: the 404 must not reveal that the file exists");
+        }
+        // Control: a safelisted dir in the same root is still served.
+        std::fs::create_dir(root.path().join("wit")).unwrap();
+        std::fs::write(root.path().join("wit/w.wit"), "package x;").unwrap();
+        let resp = repo_doc_in(r, "/wit/w.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]

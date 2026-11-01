@@ -46,6 +46,16 @@ esac
 STUB
 chmod +x "$STUBBIN/uname"
 
+# sysctl: only `-n sysctl.proc_translated` matters (Rosetta detection). Prints
+# $FAKE_SYSCTL_OUT (nothing when unset) and exits $FAKE_SYSCTL_RC (default 0),
+# so a test can model 1, 0, a missing key (empty + failure) or a broken sysctl.
+cat >"$STUBBIN/sysctl" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${FAKE_SYSCTL_OUT:-}" ] && printf '%s\n' "$FAKE_SYSCTL_OUT"
+exit "${FAKE_SYSCTL_RC:-0}"
+STUB
+chmod +x "$STUBBIN/sysctl"
+
 # curl: never touches the network. Honors "-o <path>" by writing
 # $CURL_FIXTURE_CONTENT there; records every invocation to $CURL_LOG; fails
 # with a curl-like exit code when $CURL_SHOULD_FAIL=1 (simulated download
@@ -91,7 +101,11 @@ for a in "$@"; do
   [ "$prev" = "--dir" ] && dir="$a"
   prev="$a"
 done
-printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$dir/$pat"
+if [ -n "${CURL_FIXTURE_FILE:-}" ]; then
+  cp "$CURL_FIXTURE_FILE" "$dir/$pat"   # a real (binary) tarball; a shell variable cannot hold its NUL bytes
+else
+  printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$dir/$pat"
+fi
 exit 0
 STUB
 chmod +x "$STUBBIN/gh"
@@ -216,6 +230,11 @@ if [ -f "$CURL_LOG2" ]; then
 else
   pass "empty-tag cargo fallback: curl was never invoked"
 fi
+if grep -q 'several minutes' "$TMP/s2.err" && ! grep -q '30s' "$TMP/s2.err"; then
+  pass "cargo fallback warns a cold build takes several minutes"
+else
+  fail "cargo fallback should say 'several minutes' (not ~30s), stderr: $(cat "$TMP/s2.err")"
+fi
 if [ -f "$CARGO_LOG2" ] && ! grep -q -- '--tag' "$CARGO_LOG2"; then
   pass "empty-tag cargo fallback: cargo install omits --tag (plain HEAD)"
 else
@@ -331,6 +350,59 @@ else
 fi
 
 # ============================================================================
+# 4c. Darwin x86_64 under Rosetta (sysctl.proc_translated = 1) is really Apple
+#     silicon: it takes the aarch64-apple-darwin prebuilt. Any other answer
+#     (0, missing key, failing or absent sysctl) stays x86_64 -> cargo fallback.
+# ============================================================================
+run_darwin_x86() { # <name> [env VAR=VAL ...]; leaves stderr in $TMP/<name>.err, logs in $TMP/<name>-{gh,cargo}.log
+  local name="$1"; shift
+  local s; s="$(scratch_bootstrap "$name")"
+  write_pins "$(dirname "$s")" "v1.2.3" "deadbeef"
+  env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$(fresh_cache_home "$name")" \
+    GH_LOG="$TMP/$name-gh.log" CARGO_LOG="$TMP/$name-cargo.log" \
+    FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 "$@" \
+    "$s" mcp >/dev/null 2>"$TMP/$name.err"
+}
+
+run_darwin_x86 s4c-rosetta FAKE_SYSCTL_OUT=1 || true
+if grep -q 'unsupported platform' "$TMP/s4c-rosetta.err" \
+  || ! grep -q 'restact-v1.2.3-aarch64-apple-darwin.tar.gz' "$TMP/s4c-rosetta-gh.log" 2>/dev/null; then
+  fail "Rosetta (proc_translated=1): expected the aarch64-apple-darwin download, gh log: $(cat "$TMP/s4c-rosetta-gh.log" 2>/dev/null), stderr: $(cat "$TMP/s4c-rosetta.err")"
+else
+  pass "Darwin x86_64 under Rosetta selects aarch64-apple-darwin"
+fi
+
+for cell in "s4c-zero:FAKE_SYSCTL_OUT=0" "s4c-missing:FAKE_SYSCTL_RC=1" "s4c-broken:FAKE_SYSCTL_OUT=garbage FAKE_SYSCTL_RC=2"; do
+  name="${cell%%:*}"
+  # shellcheck disable=SC2086
+  run_darwin_x86 "$name" ${cell#*:} || true
+  if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/$name.err" && [ ! -e "$TMP/$name-gh.log" ]; then
+    pass "Darwin x86_64, native ($name): stays x86_64, cargo fallback"
+  else
+    fail "Darwin x86_64 native ($name): expected the unsupported-platform fallback, stderr: $(cat "$TMP/$name.err")"
+  fi
+done
+
+# No sysctl on PATH at all (not even the host's): same answer. Symlink only the
+# tools the script needs into a private bin dir.
+NOSYSCTL_BIN="$TMP/nosysctl-bin"
+mkdir -p "$NOSYSCTL_BIN"
+cp "$STUBBIN/uname" "$STUBBIN/curl" "$STUBBIN/cargo" "$STUBBIN/gh" "$NOSYSCTL_BIN/"
+for t in bash env awk tr head mkdir rm cat dirname sha256sum tar chmod mktemp mv; do
+  p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$NOSYSCTL_BIN/$t"
+done
+S4D="$(scratch_bootstrap s4d-nosysctl)"
+write_pins "$(dirname "$S4D")" "v1.2.3" "deadbeef"
+env -i PATH="$NOSYSCTL_BIN" HOME="$TMP" XDG_CACHE_HOME="$(fresh_cache_home s4d-nosysctl)" \
+  CARGO_LOG="$TMP/s4d-cargo.log" FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 \
+  "$S4D" mcp >/dev/null 2>"$TMP/s4d.err" || true
+if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4d.err"; then
+  pass "Darwin x86_64 with no sysctl on PATH: stays x86_64, cargo fallback"
+else
+  fail "Darwin x86_64, sysctl absent: expected the unsupported-platform fallback, stderr: $(cat "$TMP/s4d.err")"
+fi
+
+# ============================================================================
 # 5. Cache hit (a previously-verified extract already sits in the cache) ->
 #    execs straight from cache, skipping curl AND cargo entirely.
 # ============================================================================
@@ -340,12 +412,12 @@ CACHE5="$(fresh_cache_home s5-cachehit)"
 CARGO_LOG5="$TMP/s5-cargo.log"
 CURL_LOG5="$TMP/s5-curl.log"
 CACHED_DIR="$CACHE5/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu"
-mkdir -p "$CACHED_DIR"
-cat >"$CACHED_DIR/restact" <<'BIN'
+mkdir -p "$CACHED_DIR/bin"
+cat >"$CACHED_DIR/bin/restact" <<'BIN'
 #!/usr/bin/env bash
 echo "cache-hit-ran $*"
 BIN
-chmod +x "$CACHED_DIR/restact"
+chmod +x "$CACHED_DIR/bin/restact"
 
 out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE5" \
   CARGO_LOG="$CARGO_LOG5" CURL_LOG="$CURL_LOG5" \
@@ -383,6 +455,11 @@ else
     pass "no cargo on PATH: clear stderr diagnostic + nonzero exit"
   else
     fail "expected a 'cargo not found' diagnostic, got: $(cat "$TMP/s6.err")"
+  fi
+  if grep -q 'RESTACT_MCP_BOOTSTRAP_BIN' "$TMP/s6.err" && ! grep -q 'wait for a released binary' "$TMP/s6.err"; then
+    pass "no cargo on PATH: the message names RESTACT_MCP_BOOTSTRAP_BIN, no 'wait for a released binary'"
+  else
+    fail "no-cargo message should point at RESTACT_MCP_BOOTSTRAP_BIN and not say to wait for a release, got: $(cat "$TMP/s6.err")"
   fi
 fi
 
@@ -484,6 +561,64 @@ if grep -q 'CARGO_NET_GIT_FETCH_WITH_CLI=true' "$CARGO_LOG9"; then
 else
   fail "cargo fallback must set CARGO_NET_GIT_FETCH_WITH_CLI=true: $(cat "$CARGO_LOG9" 2>/dev/null)"
 fi
+
+# ============================================================================
+# 10. The release tarball layout (restact#485 T12): restact-<tag>-<target>/bin/restact, next to
+#     share/ and the licences. The bootstrap execs bin/restact; a tarball in the old flat layout
+#     (restact-<tag>-<target>/restact) is NOT exec'd: it is diagnosed and falls back to cargo.
+# ============================================================================
+mk_tarball() { # mk_tarball OUT LAYOUT(bin|flat) : a real .tar.gz whose binary prints "tarball-<layout>-ran ARGS"
+  local out="$1" layout="$2" d
+  d="$TMP/mk-$layout/restact-v1.2.3-x86_64-unknown-linux-gnu"
+  rm -rf "$TMP/mk-$layout"; mkdir -p "$d"
+  if [ "$layout" = bin ]; then
+    mkdir -p "$d/bin" "$d/share/restact"
+    # Each tarball binary drops a marker when it runs, so "the flat binary never ran" is observable.
+    printf '#!/usr/bin/env bash\n: > "%s"\necho "tarball-bin-ran $*"\n' "$TMP/s10-bin-ran" >"$d/bin/restact"; chmod +x "$d/bin/restact"
+    printf 'MIT\n' >"$d/LICENSE-MIT"
+  else
+    printf '#!/usr/bin/env bash\n: > "%s"\necho "tarball-flat-ran $*"\n' "$TMP/s10-flat-ran" >"$d/restact"; chmod +x "$d/restact"
+  fi
+  tar -C "$TMP/mk-$layout" -czf "$out" restact-v1.2.3-x86_64-unknown-linux-gnu
+}
+sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
+
+for LAYOUT in bin flat; do
+  S10="$(scratch_bootstrap s10-$LAYOUT)"
+  TB10="$TMP/s10-$LAYOUT.tar.gz"; mk_tarball "$TB10" "$LAYOUT"
+  write_pins "$(dirname "$S10")" "v1.2.3" "$(sha_of "$TB10")"
+  CACHE10="$(fresh_cache_home s10-$LAYOUT)"
+  out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE10" \
+    GH_LOG="$TMP/s10-$LAYOUT-gh.log" CURL_FIXTURE_FILE="$TB10" CARGO_LOG="$TMP/s10-$LAYOUT-cargo.log" \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S10" mcp 2>"$TMP/s10-$LAYOUT.err")" || true
+  if [ "$LAYOUT" = bin ]; then
+    if [ "$out" = "tarball-bin-ran mcp" ]; then
+      pass "a verified tarball in the bin/ layout is extracted and bin/restact is exec'd"
+    else
+      fail "bin/ layout: expected 'tarball-bin-ran mcp', got '$out' (stderr: $(cat "$TMP/s10-bin.err"))"
+    fi
+    # The marker mechanism works: the bin/ binary really ran and left its marker (so the absence of the
+    # flat marker below is evidence, not a vacuous pass).
+    if [ -e "$TMP/s10-bin-ran" ]; then pass "the bin/ binary ran and left its marker (the marker mechanism is live)"
+    else fail "bin/ layout: the binary left no s10-bin-ran marker, so the flat marker check below proves nothing"; fi
+    if [ -x "$CACHE10/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu/bin/restact" ]; then
+      pass "the verified extract is cached at <tag>/restact-<tag>-<target>/bin/restact"
+    else
+      fail "bin/ layout: nothing cached at .../restact-v1.2.3-x86_64-unknown-linux-gnu/bin/restact"
+    fi
+  else
+    if [ "$out" = "cargo-fallback-restact-ran mcp" ] && [ ! -e "$TMP/s10-flat-ran" ]; then
+      pass "a tarball in the old flat layout is not exec'd: the bootstrap falls back to cargo"
+    else
+      fail "flat layout must fall back to cargo, got '$out' (stderr: $(cat "$TMP/s10-flat.err"))"
+    fi
+    if [ -s "$TMP/s10-flat-cargo.log" ] && ! printf '%s' "$out" | grep -q tarball-flat-ran; then
+      pass "flat layout: cargo was invoked and the flat binary never ran"
+    else
+      fail "flat layout: expected the cargo fallback to have run"
+    fi
+  fi
+done
 
 if [ "$FAILURES" -gt 0 ]; then
   echo "test-restact-bootstrap: $FAILURES failure(s)" >&2

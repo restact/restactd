@@ -6,7 +6,7 @@
 //! The mechanism this relies on is settled, not re-derived here: rmcp 2.1.0's
 //! `StreamableHttpService` already threads each POST's `http::request::Parts` into
 //! `RequestContext.extensions` for every `ServerHandler` call
-//! (`.superpowers/sdd/m4-spike-report.md`, gitignored — throwaway spike research, not
+//! (throwaway spike research, not
 //! shipped), which is exactly what `crate::mcp::bearer::bearer_override` reads in `bridge.rs`. No
 //! axum middleware is needed for that to work — this module's whole job is just
 //! binding a listener and nesting rmcp's tower service under `/mcp`.

@@ -245,14 +245,17 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
 /// path (the service root, `:verb`) is canonical.
 fn non_canonical_object_path(route: &str) -> bool {
     let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    !object_path.is_empty() && object_path.split('/').any(str::is_empty)
+    !object_path.is_empty()
+        && object_path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
 }
 
 fn non_canonical_problem(route: &str) -> Response {
     problem(
         StatusCode::BAD_REQUEST,
         "invalid-input",
-        "the object path must be canonical: no empty segment and no leading or trailing '/'".into(),
+        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'".into(),
         route,
     )
 }
@@ -2135,7 +2138,7 @@ fn property_op_locked(
     }
 }
 
-/// M-1 (review-F2.md): every `DeployError::Io` (a durable-store write
+/// M-1: every `DeployError::Io` (a durable-store write
 /// refusal) becomes an HTTP 500 `store-error`, but the network body must
 /// never repeat the refusal's own text — `read_manifest_or_refuse`'s message
 /// (`store.rs`) can carry an absolute data-dir path and an operator
@@ -2408,9 +2411,9 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     for p in &props {
         // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
         // `$owner` would make the owner's own restatement of it a 409.
-        if p.name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(&p.name) {
             return Err(format!(
-                "property '{}' is reserved: names beginning '$' cannot be declared",
+                "property '{}' is reserved: names beginning '$' or '@' cannot be declared",
                 p.name
             ));
         }
@@ -2574,7 +2577,7 @@ mod store_error_tests {
         }
     }
 
-    /// M-1 (review-F2.md), both halves in one test: (a) the HTTP body a
+    /// M-1, both halves in one test: (a) the HTTP body a
     /// refused `DELETE :verb/code` returns is generic, write-worded, and
     /// path-free (no absolute data-dir path, no "restore … from a backup"
     /// remediation text — the review's own executed-body example showed both
