@@ -690,9 +690,91 @@ mod tests {
     fn yaml_12_octal_and_leading_zero_integers() {
         let v = yaml_value("a: 0o17\nb: 017\n");
         assert_eq!(v["a"], serde_json::json!(15));
-        // serde-saphyr 1.3 reads a leading-zero decimal through the YAML 1.2 float rule, so it
+        // the parser reads a leading-zero decimal through the YAML 1.2 float rule, so it
         // arrives as 17.0. The value is what is pinned, not the int/float type.
         assert!(v["b"].is_number());
         assert_eq!(v["b"].as_f64(), Some(17.0));
+    }
+
+    // ---- serde-saphyr effective parse limits ------------------------------------
+    // These pin the limits THIS crate gets from `serde_saphyr::Options::default()` (its default `Budget`), so a
+    // dependency bump that loosens any default fails here instead of silently widening what an
+    // operator-supplied or remote YAML document may cost. A bump that loosens a limit must also set it back
+    // explicitly. Pinned values (the parser's default `Budget`): max_depth 64, max_nodes 250_000, max_total_scalar_bytes 64 MiB,
+    // alias/anchor ratio 10x once there are >= 100 aliases, max_events 1_000_000.
+    mod yaml_limits {
+        use super::*;
+
+        /// Parse through the host's operator-supplied OpenAPI base loader (a `.yaml` file).
+        fn yaml_load(text: &str) -> anyhow::Result<serde_json::Value> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("base.yaml");
+            std::fs::write(&path, text).unwrap();
+            load_openapi_base(path.to_str().unwrap())
+        }
+
+        /// Block mappings nested `depth` levels: `a:\n  a:\n    a: 1`.
+        fn nested_block(depth: usize) -> String {
+            let mut s = String::new();
+            for i in 0..depth {
+                s.push_str(&" ".repeat(i * 2));
+                s.push_str("a:\n");
+            }
+            s.push_str(&" ".repeat(depth * 2));
+            s.push_str("v: 1\n");
+            s
+        }
+        /// Flow sequences nested `depth` levels: `[[[1]]]`.
+        fn nested_flow(depth: usize) -> String {
+            format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth))
+        }
+
+        // yaml_load(text) is the production entry this module pins; see each crate's wrapper.
+
+        #[test]
+        fn nesting_up_to_the_default_depth_is_accepted() {
+            yaml_load(&nested_block(32)).expect("32 levels of block nesting must parse");
+        }
+
+        #[test]
+        fn nesting_beyond_the_default_depth_of_64_is_refused() {
+            assert!(yaml_load(&nested_block(65)).is_err(), "65 block levels must be refused (limit 64)");
+            assert!(yaml_load(&nested_block(500)).is_err(), "500 block levels must be refused");
+            assert!(yaml_load(&nested_flow(500)).is_err(), "500 flow levels must be refused");
+        }
+
+        #[test]
+        fn a_document_with_more_than_250k_nodes_is_refused() {
+            let big = format!("[{}]\n", vec!["1"; 300_000].join(","));
+            assert!(yaml_load(&big).is_err(), "300k scalars exceed the 250k node budget");
+            let ok = format!("[{}]\n", vec!["1"; 1_000].join(","));
+            yaml_load(&ok).expect("1k scalars must parse");
+        }
+
+        #[test]
+        fn a_document_with_more_than_64_mib_of_scalar_text_is_refused() {
+            let huge = format!("k: \"{}\"\n", "x".repeat(70 * 1024 * 1024));
+            assert!(yaml_load(&huge).is_err(), "a 70 MiB scalar exceeds the 64 MiB scalar budget");
+        }
+
+        #[test]
+        fn alias_expansion_bombs_are_refused() {
+            // One anchor, thousands of aliases of it: the alias/anchor ratio guard (10x past 100 aliases).
+            let aliases = vec!["*a"; 2_000].join(",");
+            let ratio = format!("x: &a 1\ny: [{aliases}]\n");
+            assert!(yaml_load(&ratio).is_err(), "2000 aliases of one anchor must be refused");
+            // Classic nested expansion (each level references the previous ten times).
+            let mut lol = String::from("l0: &l0 [a,a,a,a,a,a,a,a,a,a]\n");
+            for i in 1..9 {
+                let p = i - 1;
+                lol.push_str(&format!("l{i}: &l{i} [{}]\n", vec![format!("*l{p}"); 10].join(",")));
+            }
+            assert!(yaml_load(&lol).is_err(), "a nested alias expansion bomb must be refused");
+        }
+
+        #[test]
+        fn ordinary_anchors_and_aliases_still_parse() {
+            yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
+        }
     }
 }

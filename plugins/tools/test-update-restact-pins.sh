@@ -130,6 +130,36 @@ else
   fail "gh PATH-shim: expected exit 0 (gh path succeeds, no same-file mv failure); stdout: $out; stderr: $(cat "$TMP/gh.err")"
 fi
 
+# --- 10. a multi-product release (restact#485): only the exact restact-<tag>-<target> lines count ---
+# The release ships restactd, restactd-full, restact and restact-conformance for each target, plus the
+# runners tarball, in one checksums.txt. The pins are for `restact` alone: a decoy whose name merely
+# starts or ends like the wanted asset must never be picked.
+MULTI="$REPO_ROOT/plugins/tools/testdata/checksums-release-fixture.txt"
+MPINS="$TMP/multi-pins.env"
+if "$UPDATER" v0.1.0 --checksums-file "$MULTI" --pins-file "$MPINS" >/dev/null 2>"$TMP/multi.err"; then
+  for pair in \
+    SHA256_X86_64_UNKNOWN_LINUX_GNU=bf78b8b091919bc138203e11c488f9c781dd5f62022087671a81cca763d0d382 \
+    SHA256_AARCH64_UNKNOWN_LINUX_GNU=20666d93ffdcf21f6045d5137024684fd8ecfc8a1c99f1d730763736823822c2 \
+    SHA256_AARCH64_APPLE_DARWIN=7ac34f7b3337af739666bab6b8c77da5dd2284208d0103accac3908fb347f0d0; do
+    if grep -qF "${pair%%=*}=\"${pair#*=}\"" "$MPINS"; then
+      pass "multi-product checksums: ${pair%%=*} is the restact asset's digest, not a decoy's"
+    else
+      fail "multi-product checksums: ${pair%%=*} wrong in $(cat "$MPINS")"
+    fi
+  done
+else
+  fail "multi-product checksums: updater failed: $(cat "$TMP/multi.err")"
+fi
+# restact's own lines removed, decoys left: the updater must fail rather than pick restactd / restact-conformance.
+grep -vE '  restact-v0\.1\.0-' "$MULTI" >"$TMP/multi-nobin.txt"
+if "$UPDATER" v0.1.0 --checksums-file "$TMP/multi-nobin.txt" --pins-file "$TMP/multi-nobin-pins.env" >/dev/null 2>"$TMP/multi-nobin.err"; then
+  fail "multi-product checksums without a restact asset: expected a failure, the updater succeeded"
+elif grep -q 'no entry for' "$TMP/multi-nobin.err"; then
+  pass "multi-product checksums without a restact asset: fails with 'no entry for', never picks a decoy"
+else
+  fail "multi-product checksums without a restact asset: failed for the wrong reason: $(cat "$TMP/multi-nobin.err")"
+fi
+
 if [ "$FAILURES" -gt 0 ]; then
   echo "test-update-restact-pins: $FAILURES failure(s)" >&2
   exit 1

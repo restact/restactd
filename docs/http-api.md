@@ -1,7 +1,7 @@
 # HTTP API
 
 The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [REST:ACT specification](https://github.com/stackumi/restact-specs), which also covers the conceptual model.
+are in the [REST:ACT specification](https://github.com/stackumi/restact), which also covers the conceptual model.
 
 All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
 unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
@@ -75,7 +75,7 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
 
 ```sh
-PUT /v1/docs/architecture        # store a JSON object of string-valued properties
+PUT /v1/docs/architecture        # store a JSON object of string properties; a null member removes one
 GET /v1/docs/architecture        # -> {"document": "# Architecture…", "title": "…"}
 ```
 
@@ -85,7 +85,7 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its string-valued fields (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, and a `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`; any other non-string value is `400`) (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
 per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
@@ -98,11 +98,12 @@ Boundaries:
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
-  through the data plane (every other is a reserved system field — `400`):
+  through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
   - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
@@ -125,7 +126,18 @@ Boundaries:
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
-  read or written through the data plane or `get-at`.
+  read or written through the data plane or `get-at`, and no verb can be deployed or invoked under
+  an `@` segment. A property name beginning `@` is reserved like one beginning `$`: a `PUT` member,
+  a secrets-mount `PUT` member, a verb write and a declaration with such a name are refused, and
+  reads never return one.
+- **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
+  percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
+  `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
+  `404` or `405` and does not echo the path. The `:verb/<property>` management routes and verb
+  deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
+  such a path as they refuse an `@` segment, and a compose target with one answers as a target that
+  resolves to no verb; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
+  name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
@@ -193,8 +205,8 @@ means the first page. `pageSize` may change between pages.
 string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not
 `ws/7` itself, which you read with `GET /v1/ws/7`. The value is form-decoded, so send a literal `+`
 as `%2B`. Two cases answer `400 invalid-input`: a prefix that does not end in `/` (`ws/7`), and one
-no listable path can begin with (a leading `/`, an empty segment such as `a//`, a segment that starts
-with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
+no listable path can begin with (a leading `/`, an empty segment such as `a//`, a `.` or `..` segment,
+a segment that starts with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
 page; a different prefix, or none, is the same `400`. Send `prefix` only when discovery advertises
 `object-listing-prefix`: a host without the token may ignore it and return the whole listing. On
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
@@ -270,6 +282,11 @@ re-declares it (an omitted value clears a previously-declared one); `PUT :verb/c
 preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
+
+`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
+verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
+of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
+deployed with a higher `fuel`.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
@@ -360,7 +377,7 @@ methods. The conventional (RECOMMENDED, not required) names:
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -476,7 +493,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact-specs).
+the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).
 
 ## Cross-cutting semantics
 
@@ -504,7 +521,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `507` | memory limit exceeded |
+| `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
@@ -587,7 +604,9 @@ malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj
 after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
 `If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
 once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
-plane described above.
+plane described above. On a secrets-mount path no method dispatches to an accessor, whether it is
+deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PUT` and `DELETE`, and
+`PATCH` and `POST` answer `405`.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
@@ -639,7 +658,7 @@ These routes are brief here; the guides carry the worked examples.
 |---|---|
 | `POST`/`GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped. See [Schedules and subscriptions](guides/schedules.md). |
 | `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object. See [Schedules and subscriptions](guides/schedules.md). |
-| `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Add authentication](guides/authentication.md). |
+| `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
@@ -710,7 +729,7 @@ POST /admin/reown   Content-Type: application/json
 A body is `400` when it has an unknown member; when `from` or `to` is missing, not a string, empty
 after trimming, has leading or trailing whitespace, or contains a control character; when
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
-data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
+data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `.` or `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
 boolean. `from: "anonymous"` is allowed.
 

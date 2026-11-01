@@ -20,9 +20,9 @@ make build-all             # host, example verbs, and both scripting-tier runner
 make run                   # serves http://127.0.0.1:8080
 ```
 
-`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
+`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
-Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml` and the workspace `rust-version`. `make check-toolchain-pin` fails if the three disagree.
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the Dockerfile builder stage's tag and digest. `make check-toolchain-pin` fails if they disagree.
 
 ## Formatting
 
@@ -33,7 +33,7 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 1. Fork the repository or create a branch from `main`. Do your work on that branch, not on `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
-4. CI runs on the pull request. A change that touches only pages under `docs/<section>/` (such as `docs/guides/`) or `docs-site/` skips the heavy jobs. A change to a top-level `docs/*.md` page, or to `docs/README.md`, still runs them, because the host seeds those pages at startup and the test suites read them.
+4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory, `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
 
 ## Tests are the source of truth
 
@@ -51,7 +51,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
-- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact-specs). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
 
 ## Secrets
 

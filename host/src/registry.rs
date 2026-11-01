@@ -422,9 +422,9 @@ impl Registry {
         object_path: &str,
         name: &str,
     ) -> Option<(PropertyDef, String, String)> {
-        // `$`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
+        // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
-        if name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(name) {
             return None;
         }
         let concrete = split_segments(object_path);
@@ -449,7 +449,7 @@ impl Registry {
     /// Backs the query ordering gate (restact#261): whether the caller can read the
     /// column on EVERY row is decided from these, without a per-path probe.
     pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
-        if name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
         let r = self.inner.read_safe();
@@ -614,7 +614,7 @@ impl Registry {
     /// Read-only existence check with the EXACT SAME filter [`Self::remove_exact`]
     /// applies (uploaded entry only, no ancestor walk, no native default) — used
     /// to decide whether a durable-store write is even attempted BEFORE any
-    /// registry mutation (I-1, review-F2.md: the store write must happen first,
+    /// registry mutation (I-1: the store write must happen first,
     /// so the "does this exist" question has to be answerable without removing
     /// it). A route with only a native default (no uploaded verb) reports
     /// `false` here, matching `remove_exact`'s own no-op outcome for that case —
@@ -891,6 +891,31 @@ fn render_path(path: &[Seg]) -> String {
 mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
+
+    /// `canonical_route` collapses exactly the spellings the registry treats as one route
+    /// (a wildcard's name, empty segments) and nothing else.
+    #[test]
+    fn canonical_route_collapses_aliases_and_nothing_more() {
+        for (raw, want) in [
+            ("a/{x}:go", "a/{id}:go"),
+            ("a/{y}:go", "a/{id}:go"),
+            ("a/{id}:go", "a/{id}:go"),
+            ("a//b:go", "a/b:go"),
+            ("/a/b:go", "a/b:go"),
+            ("/:get", ":get"),
+            (":get", ":get"),
+            ("k//m:go", "k/m:go"),
+            ("a/{x}/b:go", "a/{id}/b:go"),
+            ("t/a{b}:v", "t/a{b}:v"),
+            ("a/x:go", "a/x:go"),
+        ] {
+            assert_eq!(canonical_route(raw), want, "canonical_route({raw:?})");
+            assert_eq!(canonical_route(want), want, "idempotent on {want:?}");
+        }
+        for (a, b) in [("a/x:go", "a/{x}:go"), ("t/a{b}:v", "t/{b}:v"), ("a/{x}/b:go", "a/{y}/c:go"), ("a/b:go", "a/b:run")] {
+            assert_ne!(canonical_route(a), canonical_route(b), "{a:?} and {b:?} are different routes");
+        }
+    }
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
@@ -1217,7 +1242,7 @@ mod tests {
         assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
     }
 
-    // ---- R2-M1 (review-F2.md round 2): `exists_exact_uploaded`'s `!e.is_native`
+    // ---- R2-M1: `exists_exact_uploaded`'s `!e.is_native`
     // filter is a hand-kept copy of `remove_exact`'s own filter (F2's
     // `wasm_exec/manage.rs::remove` and `wasm_exec/data.rs`'s cascade both call
     // it as the pre-check before a store-first delete). If the two filters ever

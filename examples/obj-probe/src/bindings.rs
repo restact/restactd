@@ -177,11 +177,11 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST:ACT object-data access capability (ADR-0023).
+        /// REST:ACT object-data access capability.
         ///
         /// A verb reads and writes the declared data properties of the object it is
-        /// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
-        /// of the "world"/object-graph capability tier (concepts.md §6, ADR-0009),
+        /// bound to (`this`), ACL- and scope-aware. This is the first member
+        /// of the "world"/object-graph capability tier (concepts.md §6),
         /// previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
         /// specified.
         ///
@@ -192,7 +192,7 @@ pub mod rest_act {
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
         /// properties. The host enforces per-property scope (`instance`/`shared`),
-        /// write-once (`final`), and read/write ACLs (ADR-0020) against the
+        /// write-once (`final`), and read/write ACLs against the
         /// runs-as-caller principal — a verb can never read or write what the caller
         /// could not.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
@@ -230,10 +230,10 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// A keyset continuation cursor for `query` (ADR-0071). OPAQUE to the guest: a verb
+            /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
             /// threads the `cursor` it received back into the next `query` unmodified and never
             /// constructs or interprets one. The host seals the scan position with authenticated
-            /// encryption (ADR-0071, amended for restact#291): `order-value` carries the sealed
+            /// encryption: `order-value` carries the sealed
             /// token and `path` is always empty. The token is bound to the query (`prefix`,
             /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
             /// the host did not issue for that query and subject, or one whose `path` is not
@@ -305,7 +305,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The path of the bound object `this` — the CONCRETE object the verb was
-            /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+            /// invoked on, never the route pattern it was deployed at (feature
             /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
             /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
             /// can address its own object with `get-at`/`set-at`/`query`/`publish`
@@ -610,7 +610,7 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// Write a declared data property on ANOTHER object by path, ACL-gated
             /// against the runs-as-caller principal — the **cross-object write-policy
-            /// intersection** (ADR-0033): the write is permitted only if the CALLER could
+            /// intersection**: the write is permitted only if the CALLER could
             /// have written it via the data plane (`PUT /v1/<path>`), so a verb is never a
             /// confused deputy. Honors the target property's write ACL + `final`, the
             /// object-level `$policy.write` for undeclared properties, first-writer-owns,
@@ -732,7 +732,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Conditional write — a per-property compare-and-swap (ADR-0061, feature
+            /// Conditional write — a per-property compare-and-swap (feature
             /// `object-cas`). Write property `name` on the object at `path` to `value`
             /// ONLY IF its current committed value (exactly what `get-at` would return for
             /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
@@ -757,10 +757,10 @@ pub mod rest_act {
             /// not read an existing target gets the answer the same call gets when nothing is
             /// stored at the target, including the outcome of its comparison.
             ///
-            /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
-            /// amendment, 2026-08-08): while an invocation executes at that level, this
-            /// call fails with `unsupported-consistency` and performs no compare and no
-            /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+            /// REFUSED under the `atomic-invocation` consistency level: while an
+            /// invocation executes at that level, this call fails with
+            /// `unsupported-consistency` and performs no compare and no write. A
+            /// synchronous CAS commit cannot join a buffered frame — admitting
             /// it would durably commit a CAS *reference* mid-frame while its buffered
             /// *referent* waits for frame end, so a mere trap (no crash needed) could
             /// manufacture a durable dangling reference. The host also withdraws the
@@ -898,7 +898,189 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Enumerate the shape of the bound object `this` (ADR-0033): readable
+            /// Remove a data property of `this` (feature `object-remove`).
+            /// Afterwards it reads as a property that was never set: none, or, for an
+            /// `inherit` property, the inherited value or its default. Authorized
+            /// exactly as `set` of the same name. Returns an error on a write-ACL denial
+            /// (`forbidden`), a `final` property that is set (`property-final`), or an
+            /// instance-scoped name on a `this` that holds no data (`not-found`). A
+            /// `shared`-scoped name is removed from the verb's shared state, where
+            /// `set` writes it. Removing a property that is not set succeeds and
+            /// changes nothing. The host persists the removal only if the whole
+            /// invocation succeeds.
+            pub fn remove(name: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes6),
+                                    message: _rt::string_lift(bytes9),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Remove a data property of ANOTHER object by path (feature
+            /// `object-remove`), under the same cross-object write-policy intersection
+            /// as `set-at`: permitted only if the caller could have removed it through
+            /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
+            /// commits synchronously at the call (buffered at the `atomic-invocation`
+            /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+            /// to `remove`. Returns `not-found` when no object is stored at `path`: a
+            /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
+            /// `shared`-scoped properties.
+            pub fn remove_at(path: &str, name: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let ptr2 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove-at"]
+                        fn wit_import3(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import3(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, ptr2)
+                    };
+                    let l4 = i32::from(*ptr2.add(0).cast::<u8>());
+                    let result11 = match l4 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l5 = *ptr2
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l6 = *ptr2
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len7 = l6;
+                                let bytes7 = _rt::Vec::from_raw_parts(
+                                    l5.cast(),
+                                    len7,
+                                    len7,
+                                );
+                                let l8 = *ptr2
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr2
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes7),
+                                    message: _rt::string_lift(bytes10),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result11
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Enumerate the shape of the bound object `this`: readable
             /// properties + readable direct children + invokable verbs. Reflects the
             /// COMMITTED object state — a property written earlier in THIS invocation via
             /// `set` is not yet visible here (buffered writes merge only on success); use
@@ -1156,7 +1338,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Read the BINARY representation of the bound object `this` (ADR-0053): the
+            /// Read the BINARY representation of the bound object `this`: the
             /// `(content-type, bytes)` of its content-addressed `$blob`, or `none` when the
             /// object has no binary value or the caller may not read it (object-level read
             /// policy, same gate as `get`). Lets a verb transform stored media at read time
@@ -1293,7 +1475,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// An ordered, prefix-scoped, ACL-filtered, CURSOR-PAGINATED object query
-            /// (ADR-0071, feature `verb-object-query`) — the read counterpart to `set-at-if`.
+            /// (feature `verb-object-query`) — the read counterpart to `set-at-if`.
             /// Reads a whole page of objects' readable property maps in ONE host crossing,
             /// instead of the O(rows x properties) `get-at` loop a collection view otherwise
             /// costs, and optionally pushes ordering and an equality filter down to the host.
@@ -1317,7 +1499,7 @@ pub mod rest_act {
             ///
             /// Every row is filtered against the runs-as-caller principal by exactly the gate
             /// `get-at` applies (whole-object `$policy` read + per-property ACL, with the
-            /// inherited-policy resolution of ADR-0062) — the query is an ACCELERATOR, never a
+            /// inherited-policy resolution) — the query is an ACCELERATOR, never a
             /// widening of authority. Requires the `object` capability grant; a verb without it
             /// gets an empty page (deny-by-default, as `shape-at` does). It is a pure READ, so
             /// `function` verbs may call it.
@@ -1586,16 +1768,16 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST:ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability.
         ///
-        /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
-        /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
-        /// token claims. This is the same identity the host already evaluates for
-        /// execute-authorization and per-property ACLs — a verb can now READ it (for
-        /// audit logging, per-user data keying, personalization), never WIDEN it.
+        /// A read-only view of the authenticated caller (the runs-as-caller principal):
+        /// subject, anonymity, roles, scopes, and scalar token claims. This is the same
+        /// identity the host already evaluates for execute-authorization and
+        /// per-property ACLs — a verb can now READ it (for audit logging, per-user data
+        /// keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
-        /// like `object` (ADR-0023): the existing `host`/`compose`/`types` interfaces and
+        /// like `object`: the existing `host`/`compose`/`types` interfaces and
         /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
@@ -1688,7 +1870,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The caller's granted roles (ADR-0020 `role:` matcher), or empty.
+            /// The caller's granted roles (the `role:` policy matcher), or empty.
             pub fn roles() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -1746,7 +1928,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's granted scopes (the OAuth-style `scope` claim, split on
-            /// whitespace; ADR-0020 `scope:` matcher), or empty.
+            /// whitespace; the `scope:` policy matcher), or empty.
             pub fn scopes() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -1804,8 +1986,8 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's group memberships (the `groups` claim or the trusted
-            /// forwarded-groups header; ADR-0032 `group:` matcher), or empty. Added
-            /// additively, after the interface's first five functions (ADR-0033 precedent); advertised as the
+            /// forwarded-groups header; the `group:` policy matcher), or empty. Added
+            /// additively, after the interface's first five functions; advertised as the
             /// `caller-groups` feature so clients can probe before depending on it.
             pub fn groups() -> _rt::Vec<_rt::String> {
                 unsafe {
@@ -1921,7 +2103,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The frame originator (ADR-0084): the subject on whose behalf this whole
+            /// The frame originator: the subject on whose behalf this whole
             /// invocation TREE runs — the principal against which the outermost
             /// authority-switched frame's execute policy was checked (`runs-as-owner`,
             /// or the synthesized registrant for a server-initiated tree), threaded
@@ -1987,17 +2169,16 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The delegation actor (ADR-0109 D11): the identifier of the actor whose
-            /// grant bounds this frame, or none when no delegation bounds it.
-            /// Host-asserted, never derived from request input. Threaded through
-            /// composition, authority-switched frames, hooks fired by a delegated
-            /// write, firings of registrations made under delegation, and
-            /// asynchronous operations started under one; and present in any frame of
-            /// code installed under a delegation, whoever triggered it. None under the
-            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
-            /// actor's subject, or `client:<random>`): never the delegating subject.
-            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
-            /// feature.
+            /// The delegation actor: the identifier of the actor whose grant bounds
+            /// this frame, or none when no delegation bounds it. Host-asserted, never
+            /// derived from request input. Threaded through composition,
+            /// authority-switched frames, hooks fired by a delegated write, firings of
+            /// registrations made under delegation, and asynchronous operations started
+            /// under one; and present in any frame of code installed under a
+            /// delegation, whoever triggered it. None under the actor's own bearer
+            /// elsewhere. Discloses the actor id only (a principal actor's subject, or
+            /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
+            /// grant. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -2057,7 +2238,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See https://github.com/stackumi/restact-specs/blob/main/concepts.md §8 and the draft §Composition.
+        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
@@ -2337,12 +2518,12 @@ pub(crate) use __export_plugin_object_compose_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1412] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf8\x09\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1465] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xad\x0a\x01A\x02\x01\
 A\x12\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B+\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x10invocation-error\x01B/\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05verbs\x02\x04\0\x0cobje\
 ct-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\
 \x05\x01o\x02ss\x01p\x07\x01r\x03\x04paths\x0aproperties\x08\x0border-values\x04\
@@ -2352,25 +2533,26 @@ ct-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0
 ues\0\x12\x04\0\x03set\x01\x13\x01@\x02\x04paths\x04names\0\x0f\x04\0\x06get-at\x01\
 \x14\x01@\x03\x04paths\x04names\x05values\0\x12\x04\0\x06set-at\x01\x15\x01@\x04\
 \x04paths\x04names\x05values\x08expected\x0f\0\x12\x04\0\x09set-at-if\x01\x16\x01\
-@\0\0\x04\x04\0\x05shape\x01\x17\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x18\
-\x01p}\x01o\x02s\x19\x01k\x1a\x01@\0\0\x1b\x04\0\x09get-bytes\x01\x1c\x01@\x01\x04\
-paths\0\x1b\x04\0\x0cget-bytes-at\x01\x1d\x01k\x07\x01@\x06\x06prefixs\x08order-\
-by\x0f\x0adescending\x7f\x09predicate\x1e\x05limity\x06cursor\x0c\0\x0e\x04\0\x05\
-query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\x01B\x0e\x01ks\x01@\0\
-\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01\
-@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\
-\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07invoker\x01\x01\x04\0\x05\
-actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x03\x02\x03\0\0\x07pay\
-load\x01B\x07\x02\x03\x02\x01\x04\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\
-\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\
-\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x05\
-\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09l\
-og-level\x01B\x04\x02\x03\x02\x01\x08\x04\0\x09log-level\x03\0\0\x01@\x02\x05lev\
-el\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.\
-0\x05\x09\x01j\x01\x06\x01\x07\x01@\x01\x05input\x06\0\x0a\x04\0\x06invoke\x01\x0b\
-\x04\0+rest-act:plugin/plugin-object-compose@0.1.0\x04\0\x0b\x1b\x01\0\x15plugin\
--object-compose\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\
-\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+@\x01\x04names\0\x12\x04\0\x06remove\x01\x17\x01@\x02\x04paths\x04names\0\x12\x04\
+\0\x09remove-at\x01\x18\x01@\0\0\x04\x04\0\x05shape\x01\x19\x01@\x01\x04paths\0\x04\
+\x04\0\x08shape-at\x01\x1a\x01p}\x01o\x02s\x1b\x01k\x1c\x01@\0\0\x1d\x04\0\x09ge\
+t-bytes\x01\x1e\x01@\x01\x04paths\0\x1d\x04\0\x0cget-bytes-at\x01\x1f\x01k\x07\x01\
+@\x06\x06prefixs\x08order-by\x0f\x0adescending\x7f\x09predicate\x20\x05limity\x06\
+cursor\x0c\0\x0e\x04\0\x05query\x01!\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\
+\x01B\x0e\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-ano\
+nymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\
+\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07i\
+nvoker\x01\x01\x04\0\x05actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\
+\x03\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x04\x04\0\x07payload\x03\0\0\
+\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01\
+@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plug\
+in/compose@0.1.0\x05\x05\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\
+\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x08\x04\0\x09log-level\x03\
+\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-\
+act:plugin/host@0.1.0\x05\x09\x01j\x01\x06\x01\x07\x01@\x01\x05input\x06\0\x0a\x04\
+\0\x06invoke\x01\x0b\x04\0+rest-act:plugin/plugin-object-compose@0.1.0\x04\0\x0b\
+\x1b\x01\0\x15plugin-object-compose\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\
+\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

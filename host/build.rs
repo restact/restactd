@@ -1,5 +1,5 @@
 //! Build info for the `--version` line of the restactd and restact binaries (restact#478): commit, target, profile, features.
-//! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`
+//! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`, a malformed or half-set `RESTACT_BUILD_{JS,PY}_RUNNER_SHA`
 //! or a `RESTACT_RELEASE_VERSION` that is malformed or differs from the crate version does fail it
 //! (restact#523). Without the release variable the version token is `dev`.
 #[path = "build/buildinfo.rs"]
@@ -94,7 +94,27 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!(
-        "cargo:rustc-env=RESTACTD_BUILD_INFO={version} commit={commit} target={target} profile={profile} features={features}"
-    );
+    println!("cargo:rerun-if-env-changed=RESTACT_BUILD_JS_RUNNER_SHA");
+    println!("cargo:rerun-if-env-changed=RESTACT_BUILD_PY_RUNNER_SHA");
+    let js = std::env::var("RESTACT_BUILD_JS_RUNNER_SHA").unwrap_or_default();
+    let py = std::env::var("RESTACT_BUILD_PY_RUNNER_SHA").unwrap_or_default();
+    let pins = match buildinfo::parse_runner_pins(&js, &py) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("cargo:warning={e}");
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut info = format!("{version} commit={commit} target={target} profile={profile} features={features}");
+    // One channel (release.md 5.2): `baked_runner_sha` in src/runner_pin.rs reads these two values and the
+    // version line is built from the same ones. They are always emitted, empty when the build is not
+    // stamped, which also overrides any ambient RESTACT_BAKED_* variable in the build environment.
+    let (js, py) = pins.unwrap_or_default();
+    println!("cargo:rustc-env=RESTACT_BAKED_JS_RUNNER_SHA={js}");
+    println!("cargo:rustc-env=RESTACT_BAKED_PY_RUNNER_SHA={py}");
+    if !js.is_empty() {
+        info.push_str(&format!(" js-runner={js} py-runner={py}"));
+    }
+    println!("cargo:rustc-env=RESTACTD_BUILD_INFO={info}");
 }

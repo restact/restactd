@@ -320,6 +320,56 @@ def invoke(i):
         "cas_value_int": t(lambda: obj.set_at_if("val/a", "n", 5)),
         "cas_expected_int": t(lambda: obj.set_at_if("val/a", "n", "v", 5)),
         "cas_bad_kwarg": t(lambda: obj.set_at_if("val/a", "n", "v", bogus=1)),
+        "get_none": t(lambda: obj.get(None)),
+        "get_noargs": t(lambda: obj.get()),
+        "get_at_int": t(lambda: obj.get_at(1, "k")),
+        "get_at_one": t(lambda: obj.get_at("val/a")),
+        "set_no_value": t(lambda: obj.set("k")),
+        "set_value_int": t(lambda: obj.set("k", 5)),
+        "set_extra": t(lambda: obj.set("k", "v", "x")),
+        "set_at_no_value": t(lambda: obj.set_at("val/a", "n")),
+        "get_bytes_at_none": t(lambda: obj.get_bytes_at(None)),
+        "shape_at_int": t(lambda: obj.shape_at(1)),
+        "path_extra": t(lambda: obj.path(1)),
+        "claim_none": t(lambda: caller.claim(None)),
+        "claim_int": t(lambda: caller.claim(1)),
+        "subject_extra": t(lambda: caller.subject(1)),
+        "compose_none": t(lambda: compose(None)),
+        "compose_input_int": t(lambda: compose("v", 1)),
+        "publish_data_int": t(lambda: publish("t", "n", 1)),
+        "publish_data_none": t(lambda: publish("t", "n", None)),
+        "publish_extra": t(lambda: publish("t", "n", "{}", "x")),
+        "publish_bogus_kwarg": t(lambda: publish("t", "n", bogus=1)),
+    }'
+# A method name on the wrong receiver is an AttributeError, never another receiver's method.
+VAL_RECV='def t(f):
+    try:
+        f()
+        return "ran"
+    except AttributeError:
+        return "attribute-error"
+    except Exception as e:
+        return "other:" + str(e)[:60]
+def invoke(i):
+    return {
+        "caller_get": t(lambda: caller.get("a")),
+        "caller_set": t(lambda: caller.set("k", "v")),
+        "obj_subject": t(lambda: obj.subject()),
+        "obj_claim": t(lambda: obj.claim("a")),
+        "shape_get": t(lambda: obj.shape().get("a")),
+        "shape_set": t(lambda: obj.shape().set("k", "v")),
+        "page_get": t(lambda: obj.query(limit=1).get("a")),
+        "page_subject": t(lambda: obj.query(limit=1).subject()),
+        "caller_obj": t(lambda: caller.obj),
+        "obj_caller": t(lambda: obj.caller),
+    }'
+# The keyword forms (the WIT parameter names) work for the methods that take strings.
+VAL_KW='def invoke(i):
+    obj.set(name="kw", value="v")
+    c = caller.claim(name="sub")
+    return {
+        "set_get": "ok" if obj.get(name="kw") == "v" else "wrong",
+        "claim_kw": "ok" if c is None or isinstance(c, str) else "wrong",
     }'
 VAL_UNCAUGHT='def invoke(i):
     return obj.query(limit=-1)'
@@ -334,13 +384,26 @@ validation_matrix() {
   local p="$1" k out
   say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
   dep "[$p] deploy val:catch"    'val:catch'    action   "$VAL_CATCH"
+  dep "[$p] deploy val:recv"     'val:recv'     action   "$VAL_RECV"
+  dep "[$p] deploy val:kw"       'val:kw'       action   "$VAL_KW"
   dep "[$p] deploy val:uncaught" 'val:uncaught' function "$VAL_UNCAUGHT"
   dep "[$p] deploy val:stale"    'val:stale'    action   "$VAL_STALE"
   dep "[$p] deploy val:fncas"    'val:fncas'    function "$VAL_FNCAS"
   out="$(curl -gs -X POST --data x "$B/v1/val:catch")"
   for k in limit_neg limit_str descending_int prefix_int predicate_str predicate_missing cursor_int cursor_missing \
-           unknown_kwarg too_many twice cas_noargs cas_value_int cas_expected_int cas_bad_kwarg; do
+           unknown_kwarg too_many twice cas_noargs cas_value_int cas_expected_int cas_bad_kwarg \
+           get_none get_noargs get_at_int get_at_one set_no_value set_value_int set_extra set_at_no_value \
+           get_bytes_at_none shape_at_int path_extra claim_none claim_int subject_extra \
+           compose_none compose_input_int publish_data_int publish_data_none publish_extra publish_bogus_kwarg; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
+  done
+  out="$(curl -gs -X POST --data x "$B/v1/val:recv")"
+  for k in caller_get caller_set obj_subject obj_claim shape_get shape_set page_get page_subject caller_obj obj_caller; do
+    case "$out" in *"\"$k\":\"attribute-error\""*) ok "[$p] $k on the wrong receiver is an AttributeError";; *) bad "[$p] $k — got '$out'";; esac
+  done
+  out="$(curl -gs -X POST --data x "$B/v1/val:kw")"
+  for k in set_get claim_kw; do
+    case "$out" in *"\"$k\":\"ok\""*) ok "[$p] $k by keyword works";; *) bad "[$p] $k by keyword — got '$out'";; esac
   done
   code "[$p] an uncaught malformed query is 422"          422 "$B/v1/val:uncaught"
   body "[$p] ...naming invalid-input"                     '"restact_code":"invalid-input"' "$B/v1/val:uncaught"
@@ -392,6 +455,36 @@ cas_matrix() {
   esac
 }
 
+# The runner's refusals and bounds (monty 1.4 surface): a verb cannot read the host filesystem or
+# reach a module that is not built in, and a hostile hashlib cost ends in the host's budget error.
+sandbox_matrix() {
+  local p="$1" out c i
+  say "[$p] filesystem and import refusals, and a hostile hashlib cost"
+  dep "[$p] deploy sbx:ok (positive control)" 'sbx:ok' action 'def invoke(i):
+    return "ok"' '&exec=public'
+  exact "[$p] the control verb answers" 'ok' -X POST --data x "$B/v1/sbx:ok"
+  i=0
+  for src in "return open('/etc/passwd').read()" "import os
+    return str(os.listdir('/'))" "import socket
+    return 'x'"; do
+    i=$((i+1))
+    dep "[$p] deploy sbx:r$i" "sbx:r$i" action "def invoke(i):
+    $src" '&exec=public'
+    out="$(curl -gs -w '\n%{http_code}' -X POST --data x "$B/v1/sbx:r$i")"; c="${out##*$'\n'}"
+    [ "$c" = 422 ] && ok "[$p] sbx:r$i is the script-error status (HTTP 422)" || bad "[$p] sbx:r$i wanted 422, got HTTP $c: '$out'"
+    case "$out" in *root:*) bad "[$p] sbx:r$i leaked the host's /etc/passwd: '$out'";; *) ok "[$p] sbx:r$i body carries no passwd content";; esac
+    case "$i" in 1|2) case "$out" in *"unsupported operation"*) ok "[$p] sbx:r$i body carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in the body, got '$out'";; esac;; esac
+    case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
+  done
+  # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
+  code "[$p] deploy sbx:burn" 201 "${AUTH[@]}" -X POST -H "$PY" --data-binary 'import hashlib
+def invoke(i):
+    return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
+  c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
+  case "$c" in 429|408) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 408, got HTTP $c";; esac
+  code "[$p] the host is still healthy" 200 "$B/healthz"
+}
+
 identity_matrix() {
   local p="$1"
   say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
@@ -417,6 +510,7 @@ path_matrix "inproc"
 query_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
+sandbox_matrix "inproc"
 
 say "runs_as=owner, invoker and ACL parity under HS256 auth"
 if ! command -v openssl >/dev/null 2>&1; then
@@ -476,6 +570,7 @@ validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
 identity_matrix "isolation"
+sandbox_matrix "isolation"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

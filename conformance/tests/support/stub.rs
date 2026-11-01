@@ -205,7 +205,10 @@ pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("run restact-conformance");
+    report_from(cmd.output().expect("run restact-conformance"))
+}
+
+pub fn report_from(out: std::process::Output) -> Report {
     let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let mut verdicts = HashMap::new();

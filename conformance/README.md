@@ -9,7 +9,7 @@ integration tests.
 1. Fetches the server's `/.well-known/restact` discovery document.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
-   advertised optional features" model ([ADR-0015](../spec/decisions/0015-conformance-minimal-core.md)).
+   advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
 3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a draft reference, and exits
    non-zero on any failure.
 
@@ -23,7 +23,7 @@ ADR-0054).
 
 - **Core:** addressing grammar + `404` resolution; **verb resolution** up the hierarchy, `{id}`
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
-  deterministically on every call ([ADR-0029](../spec/decisions/0029-resolution-most-specific-match.md)),
+  deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
   `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
@@ -44,7 +44,11 @@ ADR-0054).
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
   caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,
   verb-private-default, verb conditional requests, operations listing, query input and atomic
-  conditional writes. `conformance/src/main.rs` names every check id, and a run prints each check it
+  conditional writes. Event and hook integrity: reserved event names (`OPT/EVENT-RESERVED-NAMES`), the
+  name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
+  `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
+  `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
   runs or skips with its outcome.
 
 ## Run
@@ -54,7 +58,7 @@ ADR-0054).
 ```
 
 builds the host + runner + fixtures and runs the suite against **both** Executor backends — the
-in-process executor and the process-isolation worker ([ADR-0019](../spec/decisions/0019-process-isolation-backend.md))
+in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
 Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
@@ -66,6 +70,9 @@ their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` f
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP.
+Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
+`../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
+that is set always wins.
 A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
 makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
 discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose

@@ -178,7 +178,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
 /// `restact.auth` span, `authenticate_in_span`) — this is a regression guard
 /// for C.8's rework of that call site.
 ///
-/// Fix round 1 (S2, review-C8.md): this test used to also loop over
+/// Fix round 1 (S2): this test used to also loop over
 /// `log_records` for each webfinger trace and check their `enduser.id` — a
 /// custom route emits NO exported log record (no access line; its egress
 /// audit is a `restact.guest.*` target, which export never admits), so that

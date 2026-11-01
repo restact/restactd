@@ -1196,7 +1196,7 @@ async fn reown_racing_a_redeploy_never_500s() {
     }
 }
 
-// ---- C4 fix round 1 (review-C4.md): I1, I2, m1, m3, m4, m5, m7 ---------------------------
+// ---- C4 fix round 1: I1, I2, m1, m3, m4, m5, m7 ---------------------------
 //
 // Test 25's vacuous "nor for the root" clause was removed in this round (m8):
 // `acme/{id}:onChange` can never resolve for the object `acme` itself.
@@ -1470,6 +1470,9 @@ impl Executor for ConflictExec {
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> { self.inner.object_get(p, who) }
     fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, pre)
+    }
+    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+        self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
     fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {

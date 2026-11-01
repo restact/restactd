@@ -1,0 +1,5 @@
+# Labels of the self-hosted runner scale sets the workflows target; actionlint rejects unknown labels.
+self-hosted-runner:
+  labels:
+    - arc-light
+    - arc-restact

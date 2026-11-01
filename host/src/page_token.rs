@@ -63,6 +63,10 @@ pub enum PageTokenError {
     Refused,
     /// The random source failed while sealing.
     SealFailed,
+    /// The store could not be read while paging. Not a token fault: it rides this error because
+    /// every query entry point already returns it, and a page with no rows and no token cannot
+    /// be told apart from an empty one.
+    StoreUnavailable,
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -70,6 +74,7 @@ impl std::fmt::Display for PageTokenError {
         match self {
             PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
+            PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
         }
     }
 }

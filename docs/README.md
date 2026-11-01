@@ -1,8 +1,8 @@
 # REST:ACT documentation
 
 These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
-[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the normative wire format is in the
-[protocol draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md),
+[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) and the normative wire format is in the
+[protocol draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md),
 which is written as an Internet-Draft and not yet submitted to the IETF.
 
 ## Get started
@@ -33,7 +33,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 ## Operate
 
 [Production checklist](operate/production.md), [Docker](operate/docker.md),
-[storage](operate/storage.md), [observability](operate/observability.md) and
+[storage](operate/storage.md), [observability](operate/observability.md), [performance](operate/performance.md) and
 [troubleshooting](operate/troubleshooting.md).
 
 ## Reference
@@ -54,7 +54,6 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 [security model](architecture/security-model.md), [request lifecycle](architecture/request-lifecycle.md)
 and C4 views ([context](architecture/c4-context.md), [containers](architecture/c4-containers.md),
 [components](architecture/c4-components.md), [deployment](architecture/c4-deployment.md)) go deeper.
-[Formal verification](formal-verification.md) is a research report on verifying the host's core guarantees.
 
 ## Project
 
@@ -64,7 +63,7 @@ Deferred work is tracked in [GitHub issues](https://github.com/stackumi/restactd
 ## Visual identity
 
 The name, mark, colour and type are described in [Visual identity](design/restact-visual-identity.md),
-with SVG assets in `docs/images/` and a [brand board](design/restact-brand-board.html).
+with SVG assets in `docs/images/`.
 
 Agent skills distilled from these pages live in [`plugins/`](../plugins/README.md); after changing a
 page, run `make plugins-check` to see whether a derived cheat-sheet needs review.

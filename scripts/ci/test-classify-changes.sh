@@ -46,6 +46,33 @@ check true  openapi/x-restact-extension.schema.json
 check true  site/play.js
 check true  wit/world.wit
 check true  .github/workflows/ci.yml
+# restact#485: the release tooling is exercised by its own static tests (make release-static) and the
+# release path runs no heavy CI job, so changes to it alone skip the heavy gates. Everything near it
+# that is NOT release tooling (a sibling directory, a prefix collision, the other workflows) stays heavy.
+check false scripts/release/preflight.sh
+check false scripts/release/lib/x.sh scripts/release/fixtures/release.good.yml
+check false release/image.Dockerfile release/versions.env
+check false .github/workflows/release.yml
+check false scripts/install.sh scripts/install-test.sh
+check false scripts/release/preflight.sh .github/workflows/release.yml release/image.Dockerfile scripts/install.sh scripts/install-test.sh
+check true  scripts/release/preflight.sh host/src/lib.rs
+# package-check*.sh is run by the HEAVY lint-test job (make package-check, package-check-test: they need its warm CARGO_HOME),
+# so a change to it must not skip the heavy gates (restact#485 PR-3 review I1).
+check true  scripts/release/package-check.sh
+check true  scripts/release/package-check-test.sh
+check true  scripts/release/package-check-test.sh scripts/release/preflight.sh
+check true  .github/workflows/release.yml .github/workflows/ci.yml
+check true  .github/workflows/docker.yml
+check true  scripts/releasex/a.sh
+check true  releasex/image.Dockerfile
+check true  scripts/release     # a bare path named release is not a file under it
+check true  release             # likewise
+check true  scripts/installer.sh
+check true  scripts/install.sh.bak
+check true  scripts/ci/release.sh
+check true  scripts/ci/image-boot-smoke.sh
+check true  Dockerfile
+check true  .github/actions/release-build/action.yml
 check true  scripts/ci/classify-changes.sh
 check true  Cargo.lock
 check true  LICENSEfoo/src/x.rs
@@ -73,6 +100,10 @@ ev true  pull_request "" ""
 ev false pull_request "$base" "$docs"
 ev true  pull_request "$base" "$code"
 ev true  pull_request deadbeefdeadbeef "$docs"
+( cd "$T" && git checkout -q -b rel "$base" && mkdir -p scripts/release .github/workflows \
+  && echo p >scripts/release/preflight.sh && echo w >.github/workflows/release.yml && git add -A && git commit -qm release ) >/dev/null
+rel="$(git -C "$T" rev-parse HEAD)"
+ev false pull_request "$base" "$rel"   # a commit touching only release tooling skips the heavy gates
 # restact#675: a push to refs/heads/main is classified over last-green..HEAD (5th argument = ref).
 M=refs/heads/main
 ev false push "$base" "$docs" "" "$M"

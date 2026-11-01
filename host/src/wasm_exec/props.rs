@@ -26,11 +26,12 @@ pub(crate) enum Deny {
     Refused { code: String, detail: String },
 }
 
-/// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).
+/// `$`- and `@`-prefixed names are RESERVED (concepts.md §13, e.g. `$owner`).
 /// The host manages them; they are never readable or writable by a guest verb or
-/// a data-plane client, and never appear in an object's representation.
+/// a data-plane client, never declarable, and never appear in an object's
+/// representation. One rule for every path that reserves property names.
 pub(crate) fn is_reserved_property(name: &str) -> bool {
-    name.starts_with('$')
+    name.starts_with('$') || name.starts_with('@')
 }
 
 /// The value of property `name` honoring its scope and read ACL, or `None` if
@@ -83,7 +84,7 @@ pub(crate) fn prop_write_check(
     name: &str,
 ) -> Result<bool, Deny> {
     if is_reserved_property(name) {
-        return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
+        return Err(Deny::Forbidden(format!("'{name}' is in a reserved namespace")));
     }
     match props.get(name) {
         Some(p) => {
@@ -135,6 +136,7 @@ mod tests {
     #[test]
     fn reserved_property_detects_dollar_prefix() {
         assert!(is_reserved_property("$owner"));
+        assert!(is_reserved_property("@x") && is_reserved_property("$x") && !is_reserved_property("x"));
         assert!(!is_reserved_property("owner"));
         assert!(!is_reserved_property("document"));
     }

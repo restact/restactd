@@ -1,8 +1,8 @@
-//! ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch.
+//! ADR-0095 part 2: the `llm` typed-connector's real dispatch.
 //!
 //! Resolves + validates the D2 connector record (`kind:"llm"`, a registered
 //! `provider`, exactly one `secretRefs` entry with NO `splice`), builds the
-//! `anthropic-messages/v1` wire request (`https://github.com/stackumi/restact-specs/blob/main/registries/llm-providers.md`),
+//! `anthropic-messages/v1` wire request (`https://github.com/stackumi/restact/blob/main/registries/llm-providers.md`),
 //! and sends it THROUGH THE SAME [`crate::egress`] machinery
 //! [`crate::RouteContext::mediated_call`] uses — the D4 credential splice, the
 //! D5 send (resolver/pinning/TLS/redirect refusal), the D6 bounds, the D7.1
@@ -11,7 +11,7 @@
 //! refusal and D4's function-purity refusal before this is ever reached, and
 //! owns the D3 per-invocation-tree call counter.
 //!
-//! ## The budget plane (ADR-0095 amendment §8, T24b.72)
+//! ## The budget plane (ADR-0095 amendment §8)
 //!
 //! Every call reserves against and reconciles to the connector's `budget`
 //! root — [`budget::resolve_budget`] (reads `budget`/B1's owner-equality over
@@ -21,7 +21,7 @@
 //! [`budget::reconcile`] once, in [`complete`], after the response parse — so
 //! a Tier-2 reconciliation sees the parsed usage block.
 //!
-//! **A pre-send failure RELEASES, never bills (I5, T24b.72 fix round 1).**
+//! **A pre-send failure RELEASES, never bills.**
 //! Everything between `reserve` and `egress::send` — D4's secret resolution
 //! is the only fallible step left there, everything else is checked before
 //! `reserve` — runs BEFORE `plane_out` is ever set. Such a failure calls
@@ -51,7 +51,7 @@
 //!   `/v1/messages` — there is no caller-chosen path to validate against a
 //!   prefix list the way the untyped connector's `validate_record` does, so
 //!   `url_path_under`'s CONTAINMENT machinery does not apply. The one
-//!   entry's own SHAPE is validated (T24b.71 re-review N-2 corrected this
+//!   entry's own SHAPE is validated (a re-review corrected this
 //!   paragraph, which had three false claims): at CALL time, inside
 //!   `validate_llm_record` (`dispatch`'s own caller), never at deploy — a
 //!   connector's `pathPrefixes` can change after deploy, so a deploy-time
@@ -67,7 +67,7 @@
 //!   by writing the prefix directly) — refusing with
 //!   `egress-connector-invalid`.
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
-//!   is T24b.74's, unchanged since T24b.70.
+//!   is advertised by the host (`discovery.rs`) whenever the connector is available.
 
 use crate::store::AttrsExt;
 use std::time::Duration;
@@ -114,7 +114,7 @@ pub(crate) const LLM_UPSTREAM_ERROR: &str = "llm-upstream-error";
 /// budget-less connector before it can spend, but reads no further into the
 /// named `budget` root, reserves nothing, and reconciles nothing. That
 /// machinery — the `<budget>/state` CAS'd aggregate, reserve/reconcile,
-/// `budget-exhausted` — is entirely **T24b.72's**; this code exists so an
+/// `budget-exhausted` — is entirely the budget plane's; this code exists so an
 /// `llm` connector is never usable with NO budget plane at all in the
 /// window between this task and that one.
 pub(crate) const BUDGET_UNCONFIGURED: &str = "budget-unconfigured";
@@ -132,8 +132,8 @@ pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
 /// The fold horizon (amendment §8 step 4), as a multiplier of the call's own
 /// wall budget — the ONE place this NUMBER lives; the ONE place its
 /// rationale is written out is `spec/decisions/0095-typed-connectors-llm.md`
-/// §8 item 1 (T24b.72 fix round 1, 2026-09-02, C1) — read there, not
-/// restated here (m-4, T24b.72 fix round 2: it used to be, verbatim, in both
+/// §8 item 1 (fix round 1, 2026-09-02, C1) — read there, not
+/// restated here (m-4, fix round 2: it used to be, verbatim, in both
 /// places, so changing the multiplier meant editing two prose sites that
 /// could drift against each other).
 const FOLD_HORIZON_WALL_MULTIPLIER: u128 = 3;
@@ -173,7 +173,7 @@ pub(crate) struct CompletionRequest {
 }
 
 /// D3/D5's usage record — `meter_tier`/`estimated_usd_micros` are the
-/// RECONCILED figures (T24b.72), set by `complete` once `budget::reconcile`
+/// RECONCILED figures, set by `complete` once `budget::reconcile`
 /// has run, never by `parse_anthropic_response` itself.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Usage {
@@ -248,7 +248,7 @@ pub(crate) fn complete(
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
-    // ADR-0095 amendment §8 (T24b.72): reconcile the reservation `dispatch`
+    // ADR-0095 amendment §8: reconcile the reservation `dispatch`
     // opened, if any — see the module doc's budget-plane note for why this
     // runs exactly once, here, after the parse.
     if let Some(plane) = plane {
@@ -300,7 +300,7 @@ struct BudgetPlane {
     budget: budget::BudgetRef,
     reservation: budget::Reservation,
     wall_budget: Duration,
-    /// T24b.72 fix round 4 (r-4): threaded through to `budget::reconcile` so
+    /// Fix round 4 (r-4): threaded through to `budget::reconcile` so
     /// its own `foldedReservations` prune (every totals-CAS writer prunes,
     /// not just `reserve`'s fold pass) uses the SAME horizon `reserve`
     /// itself used to open this reservation.
@@ -360,7 +360,7 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
     }
 }
 
-/// Map a `budget.rs` refusal (T24b.72) to this module's error shape (D8): a
+/// Map a `budget.rs` refusal to this module's error shape (D8): a
 /// plain string-VALUE match onto the SAME `&'static str` constants
 /// `budget.rs` itself builds `InvokeError::Refused{code, ..}` from —
 /// `EgressError::new` needs a `&'static str`, and `InvokeError::Refused`'s
@@ -404,7 +404,7 @@ pub(crate) struct Pricing {
 /// deliberately NOT `purity` (D4's caller-side rule reads it, not this
 /// module) and NOT the connector's own `limits` override (see the module
 /// doc's seam note). `budget`/`meterTier`/`pricing`/`estimateUsdMicrosPerCall`
-/// are T24b.72's: read here by NAME only (this module never validates a
+/// belong to the budget plane: read here by NAME only (this module never validates a
 /// budget ROOT — that is entirely `budget::resolve_budget`'s, over the
 /// connector's own `$owner`, which `dispatch` reads separately).
 struct LlmConnectorRecord {
@@ -536,7 +536,7 @@ fn dispatch(
         connector: req.connector.clone(),
         destination: parsed.destination.clone(),
         // The module doc's seam note: host ceilings only, no per-connector
-        // `limits` override in T24b.71.
+        // `limits` override yet.
         limits: egress::EffectiveLimits {
             max_request_bytes: cfg.ceilings.max_request_bytes,
             max_response_bytes: cfg.ceilings.max_response_bytes,
@@ -569,7 +569,7 @@ fn dispatch(
             ),
         )
     })?;
-    // ADR-0095 amendment §8 (T24b.72): resolve the budget root (D2 amendment
+    // ADR-0095 amendment §8: resolve the budget root (D2 amendment
     // item 1 + B1's owner-equality) and reserve, right before the D4
     // credential splice — quota/in-flight above are routine, expected
     // refusals that must never open a reservation; everything below this
@@ -616,7 +616,7 @@ fn dispatch(
         fold_after_ms,
     )
     .map_err(budget_err)?;
-    // I5 (T24b.72 fix round 1): `plane_out` is NOT set yet — everything from
+    // I5: `plane_out` is NOT set yet — everything from
     // here through the request build can still fail BEFORE the first byte of
     // the request leaves the socket, and a pre-send failure RELEASES the
     // reservation (never bills it, and never leaves it for the fold to
@@ -626,7 +626,7 @@ fn dispatch(
     // D4: resolve the ONE declared secret reference — the SAME resolution
     // logic (two-sided binding, mount residency, read gate, resolve, the
     // D7.1 min-length/UTF-8 gates, scrub-learn) the untyped connector's
-    // template splice uses (T24b.71's extraction) — THEN build and send, all
+    // template splice uses — THEN build and send, all
     // inside ONE closure the scrub tail below wraps. Fix round 1 (I-1):
     // `resolve_secret_refs` can itself refuse AFTER it has already called
     // `scrubber.learn(value)` (its own `SECRET_NOT_UTF8` arm in
@@ -648,7 +648,7 @@ fn dispatch(
         ) {
             Ok(v) => v,
             Err(e) => {
-                // I5 (T24b.72 fix round 1): a pre-send failure RELEASES the
+                // I5: a pre-send failure RELEASES the
                 // reservation rather than leaving it open for the fold to
                 // rediscover minutes later. Best-effort: a release CAS
                 // failure must never mask the real (secret-resolution)
@@ -735,9 +735,9 @@ fn dispatch(
     // plane_out set both run INSIDE the same closure the send does, so a
     // refusal from ANY of them carries a `scrubber` that has already learned
     // every value resolved before whatever error ended it (the same C1,
-    // fix-round-2 shape `egress.rs` uses; T24b.71 I-1), and a pre-send
+    // fix-round-2 shape `egress.rs` uses; I-1), and a pre-send
     // failure releases the reservation before this closure ever returns
-    // (T24b.72 I5).
+    // (I5).
     if scrubber.is_empty() {
         outcome
     } else {
@@ -821,7 +821,7 @@ fn audit_line(
     )
 }
 
-/// M-9(a) fix round 1 (T24b.71 review): the shape rule for a typed `llm`
+/// M-9(a) fix round 1: the shape rule for a typed `llm`
 /// connector's own `pathPrefixes[0]` — a `/`-rooted path free of `?`, `#`,
 /// and control bytes, so it can never carry a query/fragment delimiter or a
 /// raw control byte into the request line once it is spliced ahead of the
@@ -915,13 +915,13 @@ fn validate_llm_record(
     }
     // Fix round 1 (I-4): D2 — "`budget` | yes for `llm` | ... A connector
     // with no `budget` cannot be used for `llm` (`budget-unconfigured`)."
-    // This is an ADMISSION check ONLY — presence, nothing more. T24b.71
+    // This is an ADMISSION check ONLY — presence, nothing more. This code
     // never reads the named root, never reserves, never reconciles; that
     // whole plane (the `<budget>/state` CAS'd aggregate, reserve/reconcile,
-    // `budget-exhausted`) is T24b.72's. This refusal is the fail-closed
-    // placeholder T24b.72's real `resolve_budget` replaces — it MUST land
-    // before T24b.73 (a guest that can import `llm`) or T24b.74 (the
-    // `llm-connector` discovery token) makes this interface reachable, so
+    // `budget-exhausted`) is the budget plane's. This refusal is the fail-closed
+    // placeholder the real `resolve_budget` replaces — it MUST land
+    // before a guest can import `llm` or the
+    // `llm-connector` discovery token makes this interface reachable, so
     // that neither task hands out a spend-capable interface with an
     // unenforced admission gate.
     if !record.contains_key("budget") {
@@ -974,7 +974,7 @@ fn validate_llm_record(
     // + `url_path_under`, a target path checked against a prefix LIST) does
     // not apply here: there is no caller-chosen target to check against a
     // list, only this one owner-authored value that gets spliced directly
-    // ahead of the fixed `/v1/messages`. M-9(a) fix round 1 (T24b.71 review):
+    // ahead of the fixed `/v1/messages`. M-9(a) fix round 1:
     // the SHAPE of that one value is still validated, deliberately with a
     // NARROWER, LOCAL check (`llm_path_prefix_ok`, immediately below) rather
     // than reusing `egress::request_path_ok` wholesale — that function's
@@ -1010,7 +1010,7 @@ fn validate_llm_record(
         )
     })?;
 
-    // ADR-0095 amendment §8 (T24b.72): `budget`/`meterTier`/`pricing`/
+    // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
     // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
     // (`budget.rs`) validates the ROOT itself; this validator only rejects a
     // MALFORMED member, never resolves anything against the store.
@@ -1286,7 +1286,7 @@ fn parse_anthropic_response(
             input_tokens: get_u64("input_tokens"),
             output_tokens: get_u64("output_tokens"),
             cache_read_tokens: get_u64("cache_read_input_tokens"),
-            // `complete` (T24b.72) overwrites both of these once
+            // `complete` overwrites both of these once
             // `budget::reconcile` has run — this parse never knows the
             // connector's tier or pricing.
             estimated_usd_micros: None,
@@ -1311,7 +1311,7 @@ mod tests {
     const SECRET: &str = "ws/1/secrets/key";
     const MOUNT: &str = "ws/{ws}/secrets/{name}";
     const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    /// ADR-0095 amendment §8 (T24b.72): every `llm` connector requires a
+    /// ADR-0095 amendment §8: every `llm` connector requires a
     /// `budget` (D2), so every test fixture seeds one — `executor_with` seeds
     /// this root, owned by the SAME principal (`alice`) as `CONN` (B1's
     /// owner-equality), and `llm_connector`'s default attrs point at it.
@@ -1506,8 +1506,8 @@ mod tests {
             "models".to_string(),
             serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
                 .to_string()),);
-        // I-4 (T24b.71): D2 requires SOME `budget` member present (an
-        // object PATH). T24b.72's real budget plane reads PAST presence —
+        // I-4: D2 requires SOME `budget` member present (an
+        // object PATH). The real budget plane reads PAST presence —
         // reserve/reconcile/release resolve this path's state — so the
         // fixture now names a real budget root every test's state seeds,
         // not a fixed placeholder no code reads past.
@@ -1706,7 +1706,7 @@ mod tests {
         store
             .put_attrs(&secret_path, &secret_obj())
             .expect("seed secret");
-        // T24b.74 merge (B into A): this test builds its own store rather
+        // This test builds its own store rather
         // than going through `executor_with`, so it must seed budget state
         // itself too, exactly like `executor_with_budget` does — the
         // resolve now reads PAST presence into the real `<budget>/state`.
@@ -1909,7 +1909,7 @@ mod tests {
         );
     }
 
-    // ---- (1b) T24b.74b: the RUNTIME posture on a token-less host -----------
+    // ---- (1b) the RUNTIME posture on a token-less host -----------
     //
     // `deploy_source` never gates a JS-source verb's `llm` grant on egress
     // availability (ADR-0095 amendment item 9 — the shared runner's world is
@@ -2084,7 +2084,7 @@ mod tests {
 
     /// Fix round 1 (I-4): D2's `budget` member is REQUIRED for `llm` — a
     /// connector with none must never reach the stub. This is an admission
-    /// check only (presence); T24b.72 owns everything past it (reserve/
+    /// check only (presence); the budget plane owns everything past it (reserve/
     /// reconcile/`budget-exhausted`).
     #[test]
     fn a_connector_with_no_budget_is_budget_unconfigured() {
@@ -2098,7 +2098,7 @@ mod tests {
         );
     }
 
-    /// N-3 (T24b.71 re-review): `record.contains_key("budget")` admits
+    /// N-3: `record.contains_key("budget")` admits
     /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
     /// admission gate, which checks presence only. The fixture helper's
     /// `extra` convention (`llm_connector`, an empty override value REMOVES
@@ -2108,9 +2108,9 @@ mod tests {
     /// `budget` is genuinely PRESENT with an EMPTY value, and proves the
     /// call still refuses `budget-unconfigured` end to end — not because
     /// llm.rs's own admission check catches it (it does not), but because
-    /// T24b.72's real `budget::resolve_budget` trims and filters an empty
+    /// the real `budget::resolve_budget` trims and filters an empty
     /// root (`budget.rs:220-223`) before ever reading past it. Per the
-    /// T24b.74 merge ruling: the resolver is ground truth; nothing here
+    /// ruling: the resolver is ground truth; nothing here
     /// changes it.
     #[test]
     fn a_connector_with_an_empty_budget_value_is_budget_unconfigured() {
@@ -2145,8 +2145,8 @@ mod tests {
         let listener = Listener::start(ok_reply(r#"{}"#));
         let exec = executor_with(listener.port(), &[("provider", "openai-chat/v1")]);
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
-        // T24b.71 fix round 1 (I-3), kept over B's pre-I-3 assertion during
-        // the T24b.74 merge: `openai-chat/v1` is UNREGISTERED at the
+        // Fix round 1 (I-3), kept over a pre-I-3 assertion during
+        // a merge: `openai-chat/v1` is UNREGISTERED at the
         // egress-connector level, not merely provider-unimplemented.
         assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
         assert!(listener.requests().is_empty());
@@ -2423,7 +2423,7 @@ mod tests {
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
-    // ---- (ADR-0095 amendment §8, T24b.72) -----------------------------------
+    // ---- (ADR-0095 amendment §8) -----------------------------------
 
     fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> crate::store::Attrs {
         exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice())
@@ -2656,10 +2656,10 @@ mod tests {
         );
     }
 
-    /// I2 (T24b.72 fix round 1): the host keys `bySubject` by the raw invoker
+    /// I2: the host keys `bySubject` by the raw invoker
     /// `sub` (`billed_principal.label()`), never a synthesized name.
     /// A downstream embedder's agent principal IS that raw sub —
-    /// `agent:<wsid>:<slug>` (ADR-0023 D5; `ws_budgetCharge.js:300`/`:381`
+    /// `agent:<wsid>:<slug>` (ADR-0023 D5; the downstream client's budget charge
     /// requires `invoker == that string`) — so a host-mediated LLM call
     /// already lands under the SAME `bySubject` key a consumer-mediated one
     /// would. Pinned here rather than left as a prose claim only.
@@ -2682,7 +2682,7 @@ mod tests {
         );
     }
 
-    /// I5 (T24b.72 fix round 1): a failure BEFORE the first byte of the
+    /// I5: a failure BEFORE the first byte of the
     /// request leaves the socket (here, D4's secret-read gate: the connector
     /// names a secret reference that was never seeded) must RELEASE the
     /// reservation `dispatch` already opened, never bill it. Before the fix,
@@ -2719,7 +2719,7 @@ mod tests {
             "0",
             "the reservation must be released back to zero, not left open for the fold"
         );
-        // m-2 (T24b.72 fix round 2): the release decremented `totals.calls`
+        // m-2: the release decremented `totals.calls`
         // (no call ever happened) — the row must agree, not still claim the
         // `calls: "1"` its birth wrote.
         assert_eq!(
@@ -2731,13 +2731,13 @@ mod tests {
         assert_eq!(row.str_of("usdMicros"), Some("0"), "the row is released, not billed at the estimate");
         assert_eq!(row.str_of("released"), Some("true"));
         assert_eq!(row.str_of("calls"), Some("0"), "m-2: the row must agree with totals.calls");
-        // I-4 (T24b.72 fix round 2): a released row's terminal timestamp is
+        // I-4: a released row's terminal timestamp is
         // `releasedAt`, distinct from a real reconcile's `reconciledAt`.
         assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
         assert!(!row.contains_key("reconciledAt"), "a release is not a reconcile");
     }
 
-    /// m-1 (T24b.72 fix round 2, the reviewer's MP mutation): `dispatch` must
+    /// m-1 (the reviewer's MP mutation): `dispatch` must
     /// leave `plane_out` at `None` for a failure strictly BEFORE the first
     /// byte of the request leaves the socket (D4 secret resolution here) —
     /// `complete` only invokes its post-parse `budget::reconcile` when
@@ -2768,7 +2768,7 @@ mod tests {
         let mut out = DispatchOut::default();
         let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
-        // n-8 (T24b.72 fix round 3): assert the error CODE, not merely that
+        // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,
         // so a future regression that fails EARLIER for an unrelated reason
         // is self-detecting rather than silently passing this test.

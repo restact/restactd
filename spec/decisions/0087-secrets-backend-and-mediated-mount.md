@@ -226,11 +226,23 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     finding the key already absent counts as purged (idempotent), so a crashed half-delete can
     complete. No mount configured → the feature does not exist: no token, no mediation, nothing
     seeded.
+    On a mount path no method dispatches to an accessor (`GET` included), whether it is deployed
+    at the slot pattern or at an ancestor: no guest ever holds a slot's value, so the data plane is
+    the only writer and the visible surface is the native one. A `value` member stored at a mount
+    path before the mount was configured is never returned by a read path, is never inherited by
+    a descendant, and never orders a query page (while a mount is configured, ordering by `value`
+    falls back to path order); the next mediated write drops it. Binary content stored at a mount path
+    before the mount was configured is likewise never served by any read path, and the next mediated
+    write drops its reference.
 R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing events):
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
 R7. **Backend key derivation is mechanical and not user-visible**: the reference object's full
-    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`).
+    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`,
+    encoded segment by segment so OpenBao's single decode yields exactly that path). A mount
+    slot's path must satisfy the connector reference rule (printable ASCII with no space or any
+    of `:?#%\`, and no empty, `.` or `..` segment), or a `PUT` to it is refused `400` before
+    anything is stored.
 
 What this buys over a bespoke route family: ACL-filtered listing with no existence oracle,
 policy evaluation, governed creation, lifecycle events, Problem Details, and `OPTIONS`

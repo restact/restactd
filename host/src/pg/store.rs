@@ -49,7 +49,7 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     }
 }
 
-/// review-B6-c7b-sec.md Round 2, R2-m2 (2026-09-24): `get_attrs`/the `query`
+/// R2-m2 (2026-09-24): `get_attrs`/the `query`
 /// row mapper (object attrs) and `registrations()` (registration records)
 /// were routed through [`map_deployment_row_err`] too, so a corrupt object-
 /// attrs or registration row was misreported as "invalid deployments
@@ -547,8 +547,7 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             match row {
-                // B-3 (review-B6-c7b-sec.md,
-                // 2026-09-24): a stored object's attrs are CALLER-chosen
+                // B-3, 2026-09-24: a stored object's attrs are CALLER-chosen
                 // content; a `Category::Data` shape mismatch must not echo
                 // it. ROUND 2 R2-m2: routed through `map_stored_row_err`
                 // (kind "object"), never `map_deployment_row_err` -- an
@@ -740,8 +739,7 @@ impl Store for PgStore {
             let rows: Vec<QueryRow> = raw
                 .into_iter()
                 .map(|(path, v)| {
-                    // B-3 (review-B6-c7b-sec.md,
-                    // 2026-09-24): an arbitrary object's attrs page --
+                    // B-3, 2026-09-24: an arbitrary object's attrs page --
                     // CALLER-chosen content, same mapper as `get_attrs`.
                     // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
                     // never `map_deployment_row_err`.
@@ -814,8 +812,7 @@ impl Store for PgStore {
                     .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
             for (v, last_fired) in rows {
-                // B-3/m-5 (review-B6-c7b-sec.md,
-                // 2026-09-24): a registration record holds REGISTRANT-chosen
+                // B-3/m-5, 2026-09-24: a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
                 // a registration row is not a deployments record (n-4:
@@ -1357,7 +1354,7 @@ mod tests {
         assert!(io_err.to_string().contains("EOF"), "{io_err}");
     }
 
-    /// review-B6-c7b-sec.md Round 2, R2-m2: an OBJECT-ATTRS row's mapping
+    /// R2-m2: an OBJECT-ATTRS row's mapping
     /// must name the record kind accurately -- never the "deployments" text
     /// (an operator chasing a corrupt attrs row must not be told it is a
     /// deployments record).
@@ -1376,7 +1373,7 @@ mod tests {
         assert_eq!(text, "invalid object record (schema mismatch)");
     }
 
-    /// review-B6-c7b-sec.md Round 2, R2-m2: a REGISTRATION row's mapping
+    /// R2-m2: a REGISTRATION row's mapping
     /// must likewise name its own kind, never "deployments".
     #[test]
     fn map_deployment_row_err_registration_kind_names_the_record_kind_accurately() {
@@ -1393,7 +1390,7 @@ mod tests {
         assert_eq!(text, "invalid registration record (schema mismatch)");
     }
 
-    /// B-3/m-5 (review-B6-c7b-sec.md): the mapper is
+    /// B-3/m-5: the mapper is
     /// `Category::Data`-safe for EVERY JSON shape a stored row can go wrong
     /// in, not just a wrong-typed string -- a numeric, bool, null, array or
     /// nested-object value, and a missing field entirely, must all collapse
@@ -1443,7 +1440,7 @@ mod tests {
     /// go RED here too, not just leave the mappers' own direct-call unit
     /// tests passing).
     ///
-    /// review-B6-c7b-sec.md Round 2, R2-m3: the round-1 scan matched only
+    /// R2-m3: the round-1 scan matched only
     /// the literal `serde_json::from_value(` substring, so a turbofish
     /// spelling -- `serde_json::from_value::<T>(v)` -- has NO `(` directly
     /// after `from_value` (the generic argument list sits in between) and
@@ -1488,7 +1485,7 @@ mod tests {
     /// (R2-m3: accepts a bare call OR a turbofish, and excludes a
     /// hypothetical `from_valueX`), as `(byte_index, statement_text)`.
     ///
-    /// review-B6-c7b-sec.md R3-n2: the needle used to be the QUALIFIED
+    /// R3-n2: the needle used to be the QUALIFIED
     /// `serde_json::from_value`, so a site reached via `use
     /// serde_json::from_value;` and called BARE (`from_value(v)`, no
     /// `serde_json::` prefix) would evade this scan entirely -- the same
@@ -1535,7 +1532,7 @@ mod tests {
 
     #[test]
     fn from_value_call_sites_also_catches_an_imported_bare_call_review_b6_c7b_sec_r3_n2() {
-        // review-B6-c7b-sec.md R3-n2: a hypothetical site reached via `use
+        // R3-n2: a hypothetical site reached via `use
         // serde_json::from_value;` and called BARE, with no `serde_json::`
         // prefix, must still be found -- not just the qualified spelling.
         let synthetic = "fn deployments() -> Result<(), std::io::Error> {\n    \
@@ -1575,7 +1572,7 @@ mod tests {
         );
     }
 
-    /// review-B6-c7b-sec.md Round 2, R2-m2 (2026-09-24): being ROUTED through
+    /// R2-m2 (2026-09-24): being ROUTED through
     /// *a* mapper (the scan above) is not enough -- the mapper used at each
     /// site must name that record's own kind. The nearest enclosing `fn` name
     /// before each `serde_json::from_value` occurrence identifies its site;

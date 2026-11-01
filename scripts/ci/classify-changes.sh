@@ -10,8 +10,8 @@
 #
 # Skip-list. Evidence, from an rg sweep of host/, conformance/, cli/, scripts/, plugins/tools,
 # sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
-#   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds docs/ with
-#                       a NON-recursive read_dir, and no test or script names docs/design, images,
+#   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds a fixed list of
+#                       top-level pages (SEEDED_DOCS), and no test or script names docs/design, images,
 #                       notes or architecture/subsystems (the only hits are comments and the rebrand excludes).
 #   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
 #                       host/tests/adr0100_c9_table.rs parses. No other test, script or crate opens
@@ -30,9 +30,24 @@
 #   docs/*.md          skippable. Every suite host seeds scripts/fixtures/docs (scripts/lib/test-host.sh
 #                       exports RESTACT_DOCS_DIR; the few suites that do not source it set it themselves)
 #                       and the site disclosure test serves a fixture tree, so no heavy job reads live
-#                       prose (restact#372). Only .md files: any other top-level docs/ file stays heavy.
+#                       prose (restact#372). A rename or removal of a page the bootstrap seeds
+#                       (SEEDED_DOCS) is caught by `make check-seeded-docs` in the always-running static
+#                       job; the heavy cargo test that also checks it does not run on a docs-only change.
+#                       Only .md files: any other top-level docs/
+#                       file stays heavy.
 #   spec/decisions/README.md   skippable, same reason.
+#   scripts/release/**, release/**, scripts/install.sh, scripts/install-test.sh,
+#   .github/workflows/release.yml   skippable (restact#485). The release path builds and boots no heavy-job
+#                       input: these files are read only by the release workflow and by the scripts/release
+#                       *-test.sh fixture tests (`make release-static`, in the always-running `static` job).
+#                       An rg sweep of host/, conformance/, cli/, sdk/, examples/, site/, plugins/ and the
+#                       other scripts/ finds no reader (2026-10-29); the Makefile and ci.yml name them, and
+#                       both stay heavy. A release-only fix therefore runs light. A sibling (`scripts/releasex/`,
+#                       `scripts/installer.sh`, `scripts/ci/release.sh`), the other workflows and
+#                       .github/actions/release-build/ stay heavy.
 # Deliberately HEAVY, because a heavy job reads them:
+#   scripts/release/package-check.sh, package-check-test.sh   the heavy lint-test job runs `make package-check` and
+#                                                            `make package-check-test` (a warm CARGO_HOME), which `make release-static` skips
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
@@ -44,6 +59,8 @@ skippable() {
     spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
     spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
     docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/...
+    scripts/release/package-check*) return 1 ;;               # run by the heavy lint-test job (make package-check, package-check-test)
+    scripts/release/?*|release/?*|scripts/install.sh|scripts/install-test.sh|.github/workflows/release.yml) return 0 ;;   # restact#485
     docs/*.md|spec/decisions/README.md) return 0 ;;
     */*) return 1 ;;                                       # any other nested path is heavy
     *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;          # top-level files only (no '/')

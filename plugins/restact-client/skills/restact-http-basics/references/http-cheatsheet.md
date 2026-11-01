@@ -40,7 +40,7 @@ discovery descriptor.
 
 | What | Request | Notes |
 |---|---|---|
-| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties; per-property write ACL + `final` honored |
+| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties, a `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
 | Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
@@ -57,6 +57,7 @@ Rules that bite:
   matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked.
+- A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
 - Per-object caps: ~1024 properties / 1 MiB (`413` beyond).
 

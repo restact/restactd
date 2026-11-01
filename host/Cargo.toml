@@ -4,8 +4,19 @@ version.workspace = true
 description = "REST:ACT reference host (restactd): management + invocation planes over a pluggable executor"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["rest", "webassembly", "wasm", "server", "sandbox"]
+categories = ["web-programming::http-server", "wasm"]
+# The published crate carries the source, the WIT it binds (host/wit, a byte-identical copy of the
+# canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/.
+include = ["src/**", "build/**", "build.rs", "wit/**", "Cargo.toml", "/README.md"]
+# publish = false stays until the flip-day change that publishes the crates.
 publish = false
+
+[package.metadata.docs.rs]
+features = ["postgres", "otel", "openbao"]
 
 [lints]
 workspace = true
@@ -50,6 +61,7 @@ otel = [
     "dep:tracing-opentelemetry",
     "dep:reqwest",
     "dep:rustls",
+    "dep:rustls-platform-verifier",
 ]
 
 [dependencies]
@@ -89,8 +101,8 @@ serde_json = "1"
 # Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
 # `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained
 # C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see the `serde-saphyr` entry in `cli/Cargo.toml`) —
-# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 1.3.x.
-serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"] }
+# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 2.0.x.
+serde-saphyr = { version = "~2.0", default-features = false, features = ["deserialize"] }
 
 # ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
 # C's exporter feature, which stays off `default`). `tracing-subscriber`'s
@@ -161,9 +173,9 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 # would pull reqwest's `rustls` = aws-lc-rs (a C build needing cmake), so the
 # TLS is enabled here instead: reqwest `rustls-no-provider` (rustls, hyper-rustls,
 # the system-store platform verifier) plus a `rustls` on the SAME `ring`
-# provider ureq already links. reqwest panics at client build when no process
-# provider is installed, so `telemetry::otlp::install_tls_provider` installs ring
-# before any exporter is built. Cargo unifies these features onto the
+# provider ureq already links. Each exporter client carries its own rustls
+# `ClientConfig` on that provider (restact#799, ADR-0133), so nothing installs a
+# process-wide default. Cargo unifies these features onto the
 # `reqwest` opentelemetry-otlp already depends on (0.13); one rustls in the
 # tree, no aws-lc, no OpenSSL (`adr0100_c7a_supply_chain.rs` pin 9). There is
 # NO skip-verify knob; `SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE the trust roots.
@@ -171,17 +183,18 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 # CA store at all.
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution + capability-scoped host + resource limits.
 # ADR-0119 D1: wasmtime's default features minus `cache`, so wasmtime's own on-disk compile
 # cache (wasmtime-internal-cache) is not in the build at all; `cargo tree -i
 # wasmtime-internal-cache` finds nothing. Keep this list equal to wasmtime's `default` features
 # without `cache` when bumping wasmtime.
-wasmtime = { version = "49.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # ADR-0119 D7: sealed compile-cache entries; holds the one reviewed `unsafe` call so this
 # crate keeps `unsafe_code = "forbid"`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "49.0.4"
+wasmtime-wasi = "50.0.1"
 anyhow = "1"
 
 # Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
@@ -214,7 +227,7 @@ base64 = "0.23"
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "~3.4", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
 # ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
 # through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
 ring = "0.17"
@@ -258,7 +271,7 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
 # generated) and only need the server + Streamable HTTP server transport, not
 # the client-side transports the `restact mcp` bridge (`cli/`) also pulls in. This
 # requirement is a caret range; the lockfile resolves it to the SAME version as `cli/Cargo.toml`'s
-# exact `rmcp = "=3.5.1"`. Keep them equal: they are separate targets and Cargo
+# exact `rmcp = "=3.7.0"`. Keep them equal: they are separate targets and Cargo
 # would happily resolve two majors side by side, which is what the workspace
 # carried until that pin was bumped — two rmcp majors and two copies of the
 # protocol model. `http` (carrying `http::request::Parts`, which
@@ -268,7 +281,7 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
 # crate instance), so no separate `http` dependency is declared here — the
 # module reaches the type via `axum::http::request::Parts` (`axum::http` is
 # `pub use http;`).
-rmcp = { version = "3.1", default-features = false, features = [
+rmcp = { version = "3.7", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }
@@ -299,7 +312,7 @@ tempfile = "3"
 # components exercising wasm features the engine must REFUSE (gc, exceptions,
 # typed function references). Already in the dependency tree via wasmtime.
 wat = "1"
-# ADR-0094 D7/D5.3 (T24b.23): the adversarial fixture needs a TLS origin it
+# ADR-0094 D7/D5.3: the adversarial fixture needs a TLS origin it
 # controls, so the certificate + hostname verification arguments become tests
 # rather than claims. Test-only, `ring` to match the rustls backend already in
 # the tree via ureq, and no default features (no second crypto provider).

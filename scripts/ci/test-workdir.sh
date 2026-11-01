@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Self-test for scripts/ci/workdir.sh, the persistent PR work directory (restact#367 part b; design
-# .superpowers/sdd/ci-review/DESIGN-367b-persistent-workdir.md). Run by `make ci-workdir-test` and
+# Self-test for scripts/ci/workdir.sh, the persistent PR work directory (restact#367 part b). Run by `make ci-workdir-test` and
 # CI's `static` job. Everything lives under a tmpdir: no network, no real /restact-ci.
 #
 # Interface this test pins for workdir.sh (the design leaves these open):
@@ -428,7 +427,7 @@ repo = pathlib.Path(sys.argv[1])
 wf = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text())
 errs = []
 def norm(s): return re.sub(r"\s+", " ", str(s).replace("${{", "").replace("}}", "")).strip()
-heavy = {n: j for n, j in wf["jobs"].items() if j.get("runs-on") == "arc-restact"}
+heavy = {n: j for n, j in wf["jobs"].items() if "arc-restact" in str(j.get("runs-on"))}
 want = {"lint-test", "suites", "plugins-e2e", "postgres", "otel"}
 if set(heavy) != want:
     errs.append(f"arc-restact jobs are {sorted(heavy)}, expected {sorted(want)}")
@@ -452,6 +451,7 @@ for n, j in wf["jobs"].items():
                       or "workflow_dispatch" in c) for c in clauses))
     if bad_if:
         errs.append(f"{n}: attach step if: must AND github.event_name == 'pull_request' and name no push/main/ref/OR (got {cond!r})")
+    if "runner.environment == 'self-hosted'" not in clauses: errs.append(f"{n}: attach step must require runner.environment == 'self-hosted'")
     if "dependabot" not in cond: errs.append(f"{n}: attach step must exclude dependabot PRs")
     if "attach" not in str(s["run"]): errs.append(f"{n}: step must run `workdir.sh attach`")
     if s.get("id") != "ws": errs.append(f"{n}: attach step must have id: ws")
@@ -468,7 +468,7 @@ tracked = subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=Tr
 allowed = {"scripts/ci/workdir.sh", "scripts/ci/test-workdir.sh"}
 for f in tracked:
     p = repo / f
-    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/")): continue
+    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/")): continue  # internal-refs:allow (untracked agent dirs)
     try: txt = p.read_text()
     except Exception: continue
     if f == ".github/workflows/ci.yml":  # a header comment may name the volume; code may not

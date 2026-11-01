@@ -1,6 +1,6 @@
 // whoami — a FUNCTION (invoked with GET): reports the caller back to itself.
 //
-// `caller` is the ambient caller-identity capability (ADR-0027): a read-only
+// `caller` is the ambient caller-identity capability: a read-only
 // view of whoever invoked this verb — the *same* principal the host uses for
 // authorization and run-as-caller. It needs no grant (like `log`) because it
 // reveals no authority the caller doesn't already hold over themselves. Use it

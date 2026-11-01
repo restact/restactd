@@ -71,6 +71,15 @@ impl NativeCtx {
         )
     }
 
+    /// Remove a property of the bound object `this` (`object.remove`).
+    pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove(&mut self.inner, name.to_string())
+    }
+    /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
+    pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
+    }
+
     // ---- compose (ADR-0009/0022) -----------------------------------------------
 
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
@@ -190,6 +199,10 @@ impl NativeCtx {
             .map_err(|e| match e {
                 crate::PageTokenError::Refused => InvocationError {
                     code: "invalid-input".into(),
+                    message: e.to_string(),
+                },
+                crate::PageTokenError::StoreUnavailable => InvocationError {
+                    code: "unavailable".into(),
                     message: e.to_string(),
                 },
                 _ => InvocationError { code: "host-error".into(), message: e.to_string() },
@@ -353,7 +366,7 @@ mod tests {
         assert_eq!(run_off_reactor(async { 42 }), None);
     }
 
-    /// review-B6-c7b.md n-8: `native.rs:221`'s ERROR event (the same guard
+    /// n-8: `native.rs:221`'s ERROR event (the same guard
     /// clause the sibling test above exercises) is UNDRIVEN by any of this
     /// crate's `HostProc`-based integration pins -- only the source-level
     /// `SITE_TABLE` scan in `adr0100_b6_c7b_final_sites.rs` catches a

@@ -27,7 +27,7 @@
 //! `adr0100_c7a_shutdown.rs::c7a_pin7b_hung_collector_exit_is_bounded`,
 //! whose hung-collector endpoint (accepts, never answers) is the shape that
 //! actually blocks on the bound; removing/inflating `SHUTDOWN_BOUND` reddens
-//! that test, not this one (review-C10.md B-2(a); verified live,
+//! that test, not this one (B-2(a); verified live,
 //! state-C10.md §Mutations).
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel

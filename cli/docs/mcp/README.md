@@ -166,7 +166,7 @@ one-time local setup cost, not a per-push one.
   parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
   acknowledgement; hostnames are rejected (no resolver). With it set, the selected `restact`
   context supplies the URL only: neither its stored token nor `RESTACT_TOKEN` becomes the
-  default identity (only an explicit `RESTACT_MCP_BEARER` does).
+  default identity (only an explicit `RESTACT_MCP_BEARER` does). The bridge also **refuses to start** (exit 2, naming `RESTACT_URL` and `RESTACT_MCP_HOST_URL`) when no server was chosen, because each HTTP client's own `Authorization` would be forwarded to the unchosen built-in `http://127.0.0.1:8080`. A bad `RESTACT_MCP_LISTEN` value is reported first.
 
 **Host(s)**
 
@@ -209,7 +209,11 @@ one-time local setup cost, not a per-push one.
 
 - `RESTACT_MCP_BEARER` — global fallback bearer token presented to the host(s); the bridge's whole
   authority when nothing more specific applies. Unset → anonymous (the host's posture decides what
-  that may do).
+  that may do). Neither `RESTACT_MCP_BEARER` nor `RESTACT_TOKEN` is sent to the built-in default
+  `http://127.0.0.1:8080` when no host was chosen (no `--url`, `--context`, `RESTACT_URL`,
+  `RESTACT_CONTEXT`, current context, `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS`), under
+  `RESTACT_MCP_LISTEN` too. The bridge then runs anonymously and prints one line on stderr naming
+  the variable it held back; set `RESTACT_URL` (or `RESTACT_MCP_HOST_URL`) to send it to a host.
 - `RESTACT_MCP_BEARER_<NAME>` — per-host bearer override (`<NAME>` is the host's `RESTACT_MCP_HOSTS`
   name, uppercased, e.g. `RESTACT_MCP_BEARER_ALPHA` for host `alpha`). Only meaningful in multi-host
   mode.

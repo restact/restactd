@@ -113,7 +113,7 @@ pub(crate) fn mount(
 }
 
 /// The largest `POST /mcp` body the facet reads. It is rmcp's own default
-/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.5.1 `streamable_http_server/tower.rs`, which is
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.7.0 `streamable_http_server/tower.rs`, which is
 /// `pub(crate)`), set on the transport config as well so the two cannot drift.
 const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 

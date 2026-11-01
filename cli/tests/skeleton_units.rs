@@ -254,6 +254,62 @@ fn an_empty_env_token_is_no_token() {
     assert_eq!(resolve_token(&t, Some(""), &creds()).map(|x| x.1), Some(TokenSource::Stored));
 }
 
+// ---- restact#713: an environment token goes only to a host someone chose --------------------
+
+fn env_token_for(inputs: &TargetInputs<'_>, c: &ConfigFile) -> Option<(String, TokenSource)> {
+    let t = resolve_target(inputs, c).unwrap();
+    resolve_token(&t, Some("env-tok"), &creds())
+}
+
+#[test]
+fn the_built_in_fallback_gets_no_env_token() {
+    let empty = ConfigFile::parse("").unwrap();
+    assert_eq!(env_token_for(&inputs(), &empty), None, "nobody chose a host: RESTACT_TOKEN must not be sent");
+    // Empty values count as unset, so they land on the fallback too.
+    let mut i = inputs();
+    i.env_url = Some("");
+    i.env_context = Some("");
+    assert_eq!(env_token_for(&i, &empty), None);
+}
+
+#[test]
+fn a_chosen_ad_hoc_host_gets_the_env_token_even_when_it_is_the_fallback_address() {
+    let empty = ConfigFile::parse("").unwrap();
+    let env = Some(("env-tok".to_string(), TokenSource::Env));
+    for url in ["https://other.example", DEFAULT_URL, "http://127.0.0.1:8080"] {
+        let mut i = inputs();
+        i.url_flag = Some(url);
+        assert_eq!(env_token_for(&i, &empty), env, "--url {url}");
+        let mut j = inputs();
+        j.env_url = Some(url);
+        assert_eq!(env_token_for(&j, &empty), env, "RESTACT_URL {url}");
+    }
+}
+
+#[test]
+fn a_context_target_keeps_the_env_token_and_its_stored_token() {
+    let c = cfg();
+    // current-context
+    assert_eq!(env_token_for(&inputs(), &c), Some(("env-tok".to_string(), TokenSource::Env)));
+    let t = resolve_target(&inputs(), &c).unwrap();
+    assert_eq!(resolve_token(&t, None, &creds()), Some(("prod-token".to_string(), TokenSource::Stored)));
+    // --context and RESTACT_CONTEXT, including one whose URL is the fallback address
+    let mut i = inputs();
+    i.context_flag = Some("lab");
+    assert_eq!(env_token_for(&i, &c), Some(("env-tok".to_string(), TokenSource::Env)));
+    let mut j = inputs();
+    j.env_context = Some("lan");
+    assert_eq!(env_token_for(&j, &c), Some(("env-tok".to_string(), TokenSource::Env)));
+    let local = ConfigFile::parse("[contexts.local]\nurl = \"http://127.0.0.1:8080\"\n").unwrap();
+    let mut k = inputs();
+    k.context_flag = Some("local");
+    assert_eq!(
+        env_token_for(&k, &local),
+        Some(("env-tok".to_string(), TokenSource::Env)),
+        "a context that names the fallback address is still a chosen host"
+    );
+}
+
 // ---- plaintext refusal (3.3) ----------------------------------------------------------------
 
 #[test]

@@ -4,12 +4,18 @@ Work through this list before a restactd host takes traffic from anyone you do n
 
 A host with no authentication configured is intentionally open: every caller is the same `anonymous` principal and owns every verb and object, so anyone can replace or delete anything. That is fine on localhost and wrong anywhere else.
 
+## Version
+
+- [ ] Pin what you run. Deploy an exact release (`VERSION` from a release archive, or a container image by digest such as `ghcr.io/stackumi/restactd@sha256:<digest>`), not `latest`. Verify the download against `checksums.txt` first. See [Install](../start/install.md) and [Released images](docker.md#released-images).
+- [ ] Confirm it. `restactd --version` prints the build line (version and commit, and the runner hashes a release build pins) without starting the server; the same line is the first thing a running host prints.
+
 ## Network and identity
 
 - [ ] Bind deliberately. `RESTACT_BIND` defaults to `127.0.0.1:8080`. Set `0.0.0.0:8080` (the Docker image already does) only when something in front of the host controls who can reach it. See [Run with Docker](docker.md#run-it).
 - [ ] List the host names clients use. A non-loopback bind makes `RESTACT_ALLOWED_HOSTS` mandatory; without it the host refuses to start. List exactly the public name and any in-network service name. Avoid `*` unless the proxy in front pins the `Host` header. See [Allowed host names](docker.md#allowed-host-names).
 - [ ] Terminate TLS in front. restactd speaks plain HTTP. Put a reverse proxy or load balancer in front that serves HTTPS and forwards the public `Host`. The [single-node Compose example](docker.md#a-single-node-deployment) uses Caddy.
 - [ ] Configure authentication. Set `RESTACT_JWT_SECRET` (HS256 bearer tokens) or all three of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE`. All three OIDC variables are required: setting only some of them (or any to an empty value) refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address). A blank `RESTACT_JWT_SECRET`, or a trusted sibling header without `RESTACT_TRUSTED_IDENTITY_HEADER`, also refuses boot. Confirm the boot line `auth: OIDC/JWKS verification enabled …`. Once any authentication is configured, anonymous callers cannot deploy or write (`401`); they can still read and invoke verbs that are public. See [Authentication](../configuration.md#authentication--authorization).
+- [ ] If a filtering proxy inspects request bodies, make it read them as restactd does. See [Running behind a filtering proxy](#running-behind-a-filtering-proxy).
 - [ ] Use a trusted identity header only behind its proxy. `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
 - [ ] OIDC egress. With OIDC, the host fetches the issuer's JWKS over HTTPS. Allow outbound 443 to the issuer, or every token gets `401`.
 - [ ] One identity source per subject namespace. If you enable both HS256 and OIDC, make sure their subjects cannot collide: they share one flat namespace.
@@ -43,6 +49,16 @@ A host with no authentication configured is intentionally open: every caller is 
 - [ ] Logs collected. Send stderr to your log system; set `RESTACT_LOG_FORMAT=json` for structured lines and `RESTACT_ACCESS_LOG=1` for an access record. See [Logs](observability.md#logs).
 - [ ] Metrics and traces if you use OpenTelemetry: build with `--features otel` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at a collector on your own network. See [OpenTelemetry](observability.md#opentelemetry).
 - [ ] Alerts on `429` and `5xx` rates and `/readyz` failures, from your proxy or access log.
+
+## Running behind a filtering proxy
+
+A WAF, API gateway or proxy rule that inspects request bodies has to read them the way restactd does. A filter that reads them differently can allow something restactd then treats as a different request. Rely on such a filter only for decisions restactd does not make itself; authorization stays with restactd.
+
+- **A data-plane write body carries a media type.** A non-empty `PUT` to `/v1/<object>` is JSON when its `Content-Type` is `application/json`, `text/json` or any `+json` type such as `application/ld+json`. Any other single `type/subtype` stores the bytes as an opaque value. The type is matched ignoring case and parameters. A non-empty body with no `Content-Type`, a blank or malformed one, or more than one `Content-Type` line is refused with `415` and writes nothing; a control character in the type gets `422`. The exception is a path that an `:update` accessor verb serves, its own or an ancestor's: the accessor receives the body unparsed and the media-type checks do not apply; the repeated-name check still runs first on a body with no type or a JSON type. Verb and management endpoints name their expected type in the [HTTP API reference](../http-api.md).
+- **Names and strings are compared after escape decoding.** A member name written with `\u` escapes is the same name as its plain spelling, so a rule that matches raw bytes sees something different from restactd.
+- **A repeated member name is refused.** A JSON body the host parses that repeats a name in any object, at any depth, gets `400`. Do not depend on which copy a filter or another parser would pick.
+
+Give the filter the same view of the request as the host: forward `Content-Type` unchanged, and do not rewrite or re-encode the body.
 
 ## Related
 

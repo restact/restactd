@@ -47,7 +47,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `CLAUDE.md`'s postures list, in the same change.
 - Never kill a host with `pkill -f target/debug/restactd` — kill by port (CLAUDE.md "Toolchain
   gotchas"). On pathfinder the k3d load balancer owns `:8080`; run local hosts on another port.
-- If the task needs a spec change (draft or registry via a PR to stackumi/restact-specs, WIT, x-restact schema) or contradicts an
+- If the task needs a spec change (draft or registry via a PR to stackumi/restact, WIT, x-restact schema) or contradicts an
   accepted ADR, stop and escalate to the orchestrator — never work around the standard.
 
 ## Definition of done

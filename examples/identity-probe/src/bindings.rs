@@ -97,16 +97,16 @@ static mut _RET_AREA: _RetArea = _RetArea(
 #[allow(dead_code, clippy::all)]
 pub mod rest_act {
     pub mod plugin {
-        /// REST:ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability.
         ///
-        /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
-        /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
-        /// token claims. This is the same identity the host already evaluates for
-        /// execute-authorization and per-property ACLs — a verb can now READ it (for
-        /// audit logging, per-user data keying, personalization), never WIDEN it.
+        /// A read-only view of the authenticated caller (the runs-as-caller principal):
+        /// subject, anonymity, roles, scopes, and scalar token claims. This is the same
+        /// identity the host already evaluates for execute-authorization and
+        /// per-property ACLs — a verb can now READ it (for audit logging, per-user data
+        /// keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
-        /// like `object` (ADR-0023): the existing `host`/`compose`/`types` interfaces and
+        /// like `object`: the existing `host`/`compose`/`types` interfaces and
         /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
@@ -199,7 +199,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The caller's granted roles (ADR-0020 `role:` matcher), or empty.
+            /// The caller's granted roles (the `role:` policy matcher), or empty.
             pub fn roles() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -257,7 +257,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's granted scopes (the OAuth-style `scope` claim, split on
-            /// whitespace; ADR-0020 `scope:` matcher), or empty.
+            /// whitespace; the `scope:` policy matcher), or empty.
             pub fn scopes() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -315,8 +315,8 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's group memberships (the `groups` claim or the trusted
-            /// forwarded-groups header; ADR-0032 `group:` matcher), or empty. Added
-            /// additively, after the interface's first five functions (ADR-0033 precedent); advertised as the
+            /// forwarded-groups header; the `group:` policy matcher), or empty. Added
+            /// additively, after the interface's first five functions; advertised as the
             /// `caller-groups` feature so clients can probe before depending on it.
             pub fn groups() -> _rt::Vec<_rt::String> {
                 unsafe {
@@ -432,7 +432,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The frame originator (ADR-0084): the subject on whose behalf this whole
+            /// The frame originator: the subject on whose behalf this whole
             /// invocation TREE runs — the principal against which the outermost
             /// authority-switched frame's execute policy was checked (`runs-as-owner`,
             /// or the synthesized registrant for a server-initiated tree), threaded
@@ -498,17 +498,16 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The delegation actor (ADR-0109 D11): the identifier of the actor whose
-            /// grant bounds this frame, or none when no delegation bounds it.
-            /// Host-asserted, never derived from request input. Threaded through
-            /// composition, authority-switched frames, hooks fired by a delegated
-            /// write, firings of registrations made under delegation, and
-            /// asynchronous operations started under one; and present in any frame of
-            /// code installed under a delegation, whoever triggered it. None under the
-            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
-            /// actor's subject, or `client:<random>`): never the delegating subject.
-            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
-            /// feature.
+            /// The delegation actor: the identifier of the actor whose grant bounds
+            /// this frame, or none when no delegation bounds it. Host-asserted, never
+            /// derived from request input. Threaded through composition,
+            /// authority-switched frames, hooks fired by a delegated write, firings of
+            /// registrations made under delegation, and asynchronous operations started
+            /// under one; and present in any frame of code installed under a
+            /// delegation, whoever triggered it. None under the actor's own bearer
+            /// elsewhere. Discloses the actor id only (a principal actor's subject, or
+            /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
+            /// grant. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

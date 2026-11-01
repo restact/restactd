@@ -119,9 +119,9 @@ The common settings:
 
 | Variable | Effect |
 |---|---|
-| `RESTACT_MCP_HOST_URL` | The server to bridge. Default `http://127.0.0.1:8080`. |
+| `RESTACT_MCP_HOST_URL` | The server to bridge. Without any chosen server (this variable, `RESTACT_MCP_HOSTS`, `RESTACT_URL`, `--url` or a context) the bridge uses `http://127.0.0.1:8080` and sends it no token. |
 | `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
-| `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. |
+| `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. It is not sent to the unchosen default `http://127.0.0.1:8080`, so set a server too (for example `RESTACT_MCP_HOST_URL`). `RESTACT_MCP_LISTEN` refuses to start with no chosen server. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server. `1` accepts plain http. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object`. |

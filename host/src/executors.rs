@@ -6,7 +6,7 @@
 //! implements it today, and a process- or microVM-isolated backend (ADR-0018)
 //! or a cloud adapter (Cloudflare Workers for Platforms, AWS Lambda, Cloud Run,
 //! Azure Hyperlight-Wasm) can implement it later without touching the protocol
-//! layer. See [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §10.
+//! layer. See [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
 use crate::policy::Policy;
@@ -297,7 +297,7 @@ pub trait Executor: Send + Sync {
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
-    /// durable store refused the write (I-1, review-F2.md) — same house
+    /// durable store refused the write (I-1) — same house
     /// shape as `set_policy`/`set_properties`/`rollback` above.
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>>;
 
@@ -358,19 +358,18 @@ pub trait Executor: Send + Sync {
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
-    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
-    /// The default ignores the origin (never more permissive).
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided,
+    /// and which may name properties to remove (`removals`, the `null` members of the body;
+    /// feature `put-null-removes`).
     fn object_put_origin(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put(object_path, principal, incoming, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each

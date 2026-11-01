@@ -543,7 +543,7 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
 /// test: the async CONTINUATION's spans (`restact.invoke`, and whatever it
 /// parents) roll up to their OWN dedicated root — never the kickoff's
 /// `http.server` span, and never a poll's root.
-// Fix round 1 (review-C8.md check-list 4): renamed from
+// Fix round 1: renamed from
 // `async_operation_continuation_stays_in_the_kickoff_requests_trace` — that
 // name said the OPPOSITE of what this test (and the ruled C.8 design) now
 // asserts: the continuation gets its OWN new root and never rolls up to the
@@ -3554,7 +3554,7 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
 // up to `max_scan` — so a listing of 50 objects should record roughly 50 such
 // spans. Printed with `--nocapture`; asserted only as a sanity floor (never
 // an exact-count regression pin — that is a per-cluster test-engineer job,
-// not step 0's), feeding `docs/notes/observability-overhead-2026-09.md`'s
+// not step 0's), feeding the
 // pre-conversion baseline row.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -3811,8 +3811,8 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0100 B.6 cluster 6 (`lib.rs`'s boot/auth/lifecycle diagnostics,
-// `.superpowers/sdd/observability-2026-09/brief-B6-c6-pins.md`): three NEW
+// ADR-0100 B.6 cluster 6 (`lib.rs`'s boot/auth/lifecycle diagnostics):
+// three NEW
 // host targets — `TARGET_BOOT` ("restact.boot", startup configuration
 // lines), `TARGET_LIFECYCLE` ("restact.lifecycle", shutdown/drain), and
 // `TARGET_AUTH` ("restact.auth", the per-request OIDC-token-rejection
@@ -3837,7 +3837,7 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
 // (`b6c6_facade_mints_the_new_target_constants`, in the pin file, already
 // pins those separately). Its constant-based sibling just below is the
 // VALUE-drift catch instead — see that test's own doc comment
-// (review-B6-c6.md m-3a corrects this section's earlier, inverted
+// (corrects this section's earlier, inverted
 // labeling of which probe catches which). The rejection probe further
 // below uses the real guest-prefixed constant styles to
 // re-confirm the general `restact.guest.` exclusion still holds for a
@@ -3874,8 +3874,8 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
 }
 
 /// The constant-based sibling of the probe above — the VALUE-drift catch
-/// (review B6-c5.md's distinction: a value-drift catch vs. a wiring catch;
-/// review-B6-c6.md m-3a corrects this section's earlier, inverted labeling
+/// (the distinction: a value-drift catch vs. a wiring catch;
+/// This corrects this section's earlier, inverted labeling
 /// of which probe is which — see the header comment above). Needs
 /// `facade.rs` to mint the three constants to compile at all; once minted,
 /// this re-verifies `export_filter()` against WHATEVER value each constant
@@ -3883,7 +3883,7 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
 /// `restact.guest.` exclusion (e.g. `TARGET_BOOT` becoming
 /// `"restact.guest.boot"`) turns THIS probe RED, while the bare-literal
 /// probe above — which never reads the constant at all — stays green and
-/// misses it (measured live by review-B6-c6.md's M6 mutation).
+/// misses it (measured live by the M6 mutation).
 #[test]
 fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants() {
     let (layer, _guard) = install_capture();
@@ -3957,8 +3957,8 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
 
 // ═════════════════════════════════════════════════════════════════════════
 // ADR-0100 B.6 cluster 7a (`secrets.rs` + `bootstrap.rs`,
-// `.superpowers/sdd/observability-2026-09/brief-B6-c7a-pins.md`, ruling
-// 2026-09-23 in `brief-B6-c7a-impl.md`): three NEW targets -- `TARGET_SECRETS`
+// ruling
+// 2026-09-23): three NEW targets -- `TARGET_SECRETS`
 // ("restact.secrets", the secrets-backend boot interlocks -- and the D8
 // audit line's host-target SIBLING, used below as the paired admitted
 // control), `TARGET_GUEST_AUDIT_SECRETS` ("restact.guest.audit.secrets",
@@ -4017,7 +4017,7 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
     );
 }
 
-/// Ruling 2026-09-23 (`brief-B6-c7a-impl.md`): the D8 audit line's `path`
+/// Ruling 2026-09-23: the D8 audit line's `path`
 /// argument is the concrete object path the caller asked to mount, so per
 /// rule 8/D4 it rides `restact.guest.audit.secrets`, REJECTED by
 /// `export_filter`'s wholesale `restact.guest.` exclusion, paired with the

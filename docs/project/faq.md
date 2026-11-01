@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 
@@ -12,11 +12,31 @@ A small WebAssembly program, or a JavaScript or Python script that the host inte
 
 ## How is this different from serverless functions?
 
-A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/stackumi/restact-specs#compared-with-other-approaches).
+A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/stackumi/restact#compared-with-other-approaches).
 
 ## How is it different from Spin or wasmCloud?
 
 Spin and wasmCloud run WebAssembly components that an operator deploys and routes. restactd is a server for the REST:ACT protocol: verbs are uploaded by API clients at runtime, addressed as `object:verb`, tied to stored object data, and subject to per-object access policy, one shared budget across composed calls, and discovery-advertised features. Pick by who deploys the code and who it runs as.
+
+## How is it different from Extism?
+
+Extism is a plug-in system for an application: the application's developers pick the integration points and its users or customers supply the plug-ins, which the application loads through an Extism host SDK. restactd is a standalone server with that upload path built in. Clients upload verbs over HTTP, and each verb is bound to an object path, runs as the caller and shares one budget when verbs call each other. Extism gives you a plug-in runtime to embed; restactd gives you a protocol and a server.
+
+## How is it different from PostgREST or Supabase?
+
+PostgREST exposes Postgres functions over HTTP: `POST` runs any function, `GET` runs one that does not modify the database. That is close to restactd's function and action split. The code is different, though. A PostgREST function is a Postgres function created in the database schema by someone with database access, and access follows database roles. A restactd verb is uploaded over HTTP at runtime in WebAssembly, JavaScript or Python, runs in a sandbox with fuel, time and memory limits, and sees only the capabilities its world grants. Supabase builds on PostgREST, and its own path for custom server code is Edge Functions: TypeScript on Deno, deployed with the Supabase CLI or dashboard and running on Supabase's Edge Runtime, outside the database. Use PostgREST when the database is the application; use restactd when clients should be able to add behavior to a running server.
+
+## How is it different from Hasura actions?
+
+A Hasura action is a GraphQL field backed by a REST endpoint you provide, whether your own server, a public API or a serverless function. Hasura routes the call; your service runs the code. In restactd the host itself runs the code, in its sandbox, and the code arrives over the same HTTP API that calls it.
+
+## How is it different from PocketBase hooks?
+
+PocketBase hooks are JavaScript files, `*.pb.js`, that the operator places in a `pb_hooks` directory beside the executable. They run in an embedded interpreter as the application's own code. restactd verbs are uploaded by API clients at runtime, bound to object paths and confined by capabilities, and the JavaScript tier is one of three language tiers.
+
+## How is it different from Cloudflare Workers for Platforms?
+
+Workers for Platforms lets a platform run its customers' code, each customer in its own isolated Worker on Cloudflare's network. The problem is close to restactd's, running code you do not trust, but it is a hosted service built around separate Workers per customer. restactd is software you run yourself, where uploaded verbs live in one object tree, run as the calling user, and can compose under one shared budget.
 
 ## Which languages can I write verbs in?
 
@@ -61,7 +81,7 @@ Run the conformance suite against it. It reads the discovery document, checks th
 
 ## Can I run a different server that speaks REST:ACT?
 
-Yes. restactd is the reference implementation of the protocol, and the protocol is specified separately in the [Specification repository](https://github.com/stackumi/restact-specs). A client should rely only on what discovery advertises.
+Yes. restactd is the reference implementation of the protocol, and the protocol is specified separately in the [Specification repository](https://github.com/stackumi/restact). A client should rely only on what discovery advertises.
 
 ## How do I report a bug or contribute?
 

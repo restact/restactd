@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 
 /// The reserved attribute that holds the record. `$`-prefixed, so it is never
 /// part of an object's representation and a client write of it is refused
-/// (`400`, "reserved system field").
+/// (`400`, "reserved namespace").
 pub(crate) const ATTR: &str = "$provenance";
 
 fn member(subject: Option<&str>, actor: Option<&str>) -> Value {

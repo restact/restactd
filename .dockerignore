@@ -15,6 +15,7 @@ host/.module-store/
 
 # Runtime data + review/scratch dirs
 .data/
+/dist/
 .full-review/
 .full-review.archive-*/
 .claude/

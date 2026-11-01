@@ -26,11 +26,14 @@ pub(crate) fn parse_ack(key: &str, raw: &str) -> Result<bool, String> {
 /// The host URL and bearer of the selected `restact` context (or `--url`), used only when
 /// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
 /// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
-/// when set, still wins over it.
+/// when set, still wins over it, except on the built-in default target (`is_default`), which
+/// takes no environment bearer at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextDefault {
     pub url: String,
     pub bearer: Option<String>,
+    /// Nothing named a server and the built-in default address was used.
+    pub is_default: bool,
 }
 
 /// One REST:ACT host the bridge talks to. Single-host (`RESTACT_MCP_HOST_URL`, one entry
@@ -165,8 +168,14 @@ impl Config {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
         let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
-        let bearer = get("RESTACT_MCP_BEARER")
-            .or_else(|| default.as_ref().and_then(|d| d.bearer.clone()));
+        // Nothing named a server: the target is the built-in default address, which takes no
+        // environment bearer, and which a listening bridge may not forward client tokens to.
+        let no_host_chosen = !explicit_target && default.as_ref().is_none_or(|d| d.is_default);
+        let bearer = if no_host_chosen {
+            None
+        } else {
+            get("RESTACT_MCP_BEARER").or_else(|| default.as_ref().and_then(|d| d.bearer.clone()))
+        };
 
         let (hosts, multi_host) = match (explicit_target_var(get), get("RESTACT_MCP_HOSTS")) {
             // `RESTACT_MCP_HOSTS` REPLACES `RESTACT_MCP_HOST_URL` entirely when set to a
@@ -279,6 +288,14 @@ impl Config {
             }
         };
 
+        if listen.is_some() && no_host_chosen {
+            anyhow::bail!(
+                "RESTACT_MCP_LISTEN needs a chosen host: each HTTP client's own Authorization is \
+                 forwarded to the target, and none was chosen (the built-in {DEFAULT_HOST_URL} is \
+                 only a fallback). Set RESTACT_URL or RESTACT_MCP_HOST_URL"
+            );
+        }
+
         Ok(Config {
             explicit_target,
             hosts,
@@ -381,10 +398,23 @@ mod tests {
         move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
+    #[test]
+    fn the_built_in_default_target_takes_no_mcp_bearer() {
+        let d = Some(ContextDefault {
+            url: DEFAULT_HOST_URL.to_string(),
+            bearer: None,
+            is_default: true,
+        });
+        let cfg = Config::from_vars_with_default(&vars(&[("RESTACT_MCP_BEARER", "tok")]), d).unwrap();
+        assert_eq!(cfg.bearer, None);
+        assert_eq!(cfg.hosts[0].bearer, None);
+    }
+
     fn ctx(url: &str, bearer: Option<&str>) -> Option<ContextDefault> {
         Some(ContextDefault {
             url: url.to_string(),
             bearer: bearer.map(str::to_string),
+            is_default: false,
         })
     }
 
@@ -454,8 +484,26 @@ mod tests {
 
     #[test]
     fn bearer_set_when_present() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "secret-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "https://host.example:9090"),
+            ("RESTACT_MCP_BEARER", "secret-token"),
+        ]))
+        .unwrap();
         assert_eq!(config.bearer, Some("secret-token".to_string()));
+    }
+
+    // restact#713: with no host chosen at all (no explicit target variable, no context default)
+    // the host is the built-in 127.0.0.1:8080, which RESTACT_MCP_BEARER must not reach.
+    #[test]
+    fn no_host_chosen_takes_no_mcp_bearer() {
+        let config = Config::from_vars_with_default(
+            &vars(&[("RESTACT_MCP_BEARER", "secret-token")]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.hosts[0].url, DEFAULT_HOST_URL);
+        assert_eq!(config.bearer, None);
+        assert_eq!(config.hosts[0].bearer, None);
     }
 
     #[test]
@@ -739,7 +787,11 @@ mod tests {
 
     #[test]
     fn single_host_bearer_still_uses_global_fallback() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "global-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
     }
 
@@ -753,7 +805,11 @@ mod tests {
 
     #[test]
     fn listen_valid_socket_addr_parses() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_LISTEN", "127.0.0.1:9310")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "127.0.0.1:9310"),
+        ]))
+        .unwrap();
         assert_eq!(config.listen, Some("127.0.0.1:9310".parse().unwrap()));
     }
 
@@ -775,7 +831,10 @@ mod tests {
     const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
     fn listen_result(addr: &str, ack: bool) -> anyhow::Result<Option<std::net::SocketAddr>> {
-        let mut pairs = vec![("RESTACT_MCP_LISTEN".to_string(), addr.to_string())];
+        let mut pairs = vec![
+            ("RESTACT_MCP_HOST_URL".to_string(), "http://127.0.0.1:8080".to_string()),
+            ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
+        ];
         if ack {
             pairs.push((ACK.to_string(), "1".to_string()));
         }
@@ -808,6 +867,7 @@ mod tests {
 
     fn listen_with_ack(addr: &str, value: &str) -> anyhow::Result<Option<std::net::SocketAddr>> {
         Config::from_vars(&vars_owned(vec![
+            ("RESTACT_MCP_HOST_URL".to_string(), "http://127.0.0.1:8080".to_string()),
             ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
             (ACK.to_string(), value.to_string()),
         ]))

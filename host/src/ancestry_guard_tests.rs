@@ -41,7 +41,7 @@ const SIGNAL: (&str, &str) = ("X-Restact-Operator-Exempt", "ancestor-claim");
 // ---- configuration and fixtures -------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Cfg {
+pub(crate) struct Cfg {
     binding: ObjectBinding,
     inheritance: bool,
     atomic: bool,
@@ -50,7 +50,7 @@ struct Cfg {
 
 impl Cfg {
     /// Implicit binding with policy inheritance on: the guard is on through inheritance alone.
-    const INHERIT: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
+    pub(crate) const INHERIT: Cfg = Cfg { binding: ObjectBinding::Implicit, inheritance: true, atomic: false, auth: true };
     const STRICT: Cfg = Cfg { binding: ObjectBinding::Strict, inheritance: false, atomic: false, auth: true };
     const AUTO: Cfg = Cfg { binding: ObjectBinding::AutoCreate, inheritance: false, atomic: false, auth: true };
     fn atomic(self, on: bool) -> Cfg {
@@ -102,7 +102,16 @@ fn arm_state(st: &mut AppState, cfg: &Cfg) {
 
 /// An auth-on (unless `cfg.auth` is false) host over `store` whose executor and state share ONE
 /// coordinator, with the JS tier, a secrets mount, and `RESTACT_ADMIN_REOWN=sub:op`.
-fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
+pub(crate) fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
+    state_with_backend(store, cfg, runner, Arc::new(Sink))
+}
+
+pub(crate) fn state_with_backend(
+    store: Arc<dyn Store>,
+    cfg: Cfg,
+    runner: Option<&str>,
+    backend: Arc<dyn crate::secrets::SecretsBackend>,
+) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
     let mut exec = WasmtimeExecutor::with_backends(
         store.clone(),
@@ -114,7 +123,7 @@ fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState>
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-    exec.set_secrets_backend(Arc::new(Sink));
+    exec.set_secrets_backend(backend);
     arm_exec(&mut exec, &cfg);
     let jwt = cfg.auth.then(|| SECRET.to_vec());
     let st = mk_state_bound(Arc::new(exec), jwt, Default::default(), cfg.binding);
@@ -132,7 +141,7 @@ fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState>
 }
 
 /// A path prefix unique to one test run (shared PostgreSQL databases need no truncation).
-fn tag() -> String {
+pub(crate) fn tag() -> String {
     uniq("g").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
@@ -155,7 +164,7 @@ fn seed_open(st: &Arc<AppState>, path: &str, owner: Option<&str>) {
     st.store.put_attrs(path, &m).expect("seed");
 }
 
-fn exists(st: &Arc<AppState>, path: &str) -> bool {
+pub(crate) fn exists(st: &Arc<AppState>, path: &str) -> bool {
     !st.store.get_attrs(path).expect("get_attrs").is_empty()
 }
 
