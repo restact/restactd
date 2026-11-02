@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [54, 102]
 summary: >-
   POST /v1/modules takes optional input_schema and output_schema: JSON Schema 2020-12, at most 8 KiB
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0137 — Verb input and output schemas (restactd#808)
 
-**Status.** Proposed 2026-11-02. Not yet implemented.
+**Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808.
 
 **Origin.** Driven by restactd#808. The spec side is stackumi/restact#38. It closes the request-schema
 half of #239. Deriving schemas from a TypeScript signature is #819, which fills the same two members

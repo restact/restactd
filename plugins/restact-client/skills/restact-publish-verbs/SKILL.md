@@ -74,8 +74,9 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
    extension is refused locally. Set the server with `--url <base-url>` or
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
-   `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner`, `--deny <cap>`,
-   `--create-only`. `--update` replaces only the code and takes no other option except `--lib`.
+   `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
+   `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner`,
+   `--deny <cap>`, `--create-only`. `--update` replaces only the code and takes no other option except `--lib`.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):

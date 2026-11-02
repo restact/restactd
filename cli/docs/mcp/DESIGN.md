@@ -1401,7 +1401,7 @@ bound. An overrun is a **tool** error that says it timed out (`host::RequestTime
 an agent must tell "slow" from "broken".
 
 **Compact output.** `tools::json_success_result` emits exactly one `TextContent` holding the minified
-body, plus `structuredContent` (MCP's backwards-compatibility SHOULD for structured output). The
+body, plus `structuredContent` when that body is a JSON object (MCP's backwards-compatibility SHOULD for structured output; a string, array or number body carries none, D29). The
 pretty-printed copy was deleted: an agent paid for every duplicated byte. M0-M8's suites assert on
 `structuredContent`, so none needed a text-shape edit.
 
