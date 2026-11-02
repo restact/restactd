@@ -129,10 +129,13 @@ The bridge exposes every deployer's verbs to every agent, so that is a cross-dep
 - Member order is not preserved: `serde_json` has no `preserve_order` in this workspace.
 - Number spelling may change.
 
-Reference-host behaviour beyond the draft (conformance does not assert it): a `$ref` chain of
-schemas holding only `$ref` and annotations that revisits a pointer (root `{"$ref":"#"}`, `$defs`
-A to B to A) is refused, "`$ref` cycle never reaches a schema". A recursive schema that constrains
-something (`{"properties":{"next":{"$ref":"#"}}}`) stays accepted.
+The reference host refuses a cycle made only of `$ref` edges, whatever sibling keywords the
+schemas carry (root `{"$ref":"#"}`, `$defs` A to B to A), with "`$ref` cycle never reaches a
+schema". The draft allows this (maintainer Nathan approved 2026-11-02, added to restact#49): "A
+server MAY also refuse a schema containing a cycle of `$ref` references that never applies another
+keyword to a different instance location (JSON Schema Core §9.4.1), which a consumer cannot
+evaluate." Cycles through applicators stay accepted (`{"properties":{"next":{"$ref":"#"}}}`,
+`{"allOf":[{"$ref":"#"}]}`). Conformance does not assert the refusal.
 
 ### D3 — Advisory, never enforced
 
@@ -254,10 +257,13 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
 **Output.**
 - An object-rooted `outputSchema` becomes the MCP `outputSchema`. `structuredContent` stays the body.
 - Any other `outputSchema` produces none.
+- (Nathan, 2026-11-02) The bridge returns `isError` when a tool with the verb's declared object
+  `outputSchema` gets a non-object body. OpenAPI-derived schemas are exempt.
 
 **`deploy_verb`.** It gains `input_schema` and `output_schema`.
 - They count as option arguments.
 - They are carried over from the descriptor on an options redeploy.
+- (Nathan, 2026-11-02) `null` declares none: it is not carried over.
 - For a host without the token, the call is refused and nothing is sent.
 
 **The `invoke_verb` tools are unchanged.** Both keep `input: {"type":"object"}`. The host facet's

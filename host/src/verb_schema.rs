@@ -113,11 +113,11 @@ fn unescape(t: &str) -> Option<String> {
 /// Resolve `$ref` token by token from the root: each step must land on a schema through a
 /// schema keyword, a schema-map keyword + member, or a schema-array keyword + index (ADR-0137 D2).
 fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
-    // Follow a chain of schemas whose only substance is a `$ref`: revisiting one never reaches a
-    // real schema (reference-host hardening beyond the draft, ADR-0137 D2).
+    // Follow the chain of `$ref` edges: revisiting one never applies another keyword to a
+    // different instance location (a draft MAY, ADR-0137 D2). Cycles through applicators are fine.
     let mut seen = vec![r];
     let mut cur = resolve_ref(r, root)?;
-    while let Some(next) = ref_only(cur) {
+    while let Some(next) = ref_of(cur) {
         if seen.contains(&next) {
             return Err("$ref cycle never reaches a schema");
         }
@@ -127,11 +127,10 @@ fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The `$ref` of a schema that has no keyword but `$ref` and annotations.
-fn ref_only(v: &Value) -> Option<&Value> {
-    let o = v.as_object()?;
-    let annot = |k: &str| matches!(k, "title" | "description" | "$comment" | "deprecated" | "readOnly" | "writeOnly" | "examples" | "default");
-    (o.keys().all(|k| k == "$ref" || annot(k))).then(|| o.get("$ref")).flatten()
+/// The `$ref` of a schema, whatever its siblings: a cycle made only of `$ref` edges never moves
+/// into the instance (JSON Schema Core 9.4.1).
+fn ref_of(v: &Value) -> Option<&Value> {
+    v.as_object()?.get("$ref")
 }
 
 fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str> {
@@ -427,6 +426,16 @@ mod tests {
         refused_any(json!({"$ref": "#"}));
         refused_any(json!({"$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}, "properties": {"x": {"$ref": "#/$defs/A"}}}));
         refused_any(json!({"$defs": {"A": {"title": "t", "$ref": "#/$defs/A"}}, "$ref": "#/$defs/A"}));
+        for bypass in [
+            json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "#"}),
+            json!({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#"}}}),
+            json!({"x-note": 1, "$ref": "#"}),
+            json!({"format": "email", "$ref": "#"}),
+            json!({"type": "object", "$ref": "#"}),
+        ] {
+            refused_any(bypass);
+        }
+        ok(json!({"allOf": [{"$ref": "#"}]}));
         ok(json!({"properties": {"next": {"$ref": "#"}}}));
         ok(json!({"$defs": {"A": {"type": "string"}, "B": {"$ref": "#/$defs/A"}}, "$ref": "#/$defs/B"}));
     }

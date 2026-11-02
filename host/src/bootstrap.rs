@@ -177,8 +177,8 @@ impl BootVerb {
             && *granted_llm == llm
             && *produces == o.produces
             && *description == o.description
-            && *input_schema == o.schemas.input.as_deref().cloned()
-            && *output_schema == o.schemas.output.as_deref().cloned()
+            && input_schema.as_ref() == o.schemas.input.as_deref()
+            && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused
