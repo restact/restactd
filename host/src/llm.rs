@@ -2329,20 +2329,6 @@ mod tests {
         }
     }
 
-    /// Runs `complete` against a connector whose string member `key` holds `raw`
-    /// (JSON that parses but has the wrong shape) and returns the refusal,
-    /// asserting nothing was sent.
-    /// Refs restactd#832
-    fn refusal_for_raw(key: &str, raw: &str) -> egress::EgressError {
-        let listener = Listener::start(ok_reply(r#"{}"#));
-        let exec = executor_with(listener.port(), &[(key, raw)]);
-        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            .expect_err(&format!("`{key}` = {raw} must refuse"));
-        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "`{key}` = {raw}: {}", err.detail);
-        assert!(listener.requests().is_empty(), "`{key}` = {raw}: a refused record must never reach the network");
-        err
-    }
-
     /// `models` that parses but is not an object, `allowed` that is not an
     /// array, and a non-string `allowed`/`default` entry all refuse instead of
     /// reading as absent or silently dropping the entry.
@@ -2360,10 +2346,26 @@ mod tests {
             r#"{"allowed":[null]}"#,
             r#"{"default":5,"allowed":["claude-3-opus"]}"#,
         ] {
-            let err = refusal_for_raw("models", raw);
+            let err = refusal_for_member("models", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
             assert!(err.detail.contains("; rule models"), "{raw}: {}", err.detail);
             assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
         }
+    }
+
+    /// `allowed` as a bare string used to read as "no allow-list" (any model);
+    /// a request for a model outside the intended list must now be refused.
+    /// Refs restactd#832
+    #[test]
+    fn a_string_allowed_list_does_not_open_every_model() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("models", r#"{"default":"m","allowed":"m"}"#)]);
+        let mut r = req(one_message());
+        r.model = Some("other-model".to_string());
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, r).expect_err("must refuse");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{}", err.detail);
+        assert!(err.detail.contains("; rule models"), "{}", err.detail);
+        assert!(listener.requests().is_empty());
     }
 
     /// `pathPrefixes` that parses but is not an array, is empty, or whose first
@@ -2380,7 +2382,8 @@ mod tests {
             (r#"[7]"#, "a `pathPrefixes` entry is not a string"),
             (r#"[null,"/base"]"#, "a `pathPrefixes` entry is not a string"),
         ] {
-            let err = refusal_for_raw("pathPrefixes", raw);
+            let err = refusal_for_member("pathPrefixes", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
             assert!(err.detail.contains("; rule path-prefixes"), "{raw}: {}", err.detail);
             assert!(err.detail.contains(why), "{raw}: {}", err.detail);
         }
