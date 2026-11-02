@@ -699,10 +699,9 @@ mod tests {
             rl.allow(&format!("principal-{i}"));
         }
         let len = rl.0.lock().unwrap().len();
-        assert!(
-            len <= RATE_MAP_SWEEP_THRESHOLD,
-            "map grew past the hard bound: {len} entries after {inserts} inserts"
-        );
+        // Exactly at the cap: more is a leak, fewer means the sweep evicted live entries.
+        assert_eq!(len, RATE_MAP_SWEEP_THRESHOLD, "map is off the hard bound after {inserts} inserts");
+        assert!(!rl.allow("principal-fresh"), "a new key at capacity must be refused");
     }
 
     fn secret() -> Vec<u8> {
