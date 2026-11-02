@@ -131,10 +131,7 @@ const OUT_SITE: &str = "/responses/200/content/application~1json/schema";
 
 /// A short deterministic component name, unique per operation + half (ADR-0137 D7).
 fn component_name(method: &str, path_key: &str, half: &str) -> String {
-    use sha2::Digest;
-    let d = sha2::Sha256::digest(format!("{method} {path_key}"));
-    let hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("{hex}.{half}")
+    format!("{}.{half}", &store::sha256_hex(format!("{method} {path_key}").as_bytes())[..16])
 }
 
 /// Move the verb's declared schemas (read from the REDACTED `descriptor`, so the document never
@@ -266,15 +263,17 @@ pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
     // practice; `or_insert` makes that a guarantee.
     for c in comps {
         let want = format!("#/components/schemas/{}", c.name);
-        let used = doc["paths"][&c.path_key][c.method].pointer(c.site).and_then(|v| v["$ref"].as_str()) == Some(&want);
-        if used {
-            if let Some(m) = doc.as_object_mut().map(|d| d.entry("components").or_insert_with(|| serde_json::json!({}))) {
-                if let Some(sm) = m.as_object_mut().map(|m| m.entry("schemas").or_insert_with(|| serde_json::json!({}))) {
-                    if let Some(sm) = sm.as_object_mut() {
-                        sm.entry(c.name).or_insert(c.schema);
-                    }
-                }
-            }
+        let site = doc["paths"][&c.path_key][c.method].pointer(c.site);
+        let used = site.and_then(|v| v["$ref"].as_str()) == Some(&want);
+        if !used {
+            continue;
+        }
+        let schemas = doc
+            .as_object_mut()
+            .and_then(|d| d.entry("components").or_insert_with(|| serde_json::json!({})).as_object_mut())
+            .and_then(|c| c.entry("schemas").or_insert_with(|| serde_json::json!({})).as_object_mut());
+        if let Some(m) = schemas {
+            m.entry(c.name).or_insert(c.schema);
         }
     }
     doc

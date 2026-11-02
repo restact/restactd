@@ -28028,3 +28028,21 @@ async fn openapi_operator_documented_route_keeps_its_operation_and_emits_no_orph
     assert!(schemas.contains_key(&free));
     assert_eq!(schemas.len(), 2, "Pet + the free route's component only (no orphan): {:?}", schemas.keys());
 }
+
+/// An operator's `components.schemas` entry under a generated name is never overwritten.
+#[tokio::test]
+async fn openapi_operator_component_under_a_generated_name_survives() {
+    let c = component_with_no_imports();
+    let q = oa_q("api:free", "action", &oa_schema_q("input_schema", OA_SCHEMA));
+    let st = fresh_state();
+    deploy_demo(&st, &q, &c).await;
+    let name = oa_comp_name(oa_body_site(&oa_doc(&st).await["paths"]["/v1/api:free"]["post"]));
+    let mine = serde_json::json!({"title": "operator's own"});
+    let base = serde_json::json!({
+        "openapi": "3.1.0", "info": {"title": "T", "version": "1"},
+        "components": {"schemas": {name.clone(): mine.clone()}}, "paths": {}
+    });
+    let st = with_openapi_base(fresh_state(), base);
+    deploy_demo(&st, &q, &c).await;
+    assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
+}
