@@ -112,7 +112,8 @@ fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: 
 
 /// A JSON member as a decimal-integer string. Absent is `Ok(None)`; present but not a
 /// usable decimal-integer string (number, bool, null, object, array, signed/empty text)
-/// refuses `budget-unconfigured` (#882), so a malformed ceiling never reads as "none".
+/// is `Err(())`; the caller decides (`attr_dec`/`subject_ceiling` refuse
+/// `budget-unconfigured`, #882; `json_dec` reads it as absent).
 fn dec_member(v: Option<&Value>) -> Result<Option<u128>, ()> {
     v.map(|v| v.as_str().and_then(parse_dec).ok_or(())).transpose()
 }
