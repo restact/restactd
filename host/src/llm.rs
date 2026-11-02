@@ -1577,10 +1577,14 @@ mod tests {
         connector_extra: &[(&str, &str)],
         budget_extra: &[(&str, &str)],
     ) -> Arc<WasmtimeExecutor> {
+        executor_over(llm_connector(port, connector_extra), budget_extra)
+    }
+
+    /// [`executor_with_budget`] over an already-built connector record, so a
+    /// test can store a member as a NON-string `Value`.
+    fn executor_over(connector: crate::store::Attrs, budget_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
         let store = Arc::new(MemStore::new());
-        store
-            .put_attrs(CONN, &llm_connector(port, connector_extra))
-            .expect("seed connector");
+        store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut budget = budget_state();
         for (k, v) in budget_extra {
@@ -2231,6 +2235,73 @@ mod tests {
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
         assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
         assert!(listener.requests().is_empty());
+    }
+
+    /// Runs `complete` against a connector with `key` overridden by `value`
+    /// (any JSON type) and returns the refusal, asserting nothing was sent.
+    fn refusal_for_member(key: &str, value: serde_json::Value) -> egress::EgressError {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let mut rec = llm_connector(listener.port(), &[]);
+        rec.insert(key.to_string(), value);
+        let exec = executor_over(rec, &[]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err(&format!("`{key}` stored as a non-string must refuse"));
+        assert!(listener.requests().is_empty(), "`{key}`: a refused record must never reach the network");
+        err
+    }
+
+    /// A non-string `pathPrefixes` fails closed instead of reading as "no prefix".
+    /// Refs restactd#825
+    #[test]
+    fn a_non_string_path_prefixes_member_is_refused() {
+        for v in [serde_json::json!(["/base"]), serde_json::json!(7)] {
+            let err = refusal_for_member("pathPrefixes", v.clone());
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
+            assert!(err.detail.contains("`pathPrefixes` is not a string"), "for {v}: {}", err.detail);
+            assert!(err.detail.contains("rule path-prefix"), "for {v}: {}", err.detail);
+        }
+    }
+
+    /// An unparseable `pathPrefixes` string fails closed instead of reading as "no prefix".
+    /// Refs restactd#825
+    #[test]
+    fn an_unparseable_path_prefixes_member_is_refused() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", "not json")]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
+        assert!(err.detail.contains("`pathPrefixes` is not JSON"), "{}", err.detail);
+        assert!(listener.requests().is_empty());
+    }
+
+    /// Every record member the host reads refuses a non-string stored value.
+    /// Refs restactd#825
+    #[test]
+    fn a_non_string_record_member_is_refused() {
+        for key in ["models", "budget", "meterTier", "estimateUsdMicrosPerCall", "pricing", "secretRefs", "provider", "kind"] {
+            for v in [serde_json::json!(1), serde_json::json!({})] {
+                let err = refusal_for_member(key, v.clone());
+                assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "`{key}` = {v}: {}", err.detail);
+                assert!(
+                    err.detail.contains(&format!("`{key}` is not a string")),
+                    "`{key}` = {v}: {}",
+                    err.detail
+                );
+            }
+        }
+    }
+
+    /// Control: the unmodified all-string fixture still completes, so the
+    /// refusals above are about the member's type and nothing else.
+    /// Refs restactd#825
+    #[test]
+    fn an_all_string_record_still_validates() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[]);
+        let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
     }
 
     // ---- (5) function-frame refusal — the pure precedence check -----------
