@@ -27720,20 +27720,38 @@ async fn issue_816_non_string_value_counts_canonical_bytes_against_the_cap() {
 }
 
 // ---- ADR-0137 D7: /openapi.json embeds the verb's schemas (restactd#808, closes #239) ----
+// Each declared schema is placed ONCE in `components.schemas` under a short name; the operation's
+// body/200/`?input=` schemas are `{"$ref":"#/components/schemas/<name>"}`.
 
 const OA_SCHEMA: &str = r##"{"type":"object","properties":{"self":{"$ref":"#"},"q":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","description":"s"}}}"##;
-const OA_BODY: &str = "/requestBody/content/application~1json/schema";
 
-async fn oa_doc(st: &Arc<AppState>) -> serde_json::Value {
+async fn oa_raw(st: &Arc<AppState>) -> Vec<u8> {
     let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
     let (s, _, body) = send(st, req).await;
     assert_eq!(s, StatusCode::OK);
-    serde_json::from_slice(&body).unwrap()
+    body
 }
 
-/// Resolve a document-local `#…` ref: strip `#`, percent-decode, JSON Pointer.
+async fn oa_doc(st: &Arc<AppState>) -> serde_json::Value {
+    serde_json::from_slice(&oa_raw(st).await).unwrap()
+}
+
+/// Resolve a document-local `#…` ref: strip `#`, STRICTLY percent-decode (an invalid
+/// `%` sequence is a failure, not a pass-through), then JSON Pointer.
 fn oa_resolve<'a>(doc: &'a serde_json::Value, r: &str) -> Option<&'a serde_json::Value> {
     let frag = r.strip_prefix('#')?;
+    let b = frag.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() || !(b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()) {
+                return None;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
     let dec = percent_encoding::percent_decode_str(frag).decode_utf8().ok()?;
     doc.pointer(&dec)
 }
@@ -27765,12 +27783,37 @@ fn oa_schema_q(which: &str, s: &str) -> String {
     format!("&{which}={}", pct_encode_bytes(s))
 }
 
-/// A verb with no schemas yields exactly today's operation (permissive, no `input` param).
+const OA_PREFIX: &str = "#/components/schemas/";
+
+/// The component name an operation-side `{"$ref": …}` points at; asserts the name is short and
+/// URI-safe, and that the ref is exactly the bare component ref.
+fn oa_comp_name(site: &serde_json::Value) -> String {
+    let o = site.as_object().unwrap_or_else(|| panic!("site is not an object: {site}"));
+    assert_eq!(o.len(), 1, "site must be exactly a $ref: {site}");
+    let r = site["$ref"].as_str().unwrap_or_else(|| panic!("site is not a $ref: {site}"));
+    let name = r.strip_prefix(OA_PREFIX).unwrap_or_else(|| panic!("not a component ref: {r}"));
+    assert!(
+        !name.is_empty() && name.len() <= 64 && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "component name must match ^[A-Za-z0-9._-]{{1,64}}$: {name}"
+    );
+    name.to_string()
+}
+
+fn oa_body_site(op: &serde_json::Value) -> &serde_json::Value {
+    &op["requestBody"]["content"]["application/json"]["schema"]
+}
+fn oa_out_site(op: &serde_json::Value) -> &serde_json::Value {
+    &op["responses"]["200"]["content"]["application/json"]["schema"]
+}
+
+/// A verb with no schemas yields exactly today's operation, and adds no `components`.
 #[tokio::test]
 async fn openapi_schemaless_verb_operation_is_unchanged() {
     let st = fresh_state();
     deploy_demo(&st, &oa_q("docs/{id}:plain", "function", ""), &component_with_no_imports()).await;
-    let mut op = oa_doc(&st).await["paths"]["/v1/docs/{id}:plain"]["get"].clone();
+    let doc = oa_doc(&st).await;
+    assert!(doc.get("components").is_none(), "no schemas, no components: {}", doc["components"]);
+    let mut op = doc["paths"]["/v1/docs/{id}:plain"]["get"].clone();
     op.as_object_mut().unwrap().remove("x-restact-verb");
     let permissive = serde_json::json!({"type":"object","additionalProperties":true});
     assert_eq!(
@@ -27786,30 +27829,34 @@ async fn openapi_schemaless_verb_operation_is_unchanged() {
     );
 }
 
-/// An action at an entity route: body schema embedded, refs relocated and resolving, no `input` param.
+/// An action at an entity route: the body schema is a bare component ref; the component holds
+/// the schema with refs relocated under it; no `input` param.
 #[tokio::test]
-async fn openapi_action_input_schema_is_embedded_with_relocated_refs() {
+async fn openapi_action_input_schema_is_a_component_with_relocated_refs() {
     let st = fresh_state();
     let q = oa_q("docs/{id}:act", "action", &oa_schema_q("input_schema", OA_SCHEMA));
     deploy_demo(&st, &q, &component_with_no_imports()).await;
     let doc = oa_doc(&st).await;
     let op = &doc["paths"]["/v1/docs/{id}:act"]["post"];
-    let loc = format!("/paths/~1v1~1docs~1%7Bid%7D:act/post{OA_BODY}");
-    let sch = &op["requestBody"]["content"]["application/json"]["schema"];
     assert_eq!(op["requestBody"]["required"], false);
-    assert_eq!(sch["properties"]["q"]["$ref"], format!("#{loc}/$defs/S"), "{sch}");
-    assert_eq!(sch["properties"]["self"]["$ref"], format!("#{loc}"), "{sch}");
+    let name = oa_comp_name(oa_body_site(op));
+    let comp = &doc["components"]["schemas"][&name];
+    let loc = format!("{OA_PREFIX}{name}");
+    assert_eq!(comp["properties"]["q"]["$ref"], format!("{loc}/$defs/S"), "{comp}");
+    assert_eq!(comp["properties"]["self"]["$ref"], loc, "{comp}");
     let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
-    assert_eq!(oa_resolve(&doc, sch["properties"]["q"]["$ref"].as_str().unwrap()), Some(&s["$defs"]["S"]));
-    assert_eq!(sch["$defs"], s["$defs"], "$defs travel with the schema");
+    assert_eq!(oa_resolve(&doc, &format!("{loc}/$defs/S")), Some(&s["$defs"]["S"]));
+    assert_eq!(comp["$defs"], s["$defs"], "$defs travel with the schema");
+    assert!(oa_out_site(op)["type"] == "object", "no outputSchema: 200 stays permissive");
     let params = op["parameters"].as_array().unwrap();
     assert!(params.iter().all(|p| p["name"] != "input"), "an action never gets ?input=: {params:?}");
     assert_eq!(params.len(), 1, "only the path parameter: {params:?}");
 }
 
-/// A function with an inputSchema gets a `?input=` parameter referencing the body schema.
+/// A function with an inputSchema gets a `?input=` parameter (content only, no `schema`) whose
+/// content schema is the SAME component ref as the body.
 #[tokio::test]
-async fn openapi_function_gets_input_query_parameter_referencing_the_body_schema() {
+async fn openapi_function_gets_input_query_parameter_referencing_the_component() {
     let st = fresh_state();
     let q = oa_q("docs/{id}:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
     deploy_demo(&st, &q, &component_with_no_imports()).await;
@@ -27820,42 +27867,61 @@ async fn openapi_function_gets_input_query_parameter_referencing_the_body_schema
     let p = params.iter().find(|p| p["name"] == "input").unwrap_or_else(|| panic!("no input param: {params:?}"));
     assert_eq!(p["in"], "query");
     assert_eq!(p["required"], false);
-    let r = p["content"]["application/json"]["schema"]["$ref"].as_str().expect("$ref");
-    assert_eq!(r, format!("#/paths/~1v1~1docs~1%7Bid%7D:fn/get{OA_BODY}"));
-    assert_eq!(
-        oa_resolve(&doc, r),
-        Some(&op["requestBody"]["content"]["application/json"]["schema"]),
-        "the parameter points at the request-body schema"
-    );
+    assert!(p.get("schema").is_none(), "content XOR schema: {p}");
+    let name = oa_comp_name(&p["content"]["application/json"]["schema"]);
+    assert_eq!(name, oa_comp_name(oa_body_site(op)), "parameter and body share one component");
+    assert!(doc["components"]["schemas"][&name].is_object());
 }
 
-/// outputSchema is embedded (relocated) as the 200 schema; a function without an inputSchema gets no `input` param.
+/// An UNBOUND function route (no path params) still gets `?input=` and its ref resolves.
 #[tokio::test]
-async fn openapi_output_schema_is_the_200_schema_with_resolving_refs() {
+async fn openapi_unbound_function_gets_input_parameter_that_resolves() {
+    let st = fresh_state();
+    let q = oa_q("o:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:fn"]["get"];
+    let params = op["parameters"].as_array().expect("parameters present for the input param");
+    assert_eq!(params.len(), 1, "{params:?}");
+    assert_eq!(params[0]["name"], "input");
+    assert!(params[0].get("schema").is_none());
+    let r = params[0]["content"]["application/json"]["schema"]["$ref"].as_str().unwrap();
+    assert!(oa_resolve(&doc, r).is_some_and(|v| v.is_object()), "dangling {r}");
+}
+
+/// outputSchema is a component too, referenced from the 200 response; a function without an
+/// inputSchema gets no `input` param.
+#[tokio::test]
+async fn openapi_output_schema_is_a_component_referenced_from_200() {
     let st = fresh_state();
     let q = oa_q("o:out", "function", &oa_schema_q("output_schema", OA_SCHEMA));
     deploy_demo(&st, &q, &component_with_no_imports()).await;
     let doc = oa_doc(&st).await;
     let op = &doc["paths"]["/v1/o:out"]["get"];
-    let sch = &op["responses"]["200"]["content"]["application/json"]["schema"];
-    let loc = "/paths/~1v1~1o:out/get/responses/200/content/application~1json/schema";
-    assert_eq!(sch["properties"]["q"]["$ref"], format!("#{loc}/$defs/S"), "{sch}");
-    assert_eq!(oa_resolve(&doc, &format!("#{loc}/$defs/S")), Some(&sch["$defs"]["S"]));
+    let name = oa_comp_name(oa_out_site(op));
+    let comp = &doc["components"]["schemas"][&name];
+    let loc = format!("{OA_PREFIX}{name}");
+    assert_eq!(comp["properties"]["q"]["$ref"], format!("{loc}/$defs/S"), "{comp}");
+    assert_eq!(oa_resolve(&doc, &format!("{loc}/$defs/S")), Some(&comp["$defs"]["S"]));
+    assert!(oa_body_site(op)["type"] == "object", "no inputSchema: body stays permissive");
     assert!(
         op.get("parameters").is_none_or(|p| p.as_array().unwrap().iter().all(|x| x["name"] != "input")),
         "no inputSchema, no ?input= parameter"
     );
 }
 
-/// Boolean schemas are embedded as booleans.
+/// Boolean schemas are components holding the boolean; the operation still carries a `$ref`.
 #[tokio::test]
-async fn openapi_boolean_schemas_embed_as_booleans() {
+async fn openapi_boolean_schemas_are_components_holding_booleans() {
     let st = fresh_state();
     let q = oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
     deploy_demo(&st, &q, &component_with_no_imports()).await;
-    let op = oa_doc(&st).await["paths"]["/v1/o:bool"]["post"].clone();
-    assert_eq!(op["requestBody"]["content"]["application/json"]["schema"], true, "{op}");
-    assert_eq!(op["responses"]["200"]["content"]["application/json"]["schema"], false, "{op}");
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:bool"]["post"];
+    let (i, o) = (oa_comp_name(oa_body_site(op)), oa_comp_name(oa_out_site(op)));
+    assert_ne!(i, o, "input and output are distinct components");
+    assert_eq!(doc["components"]["schemas"][&i], true, "{doc}");
+    assert_eq!(doc["components"]["schemas"][&o], false, "{doc}");
 }
 
 /// `x-restact-verb` keeps the ORIGINAL (unrelocated) schemas, equal to discovery's.
@@ -27871,10 +27937,10 @@ async fn openapi_x_restact_verb_keeps_unrelocated_schemas() {
     assert_eq!(xv, vs_disc_verb(&st, "o:xv").await);
 }
 
-/// Every relocated `$ref` in the generated document resolves within it: a templated
-/// `{id}` route, a multi-wildcard `{id2}` route, `$defs` + root self-ref, input and output.
+/// Every `$ref` in the generated document resolves within it, and component names are unique
+/// per operation+half: templated `{id}`, multi-wildcard `{id2}`, `$defs` + root self-ref.
 #[tokio::test]
-async fn openapi_every_relocated_ref_resolves_in_the_document() {
+async fn openapi_every_ref_resolves_and_component_names_are_unique() {
     let st = fresh_state();
     let both = oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA);
     let c = component_with_no_imports();
@@ -27883,22 +27949,61 @@ async fn openapi_every_relocated_ref_resolves_in_the_document() {
     deploy_demo(&st, &oa_q("a/{id}/b/{id}:act", "action", &both), &c).await;
     let doc = oa_doc(&st).await;
     assert!(doc["paths"]["/v1/a/{id}/b/{id2}:act"]["post"].is_object(), "disambiguated key");
+    let mut names = std::collections::BTreeSet::new();
+    for (k, m) in [("/v1/docs/{id}:act", "post"), ("/v1/docs/{id}:fn", "get"), ("/v1/a/{id}/b/{id2}:act", "post")] {
+        let op = &doc["paths"][k][m];
+        assert!(names.insert(oa_comp_name(oa_body_site(op))), "duplicate input name for {k}");
+        assert!(names.insert(oa_comp_name(oa_out_site(op))), "duplicate output name for {k}");
+    }
+    assert_eq!(names.len(), 6);
+    assert_eq!(doc["components"]["schemas"].as_object().unwrap().len(), 6, "exactly the six components");
     let mut refs = Vec::new();
     oa_refs(&doc["paths"], &mut refs);
-    // 3 verbs x (input + output) x (self + q) + 1 ?input= param on the function.
-    assert!(refs.len() >= 13, "expected relocated refs in the document, got {}: {refs:?}", refs.len());
+    oa_refs(&doc["components"], &mut refs);
+    // 6 site refs + 1 ?input= + 6 components x (self + q) = 19.
+    assert!(refs.len() >= 19, "expected refs in the document, got {}: {refs:?}", refs.len());
     for r in &refs {
-        assert!(r.starts_with("#/paths/"), "ref not relocated into the document: {r}");
+        assert!(r.starts_with(OA_PREFIX), "ref escapes components.schemas: {r}");
         assert!(oa_resolve(&doc, r).is_some(), "dangling ref {r}");
     }
 }
 
-/// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched)
-/// even when the verb declares schemas.
+/// `oa_resolve` is strict: a malformed percent sequence does not resolve.
+#[test]
+fn oa_resolve_rejects_invalid_percent_sequences() {
+    let doc = serde_json::json!({"a b": 1, "a%zz": 2});
+    assert!(oa_resolve(&doc, "#/a%20b").is_some());
+    assert!(oa_resolve(&doc, "#/a%zz").is_none());
+    assert!(oa_resolve(&doc, "#/a%2").is_none());
+    assert!(oa_resolve(&doc, "#/a%").is_none());
+}
+
+/// Amplification bound: a long route + a ref-dense 8 KiB schema must not multiply the document
+/// (the old relocation-under-the-route design put the route text in every ref).
 #[tokio::test]
-async fn openapi_operator_documented_route_keeps_its_request_body_over_verb_schemas() {
+async fn openapi_size_does_not_scale_with_route_length_times_ref_count() {
+    let st = fresh_state();
+    let props: Vec<String> = (0..380).map(|i| format!("\"p{i}\":{{\"$ref\":\"#\"}}")).collect();
+    let schema = format!("{{\"type\":\"object\",\"properties\":{{{}}}}}", props.join(","));
+    assert!(schema.len() < 8192, "fixture must fit the 8 KiB cap: {}", schema.len());
+    let route = format!("{}:run", "r".repeat(4000));
+    let q = oa_q(&route, "action", &oa_schema_q("input_schema", &schema));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc_len = oa_raw(&st).await.len();
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let bound = 2 * (disc.len() + 64 * 1024);
+    assert!(doc_len < bound, "/openapi.json is {doc_len} bytes, bound {bound} (discovery {})", disc.len());
+}
+
+/// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched) and NO
+/// generated component is emitted for it (no orphan); operator `components.schemas` survive; a
+/// verb on a free route still gets its component beside them.
+#[tokio::test]
+async fn openapi_operator_documented_route_keeps_its_operation_and_emits_no_orphan_component() {
+    let pet = serde_json::json!({"type": "object", "title": "operator Pet"});
     let base = serde_json::json!({
         "openapi": "3.1.0", "info": {"title": "T", "version": "1"},
+        "components": {"schemas": {"Pet": pet}},
         "paths": {"/v1/api:wc": {"post": {
             "operationId": "ops",
             "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}},
@@ -27906,13 +28011,20 @@ async fn openapi_operator_documented_route_keeps_its_request_body_over_verb_sche
         }}}
     });
     let st = with_openapi_base(fresh_state(), base);
-    let q = oa_q("api:wc", "action", &oa_schema_q("input_schema", OA_SCHEMA));
-    deploy_demo(&st, &q, &component_with_no_imports()).await;
-    let op = oa_doc(&st).await["paths"]["/v1/api:wc"]["post"].clone();
+    let c = component_with_no_imports();
+    deploy_demo(&st, &oa_q("api:wc", "action", &oa_schema_q("input_schema", OA_SCHEMA)), &c).await;
+    deploy_demo(&st, &oa_q("api:free", "action", &oa_schema_q("input_schema", OA_SCHEMA)), &c).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/api:wc"]["post"];
     assert_eq!(op["operationId"], "ops");
     assert_eq!(
         op["requestBody"],
         serde_json::json!({"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}})
     );
     assert_eq!(op["x-restact-verb"]["inputSchema"], serde_json::from_str::<serde_json::Value>(OA_SCHEMA).unwrap());
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    assert_eq!(schemas["Pet"], pet, "operator component never overwritten");
+    let free = oa_comp_name(oa_body_site(&doc["paths"]["/v1/api:free"]["post"]));
+    assert!(schemas.contains_key(&free));
+    assert_eq!(schemas.len(), 2, "Pet + the free route's component only (no orphan): {:?}", schemas.keys());
 }
