@@ -1,0 +1,363 @@
+---
+status: proposed
+amends: [54, 102]
+summary: >-
+  POST /v1/modules takes optional input_schema and output_schema: JSON Schema 2020-12, at most 8 KiB
+  each, self-contained (no $id or anchors, only in-document pointer $refs). Descriptors carry them
+  unredacted as inputSchema and outputSchema with the description's lifecycle. They are advisory,
+  and type /openapi.json bodies and restact mcp tools. Feature verb-schemas.
+---
+# ADR-0137 — Verb input and output schemas (restactd#808)
+
+**Status.** Proposed 2026-11-02. Not yet implemented.
+
+**Origin.** Driven by restactd#808. The spec side is stackumi/restact#38. It closes the request-schema
+half of #239. Deriving schemas from a TypeScript signature is #819, which fills the same two members
+later.
+
+**Feature token:** `verb-schemas`, advertised unconditionally.
+
+**What this ADR amends**
+
+- [ADR-0102](0102-verb-description-on-deploy-and-in-discovery.md) D6, which listed "`inputSchema` in
+  the discovery descriptor" as not provided.
+- [ADR-0054](0054-discovery-advertised-openapi.md)'s permissive per-verb body schemas, for verbs that
+  declare schemas.
+
+**Standard changes, each needing a maintainer's approval:**
+
+- the x-restact schema diff in D6;
+- the draft paragraph and normative references in D6;
+- the feature-token registry row in D6.
+
+`wit/` is unchanged.
+
+## Context
+
+- **A tool that takes a string.** An agent-written verb today becomes an MCP tool whose input is
+  `{"type":"object","additionalProperties":true}`. The bridge can type a tool only from an OpenAPI
+  document, and the reference host's own `/openapi.json` is permissive (ADR-0054).
+- **The OpenAPI path misses new verbs.** The bridge caches a resolved OpenAPI document for its
+  lifetime, so a verb deployed after the bridge started is never typed from it.
+- **ADR-0102 D6 declined `inputSchema` for three reasons:**
+  - it is a schema change;
+  - the OpenAPI chain "already meets the need";
+  - discovery would inflate.
+
+  The second reason does not hold for the forge loop. The other two are costs this ADR accepts and
+  bounds.
+- **What already exists.**
+  - The deploy profile (`POST /v1/modules`) already carries declarations as query parameters, and
+    `description` is decoded strictly from the raw query (`strict_decode_description`).
+  - The descriptor builder (`discovery.rs`, `verb_descriptor_json_inner`) feeds discovery,
+    `:meta`, `/openapi.json` and the facet's `list_verbs` from one place.
+- **The threat model is untrusted, possibly malicious uploads.** A schema is deployer-authored text
+  that reaches every discovery reader, and every model behind the bridge.
+
+## Decisions
+
+### D1 — Transport: two query parameters on `POST /v1/modules`
+
+**The parameters.** `input_schema` and `output_schema`. Each value is the schema's JSON text,
+percent-encoded.
+
+**Decoding.**
+- The value is decoded strictly from the raw query. `strict_decode_description` is generalized to
+  take the key.
+- Invalid UTF-8 is refused, never replaced with U+FFFD.
+- An empty value means absent.
+- If a parameter repeats, the first one wins.
+
+**The bound.** 8192 bytes per schema after decoding (`MAX_VERB_SCHEMA_BYTES`, a constant). Even with
+every byte percent-encoded, both schemas plus a description stay under hyper's 65,534-byte request
+URI limit, so the host's own `414` is never what binds.
+
+**Clients send compact JSON.**
+
+### D2 — Validation: a self-contained draft 2020-12 profile
+
+Each refusal is `400 invalid-input`, nothing is deployed, and the detail names the parameter and the
+JSON Pointer of the node. The checks run in this order:
+
+1. not valid UTF-8;
+2. over the bound;
+3. not JSON;
+4. the profile:
+   - **(a) Shape.** The document is a JSON object or a boolean.
+   - **(b) `$schema`.** It appears only at the root, and only as
+     `https://json-schema.org/draft/2020-12/schema`.
+   - **(c) Banned keywords.** No `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or `$vocabulary`
+     in a schema position.
+   - **(d) `$ref`.** Every schema-position `$ref` is `#` or `#/…`, a JSON Pointer fragment
+     (RFC 6901, read as a percent-encoded URI fragment). It resolves within the document to an
+     object or a boolean.
+   - **(e) Depth.** At most 64 levels (`canonical_json::MAX_VALUE_DEPTH`, ADR-0136 D6).
+   - **(f) No U+0000** in any string or member name. PostgreSQL `jsonb` refuses it, so the stores
+     stay in step.
+
+(a)–(d) are draft MUSTs. (e) and (f) are this host's bounds, which the draft permits ("MAY bound").
+
+**The keyword-shape check.** The host also checks the shape of every keyword of the 2020-12 core,
+applicator, unevaluated, validation, meta-data, format-annotation and content vocabularies, against
+the type the meta-schema gives it. The table is in `.superpowers/sdd/verb-schemas/design.md` D2.
+Examples:
+- `type` is a simple-type name or a non-empty array of unique ones;
+- `required` is an array of unique strings;
+- `allOf`, `anyOf`, `oneOf` and `prefixItems` are non-empty arrays of schemas;
+- the length and count keywords are non-negative integers;
+- `multipleOf` is greater than zero.
+
+This is the draft's SHOULD.
+
+**What the check leaves alone.**
+- Unknown keywords pass and are not walked. `format` is not asserted, and `pattern` is not compiled.
+- `const`, `default`, `enum` and `examples` are data. They are not walked as schemas.
+
+**Why this profile.**
+- Every consumer re-embeds the schema in another document (D7, D8). With `$id` and anchors banned
+  and only pointer refs allowed, references relocate mechanically.
+- No consumer is led to fetch a URL the deployer chose.
+- A dangling ref fails at deploy instead of in a client.
+
+**Why the shape check.** Model APIs reject a whole tool list over one meta-schema-invalid schema.
+The bridge exposes every deployer's verbs to every agent, so that is a cross-deployer break.
+
+**"Unchanged" means the same JSON value, as I-JSON (RFC 7493) reads numbers.**
+- Member order is not preserved: `serde_json` has no `preserve_order` in this workspace.
+- Number spelling may change.
+
+### D3 — Advisory, never enforced
+
+The host does not validate invocation input against `inputSchema`, or output against `outputSchema`.
+There is no new invocation-time `400`.
+
+**Why.**
+- The draft's input is opaque bytes.
+- Enforcement would evaluate a deployer-chosen schema against caller-chosen input on host CPU,
+  outside fuel and epoch metering. Backtracking `pattern`, `uniqueItems` and nested `anyOf` would
+  each be an unmetered amplifier.
+- A verb must validate its untrusted input anyway.
+
+**`?input=`.** The query value is the input's JSON text, so a string input is sent quoted. A verb
+whose input is not JSON declares no input schema.
+
+**Enforcement later.** It can be added behind its own token without changing this shape.
+
+**Typed values (ADR-0136) are unaffected.** They govern stored property values; these schemas govern
+invocation input and output.
+
+### D4 — Public, unredacted
+
+Both members are emitted in the full and the redacted descriptor alike. A schema is the deployer's
+documentation of a route discovery already discloses, as ADR-0102 D2 says of a description.
+
+A schema's `default`, `examples` and `enum` are published documentation. A data-property runtime
+`default` is not, and that is still redacted.
+
+`/openapi.json` still never reveals more than unauthenticated discovery.
+
+### D5 — Lifecycle: the description's (ADR-0102 D3)
+
+- **Every `POST /v1/modules` re-declares both.** Omitting one clears it.
+- **A write-grantee may set them.** They lend no authority.
+- **Code-only paths preserve the registered schemas.** These are `PUT …:verb/code`, rollback (the
+  current schemas, not historical ones; the history ring does not record them) and `$policy`/props
+  rewrites.
+- **`:meta` stays read-only.**
+- **Persistence needs no migration.** `DeploymentRecord` gains `input_schema` and
+  `output_schema: Option<serde_json::Value>`, with `#[serde(default, skip_serializing_if =
+  "Option::is_none")]`.
+  - Mem keeps the struct, Fs writes `deployments.json`, and PostgreSQL keeps the serde form in
+    `jsonb`.
+  - Older records reload as having none.
+- **Native verbs carry none.**
+- **Both executor backends behave identically.** The parent serves deploy and every descriptor from
+  one registry, and the worker only deserializes records.
+
+### D6 — Standard text
+
+**x-restact schema.**
+- Add `inputSchema` and `outputSchema` to `$defs.verb.properties`, each
+  `{"description": …, "allOf":[{"$ref":"#/$defs/verbSchema"}]}`.
+- Add `$defs.verbSchema` = `{"description": …, "type": ["object","boolean"]}`.
+- Append `verb-schemas` to `$defs.featureToken.enum`.
+
+The exact text is in the design D6.1.
+
+**Draft.**
+- Add the normative references `JSON-SCHEMA` and `JSON-SCHEMA-VALIDATION` (draft 2020-12).
+- Add one paragraph, "**Input and output schemas (OPTIONAL, feature `verb-schemas`).**", in
+  §"Verb declaration (deployment profile)", after the Description paragraph. It states D1's
+  parameters, D2 (a)–(d) as MUSTs, the meta-schema check as a SHOULD, D3, D4's disclosure and its
+  attribution SHOULD, D5, and the client rule: a client MUST NOT send the parameters to a server
+  without the token expecting them to be honored.
+
+The exact text is in the design D6.2.
+
+**Registry.** Add a `verb-schemas` row, `provisional` (design D6.3).
+
+### D7 — `/openapi.json`
+
+For a verb with no schemas, the output is byte-identical to today's. Otherwise:
+
+**The request body.** `requestBody.content."application/json".schema` is `inputSchema`, relocated.
+- Each schema-position `$ref` `#P` becomes `#LP`.
+- `L` is the embedding site's JSON Pointer: RFC 6901-escaped, then percent-encoded for a URI
+  fragment.
+
+**The `?input=` parameter.** A `function` with an `inputSchema` gains the query parameter `input`,
+`content: {"application/json": {"schema": {"$ref": "#L"}}}`. The parameter references the request
+body schema, so the schema is copied once. An action does not get it.
+
+**The response.** `responses."200".content."application/json".schema` is `outputSchema`, relocated
+the same way.
+
+**What stays.**
+- `x-restact-verb` stays the redacted descriptor verbatim.
+- An operator-base collision keeps the operator's operation (ADR-0055).
+
+### D8 — `restact mcp`
+
+**Precedence, decided per half.**
+1. The descriptor's schema.
+2. Otherwise today's OpenAPI chain: env, then advertised, then probe.
+3. Otherwise permissive.
+
+When the descriptor declares a half, the OpenAPI half is never consulted for it.
+
+**Input.**
+- An `inputSchema` whose root `type` is the string `"object"` is the tool schema, plus the `__path`
+  merge when the route is templated.
+- Anything else is wrapped as
+  `{"type":"object","properties":{"input":S'},"required":["input"],"additionalProperties":false}`,
+  with `S`'s pointer refs prefixed by `/properties/input`. The dispatch sends `arguments.input` as
+  the body, and refuses a missing `input` or any extra key with `invalid_params`.
+
+**Output.**
+- An object-rooted `outputSchema` becomes the MCP `outputSchema`. `structuredContent` stays the body.
+- Any other `outputSchema` produces none.
+
+**`deploy_verb`.** It gains `input_schema` and `output_schema`.
+- They count as option arguments.
+- They are carried over from the descriptor on an options redeploy.
+- For a host without the token, the call is refused and nothing is sent.
+
+**The `invoke_verb` tools are unchanged.** Both keep `input: {"type":"object"}`. The host facet's
+`list_verbs` carries the members without any code change.
+
+### D9 — Gating, off-switch, absent host
+
+- **The token.** `verb-schemas` is unconditional, like `typed-values` and `verb-history`.
+- **No off-switch.** With no schemas declared, every document is byte-identical to today.
+- **An absent host ignores unknown query parameters.** So the clients gate before sending:
+  `restact deploy` exits 3, and the bridge refuses.
+- **No `501` case.** There is no capability to answer `501` for.
+- **Conformance.** `OPT/VERB-SCHEMAS-01` covers the round trip, the code-only preservation and the
+  re-declaration. `OPT/VERB-SCHEMAS-02` covers the MUST refusals. Both are gated on the token and
+  run on both backends.
+
+## Alternatives considered
+
+- **Multipart deploy body.** Every client's body contract changes, and the host needs a parser that
+  is not in the tree.
+- **A `:verb/schemas` verb property.**
+  - It needs a registry name, a policy action, ETags, `OPTIONS` handling and history interplay.
+  - Deploy becomes two requests, so a verb can be live without its schema.
+  - It conflicts with re-declaring every declaration per POST.
+- **A JSON manifest deploy body.** The right answer if schemas outgrow URLs, but much larger. It is
+  not needed now.
+- **Request headers.** They hit the same proxy limits, and have no strict-UTF-8 story.
+- **Shape-only validation.** It lets meta-schema-invalid schemas reach model APIs, which then reject
+  whole sessions.
+- **The `jsonschema` crate.** It adds about 12 crates to the host, including a backtracking regex
+  engine, for a check the in-tree table covers. It is worth it only with enforcement.
+- **Accepting draft-07 and other dialects.** The shape table multiplies, and modern generators emit
+  2020-12.
+- **Enforcing `inputSchema`.** It is unmetered host CPU, it needs a validator dependency, and it
+  contradicts opaque input.
+- **Embedded `$id` instead of relocation in `/openapi.json`.** OpenAPI tooling support for it is
+  uneven.
+- **`components/schemas` in `/openapi.json`.** ADR-0055's merge would have to merge components too.
+- **`RESTACT_MCP_OPENAPI` beating the descriptor.** A static file cannot know a later verb.
+- **Wrapping a non-object output.** That changes the result shape clients already read.
+- **Loosening `invoke_verb`'s `input` to any JSON.** It risks clients whose schema subset requires a
+  `type`.
+
+## Consequences
+
+**Host.**
+- A new pure module, `verb_schema.rs`, holds the profile validator and keyword-aware ref
+  relocation.
+- `management.rs` gains the generalized strict decode, the two parameters and their refusals.
+- The fields are carried everywhere `description` is carried: `DeployOptions`, `DeployedVerb`,
+  `VerbInfo`, `DeploymentRecord`, the deploy and carry-forward paths in
+  `wasm_exec/{deploy,manage,lifecycle}.rs`, and `registry.rs`.
+- `discovery.rs` emits the members and the token.
+- `openapi_doc.rs` gets D7.
+
+**Client crate.**
+- `VerbDescriptor` gains the two fields.
+- `restact deploy` gains `--input-schema FILE` and `--output-schema FILE`.
+- The bridge gets D8.
+
+**Docs.**
+- `docs/http-api.md`, `docs/cli.md`, `docs/reference/features.md` and `CHANGELOG.md`.
+- The bridge's README, DESIGN (a new decision) and SPEC-GAPS (a), which becomes SHIPPED.
+- The plugin cheat-sheets and both vendored schema copies.
+- The subsystem notes' `sources:`.
+
+**Behavior.**
+- A deployer who declares nothing sees byte-identical discovery and `/openapi.json`.
+- Every client that ignores unknown members is unaffected.
+- After a rollback, a schema may not describe the restored code. That is the same as a description.
+
+## Channel reach
+
+- **HTTP API.**
+  - Deploy parameters.
+  - Descriptor members in discovery, `:meta` and `x-restact-verb`.
+  - OpenAPI bodies and the `?input=` parameter.
+  - The token.
+- **`restact mcp` bridge.**
+  - Typed tools from descriptors.
+  - The `{input}` wrapper and its dispatch.
+  - `deploy_verb`'s arguments.
+  - The authoring guide.
+- **Host `/mcp` facet.** `list_verbs` carries the members, with no code change.
+- **`plugins/`.**
+  - The `publish-options.md` and `http-cheatsheet.md` rows.
+  - The vendored schema copies, via `make plugins-sync`.
+
+## Residual risk
+
+1. **A valid 2020-12 schema can still be refused by a model API that supports only a subset.**
+   Through the bridge, one deployer can then break another principal's agent session. This ADR
+   narrows that risk without closing it. A bridge opt-out or route scope is a follow-up.
+2. **The prompt-injection channel widens** to 16 KiB per verb. The client's obligation (ADR-0093)
+   and the draft's attribution SHOULD apply.
+3. **The unauthenticated, unpaginated discovery document and `/openapi.json` grow** by up to about
+   17 KiB per verb. Deploy is authenticated (M3) and quota-metered.
+4. **A proxy can refuse a long URL with `414`** before the host sees it. nginx's default buffers fit
+   only about 2–3 KiB of compact schema.
+5. **Schemas can lie, or drift from the code** (D3, D5's rollback).
+6. **Some positions are not inspected for reference-shaped strings:** `const`, `enum`, `default`,
+   `examples` and unknown keywords.
+7. **The shape check is not the full meta-schema.** `format` is not asserted and `pattern` is not
+   compiled.
+8. **The `x-restact-verb` copy in `/openapi.json` keeps unrelocated refs** inside an extension
+   member.
+9. **Member order is not preserved.**
+
+## References
+
+- restactd#808, #239, #628, #819; stackumi/restact#38.
+- [ADR-0054](0054-discovery-advertised-openapi.md),
+  [ADR-0055](0055-operator-supplied-openapi-base.md),
+  [ADR-0060](0060-verb-redeploy-write-acl.md),
+  [ADR-0089](0089-verb-deployment-history.md),
+  [ADR-0093](0093-remote-mcp-facet.md),
+  [ADR-0102](0102-verb-description-on-deploy-and-in-discovery.md),
+  [ADR-0136](0136-typed-property-values.md).
+- JSON Schema draft 2020-12 Core and Validation; RFC 6901; RFC 7493; MCP `Tool.inputSchema`/
+  `outputSchema`.
+- Design and task briefs: `.superpowers/sdd/verb-schemas/`.
