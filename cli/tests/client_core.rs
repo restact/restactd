@@ -58,6 +58,7 @@ fn entry(host: usize, route: &str, kind: VerbKind) -> CatalogEntry {
         route: route.to_string(),
         kind,
         wrapped_input: false,
+        has_output_schema: false,
     }
 }
 
