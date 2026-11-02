@@ -5429,10 +5429,10 @@ mod accessor_undeployed_tests {
             http_util::invoke_error_to_problem("r", wasm_exec::InvokeError::Guest { code: "not-found".into(), message: "mine".into() }),
             http_util::problem(StatusCode::NOT_FOUND, "not-found", "restact_code verb-not-deployed".into(), "r"),
         ] {
-            let status = body.status();
-            let bytes_in = axum::body::to_bytes(body.into_body(), usize::MAX).await.expect("body").to_vec();
-            let mut rebuilt = Response::new(Body::from(bytes_in.clone()));
-            *rebuilt.status_mut() = status;
+            // Rebuild from the original parts so the response extensions (the marker) survive.
+            let (parts, b) = body.into_parts();
+            let bytes_in = axum::body::to_bytes(b, usize::MAX).await.expect("body").to_vec();
+            let rebuilt = Response::from_parts(parts, Body::from(bytes_in.clone()));
             let out = accessor_undeployed_to_not_found(rebuilt, "p/o");
             assert_eq!(out.status(), StatusCode::NOT_FOUND);
             assert_eq!(body_of(out).await, bytes_in);
@@ -5447,8 +5447,9 @@ mod accessor_undeployed_tests {
     }
 
     /// The race this guards (an accessor undeployed between the dispatch pre-check and the call)
-    /// cannot be forced through the router, so pin that the call site is the response of the
-    /// bare-path accessor arm.
+    /// is not driven through the router: that would need a full delegating `Executor` whose
+    /// `resolve_kind` claims an undeployed accessor. The route is untested end to end; this pins
+    /// only that the call site is the response of the bare-path accessor arm.
     #[test]
     fn the_bare_path_arm_applies_the_conversion() {
         let src = include_str!("lib.rs");

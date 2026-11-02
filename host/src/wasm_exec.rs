@@ -1987,9 +1987,9 @@ impl HostState {
         // host function run at all), so that length IS the new frame's
         // depth — 1 for a direct child of the root, etc. Resolution mirrors
         // what `invoke_core` is about to do internally; a `None` here (an
-        // undeployed target) leaves this composed call unspanned — nothing
+        // undeployed or unaddressable target) leaves this composed call unspanned — nothing
         // downstream depends on this span existing, and `invoke_core` will
-        // itself return `VerbNotDeployed`.
+        // itself return `VerbNotDeployed` or `NotFound`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
         let resolved = resolve_route_def(&self.ctx.registry, vobject_path, vverb).ok();

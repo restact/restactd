@@ -106,6 +106,8 @@ impl Fx {
         let ok: NativeHandler = Arc::new(|_| Ok(b"ok".to_vec()));
         let forge: NativeHandler = Arc::new(|_| Err(InvocationError { code: "verb-not-deployed".into(), message: "FORGED-NATIVE".into() }));
         let nf: NativeHandler = Arc::new(|_| Err(InvocationError { code: "not-found".into(), message: "NATIVE-NF".into() }));
+        let badcode: NativeHandler = Arc::new(|_| Err(InvocationError { code: "delegation-bound\u{1}x".into(), message: "NATIVE-BADCODE".into() }));
+        exec.register_native_verb(&format!("{t}nv:badcode"), spec(VerbKind::Action, &[]), badcode);
         exec.register_native_verb(&format!("{t}nv:ok"), spec(VerbKind::Action, &[]), ok);
         exec.register_native_verb(&format!("{t}nv:forge"), spec(VerbKind::Action, &[]), forge);
         exec.register_native_verb(&format!("{t}nv:nf"), spec(VerbKind::Action, &[]), nf);
@@ -192,6 +194,20 @@ async fn vnd_native_verbs_over_http() {
         let r = call(&fx.st, "POST", &format!("/v1/{t}nv:callbad"), Some(&fx.bob), "").await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         assert!(r.text.starts_with("ERR:") && !r.text.starts_with("ERR:verb-not-deployed"), "[{n}] C4: {}", r.text);
+    }
+}
+
+/// The native call site of `guest_error`: a code that is not a restact token (here a forged
+/// SOH-suffixed reserved code) becomes `422 invalid-input`, message kept. In-process only, like
+/// the other native cells here.
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_a_native_verbs_malformed_code_becomes_invalid_input_with_the_message_kept() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let r = call(&fx.st, "POST", &format!("/v1/{}nv:badcode", fx.t), Some(&fx.bob), "").await;
+        assert_eq!((r.status, r.code().as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"), "[{n}] {}", r.text);
+        assert!(r.text.contains("NATIVE-BADCODE"), "[{n}] keeps the message: {}", r.text);
     }
 }
 
