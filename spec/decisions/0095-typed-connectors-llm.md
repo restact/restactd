@@ -276,9 +276,9 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
 
 An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
-present one that is not a decimal-integer string (for `subCeilings`: not a JSON object, or the caller's
-entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses every call at any
-tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
+present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,
+or the caller's entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses the
+call at any tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
 (restactd#882).
 
 A top-level member this list does not name is neither read nor written by the host. A `state`
