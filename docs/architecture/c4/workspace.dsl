@@ -255,7 +255,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_auth = restactd.host.llm -> restactd.host.auth "uses" "" "Minor"
         r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
-        r_llm_store = restactd.host.llm -> restactd.host.store "uses" "" "Minor"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
@@ -586,7 +585,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             exclude r_egress_store
             exclude r_events_store
-            exclude r_llm_store
             exclude r_page_token_store
             autoLayout tb
         }
