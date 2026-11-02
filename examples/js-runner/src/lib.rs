@@ -1050,3 +1050,96 @@ mod tests {
         "unescape",
     ];
 }
+
+/// #818: the interrupt handler's tick cap. The production cap is far too large to hit in a unit
+/// test, so these drive the crate-private seam `run_with_tick_cap(script, input, max_ticks)`, which
+/// `run` and `new_runtime` must share (one source for the cap). A tick is one handler call, about
+/// every 10,000 QuickJS poll points.
+#[cfg(test)]
+mod interrupt_tests {
+    use super::{run, run_with_tick_cap, validate};
+
+    const CAP: u32 = 20;
+
+    fn code(script: &str) -> String {
+        match run_with_tick_cap(script.as_bytes(), b"", CAP) {
+            Ok(out) => panic!("expected cpu-budget, script returned {:?}", String::from_utf8_lossy(&out)),
+            Err(e) => e.code,
+        }
+    }
+
+    #[test]
+    fn infinite_loop_trips_cpu_budget() {
+        assert_eq!(code("function invoke(i){ while(true){} }"), "cpu-budget");
+    }
+
+    #[test]
+    fn trip_is_uncatchable() {
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } catch(e) { return 'swallowed'; } }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn loop_in_finally_trips_cpu_budget() {
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } finally { while(true){} } }"),
+            "cpu-budget"
+        );
+        // The handler stays tripped, so a finally block cannot keep computing and return a value.
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } finally { var n = 0; for (var k = 0; k < 5000000; k++) n += k; return 'ran'; } }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn loop_after_a_caught_exception_trips_cpu_budget() {
+        assert_eq!(
+            code("function invoke(i){ try { throw new Error('x'); } catch(e) {} while(true){} }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn trip_beats_the_host_error_tag_mapping() {
+        // A host-error-tagged exception is in flight while the finally loops forever: the trip must
+        // win, not the original `forbidden` code.
+        assert_eq!(
+            code(
+                "function invoke(i){ try { throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); } \
+                 finally { while(true){} } }"
+            ),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn top_level_loop_trips_cpu_budget() {
+        // The script's top level runs at load, before `invoke` is looked up.
+        assert_eq!(code("while(true){} function invoke(i){ return 'x'; }"), "cpu-budget");
+    }
+
+    #[test]
+    fn finite_work_under_the_cap_is_unaffected() {
+        let out = run_with_tick_cap(
+            b"function invoke(i){ var s = 0; for (var k = 0; k < 1000; k++) s += k; return s; }",
+            b"",
+            CAP,
+        )
+        .expect("a short loop finishes under the cap");
+        assert_eq!(out, b"499500");
+    }
+
+    #[test]
+    fn production_run_still_works() {
+        assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
+    }
+
+    #[test]
+    fn validate_of_a_valid_script_is_unaffected() {
+        assert_eq!(validate(b"function invoke(i){ return 1; }").unwrap(), b"");
+        assert_eq!(validate(b"while(true){}").unwrap(), b"", "validate compiles, never runs");
+    }
+}
