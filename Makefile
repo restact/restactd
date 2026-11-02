@@ -477,39 +477,9 @@ bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/remove/object-parity/persistence/quota/isolation/egress/cli + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes) + the mcp bridge suites
 	scripts/ci/host-tests.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
-	./scripts/auth-test.sh
-	./scripts/oidc-test.sh
-	./scripts/object-binding-test.sh
-	RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
-	./scripts/policy-inheritance-test.sh
-	./scripts/governed-creation-test.sh
-	./scripts/source-validate-test.sh
-	./scripts/native-test.sh
-	./scripts/binary-test.sh
-	./scripts/lifecycle-test.sh
-	./scripts/schedule-test.sh
-	./scripts/atomic-test.sh
-	./scripts/cas-test.sh
-	./scripts/query-test.sh
-	./scripts/self-path-test.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
-	./scripts/object-parity-test.sh
-	./scripts/py-parity-test.sh
-	./scripts/transport-test.sh
-	./scripts/body-deadline-test.sh
-	./scripts/reset-test.sh
-	./scripts/checkpoint-test.sh
-	./scripts/persistence-test.sh
-	./scripts/quota-test.sh
-	./scripts/quota-deploy-test.sh
-	./scripts/isolation-test.sh
-	./scripts/egress-test.sh
-	./scripts/cli-test.sh
-	$(MAKE) mcp-black-box
+	scripts/ci/lanes.sh
 
 .PHONY: egress-test
 egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
@@ -526,6 +496,10 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 .PHONY: mcp-black-box
 mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
+	$(MAKE) mcp-black-box-run
+
+.PHONY: mcp-black-box-run
+mcp-black-box-run: ## The mcp suites WITHOUT any cargo build (scripts/ci/lanes.sh lane C; the binaries must already exist)
 	@for s in $(MCP_SUITES); do echo "== cli/scripts/mcp/$$s =="; bash cli/scripts/mcp/$$s.sh || exit 1; done
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
