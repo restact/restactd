@@ -2575,4 +2575,155 @@ mod m9_deploy_tests {
             all_text(&result)
         );
     }
+
+    // --- verb-declared schemas (ADR-0137 D8, restactd#808) ---------------------------------
+
+    fn schema_world(mut world: World) -> World {
+        world.features.push("verb-schemas");
+        world
+    }
+
+    fn in_schema() -> Value {
+        json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]})
+    }
+
+    fn out_schema() -> Value {
+        json!({"type": "object", "properties": {"n": {"type": "integer"}}})
+    }
+
+    /// A create on a host with the token sends each schema as a compact JSON query parameter.
+    #[tokio::test]
+    async fn create_sends_compact_input_and_output_schema_parameters() {
+        let host = host_for(schema_world(World::absent())).await;
+        let (result, _) = deploy(
+            &host,
+            json!({"input_schema": in_schema(), "output_schema": out_schema()}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("input_schema"), Some(&serde_json::to_string(&in_schema()).unwrap()));
+        assert_eq!(q.get("output_schema"), Some(&serde_json::to_string(&out_schema()).unwrap()));
+        assert!(!q["input_schema"].contains(' ') && !q["input_schema"].contains('\n'), "compact");
+    }
+
+    /// A non-object schema (`true`, `{"type":"string"}`) is a legal declaration and passes through.
+    #[tokio::test]
+    async fn create_passes_a_non_object_rooted_schema_through() {
+        let host = host_for(schema_world(World::absent())).await;
+        let (result, _) = deploy(&host, json!({"input_schema": {"type": "string"}})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert_eq!(query(&one_post(&host)).get("input_schema").map(String::as_str), Some(r#"{"type":"string"}"#));
+    }
+
+    /// Negative: a host that does not advertise `verb-schemas` is never sent the parameter;
+    /// the refusal names the token and nothing at all goes out (new route and existing route).
+    #[tokio::test]
+    async fn a_host_without_the_token_refuses_and_nothing_is_sent() {
+        for extra in [
+            json!({"input_schema": in_schema()}),
+            json!({"output_schema": out_schema()}),
+            json!({"input_schema": in_schema(), "output_schema": out_schema()}),
+        ] {
+            for world in [World::absent(), World::with(plain_descriptor()).born_private()] {
+                let host = host_for(world).await;
+                let (result, changed) = deploy(&host, extra.clone()).await;
+                assert_eq!(result.is_error, Some(true), "{extra}");
+                assert!(!changed, "{extra}");
+                assert!(all_text(&result).contains("verb-schemas"), "{extra}: {}", all_text(&result));
+                assert!(
+                    requests_except_discovery(&host).is_empty(),
+                    "{extra}: nothing may be sent, got {:?}",
+                    requests_except_discovery(&host)
+                );
+                assert!(host.requests().iter().all(|r| r.method != "POST" && r.method != "PUT"));
+            }
+        }
+    }
+
+    /// Without any schema argument a host lacking the token is deployed to as before.
+    #[tokio::test]
+    async fn no_schema_argument_needs_no_token() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("input_schema") && !q.contains_key("output_schema"), "{q:?}");
+    }
+
+    /// An options redeploy carries the descriptor's declared schemas over, compactly, even
+    /// when the caller names only a description.
+    #[tokio::test]
+    async fn options_redeploy_carries_the_descriptors_schemas() {
+        let mut d = full_descriptor();
+        d["inputSchema"] = in_schema();
+        d["outputSchema"] = out_schema();
+        let host = host_for(schema_world(World::with(d).born_private())).await;
+        let (result, _) = deploy(&host, json!({"description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("input_schema"), Some(&serde_json::to_string(&in_schema()).unwrap()));
+        assert_eq!(q.get("output_schema"), Some(&serde_json::to_string(&out_schema()).unwrap()));
+    }
+
+    /// A given schema overrides the descriptor's; the other half is still carried.
+    #[tokio::test]
+    async fn a_given_schema_overrides_the_descriptors_and_the_other_half_rides_over() {
+        let mut d = full_descriptor();
+        d["inputSchema"] = in_schema();
+        d["outputSchema"] = out_schema();
+        let host = host_for(schema_world(World::with(d).born_private())).await;
+        let new_in = json!({"type": "string"});
+        let (_, _) = deploy(&host, json!({"input_schema": new_in})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("input_schema").map(String::as_str), Some(r#"{"type":"string"}"#));
+        assert_eq!(q.get("output_schema"), Some(&serde_json::to_string(&out_schema()).unwrap()));
+    }
+
+    /// A descriptor with no schemas does not gain any on an options redeploy.
+    #[tokio::test]
+    async fn options_redeploy_of_an_undeclared_verb_sends_no_schema_parameters() {
+        let host = host_for(schema_world(World::with(full_descriptor()).born_private())).await;
+        let (_, _) = deploy(&host, json!({"description": "Louder."})).await;
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("input_schema") && !q.contains_key("output_schema"), "{q:?}");
+    }
+
+    /// `input_schema` alone on an existing route is an option redeploy (one replacing POST),
+    /// not a source-only `PUT :code` that would silently ignore it.
+    #[tokio::test]
+    async fn input_schema_alone_on_an_existing_route_is_an_options_redeploy() {
+        let host = host_for(schema_world(World::with(full_descriptor()).born_private())).await;
+        let (result, changed) = deploy(&host, json!({"input_schema": in_schema()})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        assert_eq!(
+            requests_except_discovery(&host),
+            vec![format!("GET /v1/{ROUTE}/meta"), "POST /v1/modules".to_string()],
+            "no PUT :code"
+        );
+    }
+
+    /// On a host that cannot do an options redeploy, `input_schema` is refused like any other
+    /// option, never degraded into a source-only `PUT :code`.
+    #[tokio::test]
+    async fn input_schema_on_an_existing_route_without_born_private_is_refused_not_put() {
+        let host = host_for(schema_world(World::with(full_descriptor()))).await;
+        let (result, changed) = deploy(&host, json!({"input_schema": in_schema()})).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(all_text(&result).contains("input_schema"), "{}", all_text(&result));
+        assert!(requests_except_discovery(&host).is_empty());
+    }
+
+    /// A source-only redeploy stays a bare `PUT :code` even when the verb has schemas.
+    #[tokio::test]
+    async fn source_only_redeploy_of_a_declared_verb_is_still_a_bare_put() {
+        let mut d = full_descriptor();
+        d["inputSchema"] = in_schema();
+        let host = host_for(schema_world(World::with(d).born_private())).await;
+        let (_, _) = deploy(&host, json!({})).await;
+        assert!(module_posts(&host).is_empty());
+        assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")));
+    }
 }

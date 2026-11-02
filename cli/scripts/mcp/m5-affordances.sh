@@ -456,6 +456,116 @@ run_suite() {
 
   mcp_stop
 
+
+  ### Round 3 — verb-declared schemas (ADR-0137 D8, restactd#808; feature `verb-schemas`) #####
+  # A verb's own inputSchema/outputSchema wins over the OpenAPI-derived one. Needs a host with
+  # the `verb-schemas` token (task 02); until it lands the deploys below are the red.
+
+  ECHO_JS='function invoke(input) { return JSON.parse(input || "null"); }'
+
+  # deploy_schema_js <route> <kind> <input-schema|""> <output-schema|""> -> RC/BODY
+  deploy_schema_js() {
+    local route="$1" kind="$2" ins="$3" outs="$4"
+    local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
+    [ -n "$ins" ] && url="$url&input_schema=$(printf '%s' "$ins" | jq -sRr @uri)"
+    [ -n "$outs" ] && url="$url&output_schema=$(printf '%s' "$outs" | jq -sRr @uri)"
+    local out
+    out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$ECHO_JS" "$url")
+    RC="${out##*$'\n'}"
+    BODY="${out%$'\n'*}"
+  }
+
+  OBJ_IN='{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}'
+  OBJ_OUT='{"type":"object","properties":{"q":{"type":"string"}}}'
+  deploy_schema_js "demo:typedObj" function "$OBJ_IN" "$OBJ_OUT"
+  if [ "$RC" = 201 ]; then ok "seed demo:typedObj with input_schema+output_schema (201)"; else bad "seed demo:typedObj ($RC): $BODY"; fi
+  deploy_schema_js "demo:typedStr" function '{"type":"string"}' ""
+  if [ "$RC" = 201 ]; then ok "seed demo:typedStr with a string input_schema (201)"; else bad "seed demo:typedStr ($RC): $BODY"; fi
+
+  # The OpenAPI fixture does not mention these routes; a declared schema must still be used, and
+  # (precedence) must also beat the fixture's entry for demo:greet, redeployed here with a schema.
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$FIXTURE"
+  mcp_req tools/list '{}'
+
+  # 18. object-rooted declared schema is the tool's inputSchema, exactly; outputSchema too.
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --argjson i "$OBJ_IN" --argjson o "$OBJ_OUT" '
+      (.result.tools[] | select(.name=="demo__typedObj")) as $t
+      | ($t.inputSchema == $i) and ($t.outputSchema == $o)
+    ' >/dev/null 2>&1; then
+    ok "demo__typedObj: tools/list inputSchema/outputSchema are exactly the declared schemas"
+  else
+    bad "demo__typedObj schemas not the declared ones ($BODY)"
+  fi
+
+  # 19. a string-typed input is wrapped as {input}; no outputSchema (none declared, none in doc).
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="demo__typedStr")) as $t
+      | $t.inputSchema == {"type":"object","properties":{"input":{"type":"string"}},
+                           "required":["input"],"additionalProperties":false}
+    ' >/dev/null 2>&1; then
+    ok "demo__typedStr: tools/list shows the {input} wrapper around the string schema"
+  else
+    bad "demo__typedStr should be the {input} wrapper ($BODY)"
+  fi
+
+  # 20. tools/call on the wrapper: {"input":"hello"} returns the echoed JSON string.
+  mcp_req tools/call '{"name":"demo__typedStr","arguments":{"input":"hello"}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and ((.result.content[0].text | fromjson?) == "hello")
+    ' >/dev/null 2>&1; then
+    ok "demo__typedStr call {input:\"hello\"} echoes the JSON string \"hello\" (body unwrapped)"
+  else
+    bad "demo__typedStr call should echo \"hello\" ($BODY)"
+  fi
+
+  # 21. negative: {} (missing input) is an MCP error, and so is a stray key (never silently dropped).
+  mcp_req tools/call '{"name":"demo__typedStr","arguments":{}}'
+  if printf '%s' "$BODY" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1; then
+    ok "demo__typedStr call {} (no input) is an MCP error"
+  else
+    bad "demo__typedStr call {} should be an error ($BODY)"
+  fi
+  mcp_req tools/call '{"name":"demo__typedStr","arguments":{"input":"hello","stray":1}}'
+  if printf '%s' "$BODY" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1; then
+    ok "demo__typedStr call with an extra key is an MCP error (no silent drop)"
+  else
+    bad "demo__typedStr extra key should be an error ($BODY)"
+  fi
+
+  # 22. deploy_verb with input_schema gives a typed tool on the next tools/list.
+  mcp_req tools/call "$(jq -nc --arg src "$ECHO_JS" --argjson i '{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}' \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"viaForge", kind:"function", source:$src, wall_ms:30000, input_schema:$i}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "deploy_verb with input_schema succeeds"
+  else
+    bad "deploy_verb with input_schema failed ($BODY)"
+  fi
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="demo__viaForge")) as $t
+      | $t.inputSchema.properties.n.type == "integer" and ($t.inputSchema.required == ["n"])
+    ' >/dev/null 2>&1; then
+    ok "deploy_verb input_schema: the next tools/list shows the typed demo__viaForge tool"
+  else
+    bad "demo__viaForge should be typed after deploy_verb input_schema ($BODY)"
+  fi
+
+  # 23. an options redeploy through the bridge keeps the schemas (the carry-over).
+  mcp_req tools/call "$(jq -nc --arg src "$ECHO_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"viaForge", kind:"function", source:$src, wall_ms:25000}}')"
+  REDEPLOY_BODY="$BODY"
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$REDEPLOY_BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+      && printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="demo__viaForge")) | .inputSchema.properties.n.type == "integer"
+    ' >/dev/null 2>&1; then
+    ok "redeploy through deploy_verb keeps the declared inputSchema"
+  else
+    bad "redeploy dropped the declared inputSchema ($BODY)"
+  fi
+
+  mcp_stop
+
   stop_host
 }
 

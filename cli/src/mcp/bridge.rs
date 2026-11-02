@@ -3343,6 +3343,7 @@ mod tests {
             host: 0,
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3379,6 +3380,7 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3417,6 +3419,7 @@ mod tests {
             host: 0,
             route: "ws/{id}/tables/{id}:cellSet".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3445,6 +3448,7 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3469,6 +3473,7 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3481,6 +3486,153 @@ mod tests {
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("ws/acme/extra"));
         assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    // --- verb-declared input schemas: the `{input}` wrapper (ADR-0137 D8, restactd#808) -----
+
+    fn wrapped_entry(route: &str) -> CatalogEntry {
+        CatalogEntry {
+            host: 0,
+            route: route.to_string(),
+            kind: VerbKind::Function,
+            wrapped_input: true,
+        }
+    }
+
+    /// A wrapped tool called with `{"input":"hello"}` sends the body `"hello"` (not the wrapper).
+    #[tokio::test]
+    async fn wrapped_tool_sends_the_input_member_as_the_body() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let result = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("demo:echo"),
+                dynamic_args(&[("input", serde_json::json!("hello"))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, serde_json::json!("hello"));
+    }
+
+    /// A wrapped `input` that is itself an array/null/false is sent as such (not dropped).
+    #[tokio::test]
+    async fn wrapped_tool_sends_a_falsy_or_array_input_verbatim() {
+        for value in [serde_json::json!([1, 2]), serde_json::json!(false), serde_json::json!(null)] {
+            let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+            let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+            server
+                .call_dynamic_verb_impl(
+                    &wrapped_entry("demo:echo"),
+                    dynamic_args(&[("input", value.clone())]),
+                    None,
+                )
+                .await
+                .unwrap();
+            let captured = handle.await.unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+            assert_eq!(sent, value);
+        }
+    }
+
+    /// A missing `input` is invalid_params naming the field and the route; nothing is sent.
+    #[tokio::test]
+    async fn wrapped_tool_without_input_is_invalid_params_and_sends_nothing() {
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        for arguments in [None, dynamic_args(&[])] {
+            let err = server
+                .call_dynamic_verb_impl(&wrapped_entry("demo:echo"), arguments, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("input"), "{}", err.message);
+            assert!(err.message.contains("demo:echo"), "{}", err.message);
+        }
+    }
+
+    /// Any key other than `input` is refused, named; arguments are never silently dropped.
+    #[tokio::test]
+    async fn wrapped_tool_with_an_extra_key_is_invalid_params_naming_it() {
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        let err = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("demo:echo"),
+                dynamic_args(&[
+                    ("input", serde_json::json!("hello")),
+                    ("stray", serde_json::json!(1)),
+                ]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("stray"), "{}", err.message);
+    }
+
+    /// A templated wrapped tool: `__path` binds the route, `input` is the body, and a stray
+    /// key is still refused after `__path` is consumed.
+    #[tokio::test]
+    async fn wrapped_templated_tool_uses_path_for_the_route_and_input_for_the_body() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("ws/{id}:echo"),
+                dynamic_args(&[
+                    ("__path", serde_json::json!("ws/acme")),
+                    ("input", serde_json::json!("hi")),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.path, "/v1/ws/acme:echo");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
+            serde_json::json!("hi")
+        );
+
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        let err = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("ws/{id}:echo"),
+                dynamic_args(&[
+                    ("__path", serde_json::json!("ws/acme")),
+                    ("input", serde_json::json!("hi")),
+                    ("stray", serde_json::json!(1)),
+                ]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("stray"), "{}", err.message);
+    }
+
+    /// A non-wrapped tool still forwards its arguments verbatim, including a key named `input`.
+    #[tokio::test]
+    async fn unwrapped_tool_forwards_an_input_key_as_an_ordinary_member() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:save".to_string(),
+            kind: VerbKind::Action,
+            wrapped_input: false,
+        };
+        server
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None)
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
+            serde_json::json!({"input": "x"})
+        );
     }
 
     /// The two halves of restact#78 agree: the catalog `build_catalog` produces for a
@@ -3525,6 +3677,7 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -6007,6 +6160,7 @@ mod m9_verb_admin_tests {
                 host: 0,
                 route: "things/{id}:inc".to_string(),
                 kind: VerbKind::Action,
+                wrapped_input: false,
             };
             let result =
                 bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
@@ -6027,6 +6181,7 @@ mod m9_verb_admin_tests {
                 host: 0,
                 route: route.to_string(),
                 kind: VerbKind::Function,
+                wrapped_input: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
             match result {
