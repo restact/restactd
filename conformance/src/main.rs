@@ -2304,6 +2304,95 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
+    // Verb schemas (ADR-0137): declared `input_schema`/`output_schema` are reflected unchanged in
+    // discovery and `:meta`, survive a code-only replacement, and are cleared by a re-declaring deploy.
+    r.run("OPT/VERB-SCHEMAS-01", "§Verb declaration", Optional("verb-schemas"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let input: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": {"q": {"$ref": "#/$defs/S"}},
+            "$defs": {"S": {"type": "string", "description": "Zählt Wörter \u{2014} a+b & c"}},
+            "required": ["q"]
+        });
+        let output = serde_json::json!({"type": "string"});
+        let path = format!(
+            "/v1/modules?verb=confschema:v&kind=function&input_schema={}&output_schema={}",
+            form_enc(&input.to_string()),
+            form_enc(&output.to_string())
+        );
+        status(&c.send("POST", &path, &ct, Some(&wc))?, 201)?;
+        let declared = |c: &Client| -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let e = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some("confschema:v")))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let verb = e.get("verb");
+            Ok((verb.and_then(|d| d.get("inputSchema")).cloned(), verb.and_then(|d| d.get("outputSchema")).cloned()))
+        };
+        let want = (Some(input.clone()), Some(output.clone()));
+        let got = declared(c)?;
+        if got != want {
+            return Err(format!("discovery must reflect both schemas unchanged, got {got:?}"));
+        }
+        let m = c.send("GET", "/v1/confschema:v/meta", &[], None)?;
+        status(&m, 200)?;
+        let mv: serde_json::Value = serde_json::from_str(&m.body).map_err(|e| e.to_string())?;
+        let d = mv.get("verb").unwrap_or(&mv);
+        if d.get("inputSchema") != Some(&input) || d.get("outputSchema") != Some(&output) {
+            return Err(format!(":meta must carry both schemas unchanged, got '{}'", truncate(&m.body)));
+        }
+        let put = c.send("PUT", "/v1/confschema:v/code", &ct, Some(&wc))?;
+        if !(200..300).contains(&put.status) {
+            return Err(format!("PUT :code returned {}", put.status));
+        }
+        let got = declared(c)?;
+        if got != want {
+            return Err(format!("a code-only replacement must preserve both schemas, got {got:?}"));
+        }
+        status(&c.send("POST", "/v1/modules?verb=confschema:v&kind=function", &ct, Some(&wc))?, 201)?;
+        let got = declared(c)?;
+        if got != (None, None) {
+            return Err(format!("a deployment declaring none must clear both (absent, not null), got {got:?}"));
+        }
+        Ok(())
+    });
+
+    // The MUST refusals: a declaration that is not a JSON Schema object/boolean document, that
+    // carries `$id`, or whose `$ref` is remote or does not resolve to a subschema is `400
+    // invalid-input` and nothing is deployed.
+    r.run("OPT/VERB-SCHEMAS-02", "§Verb declaration", Optional("verb-schemas"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let cases = [
+            ("input_schema", "5"),
+            ("input_schema", "null"),
+            ("input_schema", "{"),
+            ("input_schema", r##"{"$ref":"https://example.com/s.json"}"##),
+            ("input_schema", r#"{"$id":"urn:x"}"#),
+            ("input_schema", r##"{"$ref":"#/$defs/missing"}"##),
+            ("input_schema", r##"{"properties":{"x":{"const":{"type":"string"}}},"$ref":"#/properties/x/const"}"##),
+            ("input_schema", r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#),
+            ("output_schema", "5"),
+        ];
+        for (i, (k, v)) in cases.iter().enumerate() {
+            let case = format!("{k}={v}");
+            let route = format!("confschemabad:v{i}");
+            let path = format!("/v1/modules?verb={route}&kind=function&{k}={}", form_enc(v));
+            let resp = c.send("POST", &path, &ct, Some(&wc))?;
+            status(&resp, 400).map_err(|e| format!("{case}: {e}"))?;
+            contains(&resp.body, "invalid-input").map_err(|e| format!("{case}: {e}"))?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            if d.body.contains(&route) {
+                return Err(format!("{case}: the refused route {route} must not be deployed"));
+            }
+        }
+        Ok(())
+    });
+
     // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
     r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/v1/conf:wc/code", &[], None)?;

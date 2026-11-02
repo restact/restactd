@@ -938,6 +938,12 @@ check_body "discovery advertises openapi-document"   '"openapi-document"'       
 check_body "GET /openapi.json is OpenAPI 3.1"        '"openapi":"3.1.0"'         "$B/openapi.json"
 check_body "openapi paths list a deployed verb"      '"/v1/text:wc2"'            "$B/openapi.json"
 check_body "openapi operation carries x-restact-verb" '"x-restact-verb"'         "$B/openapi.json"
+# Verb schemas (ADR-0137, restact#808): token, declare -> discovery -> /openapi.json, malformed -> 400.
+check_body "discovery advertises verb-schemas"       '"verb-schemas"'            "$B/.well-known/restact"
+check_code "deploy with input_schema"                201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=schemasmoke:v&kind=function&$WALL&input_schema=%7B%22type%22%3A%22object%22%2C%22properties%22%3A%7B%22n%22%3A%7B%22type%22%3A%22integer%22%7D%7D%7D"
+check_body "discovery carries inputSchema"           '"inputSchema"'             "$B/.well-known/restact"
+check_body "openapi embeds the declared schema"      '"n":{"type":"integer"}'   "$B/openapi.json"
+check_code "malformed input_schema -> 400"           400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=schemasmokebad:v&kind=function&$WALL&input_schema=%7B"
 OAPI_ETAG="$(curl -gs -o /dev/null -D - "$B/openapi.json" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
 check_code "openapi.json If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $OAPI_ETAG" "$B/openapi.json"
 # Operator-supplied OpenAPI base merge (ADR-0055): the host was started with
