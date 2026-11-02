@@ -546,3 +546,54 @@ fn a_non_string_default_is_admitted_and_normalized() {
     assert_eq!(ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(), [json!(0), json!(5), json!({"a": [1]})]);
     assert!(crate::management::parse_props_body(br#"[{"name":"c","default":9007199254740992}]"#).is_err());
 }
+
+// ---- depth bound (review fix) --------------------------------------------------------------
+
+fn nest(arr: bool, depth: usize) -> Value {
+    let mut v = json!(1);
+    for _ in 1..depth {
+        v = if arr { json!([v]) } else { json!({ "k": v }) };
+    }
+    if arr { json!([v]) } else { json!({ "k": v }) }
+}
+
+#[test]
+fn normalize_value_bounds_depth_at_64() {
+    for arr in [true, false] {
+        assert!(normalize_value(nest(arr, 64)).is_ok(), "depth 64 admitted (array={arr})");
+        let e = normalize_value(nest(arr, 65)).expect_err("depth 65 refused");
+        assert!(e.to_string().contains("deeper than 64"), "{e}");
+    }
+}
+
+#[test]
+fn fs_store_reopens_with_a_depth_64_default_and_object_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = normalize_value(nest(true, 64)).unwrap();
+    let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        "route": "docs:count", "kind": "action", "sha256": "0".repeat(64),
+        "fuel": 1, "memory_bytes": 2, "wall_clock_ms": 3,
+    }))
+    .unwrap();
+    rec.data_properties = vec![serde_json::from_value(json!({"name": "d", "default": deep.clone()})).unwrap()];
+    let m: Attrs = BTreeMap::from([("deep".to_string(), deep.clone())]);
+    {
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_deployment(&rec).unwrap();
+        s.put_attrs("r/1", &m).unwrap();
+    }
+    let s = FsStore::open(dir.path()).expect("reopens");
+    assert_eq!(s.deployments().unwrap()[0].data_properties[0].default, Some(deep));
+    assert_eq!(s.get_attrs("r/1").unwrap(), m);
+    s.put_deployment(&rec).expect("a later deploy still works");
+}
+
+#[test]
+fn value_in_parses_json_strictly() {
+    use crate::wasm_exec::rest_act::plugin::object::PropertyValue as P;
+    match crate::wasm_exec::value_in(P::Json(r#"{"a":1,"a":2}"#.into())) {
+        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        other => panic!("expected invalid-input, got {other:?}"),
+    }
+    assert!(crate::wasm_exec::value_in(P::Json(serde_json::to_string(&nest(true, 65)).unwrap())).is_err(), "depth 65");
+}

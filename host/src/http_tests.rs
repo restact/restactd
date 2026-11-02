@@ -1505,6 +1505,38 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
+/// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
+#[tokio::test]
+async fn management_props_refuses_a_default_nested_past_the_bound() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:deep&kind=function", &demo).await;
+    let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    let body = |n: usize| format!(r#"[{{"name":"d","default":{}}}]"#, nest(n));
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(65).as_bytes())).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, b) = get(&st, "/v1/propz:deep/props").await;
+    assert!(!b.contains("\"d\""), "{b}");
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(64).as_bytes())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// A double of magnitude >= 2^53 is refused as a VALUE (so `1e21` too), not only as a literal.
+#[tokio::test]
+async fn data_plane_refuses_an_integral_double_past_the_safe_range() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/t816/big")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"n":1e21}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn management_props_get_put_and_errors() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -26358,7 +26390,7 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 /// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
 /// stores it typed; before #816 it answered `400 must be a string value`.
 #[tokio::test]
-async fn issue_815_data_plane_still_refuses_non_string_members() {
+async fn issue_815_data_plane_stores_non_string_members_typed() {
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     for (n, body, want) in [
@@ -26389,7 +26421,7 @@ async fn issue_815_data_plane_still_refuses_non_string_members() {
 /// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
 /// number rule still refuses one outside the range.
 #[tokio::test]
-async fn issue_815_route_executor_object_put_refuses_non_string_values() {
+async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
     let st = auth_state();
     let re = crate::RouteExecutor { inner: st.exec.clone() };
     let anon = crate::auth::Principal::anonymous();

@@ -4426,6 +4426,46 @@ mod tests {
         exec.ctx.store.put_attrs(path, &attrs).expect("seed");
     }
 
+    /// Review fix (#816): the `$` members stay strings on the embedding seam, and nothing is stored.
+    #[test]
+    fn object_put_refuses_non_string_dollar_members() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        for (k, v) in [("$owner", serde_json::json!(5)), ("$policy", serde_json::json!({"read": ["public"]}))] {
+            let path = format!("dollar/{}", &k[1..]);
+            let r = exec.object_put(&path, &anon, BTreeMap::from([(k.to_string(), v)]), None);
+            match r {
+                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{k}"),
+                other => panic!("[{k}] expected invalid-input, got {other:?}"),
+            }
+            assert!(exec.ctx.store.get_attrs(&path).map_or(true, |a| a.is_empty()), "[{k}] nothing stored");
+        }
+    }
+
+    /// Review fix (#816, ADR-0136 D1): the typed CAS compares canonical values, not text.
+    #[test]
+    fn set_at_if_compares_typed_canonical_values() {
+        use serde_json::json;
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        use crate::wasm_exec::rest_act::plugin::object::PropertyValue as pv;
+        let cases = [
+            (json!(5), pv::Text("5".into()), false),
+            (json!(5), pv::Json("5.0".into()), true),
+            (json!({"a": 2, "b": 1}), pv::Json("{\"b\":1,\"a\":2}".into()), true),
+            (json!("s"), pv::Json("\"s\"".into()), true),
+        ];
+        for (i, (stored, expected, matches)) in cases.into_iter().enumerate() {
+            let path = format!("cas/{i}");
+            exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
+            let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
+            let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
+            assert_eq!(r.is_ok(), matches, "[{i}] {r:?}");
+        }
+    }
+
     /// C1 (get-at): an object protected purely by `$policy.read:[owner]` is NOT
     /// readable through `object.get-at` by a non-owner — the capability now applies
     /// the same whole-object baseline the data plane does. The owner still reads it.
