@@ -2317,6 +2317,87 @@ mod tests {
         }
     }
 
+    /// Runs `complete` against a connector whose string member `key` holds `raw`
+    /// (JSON that parses but has the wrong shape) and returns the refusal,
+    /// asserting nothing was sent.
+    /// Refs restactd#832
+    fn refusal_for_raw(key: &str, raw: &str) -> egress::EgressError {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[(key, raw)]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err(&format!("`{key}` = {raw} must refuse"));
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "`{key}` = {raw}: {}", err.detail);
+        assert!(listener.requests().is_empty(), "`{key}` = {raw}: a refused record must never reach the network");
+        err
+    }
+
+    /// `models` that parses but is not an object, `allowed` that is not an
+    /// array, and a non-string `allowed`/`default` entry all refuse instead of
+    /// reading as absent or silently dropping the entry.
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_models_member_is_refused() {
+        for raw in [
+            r#"[]"#,
+            r#""claude-3-opus""#,
+            r#"7"#,
+            r#"null"#,
+            r#"{"allowed":"claude-3-opus"}"#,
+            r#"{"allowed":{"a":"b"}}"#,
+            r#"{"allowed":["claude-3-opus",7]}"#,
+            r#"{"allowed":[null]}"#,
+            r#"{"default":5,"allowed":["claude-3-opus"]}"#,
+        ] {
+            let err = refusal_for_raw("models", raw);
+            assert!(err.detail.contains("; rule models"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// `pathPrefixes` that parses but is not an array, is empty, or whose first
+    /// entry is not a string refuses (it used to read as "no prefix").
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_path_prefixes_member_is_refused() {
+        for (raw, why) in [
+            (r#""/base""#, "`pathPrefixes` is not a JSON array"),
+            (r#"{"a":"/base"}"#, "`pathPrefixes` is not a JSON array"),
+            (r#"7"#, "`pathPrefixes` is not a JSON array"),
+            (r#"null"#, "`pathPrefixes` is not a JSON array"),
+            (r#"[]"#, "`pathPrefixes`"),
+            (r#"[7]"#, "a `pathPrefixes` entry is not a string"),
+            (r#"[null,"/base"]"#, "a `pathPrefixes` entry is not a string"),
+        ] {
+            let err = refusal_for_raw("pathPrefixes", raw);
+            assert!(err.detail.contains("; rule path-prefixes"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains(why), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// Control for #832: well-shaped `models` and `pathPrefixes` still complete.
+    /// Refs restactd#832
+    #[test]
+    fn well_shaped_models_and_path_prefixes_still_validate() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", r#"["/base"]"#)]);
+        let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
+    }
+
+    /// A non-string `destination` is refused as such, not as "no `destination`
+    /// member" (shared `parse_destination`, reached by the typed connector).
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_destination_is_refused_as_not_a_string() {
+        for v in [serde_json::json!(5), serde_json::json!({"host":"localhost","port":"9","tls":"required"})] {
+            let err = refusal_for_member("destination", v.clone());
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
+            assert!(err.detail.contains("`destination` is not a string"), "for {v}: {}", err.detail);
+        }
+    }
+
     /// Control: the unmodified all-string fixture still completes, so the
     /// refusals above are about the member's type and nothing else.
     /// Refs restactd#825
