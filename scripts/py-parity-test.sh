@@ -70,7 +70,7 @@ start_host() {
 }
 
 # deploy DESC VERB KIND SRC [extra query]   (the route is URL-encoded by the caller where it has {id})
-dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 "${AUTH[@]}" -X POST -H "$PY" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
+dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
 AUTH=()
 
 # ---- the verbs under test (Python twins of the JS ones) ----------------------
@@ -253,7 +253,7 @@ query_matrix() {
   for i in $(seq 0 11); do
     k="$(printf '%04d' "$i")"
     case $((i % 3)) in 0) s=A;; 1) s=B;; *) s=C;; esac
-    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" "${AUTH[@]}" "$B/v1/t/rows/$k"
+    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" ${AUTH[@]+"${AUTH[@]}"} "$B/v1/t/rows/$k"
   done
   qbody  "[$p] rows come back under the prefix"  '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
   qbody  "[$p] with their property maps"         '"slot":"A"'           q:one '{"prefix":"t/rows/","limit":50}'
@@ -552,7 +552,7 @@ sandbox_matrix() {
     case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
   done
   # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
-  code "[$p] deploy sbx:burn" 201 "${AUTH[@]}" -X POST -H "$PY" --data-binary 'import hashlib
+  code "[$p] deploy sbx:burn" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary 'import hashlib
 def invoke(i):
     return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
   c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
