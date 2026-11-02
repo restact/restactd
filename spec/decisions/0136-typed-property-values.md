@@ -153,8 +153,9 @@ serialization. The canonicalizer is an in-tree function. `Cargo.lock` has no JCS
 **Number rule** (I-JSON, RFC 7493):
 
 - A number must be finite.
-- An integer literal must lie within ±(2^53−1). Anything else is `invalid-input` (`400` on the data
-  plane).
+- A number whose value is a whole number must lie within ±(2^53−1); every double of magnitude
+  ≥ 2^53 is such a number (so `1e21` is refused). Anything else is `invalid-input` (`400` on the data
+  plane). Big values are strings.
 - A non-integer literal parses to the nearest double.
 - The host normalizes on admission: integral doubles fold to integers, and `-0` to `0`.
 
@@ -271,8 +272,8 @@ authority.
   non-string `$` member as unparseable: they deny and report no owner. They never coerce. This gets
   a code-reviewer pass.
 - **Caps.** `MAX_OBJECT_BYTES` counts a string's UTF-8 bytes, as today, and any other value's
-  canonical bytes. Depth is bounded by `serde_json`'s recursion limit of 128 wherever a value is
-  admitted, and `unbounded_depth` stays off.
+  canonical bytes. Depth is bounded at 64 levels by the host's single admission point
+  (`MAX_VALUE_DEPTH`), leaving room for every store's own wrapping; `unbounded_depth` stays off.
 
 **Threat model.** An attacker who controls a value can store any JSON type within the caps, and
 gains nothing from it. Authority is decided per property before the value is examined. Filters and
