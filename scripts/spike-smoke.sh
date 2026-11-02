@@ -600,9 +600,15 @@ say "Object data plane (the noun; ADR-0023, feature data-plane)"
 check_code "PUT object data -> 204"        204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
 check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
-check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
+# Typed property values (ADR-0136, feature typed-values): a non-string member keeps its JSON type.
+check_body "discovery advertises typed-values"     '"typed-values"' -X GET "$B/.well-known/restact"
+check_code "PUT typed members -> 204"              204 -X PUT -H "$JA" -d '{"n":5,"b":true,"a":[1,"x"],"s":"str"}' "$B/v1/things/2"
+check_body "typed GET: number stays a number"      '"n":5,' -X GET "$B/v1/things/2"
+check_body "typed GET: array/bool keep their types" '"a":[1,"x"]' -X GET "$B/v1/things/2"
+check_code "PUT integer beyond 2^53-1 -> 400"      400 -X PUT -H "$JA" -d '{"n":9007199254740993}' "$B/v1/things/3x"
+check_code "refused typed PUT stored nothing"      404 -X GET "$B/v1/things/3x"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
-# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is still 400.
+# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is a typed value (typed-values).
 check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
 check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
 check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
@@ -613,7 +619,8 @@ check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"no
 check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
 check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
 check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
-check_code "PUT non-null non-string still 400"     400 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
+check_code "PUT non-null non-string is a typed value" 204 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
+check_body "a typed member replaced a"             '"a":1' -X GET "$B/v1/nullrule/1"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 # Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
 # Anonymous owns things/1, so it is the manager and reads the effective $policy;
