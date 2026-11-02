@@ -859,7 +859,7 @@ async fn upload_module_inner(
     let mut schemas = crate::registry::VerbSchemas::default();
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
         match decode_schema_param(raw_query.as_deref(), name) {
-            Ok(v) => *slot = v,
+            Ok(v) => *slot = v.map(std::sync::Arc::new),
             Err(detail) => return problem(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb),
         }
     }

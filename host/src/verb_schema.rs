@@ -12,6 +12,7 @@ enum Kind {
     Other,
 }
 
+// Keep in step with the bridge copy in `cli/src/mcp/tools.rs` (same schema-position table).
 fn kind(k: &str) -> Kind {
     match k {
         "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then" | "else" | "not"
@@ -112,6 +113,28 @@ fn unescape(t: &str) -> Option<String> {
 /// Resolve `$ref` token by token from the root: each step must land on a schema through a
 /// schema keyword, a schema-map keyword + member, or a schema-array keyword + index (ADR-0137 D2).
 fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
+    // Follow a chain of schemas whose only substance is a `$ref`: revisiting one never reaches a
+    // real schema (reference-host hardening beyond the draft, ADR-0137 D2).
+    let mut seen = vec![r];
+    let mut cur = resolve_ref(r, root)?;
+    while let Some(next) = ref_only(cur) {
+        if seen.contains(&next) {
+            return Err("$ref cycle never reaches a schema");
+        }
+        seen.push(next);
+        cur = resolve_ref(next, root)?;
+    }
+    Ok(())
+}
+
+/// The `$ref` of a schema that has no keyword but `$ref` and annotations.
+fn ref_only(v: &Value) -> Option<&Value> {
+    let o = v.as_object()?;
+    let annot = |k: &str| matches!(k, "title" | "description" | "$comment" | "deprecated" | "readOnly" | "writeOnly" | "examples" | "default");
+    (o.keys().all(|k| k == "$ref" || annot(k))).then(|| o.get("$ref")).flatten()
+}
+
+fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str> {
     let s = r.as_str().ok_or("$ref must be a string")?;
     let frag = s.strip_prefix('#').filter(|f| f.is_empty() || f.starts_with('/')).ok_or("$ref must be \"#\" or start with \"#/\"")?;
     let b = frag.as_bytes();
@@ -141,7 +164,7 @@ fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
             return Err(NOT_SCHEMA);
         }
     }
-    Ok(())
+    Ok(cur)
 }
 
 fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
@@ -398,6 +421,15 @@ mod tests {
     }
 
     // ---- relocation ----
+
+    #[test]
+    fn ref_cycles_that_never_reach_a_schema_are_refused() {
+        refused_any(json!({"$ref": "#"}));
+        refused_any(json!({"$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}, "properties": {"x": {"$ref": "#/$defs/A"}}}));
+        refused_any(json!({"$defs": {"A": {"title": "t", "$ref": "#/$defs/A"}}, "$ref": "#/$defs/A"}));
+        ok(json!({"properties": {"next": {"$ref": "#"}}}));
+        ok(json!({"$defs": {"A": {"type": "string"}, "B": {"$ref": "#/$defs/A"}}, "$ref": "#/$defs/B"}));
+    }
 
     #[test]
     fn relocates_refs_under_prefix() {

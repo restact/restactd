@@ -18,8 +18,8 @@ use crate::wasm_exec::{Limits, VerbKind};
 /// already validated at the management plane. `None` = none declared.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerbSchemas {
-    pub input: Option<serde_json::Value>,
-    pub output: Option<serde_json::Value>,
+    pub input: Option<Arc<serde_json::Value>>,
+    pub output: Option<Arc<serde_json::Value>>,
 }
 
 /// One segment of a verb's definition path.

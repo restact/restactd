@@ -624,10 +624,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // Declared schemas (ADR-0137): public documentation like `description`, so
     // emitted in BOTH the full and the redacted form, never gated on `redact`.
     if let Some(v) = &vi.schemas.input {
-        desc["inputSchema"] = v.clone();
+        desc["inputSchema"] = (**v).clone();
     }
     if let Some(v) = &vi.schemas.output {
-        desc["outputSchema"] = v.clone();
+        desc["outputSchema"] = (**v).clone();
     }
     // Declared data properties (ADR-0020), if any — omitted when none declared.
     if !vi.data_properties.is_empty() {
@@ -777,8 +777,8 @@ mod tests {
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
             schemas: crate::registry::VerbSchemas {
-                input: Some(serde_json::json!({"type": "object"})),
-                output: Some(serde_json::json!({"type": "string"})),
+                input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
+                output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
             },
             elevated: None,
         };

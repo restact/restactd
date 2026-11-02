@@ -129,6 +129,11 @@ The bridge exposes every deployer's verbs to every agent, so that is a cross-dep
 - Member order is not preserved: `serde_json` has no `preserve_order` in this workspace.
 - Number spelling may change.
 
+Reference-host behaviour beyond the draft (conformance does not assert it): a `$ref` chain of
+schemas holding only `$ref` and annotations that revisits a pointer (root `{"$ref":"#"}`, `$defs`
+A to B to A) is refused, "`$ref` cycle never reaches a schema". A recursive schema that constrains
+something (`{"properties":{"next":{"$ref":"#"}}}`) stays accepted.
+
 ### D3 — Advisory, never enforced
 
 The host does not validate invocation input against `inputSchema`, or output against `outputSchema`.
@@ -217,7 +222,9 @@ parameter; a function with an `inputSchema` gains the query parameter `input`
 **Why components, not relocation under the route.** Relocating under
 `#/paths/<escaped route>/...` puts the route text in every `$ref`, so size grows as route length
 times ref count (16.8 MB from one deploy, in an unauthenticated per-request document). Components
-bound it by the schema size. Older bridges also already resolve `#/components/schemas/` refs. Route
+bound it by the schema size. An older bridge's `resolve_refs` treats everything after `#/components/schemas/` as one name, so a
+bare component ref resolves, but in-component refs (`.../<hex>.input/$defs/A`) bundle under a key
+containing `/` and percent-escaped refs fall back to the permissive schema (safe). Route
 length itself is bounded separately (#862).
 
 **What stays.**
