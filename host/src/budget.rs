@@ -430,7 +430,7 @@ pub(crate) fn reserve(
         let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
 
         // Amendment item 3 / §8's rollover, grid-aligned.
-        apply_rollover_if_due(&mut env, now_ms, period_seconds);
+        apply_rollover_if_due(&mut env, now_ms, period_seconds)?;
 
         // Two independent ceiling comparisons.
         let root_calls = json_dec0(&env, "calls");
@@ -895,16 +895,21 @@ fn fold_expired(
 /// `bySubject[*].reservedUsdMicros`, `nextLedgerSeq`, and `openReservations` are
 /// carried untouched. A missing/zero `periodSeconds` never rolls (no configured
 /// period).
-fn apply_rollover_if_due(env: &mut Map<String, Value>, now_ms: u128, period_seconds: Option<u128>) {
-    let Some(period_seconds) = period_seconds.filter(|s| *s > 0) else { return };
-    let Some(period_start) = json_dec(env, "periodStart") else { return };
-    let period_ms = period_seconds * 1000;
-    if now_ms < period_start + period_ms {
-        return;
+fn apply_rollover_if_due(
+    env: &mut Map<String, Value>,
+    now_ms: u128,
+    period_seconds: Option<u128>,
+) -> Result<(), InvokeError> {
+    let Some(period_seconds) = period_seconds.filter(|s| *s > 0) else { return Ok(()) };
+    let Some(period_start) = json_dec(env, "periodStart") else { return Ok(()) };
+    let overflow = || unconfigured("`periodSeconds` overflows the rollover arithmetic");
+    let period_ms = period_seconds.checked_mul(1000).ok_or_else(overflow)?;
+    if now_ms < period_start.checked_add(period_ms).ok_or_else(overflow)? {
+        return Ok(());
     }
     let elapsed = now_ms - period_start;
     let periods = elapsed / period_ms;
-    let new_start = period_start + periods * period_ms;
+    let new_start = periods.checked_mul(period_ms).and_then(|d| period_start.checked_add(d)).ok_or_else(overflow)?;
 
     let spent = json_dec0(env, "spentUsdMicros");
     set_dec(env, "lastPeriodSpentUsdMicros", spent);
@@ -920,6 +925,7 @@ fn apply_rollover_if_due(env: &mut Map<String, Value>, now_ms: u128, period_seco
             }
         }
     }
+    Ok(())
 }
 
 /// Birth `<b>/ledger/<seq>` (the [ADR-0087] R4/D6 birth idiom): `$owner` =
@@ -1935,6 +1941,12 @@ mod tests {
         assert_unconfigured_naming("tier 0", "ceilingUsdMicros", reserve_with_tier(0, vec![("ceilingUsdMicros", json!(5))]));
         let sub = Value::from(json!({"bob": {"ceilingUsdMicros": 100}}).to_string());
         assert_unconfigured_naming("tier 0 sub", "ceilingUsdMicros", reserve_with_tier(0, vec![("subCeilings", sub)]));
+    }
+
+    #[test]
+    fn reserve_refuses_a_period_that_overflows_the_rollover_arithmetic() {
+        let huge = json!("42535295865117307932921825928971026432"); // 2^125
+        assert_unconfigured_naming("overflow", "periodSeconds", reserve_with(vec![("periodSeconds", huge)]));
     }
 
     #[test]
