@@ -35,7 +35,8 @@
 //! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`query` carry an `object::PropertyValue`
 //! (`Text` or `Json`, ADR-0136). The optional `json` Cargo feature adds `TryFrom` conversions to and
 //! from `serde_json::Value` (a string is `Text`; anything else is `Json` in RFC 8785 canonical form;
-//! top-level null is `invalid-input`). It is independent of the world features.
+//! top-level null is `invalid-input`). `json` takes effect with `object`; the SDK does no validation of a `Json` payload, the host refuses a bad one with
+//! `invalid-input`.
 //!
 //! ## Authoring a verb
 //!

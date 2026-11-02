@@ -129,7 +129,8 @@ Property values are typed. `obj.get` returns `None` when the property is absent 
 | `int`, `float`, `bool`, `list`, `dict` | `json` | the same type (an integral float is stored as an int) |
 | `None` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
 | `tuple`, `set`, `frozenset`, `bytes`, a dict with a non-`str` key, `nan`/`inf`, dates, paths, exceptions, functions, class instances (at any depth; `None` is allowed only inside a list or dict) | refused: `invalid-input` (`422`) before the call reaches the host | n/a |
-| a `float` of magnitude 2^53 or more | refused by the host: `invalid-input` | n/a |
+| an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
+| a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
 
 For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 

@@ -415,27 +415,30 @@ fn monty_to_pv(r: ObjectRef<'_>) -> Result<object::PropertyValue, String> {
     if is_none(r) {
         return Err("a property value must not be None (use obj.remove to delete a property)".to_string());
     }
-    check_pv(r, 0)?;
+    check_pv(r, 0, &mut { MAX_JSON_BYTES })?;
     to_json(&r.to_owned()).map(object::PropertyValue::Json)
 }
 
 /// Refuse any node outside the stored-value mapping (nested None, bool, int, finite float, str,
 /// list, dict with str keys) so the output-only `$`-tags are never persisted.
-fn check_pv(r: ObjectRef<'_>, depth: usize) -> Result<(), String> {
+fn check_pv(r: ObjectRef<'_>, depth: usize, budget: &mut usize) -> Result<(), String> {
     if depth >= MAX_JSON_DEPTH {
         return Err("value is nested too deeply".to_string());
     }
+    // Shared nodes make the walk exponential in the heap size; bound the visits.
+    *budget = budget.checked_sub(1).ok_or_else(|| "value is too large".to_string())?;
     match unstable::node(r) {
-        MontyNode::None | MontyNode::Bool(_) | MontyNode::Int(_) | MontyNode::BigInt(_) | MontyNode::String(_) => Ok(()),
+        MontyNode::None | MontyNode::Bool(_) | MontyNode::String(_) => Ok(()),
+        MontyNode::Int(i) if i.unsigned_abs() < 1u64 << 53 => Ok(()),
         MontyNode::Float(f) if f.is_finite() => Ok(()),
-        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1)),
+        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1, budget)),
         MontyNode::Dict(_) => r.pairs().unwrap_or_default().into_iter().try_for_each(|(k, v)| {
             if k.as_str().is_none() {
                 return Err("a property value's dict keys must be str".to_string());
             }
-            check_pv(v, depth + 1)
+            check_pv(v, depth + 1, budget)
         }),
-        _ => Err("a property value may only be bool, int, finite float, str, list or dict with str keys".to_string()),
+        _ => Err("a property value may only be bool, int (within ±(2^53-1)), finite float, str, list or dict with str keys".to_string()),
     }
 }
 
@@ -1392,6 +1395,11 @@ mod tests {
             ("set_value_none", "obj.set('k', None)"),
             ("set_value_tuple", "obj.set('k', (1, 2))"),
             ("set_value_int_key_dict", "obj.set('k', {1: 'a'})"),
+            ("set_at_if_expected_tuple", "obj.set_at_if('p', 'n', 'v', (1,))"),
+            ("set_value_inf", "obj.set('k', float('inf'))"),
+            ("set_value_list_int_key_dict", "obj.set('k', [{1: 'a'}])"),
+            ("set_value_bigint", "obj.set('k', 2**70)"),
+            ("set_value_shared_blowup", "obj.set('k', (a := [1], [a := [a, a] for _ in range(26)], a)[2])"),
             ("set_value_nan", "obj.set('k', float('nan'))"),
             ("set_value_bytes_in_list", "obj.set('k', [b'x'])"),
             ("set_at_value_none", "obj.set_at('p', 'n', None)"),

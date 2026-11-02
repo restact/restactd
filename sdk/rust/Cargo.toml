@@ -36,7 +36,7 @@ object = []
 # The `event` (publish) capability lives only in worlds that also include `object`
 # (`plugin-object-event` / `plugin-object-compose-event`), so it implies `object`.
 event = ["object"]
-# `PropertyValue` <-> `serde_json::Value` conversions (canonical RFC 8785 text); independent of the world.
+# `PropertyValue` <-> `serde_json::Value` conversions (canonical RFC 8785 text); takes effect with `object`; no SDK validation (the host refuses with `invalid-input`).
 json = ["dep:serde_json", "dep:ryu"]
 
 [workspace]
