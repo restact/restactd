@@ -23,8 +23,8 @@ ARG RUNTIME_BASE=runtime-base
 # The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
 # runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
 # RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e AS runtime-base
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:1b89bf5fd2bce2d4bd25bcf083c6da90178d2cd06bfb75dc3a66bc5c3eb6c3e7 AS runtime-debug-base
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c17f093e972aab8426883d97f3c6f280f7c1 AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:8b33d821344902366f6ac0fd2cabf4c39d5b98abe37ebc9eb8c35943f8ede923 AS runtime-debug-base
 
 # ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS builder
