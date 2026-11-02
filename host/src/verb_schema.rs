@@ -1,18 +1,162 @@
-//! Verb-schema profile validator and `$ref` relocation (ADR-0137 D2/D7). STUB: tests first.
-#![allow(dead_code)] // stub until task 01 is implemented and task 02/03 call it
+//! Verb-schema profile validator and `$ref` relocation (ADR-0137 D2/D7).
+#![allow(dead_code)] // callers land in tasks 02/03
 
+use crate::canonical_json::MAX_VALUE_DEPTH;
 use serde_json::Value;
+
+/// How a keyword's value is walked.
+enum Kind {
+    Schema,
+    Map,
+    Arr,
+    Other,
+}
+
+fn kind(k: &str) -> Kind {
+    match k {
+        "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then" | "else" | "not"
+        | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" => Kind::Schema,
+        "$defs" | "properties" | "patternProperties" | "dependentSchemas" => Kind::Map,
+        "prefixItems" | "allOf" | "anyOf" | "oneOf" => Kind::Arr,
+        _ => Kind::Other,
+    }
+}
+
+fn esc(k: &str) -> String {
+    k.replace('~', "~0").replace('/', "~1")
+}
+
+/// Depth (whole value, data included) and U+0000 (strings and keys) checks.
+fn scan(v: &Value, depth: usize, ptr: &str) -> Result<(), String> {
+    match v {
+        Value::String(s) if s.contains('\0') => Err(format!("{ptr}: U+0000 is not allowed")),
+        Value::Array(_) | Value::Object(_) if depth > MAX_VALUE_DEPTH => {
+            Err(format!("{ptr}: nests deeper than {MAX_VALUE_DEPTH} levels"))
+        }
+        Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| scan(x, depth + 1, &format!("{ptr}/{i}"))),
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            let p = format!("{ptr}/{}", esc(k));
+            if k.contains('\0') {
+                return Err(format!("{p}: U+0000 is not allowed in a key"));
+            }
+            scan(x, depth + 1, &p)
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn is_schema(v: &Value) -> bool {
+    v.is_object() || v.is_boolean()
+}
+
+fn uniq_strings(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.iter().all(Value::is_string) && a.iter().enumerate().all(|(i, x)| !a[..i].contains(x))
+    })
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64()
+}
+
+/// Check one non-walked keyword's shape; `Err` is the rule text.
+fn shape(k: &str, v: &Value) -> Result<(), &'static str> {
+    let ok = match k {
+        "type" => {
+            let name = |x: &Value| matches!(x.as_str(), Some("array" | "boolean" | "integer" | "null" | "number" | "object" | "string"));
+            name(v) || (v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(name)) && uniq_strings(v))
+        }
+        "maxLength" | "minLength" | "maxItems" | "minItems" | "maxContains" | "minContains" | "maxProperties"
+        | "minProperties" => v.is_number() && num(v).is_some_and(|n| n >= 0.0 && n.fract() == 0.0),
+        "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => v.is_number(),
+        "multipleOf" => num(v).is_some_and(|n| n > 0.0),
+        "$comment" | "pattern" | "format" | "title" | "description" | "contentEncoding" | "contentMediaType" => {
+            v.is_string()
+        }
+        "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => v.is_boolean(),
+        "enum" | "examples" => v.is_array(),
+        "required" => uniq_strings(v),
+        "dependentRequired" => v.as_object().is_some_and(|o| o.values().all(uniq_strings)),
+        _ => true,
+    };
+    if ok { Ok(()) } else { Err("keyword value has the wrong shape") }
+}
+
+fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
+    let s = r.as_str().ok_or("$ref must be a string")?;
+    let frag = s.strip_prefix('#').filter(|f| f.is_empty() || f.starts_with('/')).ok_or("$ref must be \"#\" or start with \"#/\"")?;
+    let dec = percent_encoding::percent_decode_str(frag).decode_utf8().map_err(|_| "$ref is not valid percent-encoded UTF-8")?;
+    match root.pointer(&dec) {
+        Some(t) if is_schema(t) => Ok(()),
+        _ => Err("$ref does not resolve to a schema in this document"),
+    }
+}
+
+fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
+    let Value::Object(o) = v else {
+        return if v.is_boolean() { Ok(()) } else { Err(format!("{ptr}: a schema must be an object or a boolean")) };
+    };
+    for (k, x) in o {
+        let p = format!("{ptr}/{}", esc(k));
+        let bad = |m: &str| Err(format!("{p}: {m}"));
+        match k.as_str() {
+            "$id" | "$anchor" | "$dynamicAnchor" | "$dynamicRef" | "$vocabulary" => return bad("keyword is not allowed in a self-contained schema"),
+            "$schema" if !ptr.is_empty() => return bad("$schema is allowed only at the root"),
+            "$schema" if x.as_str() != Some("https://json-schema.org/draft/2020-12/schema") => {
+                return bad("$schema must be https://json-schema.org/draft/2020-12/schema")
+            }
+            "$ref" => check_ref(x, root).or_else(bad)?,
+            _ => match kind(k) {
+                Kind::Schema => walk(x, root, &p)?,
+                Kind::Map => match x.as_object() {
+                    Some(m) => m.iter().try_for_each(|(mk, mv)| walk(mv, root, &format!("{p}/{}", esc(mk))))?,
+                    None => return bad("must be an object of schemas"),
+                },
+                Kind::Arr => match x.as_array() {
+                    Some(a) if !a.is_empty() => a.iter().enumerate().try_for_each(|(i, e)| walk(e, root, &format!("{p}/{i}")))?,
+                    _ => return bad("must be a non-empty array of schemas"),
+                },
+                Kind::Other => shape(k, x).or_else(bad)?,
+            },
+        }
+    }
+    Ok(())
+}
 
 /// Check `v` against the self-contained 2020-12 profile (ADR-0137 D2). `Err` names the JSON
 /// Pointer of the offending node and the rule broken.
-pub(crate) fn validate_schema(_v: &Value) -> Result<(), String> {
-    Ok(()) // STUB
+pub(crate) fn validate_schema(v: &Value) -> Result<(), String> {
+    scan(v, 1, "")?;
+    walk(v, v, "").map_err(|e| if e.starts_with(':') { format!("(root){e}") } else { e })
 }
 
 /// Rewrite every schema-position `$ref` `#P` to `#<prefix>P` (ADR-0137 D7). `prefix` is already
 /// RFC 6901-escaped and URI-fragment-encoded and is inserted verbatim.
-pub(crate) fn relocate_refs(v: &Value, _prefix: &str) -> Value {
-    v.clone() // STUB
+pub(crate) fn relocate_refs(v: &Value, prefix: &str) -> Value {
+    let Value::Object(o) = v else { return v.clone() };
+    Value::Object(
+        o.iter()
+            .map(|(k, x)| {
+                let nx = match (k.as_str(), kind(k)) {
+                    ("$ref", _) => match x.as_str().and_then(|s| s.strip_prefix('#')) {
+                        Some(f) => Value::String(format!("#{prefix}{f}")),
+                        None => x.clone(),
+                    },
+                    (_, Kind::Schema) => relocate_refs(x, prefix),
+                    (_, Kind::Map) => match x {
+                        Value::Object(m) => Value::Object(m.iter().map(|(mk, mv)| (mk.clone(), relocate_refs(mv, prefix))).collect()),
+                        _ => x.clone(),
+                    },
+                    (_, Kind::Arr) => match x {
+                        Value::Array(a) => Value::Array(a.iter().map(|e| relocate_refs(e, prefix)).collect()),
+                        _ => x.clone(),
+                    },
+                    _ => x.clone(),
+                };
+                (k.clone(), nx)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
