@@ -203,21 +203,29 @@ The exact text is in the design D6.2.
 
 For a verb with no schemas, the output is byte-identical to today's. Otherwise:
 
-**The request body.** `requestBody.content."application/json".schema` is `inputSchema`, relocated. This is sound because D2 limits every `$ref` to a walked schema position.
-- Each schema-position `$ref` `#P` becomes `#LP`.
-- `L` is the embedding site's JSON Pointer: RFC 6901-escaped, then percent-encoded for a URI
-  fragment.
+**Components.** Each declared schema is emitted ONCE under `components.schemas`, named
+`<16 hex of sha256("<method> <path key>")>.input` or `.output` (matching `^[A-Za-z0-9._-]{1,64}$`;
+unique per operation and half). Its schema-position `$ref`s `#P` become `#/components/schemas/<name>P`
+(D2 limits every `$ref` to a walked schema position, so this is mechanical). The schemas are read
+from the redacted descriptor, so the document never exceeds discovery.
 
-**The `?input=` parameter.** A `function` with an `inputSchema` gains the query parameter `input`,
-`content: {"application/json": {"schema": {"$ref": "#L"}}}`. The parameter references the request
-body schema, so the schema is copied once. An action does not get it.
+**The sites.** The request body schema, the `200` response schema and a function's `?input=` content
+schema are each exactly `{"$ref": "#/components/schemas/<name>"}`. An action gets no `input`
+parameter; a function with an `inputSchema` gains the query parameter `input`
+(`required: false`, `content: {"application/json": ...}`).
 
-**The response.** `responses."200".content."application/json".schema` is `outputSchema`, relocated
-the same way.
+**Why components, not relocation under the route.** Relocating under
+`#/paths/<escaped route>/...` puts the route text in every `$ref`, so size grows as route length
+times ref count (16.8 MB from one deploy, in an unauthenticated per-request document). Components
+bound it by the schema size. Older bridges also already resolve `#/components/schemas/` refs. Route
+length itself is bounded separately (#862).
 
 **What stays.**
 - `x-restact-verb` stays the redacted descriptor verbatim.
-- An operator-base collision keeps the operator's operation (ADR-0055).
+- An operator-base collision keeps the operator's operation (ADR-0055); components are added after the
+  merge and only for operations that were actually generated, so no orphan component appears, and an
+  operator's own `components.schemas` entries are never overwritten.
+- A verb with no schemas adds no `components` key.
 
 ### D8 — `restact mcp`
 
@@ -280,7 +288,8 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
   contradicts opaque input.
 - **Embedded `$id` instead of relocation in `/openapi.json`.** OpenAPI tooling support for it is
   uneven.
-- **`components/schemas` in `/openapi.json`.** ADR-0055's merge would have to merge components too.
+- **Relocation under the operation's path.** Superseded by components: the route text multiplies
+  with the ref count.
 - **`RESTACT_MCP_OPENAPI` beating the descriptor.** A static file cannot know a later verb.
 - **Wrapping a non-object output.** That changes the result shape clients already read.
 - **Loosening `invoke_verb`'s `input` to any JSON.** It risks clients whose schema subset requires a
@@ -339,7 +348,8 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
 2. **The prompt-injection channel widens** to 16 KiB per verb. The client's obligation (ADR-0093)
    and the draft's attribution SHOULD apply.
 3. **The unauthenticated, unpaginated discovery document and `/openapi.json` grow** by up to about
-   17 KiB per verb. Deploy is authenticated (M3) and quota-metered.
+   17 KiB per verb in discovery, and each schema appears twice in `/openapi.json` (once in the
+   descriptor, once as a component). Deploy is authenticated (M3) and quota-metered.
 4. **A proxy can refuse a long URL with `414`** before the host sees it. nginx's default buffers fit
    only about 2–3 KiB of compact schema.
 5. **Schemas can lie, or drift from the code** (D3, D5's rollback).
@@ -348,7 +358,7 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
 7. **The shape check is not the full meta-schema.** `format` is not asserted and `pattern` is not
    compiled.
 8. **The `x-restact-verb` copy in `/openapi.json` keeps unrelocated refs** inside an extension
-   member.
+   member (the component holds the relocated one).
 9. **Member order is not preserved.**
 
 ## References

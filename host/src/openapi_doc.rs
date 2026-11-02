@@ -8,8 +8,10 @@
 //! reveals more than unauthenticated discovery does.
 //!
 //! Per-verb request/response body schemas are PERMISSIVE unless the verb declared
-//! `inputSchema`/`outputSchema` (ADR-0137 D7): those are embedded, with their
-//! `$ref`s relocated to the embedding location ([`apply_schemas`]).
+//! `inputSchema`/`outputSchema` (ADR-0137 D7): each is emitted ONCE under
+//! `components.schemas` (short digest name, `$ref`s relocated under it) and the request body, 200
+//! response and a function's `?input=` content schema are bare refs to it ([`apply_schemas`]),
+//! so the document size is independent of route length times ref count.
 //!
 //! The dev-mode `repo_doc` static fallback ([`crate::site`]) is NOT the canonical
 //! OpenAPI surface — this generated document is.
@@ -113,27 +115,62 @@ fn verb_operation(
     op
 }
 
-/// RFC 6901 escape then RFC 3986 URI-fragment percent-encode one pointer token.
-fn frag_token(t: &str) -> String {
-    const FRAG: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-        .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'[').add(b'\\')
-        .add(b']').add(b'^').add(b'`').add(b'{').add(b'|').add(b'}');
-    percent_encoding::utf8_percent_encode(&t.replace('~', "~0").replace('/', "~1"), FRAG).to_string()
+/// One generated `components.schemas` entry and the operation site that must still reference it
+/// (the ADR-0055 merge may keep an operator's operation instead, which orphans the component).
+struct Component {
+    name: String,
+    schema: serde_json::Value,
+    path_key: String,
+    method: &'static str,
+    /// JSON Pointer of the referencing site, relative to the operation.
+    site: &'static str,
 }
 
-/// Embed a verb's declared schemas in `op` (ADR-0137 D7), refs relocated to where
-/// each lands. A function with an input schema also gets the `?input=` parameter.
-fn apply_schemas(op: &mut serde_json::Value, path_key: &str, method: &str, kind: VerbKind, schemas: &crate::registry::VerbSchemas) {
-    let base = format!("/paths/{}/{method}", frag_token(path_key));
-    if let Some(s) = &schemas.input {
-        let loc = format!("{base}/requestBody/content/application~1json/schema");
-        op["requestBody"]["content"]["application/json"]["schema"] = crate::verb_schema::relocate_refs(s, &loc);
+const BODY_SITE: &str = "/requestBody/content/application~1json/schema";
+const OUT_SITE: &str = "/responses/200/content/application~1json/schema";
+
+/// A short deterministic component name, unique per operation + half (ADR-0137 D7).
+fn component_name(method: &str, path_key: &str, half: &str) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(format!("{method} {path_key}"));
+    let hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{hex}.{half}")
+}
+
+/// Move the verb's declared schemas (read from the REDACTED `descriptor`, so the document never
+/// exceeds discovery) into components, each ONCE, leaving a bare `$ref` at the operation site
+/// (ADR-0137 D7). A function with an input schema also gets the `?input=` parameter.
+fn apply_schemas(
+    op: &mut serde_json::Value,
+    path_key: &str,
+    method: &'static str,
+    kind: VerbKind,
+    descriptor: &serde_json::Value,
+) -> Vec<Component> {
+    let mut out = Vec::new();
+    let mut take = |half: &str, key: &str, site: &'static str, op: &mut serde_json::Value| {
+        let s = descriptor.get(key)?;
+        let name = component_name(method, path_key, half);
+        let prefix = format!("/components/schemas/{name}");
+        let r = serde_json::json!({ "$ref": format!("#{prefix}") });
+        *op.pointer_mut(site)? = r.clone();
+        out.push(Component {
+            schema: crate::verb_schema::relocate_refs(s, &prefix),
+            name,
+            path_key: path_key.to_string(),
+            method,
+            site,
+        });
+        Some(r)
+    };
+    if let Some(r) = take("input", "inputSchema", BODY_SITE, op) {
         if kind == VerbKind::Function {
             // `query-input` is unconditional on this host, so the parameter is not feature-gated.
             let param = serde_json::json!({
                 "name": "input", "in": "query", "required": false,
-                "description": "The function's input as JSON text (feature query-input); a request body wins when both are present.",
-                "content": {"application/json": {"schema": {"$ref": format!("#{loc}")}}}
+                "description": "The function's input as JSON text (feature query-input); a request \
+                                body wins when both are present.",
+                "content": {"application/json": {"schema": r}}
             });
             match op.get_mut("parameters").and_then(|p| p.as_array_mut()) {
                 Some(a) => a.push(param),
@@ -141,10 +178,8 @@ fn apply_schemas(op: &mut serde_json::Value, path_key: &str, method: &str, kind:
             }
         }
     }
-    if let Some(s) = &schemas.output {
-        let loc = format!("{base}/responses/200/content/application~1json/schema");
-        op["responses"]["200"]["content"]["application/json"]["schema"] = crate::verb_schema::relocate_refs(s, &loc);
-    }
+    take("output", "outputSchema", OUT_SITE, op);
+    out
 }
 
 /// Rename each `{id}` template segment of an object-path in path order so the
@@ -186,19 +221,20 @@ fn disambiguate_path_params(object_path: &str) -> (String, Vec<String>) {
 /// `disambiguate_path_params`), with a single method chosen by the verb's
 /// kind. Iterates the SAME descriptor source as the discovery handler and
 /// applies the same redaction.
-fn openapi_paths(state: &AppState) -> serde_json::Value {
+fn openapi_paths(state: &AppState) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
     let mut paths = serde_json::Map::new();
+    let mut comps = Vec::new();
     for vi in state.exec.descriptors() {
         let method = method_for_kind(vi.kind);
         let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
-        let mut op = verb_operation(method, &vi.route, vi.kind, descriptor, &param_names);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
-        apply_schemas(&mut op, &path_key, method, vi.kind, &vi.schemas);
+        let mut op = verb_operation(method, &vi.route, vi.kind, descriptor.clone(), &param_names);
+        comps.extend(apply_schemas(&mut op, &path_key, method, vi.kind, &descriptor));
         paths.insert(path_key, serde_json::json!({ method: op }));
     }
-    serde_json::Value::Object(paths)
+    (paths, comps)
 }
 
 /// The complete OpenAPI 3.1 document for the server's live surface: the
@@ -208,12 +244,9 @@ fn openapi_paths(state: &AppState) -> serde_json::Value {
 /// [`AppState::openapi_base`].
 pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
     let live_x_restact = crate::discovery::service_config_json(state);
-    let generated_paths = openapi_paths(state);
-    match &state.openapi_base {
-        Some(base) => {
-            let generated_paths = generated_paths.as_object().cloned().unwrap_or_default();
-            merge_openapi_base(base, live_x_restact, &generated_paths)
-        }
+    let (generated_paths, comps) = openapi_paths(state);
+    let mut doc = match &state.openapi_base {
+        Some(base) => merge_openapi_base(base, live_x_restact, &generated_paths),
         None => serde_json::json!({
             "openapi": "3.1.0",
             "info": {
@@ -226,7 +259,25 @@ pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
             },
             "paths": generated_paths,
         }),
+    };
+    // After the merge, so a component is emitted only if its operation was actually generated
+    // (a collision keeps the operator's operation: no orphan). Names are digest-derived and
+    // `<hex>.input|output`, so they never overwrite an operator's `components.schemas` entry in
+    // practice; `or_insert` makes that a guarantee.
+    for c in comps {
+        let want = format!("#/components/schemas/{}", c.name);
+        let used = doc["paths"][&c.path_key][c.method].pointer(c.site).and_then(|v| v["$ref"].as_str()) == Some(&want);
+        if used {
+            if let Some(m) = doc.as_object_mut().map(|d| d.entry("components").or_insert_with(|| serde_json::json!({}))) {
+                if let Some(sm) = m.as_object_mut().map(|m| m.entry("schemas").or_insert_with(|| serde_json::json!({}))) {
+                    if let Some(sm) = sm.as_object_mut() {
+                        sm.entry(c.name).or_insert(c.schema);
+                    }
+                }
+            }
+        }
     }
+    doc
 }
 
 /// Merge an operator-supplied base OpenAPI document with the live generated parts
