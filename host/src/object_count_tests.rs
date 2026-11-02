@@ -27,6 +27,7 @@
 //! Every test that holds or intercepts something asserts that the intercept fired.
 
 use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -302,7 +303,7 @@ fn exists(st: &Arc<AppState>, path: &str) -> bool {
 }
 
 fn owner_of(st: &Arc<AppState>, path: &str) -> Option<String> {
-    st.store.get_attrs(path).expect("get_attrs").get("$owner").cloned()
+    st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
 }
 
 fn count(st: &Arc<AppState>, owner: &str) -> u64 {
@@ -318,7 +319,7 @@ fn assert_exact(st: &Arc<AppState>, owner: &str, paths: &[String], want: u64, ct
 }
 
 fn seed(st: &Arc<AppState>, path: &str, owner: &str) {
-    let m = BTreeMap::from([("k".to_string(), "v".to_string()), ("$owner".to_string(), owner.to_string())]);
+    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(owner.to_string()))]);
     st.store.put_attrs(path, &m).expect("seed");
 }
 
@@ -587,19 +588,19 @@ impl Store for Spy {
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> {
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         self.fire_if(std::iter::once(p));
         self.inner.put_attrs(p, a)
     }
-    fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         self.fire_if(w.iter().map(|(p, _)| p.as_str()));
         self.inner.put_attrs_batch(w)
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
     fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
@@ -665,7 +666,7 @@ async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
             spy.before_write_of(
                 &target,
                 Box::new(move || {
-                    let m = BTreeMap::from([("k".to_string(), "v".to_string()), ("$owner".to_string(), a2)]);
+                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
                     inner.put_attrs(&path, &m).expect("the intruding creation fits");
                 }),
             );
@@ -718,7 +719,7 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
             spy.before_write_of(
                 &target,
                 Box::new(move || {
-                    let m = BTreeMap::from([("k".to_string(), "v".to_string()), ("$owner".to_string(), a2)]);
+                    let m = BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string())), ("$owner".to_string(), serde_json::Value::from(a2))]);
                     inner.put_attrs(&path, &m).expect("the intruding creation fits");
                 }),
             );
@@ -828,7 +829,7 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
             st.store.get_attrs(&ran).expect("get_attrs").get("r").is_some_and(|v| v != "ok")
         })
         .await;
-        let marker = st.store.get_attrs(&ran).expect("get_attrs").get("r").cloned();
+        let marker = st.store.get_attrs(&ran).expect("get_attrs").str_of("r").map(String::from);
         assert!(
             marker.as_deref() == Some("quota"),
             "[{n}] a hook refused by the cap sees the code quota, never another outcome: {marker:?}"
@@ -944,9 +945,9 @@ async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() 
         let empty = format!("{t}/empty");
         // Owner-only read and write: bob cannot see the object at all.
         let private = BTreeMap::from([
-            ("k".to_string(), "v".to_string()),
-            ("$owner".to_string(), alice.clone()),
-            ("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string()),
+            ("k".to_string(), serde_json::Value::from("v".to_string())),
+            ("$owner".to_string(), serde_json::Value::from(alice.clone())),
+            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
         ]);
         st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
 
@@ -980,9 +981,9 @@ async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
         let (held, hidden, new1, new2) = (format!("{t}/held"), format!("{t}/hidden"), format!("{t}/new1"), format!("{t}/new2"));
         seed(&st, &held, &alice);
         let private = BTreeMap::from([
-            ("k".to_string(), "v".to_string()),
-            ("$owner".to_string(), bob.clone()),
-            ("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string()),
+            ("k".to_string(), serde_json::Value::from("v".to_string())),
+            ("$owner".to_string(), serde_json::Value::from(bob.clone())),
+            ("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string())),
         ]);
         st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
         let src = format!(

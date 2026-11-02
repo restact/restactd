@@ -301,11 +301,11 @@ impl Fx {
         self.seed_raw_policy(path, members, OPEN)
     }
     fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
-        let mut m: std::collections::BTreeMap<String, String> = members
+        let mut m: crate::store::Attrs = members
             .as_object()
             .expect("object")
             .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().expect("string member").to_string()))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         m.insert("$owner".into(), "alice".into());
         m.insert("$policy".into(), policy.into());
@@ -329,7 +329,7 @@ impl Fx {
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         r.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("an ETag")
     }
-    fn stored(&self, path: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
         self.st.store.get_attrs(path).ok().filter(|m| !m.is_empty())
     }
 
@@ -705,7 +705,7 @@ async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
         let (home, legacy) = (fx.p("cg-home"), fx.p("cg-legacy"));
         fx.seed(&home, json!({"k":"0"})).await;
         let mut m = std::collections::BTreeMap::new();
-        m.insert("a".to_string(), "1".to_string());
+        m.insert("a".to_string(), "1".into());
         fx.st.store.put_attrs(&legacy, &m).expect("ownerless seed");
         let out = fx.run("bob", "run", &home, &format!("setat {legacy} a 9\nrmat {legacy} a"));
         assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set-at is refused by the creation gate: {out:?}");

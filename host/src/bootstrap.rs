@@ -192,7 +192,7 @@ impl BootVerb {
 /// One `docs/<stem>` object the bootstrap writes: the stem and the attributes exactly as stored.
 pub(crate) struct BootDoc {
     pub(crate) stem: String,
-    pub(crate) attrs: std::collections::BTreeMap<String, String>,
+    pub(crate) attrs: crate::store::Attrs,
 }
 
 /// The files and directories the bootstrap reads, each from the environment variable the server
@@ -306,8 +306,8 @@ impl BootPaths {
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
             let mut attrs = std::collections::BTreeMap::new();
             let title = doc_title(&content, stem);
-            attrs.insert("document".to_string(), content);
-            attrs.insert("title".to_string(), title);
+            attrs.insert("document".to_string(), content.into());
+            attrs.insert("title".to_string(), title.into());
             out.push(BootDoc { stem: (*stem).to_string(), attrs });
         }
         out.sort_by(|a, b| a.stem.cmp(&b.stem));
@@ -320,7 +320,7 @@ impl BootPaths {
 pub(crate) struct Seeds {
     /// Object path to the user attributes it is written with: a backing object holds none, a doc
     /// holds `{document, title}`.
-    pub(crate) objects: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    pub(crate) objects: std::collections::BTreeMap<String, crate::store::Attrs>,
     /// Canonical route to the bootstrap verb and the sha256 of its file's content.
     pub(crate) verbs: std::collections::BTreeMap<String, (BootVerb, String)>,
     /// Objects a bootstrap action verb is bound to by a `{id}` segment directly below them

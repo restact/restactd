@@ -14,6 +14,7 @@
 //! need the JS runner and print a SKIP without it. Process isolation is exercised black-box in
 //! `scripts/remove-test.sh`.
 
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -137,7 +138,7 @@ impl Fx {
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", r.body);
         r.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from).expect("an ETag")
     }
-    fn stored(&self, path: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
         self.st.store.get_attrs(path).ok().filter(|m| !m.is_empty())
     }
     async fn answer(&self, who: &str, path: &str, body: &str) -> Answer {
@@ -279,7 +280,7 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
         let g = fx.get(Some(&fx.bob), &o).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] the object exists: {}", g.body);
         let attrs = fx.stored(&o).expect("stored object");
-        assert_eq!(attrs.get("$owner").map(String::as_str), Some("bob"), "[{n}] owned by the creator: {attrs:?}");
+        assert_eq!(attrs.str_of("$owner"), Some("bob"), "[{n}] owned by the creator: {attrs:?}");
         assert!(!attrs.contains_key("a") && !attrs.contains_key("b"), "[{n}] {attrs:?}");
         // Owned means the creator's write policy applies: alice (not the owner) cannot write it.
         let w = fx.put(&fx.alice, &o, r#"{"z":"1"}"#).await;
@@ -433,7 +434,7 @@ async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {body}: {}", r.body);
             assert!(r.body.contains("invalid-input"), "[{n}] {body}: {}", r.body);
         }
-        assert_eq!(fx.stored(&o).expect("stored").get("$owner").map(String::as_str), Some("alice"), "[{n}] ownership is fixed");
+        assert_eq!(fx.stored(&o).expect("stored").str_of("$owner"), Some("alice"), "[{n}] ownership is fixed");
         assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] a refused body writes nothing, `a` included");
         // A non-null non-string is still the 400 it was.
         let r = fx.put(&fx.alice, &o, r#"{"a":1}"#).await;
@@ -699,7 +700,7 @@ async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
         let r = fx.put(&fx.alice, &o, r#"{"$policy":null}"#).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         let attrs = fx.stored(&o).expect("created");
-        assert_eq!(attrs.get("$owner").map(String::as_str), Some("alice"), "[{n}] {attrs:?}");
+        assert_eq!(attrs.str_of("$owner"), Some("alice"), "[{n}] {attrs:?}");
         assert!(!attrs.contains_key("$policy"), "[{n}] no policy of its own: {attrs:?}");
     }
 }

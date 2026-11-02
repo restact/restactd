@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
+use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -4125,9 +4126,8 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
     let mut pre_attrs = std::collections::BTreeMap::new();
     pre_attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+        serde_json::Value::from(r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws3/note",
         "onDelete",
@@ -4178,9 +4178,8 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
     let mut pre_attrs = std::collections::BTreeMap::new();
     pre_attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws4/secret",
         "onDelete",
@@ -5942,7 +5941,7 @@ fn object_paths_filters_to_addressable() {
     // ordinary special char (a quote) — pins the addressability contract (T-F7).
     let store = Arc::new(MemStore::new());
     let mut a = std::collections::BTreeMap::new();
-    a.insert("k".to_string(), "v".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     for p in ["counters/1", "@shared/x", "foo/a'b", "a//b", "/a", "a/"] {
         store.put_attrs(p, &a).unwrap();
     }
@@ -5961,7 +5960,7 @@ fn object_paths_excludes_shared_namespace() {
     // listing can never name an internal storage key (ADR-0028 / review C1).
     let store = Arc::new(MemStore::new());
     let mut a = std::collections::BTreeMap::new();
-    a.insert("k".to_string(), "v".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("counters/1", &a).unwrap();
     store.put_attrs("@shared/counters/{id}", &a).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -5977,7 +5976,7 @@ fn native_verb_dispatches_and_queries_as_caller() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let put = |p: &str, ts: &str| {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("ts".to_string(), ts.to_string());
+        a.insert("ts".to_string(), serde_json::Value::from(ts.to_string()));
         store.put_attrs(p, &a).unwrap();
     };
     put("feed/alice/2", "2026-01-02");
@@ -6088,12 +6087,12 @@ fn native_query_excludes_objects_the_caller_cannot_read() {
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut pub_o = std::collections::BTreeMap::new();
-    pub_o.insert("k".to_string(), "v".to_string());
+    pub_o.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("pub/1", &pub_o).unwrap();
     let mut sec = std::collections::BTreeMap::new();
-    sec.insert("$owner".to_string(), "alice".to_string());
-    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
-    sec.insert("k".to_string(), "v".to_string());
+    sec.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+    sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("sec/1", &sec).unwrap();
 
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6241,7 +6240,7 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for p in ["pub/1", "pub/2"] {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(p, &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6334,12 +6333,12 @@ async fn read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut pub_o = std::collections::BTreeMap::new();
-    pub_o.insert("k".to_string(), "v".to_string());
+    pub_o.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("pub/x", &pub_o).unwrap();
     let mut sec = std::collections::BTreeMap::new();
-    sec.insert("$owner".to_string(), "alice".to_string());
-    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
-    sec.insert("k".to_string(), "v".to_string());
+    sec.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+    sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("sec/y", &sec).unwrap();
 
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6400,7 +6399,7 @@ async fn read_set_exact_list_under_the_verb_object_query_fast_path() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for p in ["t/1", "t/2", "t/3"] {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(p, &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6432,7 +6431,7 @@ async fn read_set_overflow_coarsens_to_the_deepest_common_ancestor() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..40 {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(&format!("bulk/o{i}"), &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6465,7 +6464,7 @@ fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..5 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string()); // undeclared → public-read
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string())); // undeclared → public-read
         store.put_attrs(&format!("scan/{i}"), &a).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build");
@@ -6510,12 +6509,12 @@ fn query_scan_cap_counts_non_addressable_rows() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..30 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string());
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string()));
         store.put_attrs(&format!("@shared/def{i:02}"), &a).unwrap();
     }
     for i in 0..3 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string());
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string()));
         store.put_attrs(&format!("zobj/{i}"), &a).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build");
@@ -6562,15 +6561,15 @@ fn query_scan_cap_progresses_over_unreadable_rows_with_sealed_tokens() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..25 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("$owner".to_string(), "alice".to_string());
-        a.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
-        a.insert("n".to_string(), "x".to_string());
+        a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
+        a.insert("n".to_string(), serde_json::Value::from("x".to_string()));
         store.put_attrs(&format!("prog/{i:02}"), &a).unwrap();
     }
     let mut a = std::collections::BTreeMap::new();
-    a.insert("$owner".to_string(), "alice".to_string());
-    a.insert("$policy".to_string(), r#"{"read":["public"]}"#.to_string());
-    a.insert("n".to_string(), "pub".to_string());
+    a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    a.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+    a.insert("n".to_string(), serde_json::Value::from("pub".to_string()));
     store.put_attrs("prog/99-public", &a).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build");
     let bob = crate::auth::Principal {
@@ -7059,7 +7058,7 @@ fn native_action_writes_object_data_and_persists() {
     exec.invoke("ctr/1:bump", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
         .expect("ok");
     let attrs = exec.object_get("ctr/1", &anon).expect("object persisted");
-    assert_eq!(attrs.get("count").map(String::as_str), Some("7"));
+    assert_eq!(attrs.str_of("count"), Some("7"));
 }
 
 #[test]
@@ -7069,8 +7068,8 @@ fn binary_object_value_honors_read_and_write_policy() {
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut seed = std::collections::BTreeMap::new();
-    seed.insert("$owner".to_string(), "alice".to_string());
-    seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+    seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
     store.put_attrs("media/x", &seed).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build");
 
@@ -9487,35 +9486,32 @@ impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
     }
 }
 
-fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> {
+fn llm_connector_attrs(port: u16) -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    m.insert("kind".to_string(), "llm".to_string());
-    m.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    m.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+    m.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
     m.insert(
         "destination".to_string(),
-        format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#),
-    );
-    m.insert("secretRefs".to_string(), format!(r#"["{LLM_JS_SECRET}"]"#));
+        serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#)),);
+    m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_SECRET}"]"#)));
     m.insert(
         "models".to_string(),
-        // Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
+        serde_json::Value::from(// Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
         // pass an EXPLICIT `model` distinct from `default` and prove it was
         // not just silently ignored/defaulted.
         r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-            .to_string(),
-    );
+            .to_string()),);
     // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c (rebased
     // onto here) refuses a connector with no `budget` member at all
     // (`BUDGET_UNCONFIGURED`, D2 admission check) before it ever reaches the
     // stub — a budget-less connector fixture would 422 on merge. Shape
     // matches the `llm_connector`/`budget_state` test fixtures
     // (`llm.rs`) exactly, so the real-resolve work needs no second fixture pass.
-    m.insert("budget".to_string(), LLM_JS_BUDGET.to_string());
+    m.insert("budget".to_string(), serde_json::Value::from(LLM_JS_BUDGET.to_string()));
     m
 }
 
@@ -9526,28 +9522,25 @@ fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> 
 /// `budget.rs`'s own `base_totals`/`seed_state` test fixtures use. At this
 /// rev (943490c) only PRESENCE is checked (`resolve_budget`'s D2
 /// admission gate); the real resolve runs later against it.
-fn llm_budget_state_attrs() -> std::collections::BTreeMap<String, String> {
+fn llm_budget_state_attrs() -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
     m.insert(
         "totals".to_string(),
-        r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
     m
 }
 
-fn llm_secret_attrs() -> std::collections::BTreeMap<String, String> {
+fn llm_secret_attrs() -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    m.insert("connectors".to_string(), format!(r#"["{LLM_JS_CONN}"]"#));
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
     m
 }
 
@@ -13382,8 +13375,8 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
         restored
             .get_attrs("ck/probe")
             .unwrap()
-            .get("v")
-            .map(String::as_str),
+            .str_of("v")
+            ,
         Some("before"),
         "snapshot holds the pre-checkpoint value"
     );
@@ -14453,7 +14446,7 @@ async fn secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused()
     let (st, backend, _alice, bob, store) = secret_slot_probe_state_s(false).await;
     // Seed the legacy shape: $owner only, no $policy (what pre-fix PUT {} left).
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let w = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
@@ -14511,7 +14504,7 @@ async fn secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call() {
 async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
     let (st, backend, alice, bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "bob".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let bob_fill = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
@@ -14527,7 +14520,7 @@ async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
 async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
     let (st, backend, alice, bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("notes".to_string(), "touched".to_string());
+    attrs.insert("notes".to_string(), serde_json::Value::from("touched".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
@@ -14551,7 +14544,7 @@ async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
 async fn secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused() {
     let (st, backend, alice, _bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "bob".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
@@ -15122,7 +15115,7 @@ fn egress_state(configured: bool) -> Arc<AppState> {
 /// header a handler could append would name the principal.
 fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let connector: std::collections::BTreeMap<String, String> = [
+    let connector: crate::store::Attrs = [
         ("$owner", "alice"),
         (
             "$policy",
@@ -15138,7 +15131,7 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
         .expect("seed connector");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
@@ -15528,7 +15521,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     let store = Arc::new(MemStore::new());
     // A marked governing anchor at `ws/1`, owned by alice: a first write beneath
     // it needs the anchor's `write` policy (ADR-0062 rule 5 / ADR-0085).
-    let anchor: std::collections::BTreeMap<String, String> = [
+    let anchor: crate::store::Attrs = [
         ("$owner", "alice"),
         (
             "$policy",
@@ -15537,7 +15530,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1", &anchor).expect("seed anchor");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_policy_inheritance(true);
@@ -15585,7 +15578,7 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
 
     let store = Arc::new(MemStore::new());
     let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    let connector: std::collections::BTreeMap<String, String> = [
+    let connector: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         (
@@ -15603,8 +15596,8 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let reference: std::collections::BTreeMap<String, String> = [
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+    let reference: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         ("version", "1"),
@@ -15612,7 +15605,7 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("exec");
@@ -18199,9 +18192,9 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
     let bob = Principal { subject: Some("bob".to_string()), ..Principal::default() };
     let put = |path: &str, policy: &str| {
         let mut a = BTreeMap::new();
-        a.insert("n".to_string(), "1".to_string());
-        a.insert("$owner".to_string(), "alice".to_string());
-        a.insert("$policy".to_string(), policy.to_string());
+        a.insert("n".to_string(), serde_json::Value::from("1".to_string()));
+        a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".to_string(), serde_json::Value::from(policy.to_string()));
         store.put_attrs(path, &a).unwrap();
     };
     let state_file = |path: &str| {
@@ -18213,7 +18206,7 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
         put("rdn/mid", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
         // The object carries no `$policy` of its own (anchor-governed).
         let mut a = BTreeMap::new();
-        a.insert("n".to_string(), "1".to_string());
+        a.insert("n".to_string(), serde_json::Value::from("1".to_string()));
         store.put_attrs("rdn/mid/obj", &a).unwrap();
         // A second, own-policy object.
         put("rdn/own", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
@@ -18551,11 +18544,10 @@ async fn readers_token_inside_object_policy_is_a_non_match_and_never_recursed() 
     rd_put_object(&st, "rdn/a", &alice, &["owner", "sub:carol"]).await;
     // Overwrite ws/a's policy out of band (the HTTP path refuses `readers:`).
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("n".to_string(), "1".to_string());
+    attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
     attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
     let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
     st.exec
         .object_put("rdn/a", &alice_p, attrs, None)
@@ -20869,16 +20861,16 @@ const HB_CAP_BYTES: usize = 1024 * 1024; // wasm_exec::types::MAX_OBJECT_BYTES
 fn hb_seed_capped(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     use crate::store::Store as _;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     let mut used = "$owner".len() + "alice".len();
     for i in 0..keys.saturating_sub(1) {
         let k = format!("k{i:04}");
         used += k.len();
-        attrs.insert(k, String::new());
+        attrs.insert(k, serde_json::Value::from(String::new()));
     }
     // Pad one member so the total is exactly `bytes`.
     assert!(used <= bytes, "fixture: {used} > {bytes}");
-    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    attrs.insert("k0000".to_string(), serde_json::Value::from("p".repeat(bytes - used)));
     store.put_attrs("capobj", &attrs).expect("seed capobj");
 }
 
@@ -20961,10 +20953,10 @@ fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     for i in 0..keys {
         let k = format!("k{i:04}");
         used += k.len();
-        attrs.insert(k, String::new());
+        attrs.insert(k, serde_json::Value::from(String::new()));
     }
     assert!(used <= bytes, "fixture: {used} > {bytes}");
-    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    attrs.insert("k0000".to_string(), serde_json::Value::from("p".repeat(bytes - used)));
     store.put_attrs("@shared/capobj", &attrs).expect("seed @shared/capobj");
 }
 
@@ -21429,9 +21421,9 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     let _ = sse_drain(&mut bob_stream, 300).await;
     let snap = |read: &str| {
         let mut m = std::collections::BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), format!(r#"{{"read":["{read}"]}}"#));
-        m.insert("k".to_string(), "v".to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(format!(r#"{{"read":["{read}"]}}"#)));
+        m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         Arc::new(m)
     };
     // Snapshot admits public: delivered (control).
@@ -22369,7 +22361,7 @@ async fn n2_418(atomic: bool) {
     let store = Arc::new(MemStore::new());
     // An EXISTING object under the connector prefix with data but no `$owner`.
     let mut legacy = std::collections::BTreeMap::new();
-    legacy.insert("note".to_string(), "legacy".to_string());
+    legacy.insert("note".to_string(), serde_json::Value::from("legacy".to_string()));
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/old", &legacy).expect("seed");
     let Some(st) = n2_birth_state(atomic, store) else { return };
     let alice = tok("alice");
@@ -24549,7 +24541,7 @@ async fn r3_mount_fixture(
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
     Some((st, backend, alice, bob))
@@ -25161,9 +25153,9 @@ async fn r3p_mount_fixture(
         assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor_body).await, StatusCode::NO_CONTENT);
     }
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     if own_policy {
-        attrs.insert("$policy".to_string(), R3_OWNER_ONLY.to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from(R3_OWNER_ONLY.to_string()));
     }
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
@@ -26361,6 +26353,153 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 }
 
 // =========================================================================
+// restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
+// ==================================================================
+/// A regression pin, not a new behaviour: in #815 the data plane STILL refuses a non-string
+/// member with `400 invalid-input` and stores nothing. #816 lifts this refusal and flips this test.
+#[tokio::test]
+async fn issue_815_data_plane_still_refuses_non_string_members() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (n, body) in [
+        ("number", &br#"{"n":5}"#[..]),
+        ("bool", br#"{"n":true}"#),
+        // `null` is a removal, not a value (ADR-0127 `put-null-removes`), so it is not a cell here.
+        ("array", br#"{"n":[1]}"#),
+        ("object", br#"{"n":{"a":1}}"#),
+    ] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/t815/obj")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let b = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {b}");
+        assert!(b.contains("must be a string value"), "[{n}] {b}");
+        assert_eq!(get_as(&st, "/v1/t815/obj", &alice).await.0, StatusCode::NOT_FOUND, "[{n}] nothing stored");
+    }
+}
+
+/// The embedding seam keeps `Attrs` signatures but the write core refuses a non-string value until
+/// #816 lifts it (ADR-0136 D8 step 1): nothing stores `5` to be read back as "5".
+#[tokio::test]
+async fn issue_815_route_executor_object_put_refuses_non_string_values() {
+    let st = auth_state();
+    let re = crate::RouteExecutor { inner: st.exec.clone() };
+    let anon = crate::auth::Principal::anonymous();
+    for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
+        let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
+        match r {
+            Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+            other => panic!("[{v}] expected invalid-input, got {other:?}"),
+        }
+    }
+    assert!(re.object_get("t815/route", &anon).is_none(), "nothing stored");
+}
+
+/// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
+/// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
+#[tokio::test]
+async fn issue_815_non_string_dollar_members_fail_closed() {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let five = mint(r#"{"sub":"5","exp":9999999999}"#);
+    let seed = |path: &str, owner: serde_json::Value, policy: Option<serde_json::Value>| {
+        let mut m: std::collections::BTreeMap<String, serde_json::Value> = std::collections::BTreeMap::from([
+            ("secret".to_string(), serde_json::json!("SECRET815")),
+            ("$owner".to_string(), owner),
+        ]);
+        if let Some(p) = policy {
+            m.insert("$policy".to_string(), p);
+        }
+        store.put_attrs(path, &m).unwrap();
+    };
+    // Control: a well-formed public-read policy is readable by a stranger.
+    seed("t815/ok", serde_json::json!("alice"), Some(serde_json::json!(r#"{"read":["public"]}"#)));
+    let (s, b) = get_as(&st, "/v1/t815/ok", &bob).await;
+    assert!(s == StatusCode::OK && b.contains("SECRET815"), "control must be readable: {s} {b}");
+
+    // A non-string `$policy` is deny-all (as an unparseable string is, restact#205), never public.
+    for (n, bad) in [
+        ("number", serde_json::json!(7)),
+        ("bool", serde_json::json!(true)),
+        ("object", serde_json::json!({"read": ["public"]})),
+        ("array", serde_json::json!(["public"])),
+    ] {
+        let path = format!("t815/pol-{n}");
+        seed(&path, serde_json::json!("alice"), Some(bad));
+        let (s, b) = get_as(&st, &format!("/v1/{path}"), &bob).await;
+        assert!(s != StatusCode::OK && !b.contains("SECRET815"), "[{n}] non-string $policy leaked: {s} {b}");
+    }
+
+    // A non-string `$owner` is no owner: a caller whose subject is the number's text ("5") is not it.
+    seed("t815/own", serde_json::json!(5), None);
+    let s = put_json_as(&st, "/v1/t815/own", &five, br#"{"secret":"hijacked"}"#).await;
+    assert!(!s.is_success(), "a numeric $owner must not be coerced into an owner match, got {s}");
+    assert_eq!(
+        store.get_attrs("t815/own").unwrap().get("secret"),
+        Some(&serde_json::json!("SECRET815")),
+        "the hijack write must not land"
+    );
+
+    // `Subject::Owner` must not match an anonymous caller when `$owner` is a non-string.
+    seed("t815/anon", serde_json::json!(5), Some(serde_json::json!(r#"{"read":["owner"]}"#)));
+    let anon = Request::builder().method("GET").uri("/v1/t815/anon").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
+}
+
+/// D6 under policy inheritance (ADR-0062): a marked anchor whose stored `$owner` is a non-string
+/// (seeded through the store) governs its children as "no owner matches", never as `anonymous`.
+/// The anchor's owner-only read denies a stranger, and the creation gate (ADR-0085 `write:["owner"]`)
+/// refuses an anonymous creating write under it through the embedding seam.
+#[tokio::test]
+async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_policy_inheritance(true);
+    let exec = Arc::new(exec);
+    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    store
+        .put_attrs(
+            "t815i/anc",
+            &std::collections::BTreeMap::from([
+                ("$owner".to_string(), serde_json::json!(5)),
+                ("$policy".to_string(), serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["owner"]}"#)),
+            ]),
+        )
+        .unwrap();
+    store
+        .put_attrs("t815i/anc/child", &std::collections::BTreeMap::from([("secret".to_string(), serde_json::json!("SECRET815"))]))
+        .unwrap();
+
+    // (a) an anonymous read of a child with no `$policy` of its own is governed by the anchor and denied.
+    let anon_get = Request::builder().method("GET").uri("/v1/t815i/anc/child").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon_get).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read under a non-string-owner anchor leaked: {s} {b}");
+
+    // (b) the creation gate itself (the verb-side `obj.set` path reaches it with no effective-policy
+    // check in front, `creation_gate_at_call`): an anonymous creating write under the anchor is refused.
+    let anon = crate::auth::Principal::anonymous();
+    let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
+    assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
+    // (c) the two manage gates (ADR-0060 D3) deny the same way.
+    let r = exec.ctx().authorize_governed_policy_write("t815i/anc/new", &anon);
+    assert!(r.is_err(), "governed $policy write under a non-string-owner anchor must be refused, got {r:?}");
+    let cur = store.get_attrs("t815i/anc").unwrap();
+    let r = exec.ctx().authorize_marked_self_policy_rewrite("t815i/anc", &cur, &anon);
+    assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
+}
+
+// =========================================================================
 // ADR-0127 phase A: `"$policy": null` and `null` members on the secrets mount and the connector
 // prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
 // =========================================================================
@@ -26410,7 +26549,7 @@ async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_po
     for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
         let (st, backend, alice, bob, store) = rv2_state(false).await;
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("notes".to_string(), "legacy".to_string());
+        attrs.insert("notes".to_string(), "legacy".into());
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "control: planted ownerless");
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -26473,9 +26612,9 @@ fn verb_remove_refuses_the_mount_reserved_names() {
     use crate::store::Store;
     let store = Arc::new(MemStore::new());
     let mut seed = std::collections::BTreeMap::new();
-    seed.insert("$owner".to_string(), "alice".to_string());
-    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string());
-    seed.insert("notes".to_string(), "n".to_string());
+    seed.insert("$owner".to_string(), "alice".into());
+    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.into());
+    seed.insert("notes".to_string(), "n".into());
     store.put_attrs(MOUNT_PATH, &seed).unwrap();
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
@@ -26655,7 +26794,7 @@ async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let src = r#"function invoke(i){
         var me = obj.path();
@@ -26702,7 +26841,7 @@ async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dro
     assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     // Plant the pre-mount state directly in the store.
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let (s, out) = get_as(&st, &uri, &alice).await;
     assert_eq!(s, StatusCode::OK);
@@ -26782,7 +26921,7 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let (s, b) = upload_src_as(
         &st,
@@ -26848,11 +26987,11 @@ fn state_with_pre_mount_blob(path: &str) -> (Arc<AppState>, Arc<MemStore>, Arc<W
     let store = Arc::new(MemStore::new());
     let sha = crate::store::sha256_hex(PRE_MOUNT_BLOB);
     store.put_blob(&sha, PRE_MOUNT_BLOB).unwrap();
-    let attrs: std::collections::BTreeMap<String, String> = [
-        ("$blob".to_string(), sha),
-        ("$blob-type".to_string(), "image/png".to_string()),
-        ("$blob-size".to_string(), PRE_MOUNT_BLOB.len().to_string()),
-        ("$owner".to_string(), "alice".to_string()),
+    let attrs: crate::store::Attrs = [
+        ("$blob".to_string(), sha.into()),
+        ("$blob-type".to_string(), "image/png".into()),
+        ("$blob-size".to_string(), PRE_MOUNT_BLOB.len().to_string().into()),
+        ("$owner".to_string(), "alice".into()),
     ]
     .into_iter()
     .collect();

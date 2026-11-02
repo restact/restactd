@@ -20,6 +20,7 @@
 //! print a SKIP without it. The conformance checks for reserved members run in-process and under
 //! process isolation in `scripts/conformance-test.sh`.
 
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -110,13 +111,13 @@ impl Fx {
     async fn get(&self, uri: &str) -> Resp {
         self.call("GET", uri, Some(&self.alice), None, "").await
     }
-    fn stored(&self, path: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    fn stored(&self, path: &str) -> Option<crate::store::Attrs> {
         self.st.store.get_attrs(path).ok().filter(|m| !m.is_empty())
     }
     /// Write an attribute straight into the store, past every write gate.
     fn seed(&self, path: &str, name: &str, value: &str) {
         let mut attrs = self.st.store.get_attrs(path).unwrap_or_default();
-        attrs.insert(name.to_string(), value.to_string());
+        attrs.insert(name.to_string(), value.into());
         self.st.store.put_attrs(path, &attrs).expect("seed attribute");
     }
 
@@ -328,7 +329,7 @@ async fn seeded(fx: &Fx) -> String {
     let path = fx.p("obj");
     fx.must_put(&path, r#"{"a":"1"}"#).await;
     fx.seed(&path, "@x", AT_SECRET);
-    assert_eq!(fx.stored(&path).and_then(|m| m.get("@x").cloned()).as_deref(), Some(AT_SECRET), "seed did not land");
+    assert_eq!(fx.stored(&path).and_then(|m| m.str_of("@x").map(String::from)).as_deref(), Some(AT_SECRET), "seed did not land");
     path
 }
 

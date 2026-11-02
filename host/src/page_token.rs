@@ -6,8 +6,8 @@
 //! (`Store::page_token_key`), created only by the server at boot (`server_key`) and only loaded
 //! by an isolation worker (`worker_key`).
 //!
-//! Token = base64url-no-pad of `0x01 || nonce(12) || ciphertext || tag(16)`. Plaintext is
-//! `u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
+//! Token = base64url-no-pad of `0x02 || nonce(12) || ciphertext || tag(16)`. Plaintext is
+//! `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
 //! multiple of 64. Under path order the order value IS the path, so that field is left empty.
 //! The AAD binds the plane, the prefix, the effective ordering, the predicate and the subject.
 //! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
@@ -18,7 +18,9 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
 use crate::store::{Cursor, Store};
 
-const VERSION: u8 = 0x01;
+/// Version 0x01 carried a string order value; 0x02 adds the D4 type rank before it (ADR-0136).
+const VERSION: u8 = 0x02;
+const VERSION_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const BUCKET: usize = 64;
@@ -96,10 +98,10 @@ fn lp(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
-fn aad(plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
+fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
     let mut a = Vec::with_capacity(64 + id.prefix.len());
     a.extend_from_slice(b"restact-page-token");
-    a.push(VERSION);
+    a.push(version);
     a.push(plane.byte());
     lp(&mut a, id.prefix.as_bytes());
     match id.order_by {
@@ -141,13 +143,14 @@ impl PageTokenKey {
     pub(crate) fn seal(&self, plane: TokenPlane, id: &QueryIdentity<'_>, pos: &Cursor) -> Result<String, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
         let ov: &[u8] = if id.order_by.is_some() { pos.order_value.as_bytes() } else { b"" };
-        let mut plain = Vec::with_capacity(padded_len(8 + ov.len() + pos.path.len()) + TAG_LEN);
+        let mut plain = Vec::with_capacity(padded_len(9 + ov.len() + pos.path.len()) + TAG_LEN);
+        plain.push(if id.order_by.is_some() { pos.rank } else { 1 });
         lp(&mut plain, ov);
         lp(&mut plain, pos.path.as_bytes());
         plain.resize(padded_len(plain.len()), 0);
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| PageTokenError::SealFailed)?;
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad(plane, id)), &mut plain)
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad(VERSION, plane, id)), &mut plain)
             .map_err(|_| PageTokenError::SealFailed)?;
         let mut raw = Vec::with_capacity(1 + NONCE_LEN + plain.len());
         raw.push(VERSION);
@@ -160,21 +163,32 @@ impl PageTokenKey {
     pub(crate) fn open(&self, plane: TokenPlane, id: &QueryIdentity<'_>, token: &str) -> Result<Cursor, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::Refused)?;
         let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| PageTokenError::Refused)?;
-        if raw.len() < 1 + NONCE_LEN + TAG_LEN || raw[0] != VERSION {
+        if raw.len() < 1 + NONCE_LEN + TAG_LEN || !matches!(raw[0], VERSION | VERSION_V1) {
             return Err(PageTokenError::Refused);
         }
         let mut nonce = [0u8; NONCE_LEN];
         nonce.copy_from_slice(&raw[1..1 + NONCE_LEN]);
         let mut buf = raw[1 + NONCE_LEN..].to_vec();
+        let version = raw[0];
         let plain = key
-            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad(plane, id)), &mut buf)
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad(version, plane, id)), &mut buf)
             .map_err(|_| PageTokenError::Refused)?;
-        parse(plain, id.order_by.is_some()).ok_or(PageTokenError::Refused)
+        parse(plain, id.order_by.is_some(), version == VERSION).ok_or(PageTokenError::Refused)
     }
 }
 
 /// Strictly parse an authenticated plaintext: lengths in range, padding exact and all zero.
-fn parse(p: &[u8], has_order: bool) -> Option<Cursor> {
+fn parse(p: &[u8], has_order: bool, ranked: bool) -> Option<Cursor> {
+    let (rank, p) = if ranked {
+        let r = *p.first()?;
+        if !(1..=5).contains(&r) {
+            return None;
+        }
+        (r, &p[1..])
+    } else {
+        (1, p)
+    };
+    let base = usize::from(ranked);
     let take = |at: usize| -> Option<(&[u8], usize)> {
         let n = u32::from_be_bytes(p.get(at..at + 4)?.try_into().ok()?) as usize;
         let end = (at + 4).checked_add(n)?;
@@ -182,12 +196,12 @@ fn parse(p: &[u8], has_order: bool) -> Option<Cursor> {
     };
     let (ov, at) = take(0)?;
     let (path, end) = take(at)?;
-    if p.len() != padded_len(end) || p[end..].iter().any(|b| *b != 0) {
+    if p.len() + base != padded_len(end + base) || p[end..].iter().any(|b| *b != 0) {
         return None;
     }
     let path = std::str::from_utf8(path).ok()?.to_string();
     if has_order {
-        Some(Cursor::new(std::str::from_utf8(ov).ok()?, path))
+        Some(Cursor::with_rank(std::str::from_utf8(ov).ok()?, path, rank))
     } else if ov.is_empty() {
         Some(Cursor::new(path.clone(), path))
     } else {

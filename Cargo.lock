@@ -2596,6 +2596,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-platform-verifier",
+ "ryu",
  "serde",
  "serde-saphyr",
  "serde_json",

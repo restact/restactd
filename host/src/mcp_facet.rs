@@ -1158,7 +1158,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         for p in ["m/1", "m/2", "m/3"] {
             let mut a = std::collections::BTreeMap::new();
-            a.insert("k".to_string(), "v".to_string());
+            a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             store.put_attrs(p, &a).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("executor");
@@ -1205,7 +1205,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         for p in paths {
             let mut a = std::collections::BTreeMap::new();
-            a.insert("k".to_string(), "v".to_string());
+            a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             store.put_attrs(p, &a).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("executor");
