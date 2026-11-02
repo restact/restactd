@@ -984,11 +984,11 @@ fn validate_llm_record(
     // path segment); changing `request_path_ok` itself to close that would
     // touch every existing untyped-connector call site for a risk that is
     // specific to concatenation, not containment.
-    let path_prefix = match member("pathPrefixes", "path-prefix")? {
+    let path_prefix = match member("pathPrefixes", "path-prefixes")? {
         None => String::new(),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("path-prefix", "`pathPrefixes` is not JSON".into()))?;
+                .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
             v.as_array()
                 .and_then(|a| a.first())
                 .and_then(Value::as_str)
@@ -2092,6 +2092,17 @@ mod tests {
         assert!(listener.requests().is_empty());
     }
 
+    /// Refs restactd#825: an ABSENT `kind` keeps the mismatch code; only a
+    /// non-string one takes the invalid-record code.
+    #[test]
+    fn a_connector_with_no_kind_is_a_kind_mismatch() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("kind", "")]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, CONNECTOR_KIND_MISMATCH);
+        assert!(listener.requests().is_empty());
+    }
+
     #[test]
     fn a_connector_of_the_wrong_kind_is_refused() {
         let listener = Listener::start(ok_reply(r#"{}"#));
@@ -2273,7 +2284,7 @@ mod tests {
             let err = refusal_for_member("pathPrefixes", v.clone());
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
             assert!(err.detail.contains("`pathPrefixes` is not a string"), "for {v}: {}", err.detail);
-            assert!(err.detail.contains("rule path-prefix"), "for {v}: {}", err.detail);
+            assert!(err.detail.contains("; rule path-prefixes"), "for {v}: {}", err.detail);
         }
     }
 
