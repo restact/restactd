@@ -241,17 +241,17 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | Setting | Meaning |
 |---|---|
 | `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. This is the local default and the CI kill switch. |
-| `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `$RUNNER_TEMP/lanes/<lane>`. |
+| `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
-| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips the gated entries. CI passes the classifier's `mcp` result and always skips the plugins entry, which keeps its own job. |
-| `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200). |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI keeps its own job until restact#876). |
+| `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
 lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
 adds a warning (restact#342: CPU starvation of the host under the shared pod quota). The lane logs
-are uploaded as the `suite-lanes` artifact for 7 days when the step fails. A suite that turns flaky only
+(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171 to 9204, so do not run a `run-host` host on 9180 to 9183 at the same time. A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
 Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at

@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check and the classify self-test. Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test and `make check-lanes` (the suite-lane manifest). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -471,12 +471,15 @@ jobs:
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         run: scripts/ci/host-tests.sh
       # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same
-      # script). RESTACT_LANES=1 (the default) runs them serially in manifest order, as the per-suite
-      # steps did; 3 runs three concurrent lanes after a serial warm-up (restact#872). The repository
-      # variable RESTACT_CI_LANES is the switch and the kill switch (docs/development.md, CI). Each
-      # suite's log is replayed in a group below; the lane logs are uploaded when a suite fails.
+      # script). RESTACT_LANES=1 (the default) runs them serially in MANIFEST order (warmup, then lanes
+      # A, B, C: not the old per-suite step order), streaming each suite's output live; 3 runs three
+      # concurrent lanes after a serial warm-up, logs replayed at the end (restact#872). The repository
+      # variable RESTACT_CI_LANES is the switch and the kill switch (docs/development.md, CI). The
+      # step has its own timeout, shorter than the job's, so the log upload below still runs; the
+      # logs (not the data dirs) are uploaded on a failure, a cancel or that timeout.
       # The mcp bridge suites are gated by classify's `mcp`; plugins-e2e keeps its own job for now.
       - name: black-box suites (scripts/ci/lanes.sh)
+        timeout-minutes: 55
         env:
           RESTACT_LANES: ${{ vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
@@ -485,11 +488,14 @@ jobs:
           RESTACT_GATE_PLUGINS_E2E: 'false'
         run: bash scripts/ci/lanes.sh
       - name: upload suite lane logs
-        if: failure()
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: suite-lanes
-          path: ${{ runner.temp }}/lanes/**
+          path: |
+            ${{ runner.temp }}/lanes/*/*.log
+            ${{ runner.temp }}/lanes/*/*.rc
+            ${{ runner.temp }}/lanes/*/*.secs
           retention-days: 7
           if-no-files-found: ignore
       - name: cpu throttling probe (end)
