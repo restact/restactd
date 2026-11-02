@@ -128,13 +128,119 @@ matrix() {
   case ", $rs," in *", rs,"*) bad "[$p] a farther ancestor is recorded: '$rs'";; *) ok "[$p] only the supplying holder is recorded";; esac
 }
 
+
+# ---- (4) typed property values (ADR-0136, #816) -------------------------------------------------
+#
+# PROBE EXTENSION (examples/obj-probe, the Rust component; implemented by dispatch 2 of #816). The probe's
+# existing `set`/`get`/`getat`/`setat` stay TEXT-only (`set k 5` stores the string "5"). The cells below
+# need these new commands, all in the same `<cmd> <args...>` payload language:
+#   setj   <key> <json>                     object::set(key, property-value::json(<json>))              -> ok
+#   setatj <path> <key> <json>              object::set-at(path, key, json(<json>))                      -> ok
+#   gett   <key>                            object::get(key), rendered "text:<s>" | "json:<canonical>" | "<none>"
+#   getatt <path> <key>                     object::get-at, rendered the same way
+#   cas    <path> <key> <new-json> <exp>    object::set-at-if(path, key, json(<new-json>), <exp>)        -> ok
+#            <exp> is "-" (none: iff absent), "t:<text>" (property-value::text) or "j:<json>" (::json)
+#   qry    <prefix> <order_by|-> <desc 0|1> <limit>
+#                                           object::query, one line per row:
+#                                           "<path> ov=<kind>:<text> <key>=<kind>:<text>,<key>=<kind>:<text>"
+#                                           (kind is text|json; json text is the canonical form)
+# The payload is `cmd args` split on single spaces, so JSON arguments carry no spaces.
+PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+probe_build() {
+  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
+    && ok "obj-probe builds against the typed WIT" \
+    || bad "obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+}
+
+# One JS verb drives every JS cell: input is {"op":..,"k":..,"v":..,"path":..,"exp":..}.
+TJ='function invoke(i){ var o=JSON.parse(i);
+  if (o.op==="get"){ var v=obj.get(o.k); return JSON.stringify({t:(v===null||v===undefined)?"none":typeof v, arr:Array.isArray(v), v:(v===undefined?null:v)}); }
+  if (o.op==="set"){ obj.set(o.k, o.v); return "ok"; }
+  if (o.op==="setundef"){ obj.set(o.k, undefined); return "ok"; }
+  if (o.op==="setnull"){ obj.set(o.k, null); return "ok"; }
+  if (o.op==="cas"){ obj.setAtIf(o.path, o.k, o.v, Object.prototype.hasOwnProperty.call(o,"exp") ? o.exp : null); return "ok"; }
+  return "?"; }'
+
+typed_matrix() {
+  local p="$1" A; A="$(mint alice)"
+  local AH=(-H "Authorization: Bearer $A") J=(-H 'Content-Type: application/json')
+  say "[$p] (4) typed property values: the Rust probe"
+  probe_build
+  code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
+  code "[$p] alice seeds tp/1 with typed members" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/v1/tp/1"
+  pr() { curl -gs "${AH[@]}" -X POST --data-binary "$1" "$B/v1/tp/1:probe"; }
+  prcode() { local d="$1" w="$2" in="$3"; code "$d" "$w" "${AH[@]}" -X POST --data-binary "$in" "$B/v1/tp/1:probe"; }
+  exp1() { local d="$1" w="$2" in="$3" g; g="$(pr "$in")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+  exp1 "[$p] get of a stored number is json:5, not text" 'json:5' 'gett n'
+  exp1 "[$p] get of a stored string \"5\" is text:5" 'text:5' 'gett s'
+  exp1 "[$p] get of a stored object is canonical json (sorted keys)" 'json:{"a":2,"z":1}' 'gett o'
+  exp1 "[$p] get of an absent member is none" '<none>' 'gett nope'
+  exp1 "[$p] get-at of a stored number is json:5" 'json:5' 'getatt tp/1 n'
+  exp1 "[$p] set of a json number is ok" 'ok' 'setj k2 5'
+  body "[$p] and the data plane shows it typed" '"k2":5' "${AH[@]}" "$B/v1/tp/1"
+  exp1 "[$p] set-at of a json object is ok" 'ok' 'setatj tp/1 k3 {"a":[1]}'
+  body "[$p] and the data plane shows it typed" '"k3":{"a":[1]}' "${AH[@]}" "$B/v1/tp/1"
+  exp1 "[$p] the probe's text set of 5 stores the STRING (D7: a string stays a string)" 'ok' 'set k4 5'
+  body "[$p] and the data plane shows a quoted string" '"k4":"5"' "${AH[@]}" "$B/v1/tp/1"
+  exp1 "[$p] a json payload that parses to a string is stored as that string" 'ok' 'setj k5 "abc"'
+  exp1 "[$p] and reads back as text (one stored form)" 'text:abc' 'gett k5'
+  prcode "[$p] set of json null is refused 422" 422 'setj kn null'
+  body   "[$p] the refusal names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data-binary 'setj kn null' "$B/v1/tp/1:probe"
+  nbody  "[$p] and nothing was stored under it" '"kn"' "${AH[@]}" "$B/v1/tp/1"
+  prcode "[$p] set of malformed json is refused 422" 422 'setj kb {oops'
+  exp1 "[$p] set-at-if with a typed expected matches the canonical form" 'ok' 'cas tp/1 n 6 j:5'
+  body "[$p] and the swap landed typed" '"n":6' "${AH[@]}" "$B/v1/tp/1"
+  prcode "[$p] a TEXT expected never matches a number (412)" 412 'cas tp/1 n 7 t:6'
+  body   "[$p] and the number is unchanged" '"n":6' "${AH[@]}" "$B/v1/tp/1"
+  prcode "[$p] a JSON expected never matches a stored string (412)" 412 'cas tp/1 s 9 j:5'
+  exp1 "[$p] a text expected matches the stored string" 'ok' 'cas tp/1 s 9 t:5'
+  body "[$p] and the new json value landed" '"s":9' "${AH[@]}" "$B/v1/tp/1"
+  exp1 "[$p] an object expected matches canonically (key order and whitespace are irrelevant)" 'ok' 'cas tp/1 o 1 j:{"z":1,"a":2}'
+  prcode "[$p] expected none on a present member is 412" 412 'cas tp/1 n 1 -'
+  exp1 "[$p] expected none on an absent member creates it" 'ok' 'cas tp/1 fresh 1 -'
+
+  say "[$p] (4) typed property values: the JavaScript tier"
+  code "[$p] deploy ty/{id}:js" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TJ" "$B/v1/modules?verb=ty/{id}:js&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice seeds ty/1" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"abc","sn":"5","o":{"a":[1]},"b":true,"z":{"z":1,"a":2}}' "$B/v1/ty/1"
+  js() { curl -gs "${AH[@]}" -X POST --data "$1" "$B/v1/ty/1:js"; }
+  jbody()  { local d="$1" w="$2" in="$3" g; g="$(js "$in")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+  jcode()  { code "$1" "$2" "${AH[@]}" -X POST --data "$3" "$B/v1/ty/1:js"; }
+  jbody "[$p] js obj.get of a number is a number" '{"t":"number","arr":false,"v":5}' '{"op":"get","k":"n"}'
+  jbody "[$p] js obj.get of a string is a string" '{"t":"string","arr":false,"v":"abc"}' '{"op":"get","k":"s"}'
+  jbody "[$p] js obj.get of the string \"5\" stays a string" '{"t":"string","arr":false,"v":"5"}' '{"op":"get","k":"sn"}'
+  jbody "[$p] js obj.get of a boolean is a boolean" '{"t":"boolean","arr":false,"v":true}' '{"op":"get","k":"b"}'
+  jbody "[$p] js obj.get of an object is the parsed object" '{"t":"object","arr":false,"v":{"a":[1]}}' '{"op":"get","k":"o"}'
+  jbody "[$p] js obj.get of an absent member is none" '"t":"none"' '{"op":"get","k":"nope"}'
+  jbody "[$p] js obj.set(k, 5) is ok" 'ok' '{"op":"set","k":"n2","v":5}'
+  body  "[$p] and the data plane shows the number" '"n2":5' "${AH[@]}" "$B/v1/ty/1"
+  jbody "[$p] js obj.set(k, {a:[1]}) is ok" 'ok' '{"op":"set","k":"o2","v":{"a":[1]}}'
+  body  "[$p] and the data plane shows the object" '"o2":{"a":[1]}' "${AH[@]}" "$B/v1/ty/1"
+  jbody "[$p] js obj.set(k, \"5\") is ok" 'ok' '{"op":"set","k":"s2","v":"5"}'
+  body  "[$p] and the data plane shows a quoted string" '"s2":"5"' "${AH[@]}" "$B/v1/ty/1"
+  jbody "[$p] js obj.set(k, true) is ok" 'ok' '{"op":"set","k":"b2","v":true}'
+  body  "[$p] and the data plane shows the boolean" '"b2":true' "${AH[@]}" "$B/v1/ty/1"
+  jcode "[$p] js obj.set(k, undefined) is refused 422" 422 '{"op":"setundef","k":"u"}'
+  body  "[$p] and it names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data '{"op":"setundef","k":"u"}' "$B/v1/ty/1:js"
+  jcode "[$p] js obj.set(k, null) is refused 422" 422 '{"op":"setnull","k":"nl"}'
+  body  "[$p] and it names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data '{"op":"setnull","k":"nl"}' "$B/v1/ty/1:js"
+  nbody "[$p] and neither stored a member" '"nl"' "${AH[@]}" "$B/v1/ty/1"
+  jbody "[$p] js setAtIf with an object expected matches canonically (reordered keys)" 'ok' '{"op":"cas","path":"ty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
+  body  "[$p] and the swap landed" '"z":{"w":0}' "${AH[@]}" "$B/v1/ty/1"
+  jcode "[$p] js setAtIf with the STRING \"5\" never matches the number 5 (412)" 412 '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":"5"}'
+  jbody "[$p] js setAtIf with the number 5 matches the number 5" 'ok' '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":5}'
+  body  "[$p] and the number landed" '"n":6' "${AH[@]}" "$B/v1/ty/1"
+  jcode "[$p] js setAtIf with a number expected never matches the string \"abc\" (412)" 412 '{"op":"cas","path":"ty/1","k":"s","v":"x","exp":5}'
+}
+
 for CONS in conditional atomic-invocation; do
   say "In-process backend, consistency=$CONS"
   start_host RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "inproc/$CONS"
+  typed_matrix "inproc/$CONS"
   say "Process isolation, consistency=$CONS"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "isolation/$CONS"
+  typed_matrix "isolation/$CONS"
 done
 
 say "Results: $PASS passed, $FAIL failed"

@@ -417,6 +417,11 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  # Typed property values (ADR-0136, #816). Also the D8 redeploy cell: a JS verb deployed on THIS host
+  # runs on the current runner. obj.set(k, 5) stores a typed number (it threw before), obj.get returns the number.
+  check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
+  check_body "js obj.set(5)/get round trips a number" '["number",5]' -X POST --data x "$B/v1/jtv/1:rt"
+  check_body "js typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/jtv/1"
   check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
   check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
   check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript&$WALL"
@@ -522,6 +527,12 @@ if [ -f "$PYRUNNER" ]; then
   check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
   check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&$WALL"
   check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
+  # Typed property values (ADR-0136, #816): an int crosses as json, so obj.get returns an int; before, obj.set(k, 5) stored "".
+  check_code "deploy py typed round trip (ADR-0136)" 201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set("n", 5)
+    return {"n": obj.get("n"), "int": isinstance(obj.get("n"), int)}' "$B/v1/modules?verb=ptv/{id}:rt&kind=action&lang=text/x-python&$WALL"
+  check_body "py obj.set(5)/get round trips an int" '{"n":5,"int":true}' -X POST --data x "$B/v1/ptv/1:rt"
+  check_body "py typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/ptv/1"
   check_header "GET :code default is Python source"  "text/x-python"    "$B/v1/pyt:echo/code"
   check_header "GET :code Accept wasm is component"  "application/wasm" -H 'Accept: application/wasm' "$B/v1/pyt:echo/code"
   check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python&$WALL"

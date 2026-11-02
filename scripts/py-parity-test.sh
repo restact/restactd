@@ -25,6 +25,10 @@
 #       that loses nothing under concurrency, at most one winner of two racing swaps;
 #   (4) identity: `caller.invoker()` is `None` unless deployed `?invoker=1`, then names the real
 #       caller under `runs_as=owner`; `caller.actor()` is `None` without delegation;
+#   (4b) typed property values (ADR-0136, #816): a `str` is stored as text and a `dict`/`list`/`int`/
+#       `float`/`bool` as typed json (the data plane shows the types, `obj.get` returns the Python
+#       object), `None` as a value is refused `invalid-input` (it used to store ""), and `None` as
+#       `set_at_if`'s `expected` still means absent, while a `str` expected never matches a number;
 #   (5) the path, query, set_at_if and identity cells on both executor backends (in-process and
 #       `RESTACT_ISOLATION=process`); the cap leg and the HS256 leg run in-process only.
 # Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
@@ -380,6 +384,77 @@ VAL_FNCAS='def invoke(i):
     obj.set_at_if("val/f", "n", "v")
     return "ok"'
 
+
+# ---- typed property values (ADR-0136, #816) --------------------------------------------------------
+# One verb drives the cells. Input: {"op":..,"k":..,"v":..,"path":..,"exp":..}. `kind` avoids type().__name__.
+PT='import json
+def kind(v):
+    if v is None: return "none"
+    if isinstance(v, bool): return "bool"
+    if isinstance(v, int): return "int"
+    if isinstance(v, float): return "float"
+    if isinstance(v, str): return "str"
+    if isinstance(v, list): return "list"
+    return "dict"
+def invoke(i):
+    o = json.loads(i)
+    op = o["op"]
+    if op == "get":
+        v = obj.get(o["k"])
+        return {"t": kind(v), "v": v}
+    if op == "set":
+        obj.set(o["k"], o["v"])
+        return "ok"
+    if op == "setnone":
+        obj.set(o["k"], None)
+        return "ok"
+    if op == "cas":
+        obj.set_at_if(o["path"], o["k"], o["v"], o.get("exp"))
+        return "ok"
+    return "?"'
+
+typed_matrix() {
+  local p="$1" g
+  say "[$p] typed property values: str -> text, everything else -> json, None refused"
+  dep "[$p] deploy pty/{id}:t" 'pty/%7Bid%7D:t' action "$PT"
+  code "[$p] seed pty/1" 204 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"f":1.5,"s":"abc","sn":"5","b":true,"l":[1,2],"d":{"a":[1]},"z":{"z":1,"a":2}}' "$B/v1/pty/1"
+  py() { curl -gs -X POST --data "$1" "$B/v1/pty/1:t"; }
+  pyx() { local d="$1" w="$2" in="$3" g; g="$(py "$in")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+  pyc() { code "$1" "$2" -X POST --data "$3" "$B/v1/pty/1:t"; }
+  pyx "[$p] obj.get of a stored int is an int"        '{"t":"int","v":5}'        '{"op":"get","k":"n"}'
+  pyx "[$p] obj.get of a stored float is a float"     '{"t":"float","v":1.5}'    '{"op":"get","k":"f"}'
+  pyx "[$p] obj.get of a stored string is a str"      '{"t":"str","v":"abc"}'    '{"op":"get","k":"s"}'
+  pyx "[$p] obj.get of the string \"5\" stays a str"  '{"t":"str","v":"5"}'      '{"op":"get","k":"sn"}'
+  pyx "[$p] obj.get of a stored bool is a bool"       '{"t":"bool","v":true}'    '{"op":"get","k":"b"}'
+  pyx "[$p] obj.get of a stored list is a list"       '{"t":"list","v":[1,2]}'   '{"op":"get","k":"l"}'
+  pyx "[$p] obj.get of a stored object is a dict"     '{"t":"dict","v":{"a":[1]}}' '{"op":"get","k":"d"}'
+  pyx "[$p] obj.get of an absent member is None"      '{"t":"none","v":null}'    '{"op":"get","k":"nope"}'
+  pyx "[$p] obj.set(k, 5) is ok"                      'ok' '{"op":"set","k":"n2","v":5}'
+  body "[$p] and the data plane shows the int, not \"\" or \"5\"" '"n2":5' "$B/v1/pty/1"
+  pyx "[$p] obj.set(k, 2.5) is ok"                    'ok' '{"op":"set","k":"f2","v":2.5}'
+  body "[$p] and the data plane shows the float"      '"f2":2.5' "$B/v1/pty/1"
+  pyx "[$p] obj.set(k, True) is ok"                   'ok' '{"op":"set","k":"b2","v":true}'
+  body "[$p] and the data plane shows the bool"       '"b2":true' "$B/v1/pty/1"
+  pyx "[$p] obj.set(k, [1, 2]) is ok"                 'ok' '{"op":"set","k":"l2","v":[1,2]}'
+  body "[$p] and the data plane shows the list"       '"l2":[1,2]' "$B/v1/pty/1"
+  pyx "[$p] obj.set(k, {\"a\": [1]}) is ok"           'ok' '{"op":"set","k":"d2","v":{"a":[1]}}'
+  body "[$p] and the data plane shows the dict"       '"d2":{"a":[1]}' "$B/v1/pty/1"
+  pyx "[$p] obj.set(k, \"5\") is ok"                  'ok' '{"op":"set","k":"s2","v":"5"}'
+  body "[$p] and the data plane shows a quoted string" '"s2":"5"' "$B/v1/pty/1"
+  pyc "[$p] obj.set(k, None) is refused 422"          422 '{"op":"setnone","k":"nn"}'
+  body "[$p] and it names invalid-input"              'invalid-input' -X POST --data '{"op":"setnone","k":"nn"}' "$B/v1/pty/1:t"
+  nbody "[$p] and nothing was stored under it (it used to store \"\")" '"nn"' "$B/v1/pty/1"
+  pyx "[$p] set_at_if with a dict expected matches canonically (reordered keys)" 'ok' '{"op":"cas","path":"pty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
+  body "[$p] and the swap landed"                     '"z":{"w":0}' "$B/v1/pty/1"
+  pyc "[$p] set_at_if with the str \"5\" never matches the int 5 (412)" 412 '{"op":"cas","path":"pty/1","k":"n","v":6,"exp":"5"}'
+  pyx "[$p] set_at_if with the int 5 matches the int 5" 'ok' '{"op":"cas","path":"pty/1","k":"n","v":6,"exp":5}'
+  body "[$p] and the int landed"                      '"n":6' "$B/v1/pty/1"
+  pyc "[$p] set_at_if with an int expected never matches the str \"abc\" (412)" 412 '{"op":"cas","path":"pty/1","k":"s","v":"x","exp":5}'
+  pyx "[$p] set_at_if expected=None on an absent member creates it (None means absent)" 'ok' '{"op":"cas","path":"pty/1","k":"fresh","v":1}'
+  body "[$p] and it is typed"                         '"fresh":1' "$B/v1/pty/1"
+  pyc "[$p] set_at_if expected=None on a present member is 412" 412 '{"op":"cas","path":"pty/1","k":"n","v":9}'
+}
+
 validation_matrix() {
   local p="$1" k out
   say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
@@ -508,6 +583,7 @@ cas_matrix "inproc"
 validation_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
+typed_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
 sandbox_matrix "inproc"
@@ -569,6 +645,7 @@ cas_matrix "isolation"
 validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
+typed_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
 
