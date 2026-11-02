@@ -689,6 +689,254 @@ async fn discovery_lists_deployed_verb_descriptor() {
     assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
 }
 
+// ---- ADR-0137: verb input/output schemas declared at deploy ----------------
+
+const VS_IN: &str = r##"{"type":"object","properties":{"q":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","description":"Zählt + & ü"}}}"##;
+const VS_OUT: &str = r#"{"type":"string"}"#;
+
+fn vs_in() -> serde_json::Value {
+    serde_json::from_str(VS_IN).unwrap()
+}
+fn vs_out() -> serde_json::Value {
+    serde_json::from_str(VS_OUT).unwrap()
+}
+
+/// Query suffix declaring both schemas, every byte percent-encoded (so `+`, `&`
+/// and multi-byte text survive the query string).
+fn vs_query(route: &str) -> String {
+    format!(
+        "verb={route}&input_schema={}&output_schema={}",
+        pct_encode_bytes(VS_IN),
+        pct_encode_bytes(VS_OUT)
+    )
+}
+
+async fn vs_disc_verb(st: &Arc<AppState>, route: &str) -> serde_json::Value {
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == route)
+        .unwrap_or_else(|| panic!("{route} in discovery: {disc}"))["verb"]
+        .clone()
+}
+
+async fn vs_meta_verb(st: &Arc<AppState>, route: &str, token: Option<&str>) -> serde_json::Value {
+    let uri = format!("/v1/{route}/meta");
+    let (_, meta) = match token {
+        Some(t) => get_as(st, &uri, t).await,
+        None => get(st, &uri).await,
+    };
+    serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"].clone()
+}
+
+/// ADR-0137 D1/D4 — declared schemas are reflected JSON-equal in discovery,
+/// `:meta` and `/openapi.json`'s `x-restact-verb`, unredacted.
+#[tokio::test]
+async fn deployed_schemas_reach_discovery_meta_and_openapi() {
+    let st = fresh_state();
+    deploy_demo(&st, &vs_query("vs:rt"), &component_with_no_imports()).await;
+
+    for (what, v) in [
+        ("discovery", vs_disc_verb(&st, "vs:rt").await),
+        ("meta", vs_meta_verb(&st, "vs:rt", None).await),
+    ] {
+        assert_eq!(v["inputSchema"], vs_in(), "{what}: {v}");
+        assert_eq!(v["outputSchema"], vs_out(), "{what}: {v}");
+    }
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let xv = &doc["paths"]["/v1/vs:rt"]["post"]["x-restact-verb"];
+    assert_eq!(xv["inputSchema"], vs_in(), "{xv}");
+    assert_eq!(xv["outputSchema"], vs_out(), "{xv}");
+}
+
+/// ADR-0137 D1 — undeclared (or `input_schema=` empty) means the keys are ABSENT
+/// everywhere: never `null`, never `{}`.
+#[tokio::test]
+async fn undeclared_schemas_are_absent_not_null_or_empty() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    deploy_demo(&st, "verb=vs:none", &c).await;
+    deploy_demo(&st, "verb=vs:empty&input_schema=&output_schema=", &c).await;
+    for route in ["vs:none", "vs:empty"] {
+        for (what, v) in
+            [("discovery", vs_disc_verb(&st, route).await), ("meta", vs_meta_verb(&st, route, None).await)]
+        {
+            assert!(v.get("inputSchema").is_none(), "{route} {what}: {v}");
+            assert!(v.get("outputSchema").is_none(), "{route} {what}: {v}");
+        }
+    }
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let xv = &doc["paths"]["/v1/vs:none"]["post"]["x-restact-verb"];
+    assert!(xv.get("inputSchema").is_none() && xv.get("outputSchema").is_none(), "{xv}");
+}
+
+/// ADR-0137 D4 lifecycle (mirrors ADR-0102 T5): `PUT :code`, rollback, and a
+/// policy rewrite preserve the schemas; a POST without them clears both; a
+/// write-grantee's POST may set them.
+#[tokio::test]
+async fn schemas_lifecycle_post_code_rollback_and_policy() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let both = |v: &serde_json::Value| (v.get("inputSchema").cloned(), v.get("outputSchema").cloned());
+    let set = (Some(vs_in()), Some(vs_out()));
+
+    // Declared, then POST-replaced without them: cleared.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set);
+    deploy_demo_as(&st, "verb=vs:lc", &alice, &comp_a).await;
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), (None, None), "POST re-declares");
+
+    // PUT :code preserves.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(put_code_as(&st, "/v1/vs:lc/code", &alice, &comp_b).await, StatusCode::NO_CONTENT);
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "PUT :code");
+
+    // Rollback keeps the CURRENT schemas (redeploy with different ones first).
+    let in2 = r#"{"type":"integer"}"#;
+    deploy_demo_as(
+        &st,
+        &format!("verb=vs:lc&input_schema={}", pct_encode_bytes(in2)),
+        &alice,
+        &comp_a,
+    )
+    .await;
+    let (s, body) = rollback_as(
+        &st,
+        "/v1/vs:lc/rollback",
+        &alice,
+        &crate::store::sha256_hex(&comp_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await),
+        (Some(serde_json::from_str(in2).unwrap()), None),
+        "rollback keeps the currently registered schemas"
+    );
+
+    // Policy-only rewrite preserves; a write-grantee may set them.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:lc/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "policy rewrite");
+    let (s, body) = upload_as(
+        &st,
+        &format!("verb=vs:lc&output_schema={}", pct_encode_bytes(r#"{"type":"boolean"}"#)),
+        &bob,
+        &comp_a,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await),
+        (None, Some(serde_json::json!({"type": "boolean"}))),
+        "a write-grantee's redeploy may set the schemas"
+    );
+}
+
+/// Same lifecycle over the SOURCE (JS) path: `PUT :code` (source) and a policy
+/// rewrite keep the schemas (the source branches build their own records).
+#[tokio::test]
+async fn schemas_lifecycle_over_the_js_source_path() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let st = js_auth_state().expect("js runner artifact present");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let q = format!("{}&kind=action&lang=text/javascript", vs_query("vs:js"));
+    let (s, b) =
+        upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
+    assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()));
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:js/policy", &alice, br#"{"write":["owner"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = put_source_code_as(
+        &st,
+        "/v1/vs:js/code",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "v2"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
+    assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()), "{v}");
+}
+
+/// ADR-0137 D5 — every refusal is 400 invalid-input, names the parameter, and
+/// the route never reaches discovery (refusal precedes deploy side effects).
+#[tokio::test]
+async fn invalid_schema_parameters_are_refused_before_deploy() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let big = format!(r#"{{"description":"{}"}}"#, "a".repeat(8193 - 18));
+    assert_eq!(big.len(), 8193);
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("vs:utf8", "input_schema=%FF%FE".to_string(), "input_schema"),
+        ("vs:big", format!("input_schema={}", pct_encode_bytes(&big)), "input_schema"),
+        ("vs:nojson", format!("input_schema={}", pct_encode_bytes("{")), "input_schema"),
+        ("vs:id", format!("input_schema={}", pct_encode_bytes(r#"{"$id":"urn:x"}"#)), "input_schema"),
+        ("vs:outbad", format!("output_schema={}", pct_encode_bytes("5")), "output_schema"),
+        ("vs:oututf8", "output_schema=%FF".to_string(), "output_schema"),
+    ];
+    for (route, q, param) in cases {
+        let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
+        assert!(body.contains("invalid-input"), "{route}: {body}");
+        assert!(body.contains(param), "{route} must name {param}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
+    }
+    // The bound is on bytes: exactly 8192 is accepted.
+    let ok = format!(r#"{{"description":"{}"}}"#, "a".repeat(8192 - 18));
+    assert_eq!(ok.len(), 8192);
+    let (s, body) = upload(
+        &st,
+        &format!("verb=vs:atbound&input_schema={}", pct_encode_bytes(&ok)),
+        Some("application/wasm"),
+        &c,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`
+/// on the record fields, or a missed record construction, fails here).
+#[tokio::test]
+async fn schemas_survive_a_durable_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mk = || {
+        let store: Arc<dyn crate::store::Store> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        mk_state(Arc::new(WasmtimeExecutor::new(store).expect("exec")), None, Default::default())
+    };
+    let a = mk();
+    deploy_demo(&a, &vs_query("vs:persist"), &component_with_no_imports()).await;
+    drop(a);
+    let b = mk();
+    let v = vs_meta_verb(&b, "vs:persist", None).await;
+    assert_eq!(v["inputSchema"], vs_in(), "{v}");
+    assert_eq!(v["outputSchema"], vs_out(), "{v}");
+}
+
 // ---- ADR-0102: verb description declared at deploy, carried in discovery ---
 
 /// Percent-encode every byte of `s` as `%XX` — a dependency-free stand-in for a

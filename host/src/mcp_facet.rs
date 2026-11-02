@@ -968,6 +968,33 @@ mod tests {
         assert_eq!(entry["verb"]["description"], "Rolls a die.", "{body}");
     }
 
+    /// ADR-0137 T8 — the facet's `list_verbs` entry carries the declared schemas (the redacted
+    /// descriptor passes through verbatim; this proves the wiring end to end).
+    #[tokio::test]
+    async fn list_verbs_entry_carries_declared_schemas() {
+        let state = fresh_state();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .unwrap();
+        let (s, b) = send(&state, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let state = with_mcp_enabled(state);
+        let (status, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_verbs", json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = body["result"]["structuredContent"]["verbs"]
+            .as_array()
+            .expect("verbs array")
+            .iter()
+            .find(|e| e["route"] == "mcp:schemas")
+            .expect("mcp:schemas in list_verbs");
+        assert_eq!(entry["verb"]["inputSchema"], json!({"type": "object"}), "{body}");
+        assert_eq!(entry["verb"]["outputSchema"], json!({"type": "string"}), "{body}");
+    }
+
     // ---- D4/D6.1: invoke_verb ------------------------------------------
 
     #[tokio::test]

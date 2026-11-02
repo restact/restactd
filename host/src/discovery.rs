@@ -781,6 +781,54 @@ mod tests {
         assert!(desc.get("description").is_some(), "{desc}");
     }
 
+    /// ADR-0137 D6: the feature token is advertised unconditionally and declared in the schema enum.
+    #[test]
+    fn verb_schemas_token_is_advertised_and_declared() {
+        let state = fresh_state();
+        assert!(super::service_config_json(&state)["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .any(|f| f == "verb-schemas"));
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("schema");
+        let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
+        assert!(tokens.iter().any(|t| t == "verb-schemas"), "featureToken lacks verb-schemas");
+    }
+
+    /// ADR-0137 D6.1 (sibling of T8): a LIVE descriptor carrying both schemas emits only keys
+    /// `$defs.verb` declares, and the schema members exist. Driven over HTTP so it does not
+    /// depend on the carrier struct's shape.
+    #[tokio::test]
+    async fn descriptor_with_schemas_is_declared_in_the_x_restact_schema() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("schema");
+        let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
+        let state = fresh_state();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .unwrap();
+        let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        assert_eq!(status, 201, "deploy with schemas");
+        let desc = super::verb_descriptor_json(&state, &state.exec.verb_info("t9:probe").expect("deployed"));
+        assert_eq!(desc["inputSchema"], serde_json::json!({"type": "object"}), "{desc}");
+        assert_eq!(desc["outputSchema"], serde_json::json!({"type": "string"}), "{desc}");
+        for k in desc.as_object().unwrap().keys() {
+            assert!(declared.contains_key(k), "$defs.verb does not declare `{k}`: {desc}");
+        }
+    }
+
     fn features(state: &std::sync::Arc<crate::app_state::AppState>) -> Vec<String> {
         super::service_config_json(state)["features"]
             .as_array()
