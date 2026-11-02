@@ -1058,7 +1058,7 @@ bindings::export!(Component with_types_in bindings);
 #[cfg(test)]
 mod tests {
     use super::test_host::{call, take_calls, Call};
-    use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{check_pv, parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Run `call` as the body of a script that swallows nothing, and return what the host double
     /// recorded. A valid call returns normally.
@@ -1295,6 +1295,14 @@ mod tests {
     /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
     /// that its call log is empty, and the valid rows assert the exact call that reached it.
     #[test]
+    fn check_pv_charges_one_budget_unit_per_node() {
+        let v = MontyObject::list((0..4).map(MontyObject::int));
+        assert!(check_pv(v.as_ref(), 0, &mut 5).is_ok());
+        let err = check_pv(v.as_ref(), 0, &mut 4).unwrap_err();
+        assert_eq!(err, "value is too large");
+    }
+
+    #[test]
     fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
             ("limit_neg", "obj.query(limit=-1)"),
@@ -1354,6 +1362,8 @@ mod tests {
             ("query_kwargs", "obj.query(prefix='a/', order_by='n', descending=True, predicate={'key': 'k', 'value': 'v'}, limit=3, cursor={'order_value': 'x', 'path': 'a/b'})", call("object::query", &["a/", "n", "true", "k=v", "3", "x|a/b"])),
             ("query_positional", "obj.query('a/', None, False, None, 2)", call("object::query", &["a/", "<none>", "false", "<none>", "2", "<none>"])),
             ("set_int", "obj.set('k', 5)", call("object::set", &["k", "json:5"])),
+            ("set_int_max_safe", "obj.set('k', 2**53-1)", call("object::set", &["k", "json:9007199254740991"])),
+            ("set_int_min_safe", "obj.set('k', -(2**53-1))", call("object::set", &["k", "json:-9007199254740991"])),
             ("set_dict", "obj.set('k', {'a': [1, True]})", call("object::set", &["k", "json:{\"a\":[1,true]}"])),
             ("set_at_if_int_value_dict_expected", "obj.set_at_if('p', 'n', 5, {'a': 1})", call("object::set_at_if", &["p", "n", "json:5", "json:{\"a\":1}"])),
             ("set_at_if_positional", "obj.set_at_if('p', 'n', 'v')", call("object::set_at_if", &["p", "n", "v", "<none>"])),
@@ -1399,6 +1409,8 @@ mod tests {
             ("set_value_inf", "obj.set('k', float('inf'))"),
             ("set_value_list_int_key_dict", "obj.set('k', [{1: 'a'}])"),
             ("set_value_bigint", "obj.set('k', 2**70)"),
+            ("set_value_int_past_safe", "obj.set('k', 2**53)"),
+            ("set_value_int_past_neg_safe", "obj.set('k', -2**53)"),
             ("set_value_shared_blowup", "obj.set('k', (a := [1], [a := [a, a] for _ in range(26)], a)[2])"),
             ("set_value_nan", "obj.set('k', float('nan'))"),
             ("set_value_bytes_in_list", "obj.set('k', [b'x'])"),
