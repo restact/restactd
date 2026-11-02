@@ -69,7 +69,7 @@ impl NativeCtx {
 
     /// [`Self::get`] with the stored JSON type (ADR-0136): a string is `Value::String`.
     pub fn get_value(&mut self, name: &str) -> Option<serde_json::Value> {
-        _ObjectHost::get(&mut self.inner, name.to_string()).and_then(|pv| value_in(pv).ok())
+        self.inner.get_value(name.to_string())
     }
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {

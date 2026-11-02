@@ -38,8 +38,8 @@ impl AttrsExt for Attrs {
 /// no subject may carry, so it equals no caller and `Subject::Owner` matches nobody, anonymous included.
 pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 
-/// A value as text for the string-typed WIT boundary: a string verbatim, anything else its canonical
-/// JSON (ADR-0136 D7). No path stores a non-string yet, so this is the identity in practice.
+/// A value as text for the text-only readers (`get`, the string shims): a string verbatim, anything
+/// else its canonical JSON (ADR-0136 D7).
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),

@@ -26,15 +26,22 @@ pub(crate) fn normalize_value(v: Value) -> Result<Value, CanonicalError> {
     if v.is_null() {
         return err("a property value may not be null");
     }
-    norm(v)
+    norm(v, 1)
 }
 
-fn norm(v: Value) -> Result<Value, CanonicalError> {
+/// Deepest nesting a property value may carry. Every store wraps a value in a few more levels of its
+/// own JSON (manifest, row, attrs map) and `serde_json` stops at 128, so the bound leaves them room.
+pub const MAX_VALUE_DEPTH: usize = 64;
+
+fn norm(v: Value, depth: usize) -> Result<Value, CanonicalError> {
+    if depth > MAX_VALUE_DEPTH && matches!(v, Value::Array(_) | Value::Object(_)) {
+        return err("a property value nests deeper than 64 levels");
+    }
     Ok(match v {
         Value::Number(n) => Value::Number(norm_number(&n)?),
-        Value::Array(a) => Value::Array(a.into_iter().map(norm).collect::<Result<_, _>>()?),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| norm(x, depth + 1)).collect::<Result<_, _>>()?),
         Value::Object(o) => {
-            Value::Object(o.into_iter().map(|(k, v)| Ok((k, norm(v)?))).collect::<Result<_, CanonicalError>>()?)
+            Value::Object(o.into_iter().map(|(k, v)| Ok((k, norm(v, depth + 1)?))).collect::<Result<_, CanonicalError>>()?)
         }
         other => other,
     })
@@ -49,8 +56,8 @@ fn norm_number(n: &Number) -> Result<Number, CanonicalError> {
     }
     match n.as_f64() {
         Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE as f64 => Ok(Number::from(f as i64)),
-        // An integral double past 2^53-1 is an integer literal out of range (serde_json parses an
-        // oversized digit string to a double, so the literal's form is gone by now).
+        // A value rule, not a literal rule: every double of magnitude >= 2^53 is a whole number past
+        // the safe range (so `1e21` is refused too; serde_json keeps no literal form to tell them apart).
         Some(f) if f.is_finite() && f.fract() != 0.0 => Ok(n.clone()),
         Some(f) if f.is_finite() => err("integer outside +-(2^53-1)"),
         _ => err("non-finite number"),

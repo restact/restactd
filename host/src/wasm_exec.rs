@@ -137,7 +137,7 @@ pub(crate) fn value_in(pv: PropertyValue) -> std::result::Result<serde_json::Val
     match pv {
         PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
         PropertyValue::Json(t) => {
-            let v: serde_json::Value = serde_json::from_str(&t).map_err(|e| bad(format!("property value is not valid JSON: {e}")))?;
+            let v: serde_json::Value = crate::strict_json::from_slice(t.as_bytes()).map_err(|e| bad(format!("property value is not valid JSON: {e}")))?;
             crate::canonical_json::normalize_value(v).map_err(|e| bad(e.to_string()))
         }
     }
@@ -2066,6 +2066,39 @@ impl HostState {
 }
 
 impl HostState {
+    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+        // Attenuation: only reachable if `object` is in the effective set.
+        if !self.effective.data {
+            return None;
+        }
+        // restact#451: resolve (and remember, a miss included) an inherited member the
+        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        {
+            let d = self.data.as_mut()?;
+            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+                if let Some(found) =
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                {
+                    d.inherit_checked.insert(name.clone());
+                    if let Some(hv) = found {
+                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    }
+                }
+            }
+        }
+        let d = self.data.as_ref()?;
+        self.ctx.buffered_prop_read(
+            &d.object_path,
+            &d.instance_attrs,
+            &d.shared_attrs,
+            &d.inherited,
+            &d.def_path,
+            &self.principal,
+            &name,
+            d.pending_create,
+        )
+    }
+
     fn set_value(&mut self, name: String, value: serde_json::Value) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
             return Err(ie(
@@ -2172,7 +2205,6 @@ impl HostState {
         }
     }
 
-
     fn get_at_value(&mut self, path: String, name: String) -> Option<serde_json::Value> {
         // Attenuation + deny-by-default, same as get/set. The read core (resolve +
         // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
@@ -2193,7 +2225,6 @@ impl HostState {
         }
         self.ctx.object_get_at(&path, &name, &self.principal)
     }
-
 
     fn set_at_value(
         &mut self,
@@ -2251,7 +2282,6 @@ impl HostState {
             .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
     }
-
 
     fn set_at_if_value(
         &mut self,
@@ -2650,37 +2680,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn get(&mut self, name: String) -> Option<PropertyValue> {
-        // Attenuation: only reachable if `object` is in the effective set.
-        if !self.effective.data {
-            return None;
-        }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
-        {
-            let d = self.data.as_mut()?;
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
-                if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
-                {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, hv.1));
-                    }
-                }
-            }
-        }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            &d.inherited,
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
-        .map(|v| value_out(&v))
+        self.get_value(name).map(|v| value_out(&v))
     }
 
     fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
