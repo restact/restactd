@@ -187,8 +187,8 @@ features and runs against any compliant server.
 ## Conventions & constraints
 
 - **WIT package (ADR-0116).** `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first
-  public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
-  comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
+  public release, or earlier if a maintainer declares it). Until then a change to anything under `wit/`,
+  comments included, is discouraged and needs a maintainer's approval; stop and escalate. A breaking change
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
   SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
   `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
@@ -225,10 +225,14 @@ features and runs against any compliant server.
   `supply-chain` job) scans the whole history; the 7 reviewed test-fixture findings are
   fingerprinted in `.gitleaksignore` (restact#301). Never `--no-verify` past a finding: a real
   secret is unstaged and rotated; a false positive gets an inline `gitleaks:allow` or a
-  `.gitleaksignore` fingerprint, with Chris's OK.
+  `.gitleaksignore` fingerprint, with a maintainer's OK.
 
 ## Orchestration
 
+- **Maintainers:** Chris Byrd (`cbyrd01`, repo owner) and Nathan Byrd (`cognitivegears`). Either
+  one's approval meets every rule here that needs a maintainer's approval or ruling; a dated
+  "(Chris, …)" note records a past ruling that stays in force. The person driving a session can be
+  either: tell them apart by `git config user.name`, never assume.
 - The main session is the **orchestrator**: it brainstorms, plans, dispatches specialists,
   reviews their work and integrates it. It does not implement beyond trivial single-file fixes.
   Each specialist gets a self-contained brief, never the conversation history. Prefer subagents
@@ -262,11 +266,12 @@ features and runs against any compliant server.
   related). A follow-up found in review becomes an issue. A stacked PR, whose base is a feature
   branch, closes nothing. After every merge, confirm the linked issues closed. Keep labels, the
   Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
-  assistant) on behalf of Chris Byrd".
+  assistant) on behalf of <name>", where `<name>` is the maintainer driving the session
+  (`git config user.name`).
 - **Standard changes escalate.** A change to the draft or a registry (a PR to
-  stackumi/restact), to `wit/`, or to the x-restact schema needs Chris's approval, and so
+  stackumi/restact), to `wit/`, or to the x-restact schema needs a maintainer's approval, and so
   does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
-  proposal through the `expert-board` skill when Chris asks for a board review.
+  proposal through the `expert-board` skill when a maintainer asks for a board review.
 - **Docs move with the code.** A change that alters behaviour, a configuration surface, or an architectural seam
   updates the docs that describe it in the same change, not later: `docs/`, the README, the plugin
   cheat-sheets, and the hand-written architecture notes in `docs/architecture/subsystems/` (their
@@ -298,7 +303,7 @@ Skills: `verify-green` (which gate to run, flake triage), `run-host` (a local ho
 
 # Compact instructions
 
-When compacting, preserve verbatim: Chris's rulings in force; every open PR number with its CI
+When compacting, preserve verbatim: the maintainers' rulings in force; every open PR number with its CI
 state; every active agent's name, brief path and last reported state; the SDD ledger path under
 `.superpowers/sdd/`; and the "Next" line of this session's handoff. Drop tool output, file
 contents and exploration before dropping any of these.
