@@ -57,8 +57,16 @@ pub struct DeployArgs {
     pub event: Option<String>,
     pub llm: Option<String>,
     /// ADR-0137 declared schemas (any JSON Schema value; the host validates the dialect).
+    /// `Some(null)` means "declare none"; absent (`None`) keeps what the verb has.
+    #[serde(default, deserialize_with = "some_value")]
     pub input_schema: Option<Value>,
+    #[serde(default, deserialize_with = "some_value")]
     pub output_schema: Option<Value>,
+}
+
+/// Keep an explicit JSON `null` as `Some(Value::Null)` (serde maps it to `None` by default).
+fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl DeployArgs {
@@ -218,7 +226,7 @@ pub async fn deploy_impl(
         }
     };
     // ADR-0137: a schema is never sent to a host that does not advertise `verb-schemas` (D22).
-    if (args.input_schema.is_some() || args.output_schema.is_some())
+    if [&args.input_schema, &args.output_schema].iter().any(|s| s.as_ref().is_some_and(|v| !v.is_null()))
         && !doc.service.has_feature(restact::host::VERB_SCHEMAS)
     {
         return Ok((
@@ -591,11 +599,21 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
-        ("input_schema", args.input_schema.as_ref().map(Value::to_string)),
-        ("output_schema", args.output_schema.as_ref().map(Value::to_string)),
     ] {
         if let Some(v) = value {
             p.insert(key, v);
+        }
+    }
+    // A schema is JSON: `null` clears the half (no parameter, nothing carried over).
+    for (key, schema) in [("input_schema", &args.input_schema), ("output_schema", &args.output_schema)] {
+        match schema {
+            Some(Value::Null) => {
+                p.remove(key);
+            }
+            Some(v) => {
+                p.insert(key, v.to_string());
+            }
+            None => {}
         }
     }
     match args.invoker {
@@ -2692,6 +2710,20 @@ mod m9_deploy_tests {
         assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
         let q = query(&one_post(&host));
         assert_eq!(q.get("input_schema"), Some(&serde_json::to_string(&in_schema()).unwrap()));
+        assert_eq!(q.get("output_schema"), Some(&serde_json::to_string(&out_schema()).unwrap()));
+    }
+
+    /// `null` clears one half: no parameter for it, and the other half is still carried.
+    #[tokio::test]
+    async fn null_clears_a_schema_half_and_the_other_is_still_carried() {
+        let mut d = full_descriptor();
+        d["inputSchema"] = in_schema();
+        d["outputSchema"] = out_schema();
+        let host = host_for(schema_world(World::with(d).born_private())).await;
+        let (result, _) = deploy(&host, json!({"input_schema": null})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("input_schema"), "{q:?}");
         assert_eq!(q.get("output_schema"), Some(&serde_json::to_string(&out_schema()).unwrap()));
     }
 

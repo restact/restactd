@@ -1182,6 +1182,9 @@ impl BridgeServer {
         {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape for a JSON host response (see `tools::json_success_result`).
+            Ok(Invocation::Ok { body, .. }) if entry.has_output_schema => {
+                Ok(tools::object_output_result(body, &entry.route))
+            }
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             // A REST:ACT problem is the tool having run and failed — a tool-level
             // error the caller should see, not a protocol error (see the
@@ -3362,6 +3365,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3399,6 +3403,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3438,6 +3443,7 @@ mod tests {
             route: "ws/{id}/tables/{id}:cellSet".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3467,6 +3473,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3492,6 +3499,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3514,7 +3522,21 @@ mod tests {
             route: route.to_string(),
             kind: VerbKind::Function,
             wrapped_input: true,
+            has_output_schema: false,
         }
+    }
+
+    /// A tool advertising an outputSchema turns a non-object body into a tool error.
+    #[tokio::test]
+    async fn output_schema_tool_with_a_non_object_body_is_a_tool_error() {
+        let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let mut entry = wrapped_entry("demo:echo");
+        entry.wrapped_input = false;
+        entry.has_output_schema = true;
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
     }
 
     /// A wrapped tool called with `{"input":"hello"}` sends the body `"hello"` (not the wrapper).
@@ -3641,6 +3663,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         server
             .call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None)
@@ -3696,6 +3719,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            has_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -6179,6 +6203,7 @@ mod m9_verb_admin_tests {
                 route: "things/{id}:inc".to_string(),
                 kind: VerbKind::Action,
                 wrapped_input: false,
+                has_output_schema: false,
             };
             let result =
                 bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
@@ -6200,6 +6225,7 @@ mod m9_verb_admin_tests {
                 route: route.to_string(),
                 kind: VerbKind::Function,
                 wrapped_input: false,
+                has_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
             match result {

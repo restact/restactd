@@ -1734,10 +1734,16 @@ MCP schema.
   naming the token, nothing sent (D22). An options redeploy carries the descriptor's schemas
   over as compact JSON; a given argument overrides its half.
 
-Schemas are advisory (the host does not enforce them), so a verb whose body does not match its
-declared `outputSchema`, or is not JSON (`{"$raw":...}`), can make a strict MCP client reject an
-otherwise successful call. A non-object JSON body (string, array, number) now carries no
-`structuredContent` (MCP types it as an object); the single text block still holds the body.
+Schemas are advisory (the host does not enforce them) and the bridge does not validate bodies. A
+non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
+object); the single text block still holds the body. A tool that advertises an `outputSchema`
+(`CatalogEntry.has_output_schema`) is checked at call time (maintainer ruling, 2026-11-02): a body
+that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
+error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
+debugging, because strict clients reject such a result. An object body passes through unvalidated.
+`deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
+that half and the descriptor's is not carried over). A root `$schema` is stripped from a wrapped
+input schema (2020-12 allows it only at a resource root).
 Known limit: merging `__path` into an object-rooted recursive schema (`$ref: "#"`) on a templated
 route makes the nested nodes require `__path` too.
 
