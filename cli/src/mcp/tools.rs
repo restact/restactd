@@ -466,19 +466,39 @@ pub fn build_catalog_with_gates(
 
         let description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
-        let mut input_schema = route_schemas
-            .and_then(|s| s.input.clone())
-            .unwrap_or_else(permissive_schema);
+        // ADR-0137 D8: per half, the verb's declared schema beats the OpenAPI chain, and a
+        // declared half is never backed by the chain even when it yields no MCP schema.
+        let mut wrapped_input = false;
+        let mut input_schema = match &verb.input_schema {
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
+                Arc::new(o.clone())
+            }
+            Some(declared) => {
+                wrapped_input = true;
+                Arc::new(wrap_input_schema(declared))
+            }
+            None => route_schemas
+                .and_then(|s| s.input.clone())
+                .unwrap_or_else(permissive_schema),
+        };
         // restact#78: a wildcard-templated route's own dynamic tool has no other way to
         // receive the concrete object path a call binds to — merge in a required
         // `__path` property (see `resolve_templated_route`'s doc comment for the
         // dispatch-side substitution this schema addition exists to feed).
         if route_is_templated(route) {
-            warn_if_path_param_collision(&input_schema, route);
+            if !wrapped_input {
+                warn_if_path_param_collision(&input_schema, route);
+            }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
         let mut tool = Tool::new(name.clone(), description, input_schema);
-        tool.output_schema = route_schemas.and_then(|s| s.output.clone());
+        tool.output_schema = match &verb.output_schema {
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
+                Some(Arc::new(o.clone()))
+            }
+            Some(_) => None,
+            None => route_schemas.and_then(|s| s.output.clone()),
+        };
         // Pinned annotation map (M5-A brief): functions are read-only + idempotent
         // (host-enforced side-effect-free — see `describe`'s "Pure function" line);
         // actions get NO annotations at all, since a REST:ACT action may or may not
@@ -493,6 +513,7 @@ pub fn build_catalog_with_gates(
                 host,
                 route: route.to_string(),
                 kind,
+                wrapped_input,
             },
         );
     }
@@ -804,6 +825,15 @@ fn deploy_verb_tool(
                 "type": "string",
                 "enum": ["deny"],
                 "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.")
+            }),
+        );
+    }
+    for (key, what) in [("input_schema", "input"), ("output_schema", "output")] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": "object",
+                "description": format!("A JSON Schema (2020-12, no $id/anchors, same-document pointer $refs only; `true`/`false` allowed) declaring the verb's {what}. Advisory: the host does not enforce it; `tools/list` shows it. Needs the host's `verb-schemas` feature (refused, nothing sent, without it). A non-object-rooted input schema is exposed to agents as a single `input` argument. Counts as an option on an existing verb.")
             }),
         );
     }
@@ -1504,6 +1534,52 @@ fn describe(
 /// document carries no per-verb input schema (see draft; verbs are typed at the host,
 /// not advertised to callers) — so every tool gets the same maximally permissive
 /// schema.
+/// `{"input": S'}` for a declared input schema whose root is not an object (ADR-0137 D8).
+fn wrap_input_schema(declared: &Value) -> JsonObject {
+    let Value::Object(w) = json!({
+        "type": "object",
+        "properties": {"input": relocate_refs(declared, "/properties/input")},
+        "required": ["input"],
+        "additionalProperties": false,
+    }) else {
+        unreachable!()
+    };
+    w
+}
+
+/// Rewrite every schema-position `$ref` `#P` to `#<prefix>P`: the host's profile (no `$id`, no
+/// anchors, pointer refs resolving to subschemas) makes this mechanical. Mirrors the host's
+/// `verb_schema::relocate_refs`; data positions (`const`, `enum`, `default`, ...) are left alone.
+fn relocate_refs(v: &Value, prefix: &str) -> Value {
+    let Value::Object(o) = v else { return v.clone() };
+    let each = |x: &Value| relocate_refs(x, prefix);
+    Value::Object(
+        o.iter()
+            .map(|(k, x)| {
+                let nx = match (k.as_str(), x) {
+                    ("$ref", Value::String(r)) => match r.strip_prefix('#') {
+                        Some(f) => Value::String(format!("#{prefix}{f}")),
+                        None => x.clone(),
+                    },
+                    (
+                        "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then"
+                        | "else" | "not" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema",
+                        _,
+                    ) => each(x),
+                    ("$defs" | "properties" | "patternProperties" | "dependentSchemas", Value::Object(m)) => {
+                        Value::Object(m.iter().map(|(mk, mv)| (mk.clone(), each(mv))).collect())
+                    }
+                    ("prefixItems" | "allOf" | "anyOf" | "oneOf", Value::Array(a)) => {
+                        Value::Array(a.iter().map(each).collect())
+                    }
+                    _ => x.clone(),
+                };
+                (k.clone(), nx)
+            })
+            .collect(),
+    )
+}
+
 fn permissive_schema() -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));

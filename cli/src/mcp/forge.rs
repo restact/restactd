@@ -56,6 +56,9 @@ pub struct DeployArgs {
     pub object_data: Option<String>,
     pub event: Option<String>,
     pub llm: Option<String>,
+    /// ADR-0137 declared schemas (any JSON Schema value; the host validates the dialect).
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
 }
 
 impl DeployArgs {
@@ -86,6 +89,8 @@ impl Default for DeployArgs {
             object_data: None,
             event: None,
             llm: None,
+            input_schema: None,
+            output_schema: None,
         }
     }
 }
@@ -212,6 +217,19 @@ pub async fn deploy_impl(
             ));
         }
     };
+    // ADR-0137: a schema is never sent to a host that does not advertise `verb-schemas` (D22).
+    if (args.input_schema.is_some() || args.output_schema.is_some())
+        && !doc.service.has_feature(restact::host::VERB_SCHEMAS)
+    {
+        return Ok((
+            refusal(format!(
+                "'input_schema'/'output_schema' need a host that advertises the `{}` feature, \
+                 which this host does not. Nothing was sent.",
+                restact::host::VERB_SCHEMAS
+            )),
+            false,
+        ));
+    }
     // The host keys verbs by a normalized route, so compare canonical forms, and from here on
     // address the verb by the route discovery names (never the caller's spelling): an alias
     // of an existing route must not reach the create path, whose POST replaces the verb.
@@ -461,6 +479,8 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.object_data.is_some()
         || args.event.is_some()
         || args.llm.is_some()
+        || args.input_schema.is_some()
+        || args.output_schema.is_some()
 }
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
@@ -533,6 +553,11 @@ fn module_params(
                 }
             }
         }
+        for (param, key) in [("input_schema", "inputSchema"), ("output_schema", "outputSchema")] {
+            if let Some(v) = d.get(key) {
+                p.insert(param, v.to_string());
+            }
+        }
         if let Some(v) = d.get("produces").and_then(Value::as_str) {
             p.insert("produces", v.to_string());
         }
@@ -566,6 +591,8 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
+        ("input_schema", args.input_schema.as_ref().map(Value::to_string)),
+        ("output_schema", args.output_schema.as_ref().map(Value::to_string)),
     ] {
         if let Some(v) = value {
             p.insert(key, v);
@@ -648,6 +675,8 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("object_data", args.object_data.is_some()),
         ("event", args.event.is_some()),
         ("llm", args.llm.is_some()),
+        ("input_schema", args.input_schema.is_some()),
+        ("output_schema", args.output_schema.is_some()),
     ]
     .into_iter()
     .filter_map(|(k, given)| given.then_some(k))

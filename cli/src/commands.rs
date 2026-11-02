@@ -600,6 +600,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 host: 0,
                 route: v.route.clone(),
                 kind: v.verb.kind,
+                wrapped_input: false,
             })
             .collect();
         let route = drop_empty_segments(&a.route);

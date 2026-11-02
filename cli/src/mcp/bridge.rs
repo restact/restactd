@@ -1156,7 +1156,25 @@ impl BridgeServer {
             (entry.route.clone(), arguments)
         };
 
-        let input = arguments.map(serde_json::Value::Object);
+        let input = if entry.wrapped_input {
+            // ADR-0137 D8: the body is `arguments.input`; nothing else may ride along.
+            let mut args = arguments.unwrap_or_default();
+            let body = args.remove("input").ok_or_else(|| {
+                McpError::invalid_params(
+                    format!("route '{}' takes its input in an \"input\" argument, which is missing", entry.route),
+                    None,
+                )
+            })?;
+            if let Some(extra) = args.keys().next() {
+                return Err(McpError::invalid_params(
+                    format!("route '{}' takes only \"input\"; unexpected argument '{}'", entry.route, restact::output::sanitize_line(extra)),
+                    None,
+                ));
+            }
+            Some(body)
+        } else {
+            arguments.map(serde_json::Value::Object)
+        };
         match host
             .with_bearer(bearer)
             .invoke(&route, entry.kind, input.as_ref())

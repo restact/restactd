@@ -249,7 +249,7 @@ The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`
   x-restact-annotated OpenAPI 3.1 document describing the host's verbs (see
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
   doc gets that operation's `requestBody`/200-response schema as its `inputSchema`/`outputSchema`,
-  instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
+  instead of the permissive `additionalProperties:true` fallback (a schema the verb itself declares, ADR-0137, wins per half; DESIGN.md D29) — enrich-only, never a source of
   truth for what verbs exist (discovery still decides that). A local file that can't be read or
   doesn't parse is a **startup error** (exit 2); a URL that fails to fetch only warns and the bridge
   runs unenriched (from this source — see below). A value whose scheme is `http` or `https`, in any

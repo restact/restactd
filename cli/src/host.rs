@@ -694,6 +694,8 @@ pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /v1/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
+pub const VERB_SCHEMAS: &str = "verb-schemas";
 /// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
 pub const VERB_PRIVATE_DEFAULT: &str = "verb-private-default";
 /// ADR-0108 D13: the host accepts verb creation through `POST /v1/modules`.

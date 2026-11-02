@@ -1708,6 +1708,32 @@ a tree with no real refusal is a plain `422`. The honest limit: a sibling frame 
 receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
 (never the verb's text, and no route).
 
+### D29 — verb-declared schemas: descriptor first, a wrapper for non-object input (ADR-0137 D8, restactd#808)
+
+A verb's own `inputSchema`/`outputSchema` (feature `verb-schemas`) is read from the discovery
+descriptor, which `tools/list` re-fetches every time, so it covers a verb deployed after the bridge
+started (the forge loop). Precedence is **per half**: the descriptor's schema, else the OpenAPI
+chain, else permissive. A declared half never consults the OpenAPI chain, even when it yields no
+MCP schema.
+
+- **Input.** A root whose `type` is exactly `"object"` is the tool's `inputSchema` verbatim (plus
+  the `__path` merge on a templated route). Anything else (`true`/`false`, another type, a `type`
+  array, no `type`) is wrapped as `{"type":"object","properties":{"input":S'},"required":["input"],
+  "additionalProperties":false}`, because MCP tool arguments are always an object. `S'` is `S` with
+  every `$ref` of the form `#...` prefixed by `/properties/input`. The host's profile (no `$id`, no
+  anchors, refs resolving to subschema positions) makes that mechanical; the bridge visits only
+  schema positions (same keyword table as the host), so `const`/`enum`/`default` data is untouched.
+- **Dispatch.** `CatalogEntry.wrapped_input` marks a wrapped tool. The body is `arguments.input`
+  (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
+  Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
+- **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
+  one gives none (wrapping would change the result shape clients read).
+- **`deploy_verb`.** Takes `input_schema`/`output_schema` (any JSON Schema value; the host
+  validates). They count as options (D23): on an existing route they force an options redeploy,
+  which needs `verb-private-default`. A host without `verb-schemas` is refused with a tool error
+  naming the token, nothing sent (D22). An options redeploy carries the descriptor's schemas
+  over as compact JSON; a given argument overrides its half.
+
 ## `subscriptions/listen` (2026-07-28, restact#268)
 
 A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client

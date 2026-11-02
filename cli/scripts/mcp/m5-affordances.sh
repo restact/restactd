@@ -461,12 +461,14 @@ run_suite() {
   # A verb's own inputSchema/outputSchema wins over the OpenAPI-derived one. Needs a host with
   # the `verb-schemas` token (task 02); until it lands the deploys below are the red.
 
-  ECHO_JS='function invoke(input) { return JSON.parse(input || "null"); }'
+  # Echo the input bytes verbatim and declare them JSON: a verb returning a bare string would be
+  # sent as text/plain, so the wrapped-string echo (assertion 20) would not be a JSON string.
+  ECHO_JS='function invoke(input) { return input; }'
 
   # deploy_schema_js <route> <kind> <input-schema|""> <output-schema|""> -> RC/BODY
   deploy_schema_js() {
     local route="$1" kind="$2" ins="$3" outs="$4"
-    local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
+    local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&produces=application/json&wall_ms=30000"
     [ -n "$ins" ] && url="$url&input_schema=$(printf '%s' "$ins" | jq -sRr @uri)"
     [ -n "$outs" ] && url="$url&output_schema=$(printf '%s' "$outs" | jq -sRr @uri)"
     local out

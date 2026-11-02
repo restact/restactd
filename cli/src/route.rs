@@ -175,6 +175,8 @@ pub struct CatalogEntry {
     pub host: usize,
     pub route: String,
     pub kind: VerbKind,
+    /// The MCP tool wraps the verb input as `{"input": ...}` (ADR-0137 D8).
+    pub wrapped_input: bool,
 }
 
 /// What [`resolve_route_kind`] found for a route.

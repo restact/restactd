@@ -107,6 +107,9 @@ pub struct VerbDescriptor {
     pub runs_as: Option<String>,
     pub description: Option<String>,
     pub data_properties: Option<Value>,
+    /// Verb-declared schemas (ADR-0137, feature `verb-schemas`); advisory.
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so
