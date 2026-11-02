@@ -111,9 +111,22 @@ fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: 
 }
 
 /// A top-level `<b>/state` property (owner-written configuration, never inside
-/// `totals`) as a decimal-integer string.
-fn attr_dec(attrs: &crate::store::Attrs, key: &str) -> Option<u128> {
-    attrs.str_of(key).and_then(parse_dec)
+/// `totals`) as a decimal-integer string. Absent is `Ok(None)`; present but not a
+/// usable decimal-integer string (number, bool, null, object, array, signed/empty text)
+/// refuses `budget-unconfigured` (#882), so a malformed ceiling never reads as "none".
+fn dec_member(v: Option<&Value>, key: &str) -> Result<Option<u128>, InvokeError> {
+    match v {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(parse_dec)
+            .map(Some)
+            .ok_or_else(|| unconfigured(format!("`{key}` is not a decimal-integer string"))),
+    }
+}
+
+fn attr_dec(attrs: &crate::store::Attrs, key: &str) -> Result<Option<u128>, InvokeError> {
+    dec_member(attrs.get(key), key)
 }
 
 /// A row past which no further host
@@ -180,13 +193,22 @@ fn put_obj(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
 }
 
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
-/// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `None` when the map, the
-/// entry, or the field is absent/unusable — bounded by the root ceiling only.
-fn subject_ceiling(attrs: &crate::store::Attrs, principal: &str) -> Option<u128> {
-    let raw = attrs.str_of("subCeilings")?;
-    let v: Value = serde_json::from_str(raw).ok()?;
-    let entry = v.as_object()?.get(principal)?.as_object()?;
-    json_dec(entry, "ceilingUsdMicros")
+/// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `Ok(None)` when the map, the
+/// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
+/// only); a present-but-malformed map, caller entry or field refuses (#882). Other
+/// principals' entries are not inspected.
+fn subject_ceiling(attrs: &crate::store::Attrs, principal: &str) -> Result<Option<u128>, InvokeError> {
+    let Some(raw) = attrs.get("subCeilings") else { return Ok(None) };
+    let v: Value = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| unconfigured("`subCeilings` is not a JSON-encoded string"))?;
+    let map = v.as_object().ok_or_else(|| unconfigured("`subCeilings` is not a JSON object"))?;
+    let Some(entry) = map.get(principal) else { return Ok(None) };
+    let entry = entry
+        .as_object()
+        .ok_or_else(|| unconfigured(format!("`subCeilings` entry for {principal:?} is not an object")))?;
+    dec_member(entry.get("ceilingUsdMicros"), "subCeilings.ceilingUsdMicros")
 }
 
 fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
@@ -397,13 +419,17 @@ pub(crate) fn reserve(
         })?;
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
+        // Validate every owner-written ceiling at every tier, before any write (#882).
+        let period_seconds = attr_dec(&attrs, "periodSeconds")?;
+        let ceiling_calls = attr_dec(&attrs, "ceilingCalls")?;
+        let ceiling_usd = attr_dec(&attrs, "ceilingUsdMicros")?;
+        let sub_ceiling = subject_ceiling(&attrs, &req.principal)?;
 
         // §8 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
         let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
 
         // Amendment item 3 / §8's rollover, grid-aligned.
-        let period_seconds = attr_dec(&attrs, "periodSeconds");
         apply_rollover_if_due(&mut env, now_ms, period_seconds);
 
         // Two independent ceiling comparisons.
@@ -411,7 +437,7 @@ pub(crate) fn reserve(
         let root_reserved = json_dec0(&env, "reservedUsdMicros");
         let root_spent = json_dec0(&env, "spentUsdMicros");
 
-        if let Some(cc) = attr_dec(&attrs, "ceilingCalls") {
+        if let Some(cc) = ceiling_calls {
             if root_calls.saturating_add(1) > cc {
                 return Err(exhausted(format!(
                     "root call ceiling ({cc}) reached on {:?}",
@@ -420,7 +446,7 @@ pub(crate) fn reserve(
             }
         }
         if req.meter_tier >= 1 {
-            if let Some(cu) = attr_dec(&attrs, "ceilingUsdMicros") {
+            if let Some(cu) = ceiling_usd {
                 if root_spent.saturating_add(root_reserved).saturating_add(req.estimate_usd_micros) > cu {
                     return Err(exhausted(format!(
                         "root usd ceiling ({cu}) would be exceeded on {:?}",
@@ -428,7 +454,7 @@ pub(crate) fn reserve(
                     )));
                 }
             }
-            if let Some(sc) = subject_ceiling(&attrs, &req.principal) {
+            if let Some(sc) = sub_ceiling {
                 let (s_spent, s_reserved) = env
                     .get("bySubject")
                     .and_then(Value::as_object)
@@ -1888,14 +1914,28 @@ mod tests {
             ("unparseable", json!("5e6")),
             ("signed", json!("-1")),
             ("empty", json!("")),
+            ("bool", json!(true)),
+            ("object", json!({"a": "1"})),
+            ("array", json!(["1"])),
         ];
         for member in ["ceilingCalls", "ceilingUsdMicros", "periodSeconds"] {
             for (label, v) in &bad {
-                assert!(matches!(v, Value::Number(_) | Value::String(_)));
                 let case = format!("{member} as {label}");
                 assert_unconfigured_naming(&case, member, reserve_with(vec![(member, v.clone())]));
             }
         }
+    }
+
+    #[test]
+    fn reserve_refuses_a_malformed_ceiling_at_tier_zero_too() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), json!(5));
+        seed_state(&e, "ws/b", "alice", attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER);
+        assert_unconfigured_naming("tier 0", "ceilingUsdMicros", (r, String::new(), String::new()));
     }
 
     #[test]
