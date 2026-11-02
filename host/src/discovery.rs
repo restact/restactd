@@ -101,6 +101,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // Typed property values: a data-plane member or a `property-value` may be any JSON
         // value, canonicalized (RFC 8785) for the ETag, `filter=` and typed order. Always on.
         "typed-values",
+        // Declared input/output JSON Schemas on a verb (ADR-0137). Always on; documentation only.
+        "verb-schemas",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
@@ -619,6 +621,14 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
+    // Declared schemas (ADR-0137): public documentation like `description`, so
+    // emitted in BOTH the full and the redacted form, never gated on `redact`.
+    if let Some(v) = &vi.schemas.input {
+        desc["inputSchema"] = v.clone();
+    }
+    if let Some(v) = &vi.schemas.output {
+        desc["outputSchema"] = v.clone();
+    }
     // Declared data properties (ADR-0020), if any — omitted when none declared.
     if !vi.data_properties.is_empty() {
         let props: Vec<serde_json::Value> = vi
@@ -766,6 +776,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            schemas: Default::default(),
             elevated: None,
         };
         let state = fresh_state();
@@ -880,6 +891,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -983,6 +995,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,

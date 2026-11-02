@@ -59,7 +59,7 @@ pub(crate) struct UploadParams {
     // (`form_urlencoded`'s `decode_utf8_lossy`) — the ADR requires a
     // deployer-authored description to be REFUSED, not silently mangled, when
     // it isn't valid UTF-8. `upload_module` reads it from the raw query string
-    // instead (`RawQuery` + `strict_decode_description`), so it gets this
+    // instead (`RawQuery` + `strict_decode_param`), so it gets this
     // host's own non-lossy decode.
 }
 
@@ -68,6 +68,24 @@ pub(crate) struct UploadParams {
 /// server may accept longer text and still validate), so this is purely this
 /// host's own deploy-time policy.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
+
+/// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
+const MAX_VERB_SCHEMA_BYTES: usize = 8192;
+
+/// Decode, bound, parse and profile-check one schema upload param (ADR-0137 D1/D2):
+/// UTF-8, then size, then JSON, then `verb_schema::validate_schema`. Empty = none.
+fn decode_schema_param(raw_query: Option<&str>, name: &str) -> Result<Option<serde_json::Value>, String> {
+    let Some(text) = strict_decode_param(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))? else {
+        return Ok(None);
+    };
+    if text.len() > MAX_VERB_SCHEMA_BYTES {
+        return Err(format!("{name} exceeds {MAX_VERB_SCHEMA_BYTES} bytes (got {})", text.len()));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{name} is not JSON: {e}"))?;
+    crate::verb_schema::validate_schema(&v).map_err(|e| format!("{name} is not a valid verb schema: {e}"))?;
+    Ok(Some(v))
+}
 
 /// ADR-0109 D6(c): is the verb at `route` a reserved lifecycle hook
 /// (`onCreate`/`onChange`/`onDelete`, ADR-0035)? The name is the route's leaf
@@ -98,14 +116,14 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// `Query<UploadParams>`'s own `serde_urlencoded` path already treats every
 /// OTHER param name (no host code anywhere in this file percent-decodes a
 /// query KEY, only values).
-fn strict_decode_description(raw_query: Option<&str>) -> Result<Option<String>, ()> {
+fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
     let Some(raw_query) = raw_query else {
         return Ok(None);
     };
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
-        if key != "description" {
+        if key != name {
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
@@ -605,7 +623,7 @@ pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
     p: Query<UploadParams>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
-    // strictly (see `strict_decode_description`) instead of through
+    // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
     raw_query: RawQuery,
     headers: HeaderMap,
@@ -805,14 +823,14 @@ async fn upload_module_inner(
     };
     // Verb description (ADR-0102 D1, S1 fix-forward): decoded strictly from
     // the raw query string — invalid UTF-8 is REFUSED, never silently
-    // replaced with U+FFFD (see `strict_decode_description`'s doc comment for
+    // replaced with U+FFFD (see `strict_decode_param`'s doc comment for
     // why this can't go through `Query<UploadParams>`). An empty value means
     // absent — `description=` declares none, exactly like an omitted
     // parameter. Over the bound: refuse rather than truncate (the deployer's
     // own text, not the host's to trim); the bound is counted on the
     // strictly-decoded `String`'s own byte length, i.e. after both the `+`
     // and percent decoding steps.
-    let description = match strict_decode_description(raw_query.as_deref()) {
+    let description = match strict_decode_param(raw_query.as_deref(), "description") {
         Err(()) => {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -834,6 +852,15 @@ async fn upload_module_inner(
             Some(d)
         }
     };
+
+    // Declared schemas (ADR-0137): refused before any deploy side effect.
+    let mut schemas = crate::registry::VerbSchemas::default();
+    for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
+        match decode_schema_param(raw_query.as_deref(), name) {
+            Ok(v) => *slot = v,
+            Err(detail) => return problem(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb),
+        }
+    }
 
     // ADR-0108 D10: the only precondition `POST /v1/modules` accepts is
     // `If-None-Match: *` (create-only). Any other `If-None-Match`, or any
@@ -872,6 +899,7 @@ async fn upload_module_inner(
         grant_llm,
         produces: p.produces.clone(),
         description,
+        schemas,
         runs_as_owner,
         invoker_grant,
         paused: false,
@@ -2577,6 +2605,7 @@ mod store_error_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,

@@ -50,6 +50,7 @@ fn opts(kind: VerbKind) -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,
         paused: false,

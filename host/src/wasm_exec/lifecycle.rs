@@ -647,6 +647,7 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 description: rec.description.clone(),
+                schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone(), output: rec.output_schema.clone() },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,

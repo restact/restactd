@@ -101,6 +101,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -143,6 +144,8 @@ impl BootVerb {
             granted_llm,
             produces,
             description,
+            input_schema,
+            output_schema,
             source_sha256,
             data_properties,
             runs_as_owner,
@@ -174,6 +177,8 @@ impl BootVerb {
             && *granted_llm == llm
             && *produces == o.produces
             && *description == o.description
+            && *input_schema == o.schemas.input
+            && *output_schema == o.schemas.output
             && *runs_as_owner == o.runs_as_owner
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused

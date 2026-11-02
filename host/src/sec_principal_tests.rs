@@ -240,6 +240,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
                         grant_llm: false,
                         produces: None,
                         description: None,
+                        schemas: Default::default(),
                         runs_as_owner: false,
                         invoker_grant: false,
                         paused: false,
