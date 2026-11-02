@@ -467,12 +467,12 @@ run_suite() {
 
   # deploy_schema_js <route> <kind> <input-schema|""> <output-schema|""> -> RC/BODY
   deploy_schema_js() {
-    local route="$1" kind="$2" ins="$3" outs="$4" src="${5:-$ECHO_JS}"
+    local route="$1" kind="$2" ins="$3" outs="$4"
     local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&produces=application/json&wall_ms=30000"
     [ -n "$ins" ] && url="$url&input_schema=$(printf '%s' "$ins" | jq -sRr @uri)"
     [ -n "$outs" ] && url="$url&output_schema=$(printf '%s' "$outs" | jq -sRr @uri)"
     local out
-    out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$src" "$url")
+    out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$ECHO_JS" "$url")
     RC="${out##*$'\n'}"
     BODY="${out%$'\n'*}"
   }
@@ -481,10 +481,7 @@ run_suite() {
   OBJ_OUT='{"type":"object","properties":{"q":{"type":"string"}}}'
   deploy_schema_js "demo:typedObj" function "$OBJ_IN" "$OBJ_OUT"
   if [ "$RC" = 201 ]; then ok "seed demo:typedObj with input_schema+output_schema (201)"; else bad "seed demo:typedObj ($RC): $BODY"; fi
-  # The host's generated OpenAPI gives every tool an object outputSchema, and the bridge turns a
-  # non-object body from such a tool into a tool error, so this verb echoes {"echo": <input>}.
-  STR_JS='function invoke(input) { return "{\"echo\":" + input + "}"; }'
-  deploy_schema_js "demo:typedStr" function '{"type":"string"}' "" "$STR_JS"
+  deploy_schema_js "demo:typedStr" function '{"type":"string"}' ""
   if [ "$RC" = 201 ]; then ok "seed demo:typedStr with a string input_schema (201)"; else bad "seed demo:typedStr ($RC): $BODY"; fi
 
   # The OpenAPI fixture does not mention these routes; a declared schema must still be used
@@ -513,12 +510,13 @@ run_suite() {
     bad "demo__typedStr should be the {input} wrapper ($BODY)"
   fi
 
-  # 20. tools/call on the wrapper: {"input":"hello"} sends the bare JSON string "hello" as the body.
+  # 20. tools/call on the wrapper: {"input":"hello"} returns the echoed JSON string.
   mcp_req tools/call '{"name":"demo__typedStr","arguments":{"input":"hello"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      .result.isError != true and (.result.structuredContent == {"echo":"hello"})
+      .result.isError != true and ((.result.content[0].text | fromjson?) == "hello")
+      and (.result.structuredContent == null)
     ' >/dev/null 2>&1; then
-    ok "demo__typedStr call {input:\"hello\"} sends the bare JSON string \"hello\" as the body (unwrapped)"
+    ok "demo__typedStr call {input:\"hello\"} echoes the JSON string \"hello\" (body unwrapped)"
   else
     bad "demo__typedStr call should echo \"hello\" ($BODY)"
   fi

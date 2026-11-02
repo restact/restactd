@@ -492,8 +492,10 @@ pub fn build_catalog_with_gates(
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
         let mut tool = Tool::new(name.clone(), description, input_schema);
+        let mut declared_output = false;
         tool.output_schema = match &verb.output_schema {
             Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
+                declared_output = true;
                 Some(Arc::new(o.clone()))
             }
             Some(_) => None,
@@ -506,7 +508,7 @@ pub fn build_catalog_with_gates(
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
         }
-        let has_output_schema = tool.output_schema.is_some();
+        let declared_output_schema = tool.output_schema.is_some() && declared_output;
         tools.push(tool);
         by_name.insert(
             name,
@@ -515,7 +517,7 @@ pub fn build_catalog_with_gates(
                 route: route.to_string(),
                 kind,
                 wrapped_input,
-                has_output_schema,
+                declared_output_schema,
             },
         );
     }
@@ -1307,7 +1309,7 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     result
 }
 
-/// The result for a tool that advertises an MCP `outputSchema` (ADR-0137 D8): strict clients
+/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
 /// reject a result without an object `structuredContent`, so a non-object body (string, array,
 /// empty, or the host's `{"$raw": ...}` wrapper for non-JSON) is a tool error. The body text is
 /// kept for debugging. An object body passes through unvalidated.
@@ -3978,6 +3980,21 @@ mod tests {
         let ok = object_output_result(json!({"a": 1}), "demo:x");
         assert_ne!(ok.is_error, Some(true));
         assert_eq!(ok.structured_content, Some(json!({"a": 1})));
+    }
+
+    /// Only a DECLARED outputSchema marks the entry; an OpenAPI-derived one must not turn a
+    /// text/HTML-returning verb into a tool error.
+    #[test]
+    fn only_a_declared_output_schema_enables_the_call_time_check() {
+        let declared = doc_with_declared("demo:d", None, Some(json!({"type": "object"})));
+        let c = build_catalog(&[hd(0, "default", &declared)], false, true, true);
+        assert!(c.by_name["demo__d"].declared_output_schema);
+        let plain = doc_with_declared("demo:p", None, None);
+        let c = build_catalog(&[hd(0, "default", &plain)], false, true, true);
+        assert!(!c.by_name["demo__p"].declared_output_schema);
+        let non_object = doc_with_declared("demo:s", None, Some(json!({"type": "string"})));
+        let c = build_catalog(&[hd(0, "default", &non_object)], false, true, true);
+        assert!(!c.by_name["demo__s"].declared_output_schema);
     }
 
     #[test]

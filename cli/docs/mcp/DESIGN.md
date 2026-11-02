@@ -1736,11 +1736,12 @@ MCP schema.
 
 Schemas are advisory (the host does not enforce them) and the bridge does not validate bodies. A
 non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
-object); the single text block still holds the body. A tool that advertises an `outputSchema`
-(`CatalogEntry.has_output_schema`) is checked at call time (maintainer ruling, 2026-11-02): a body
+object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
+(`CatalogEntry.declared_output_schema`) is checked at call time (maintainer ruling, 2026-11-02): a body
 that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
 error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
 debugging, because strict clients reject such a result. An object body passes through unvalidated.
+An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
 `deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
 that half and the descriptor's is not carried over). A root `$schema` is stripped from a wrapped
 input schema (2020-12 allows it only at a resource root).
