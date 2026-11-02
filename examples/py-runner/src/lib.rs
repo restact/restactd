@@ -415,7 +415,28 @@ fn monty_to_pv(r: ObjectRef<'_>) -> Result<object::PropertyValue, String> {
     if is_none(r) {
         return Err("a property value must not be None (use obj.remove to delete a property)".to_string());
     }
+    check_pv(r, 0)?;
     to_json(&r.to_owned()).map(object::PropertyValue::Json)
+}
+
+/// Refuse any node outside the stored-value mapping (nested None, bool, int, finite float, str,
+/// list, dict with str keys) so the output-only `$`-tags are never persisted.
+fn check_pv(r: ObjectRef<'_>, depth: usize) -> Result<(), String> {
+    if depth >= MAX_JSON_DEPTH {
+        return Err("value is nested too deeply".to_string());
+    }
+    match unstable::node(r) {
+        MontyNode::None | MontyNode::Bool(_) | MontyNode::Int(_) | MontyNode::BigInt(_) | MontyNode::String(_) => Ok(()),
+        MontyNode::Float(f) if f.is_finite() => Ok(()),
+        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1)),
+        MontyNode::Dict(_) => r.pairs().unwrap_or_default().into_iter().try_for_each(|(k, v)| {
+            if k.as_str().is_none() {
+                return Err("a property value's dict keys must be str".to_string());
+            }
+            check_pv(v, depth + 1)
+        }),
+        _ => Err("a property value may only be bool, int, finite float, str, list or dict with str keys".to_string()),
+    }
 }
 
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
@@ -1369,6 +1390,12 @@ mod tests {
             ("set_one", "obj.set('k')"),
             ("set_none_args", "obj.set()"),
             ("set_value_none", "obj.set('k', None)"),
+            ("set_value_tuple", "obj.set('k', (1, 2))"),
+            ("set_value_int_key_dict", "obj.set('k', {1: 'a'})"),
+            ("set_value_nan", "obj.set('k', float('nan'))"),
+            ("set_value_bytes_in_list", "obj.set('k', [b'x'])"),
+            ("set_at_value_none", "obj.set_at('p', 'n', None)"),
+            ("set_at_if_value_none", "obj.set_at_if('p', 'n', None)"),
             ("set_name_none", "obj.set(None, 'v')"),
             ("set_three", "obj.set('k', 'v', 'x')"),
             ("set_unknown_kwarg", "obj.set('k', 'v', bogus=1)"),
