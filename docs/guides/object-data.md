@@ -244,7 +244,7 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
-A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects (ADR-0136). Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
+A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
 

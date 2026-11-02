@@ -132,7 +132,7 @@ curl localhost:8080/v1/pages/home
 
 The deploy URL spells `{id}` as `%7Bid%7D` so the query string stays valid. The `-g` flag stops curl from treating braces as a glob in the other commands.
 
-Property values are typed (ADR-0136). `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
+Property values are typed. `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
 
 **Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
 

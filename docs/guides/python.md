@@ -119,7 +119,7 @@ curl localhost:8080/v1/guests/g1
 {"visits":2}
 ```
 
-Property values are typed (ADR-0136). `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+Property values are typed. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
 
 **Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
 
