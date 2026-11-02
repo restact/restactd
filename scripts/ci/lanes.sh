@@ -36,6 +36,10 @@ elif command -v gtimeout >/dev/null 2>&1; then TO="gtimeout --kill-after=30 $TMO
 fi
 
 port_of() { local kv; for kv in $LANE_PORTS; do [ "${kv%%=*}" = "$1" ] && { echo "${kv#*=}"; return; }; done; }
+# An unresolved lane port would make the port-scoped cleanup fall back to 8080 and kill a dev host.
+for _l in warmup A B C; do
+  case "$(port_of "$_l")" in ''|*[!0-9]*) echo "lanes.sh: LANE_PORTS has no numeric port for lane $_l: $LANE_PORTS" >&2; exit 2 ;; esac
+done
 # serial mode runs everything on the warmup block
 eff_port() { if [ "$NLANES" = 1 ]; then port_of warmup; else port_of "$1"; fi; }
 
