@@ -177,7 +177,7 @@ main() {
   local tmp=""
   if [ -z "$checksums_file" ]; then
     [ -n "$repo" ] || repo="$(default_repo)" || exit 1
-    tmp="$(mktemp -d)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/update-restact-pins.XXXXXX")"
     # Double-quoted (not '...') so "$tmp" expands NOW, at trap-registration
     # time, baking the literal path into the trap command. `tmp` is `local` to
     # this function, and an EXIT trap set here still fires after `main`

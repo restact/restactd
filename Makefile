@@ -219,7 +219,7 @@ sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warni
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
 
 .PHONY: check-wit-contract
-check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need Chris's approval); re-bless only a declaration change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
+check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update (restact#374)
 	./scripts/check-wit-contract-selftest.sh
 	./scripts/check-wit-contract.sh
 

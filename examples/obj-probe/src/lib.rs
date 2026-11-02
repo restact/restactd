@@ -5,6 +5,12 @@
 //!   set <key> <value...>   -> object::set(key, value)        -> "ok"
 //!   get <key>              -> object::get(key)                -> value | "<none>"
 //!   getat <path> <key>     -> object::get-at(path, key)       -> value | "<none>"
+//!   setj <key> <json>      -> object::set(key, json(<json>))  -> "ok"   (typed values, ADR-0136)
+//!   setatj <path> <key> <json>  -> object::set-at(.., json(<json>))
+//!   gett <key>             -> "text:<s>" | "json:<canonical>" | "<none>"
+//!   getatt <path> <key>    -> get-at, rendered the same way
+//!   cas <path> <key> <new-json> <exp>  -> set-at-if(.., json(<new-json>), <exp>), <exp> = - | t:<text> | j:<json>
+//!   qry <prefix> <order_by|-> <desc 0|1> <limit> -> one line per row "<path> ov=<kind>:<text> <k>=<kind>:<text>,.."
 //!   call <route> <rest...> -> compose::invoke(route, rest)    -> callee output
 //!
 //! The `call` form lets a test compose two object-mutating verbs to prove the
@@ -18,6 +24,27 @@ use bindings::rest_act::plugin::object;
 use bindings::{Guest, InvocationError, Payload};
 
 struct Component;
+
+fn kt(v: &object::PropertyValue) -> String {
+    match v {
+        object::PropertyValue::Text(s) => format!("text:{s}"),
+        object::PropertyValue::Json(s) => format!("json:{s}"),
+    }
+}
+
+fn kt_opt(v: Option<object::PropertyValue>) -> String {
+    v.map_or_else(|| "<none>".into(), |v| kt(&v))
+}
+
+fn txt(v: object::PropertyValue) -> String {
+    match v {
+        object::PropertyValue::Text(s) | object::PropertyValue::Json(s) => s,
+    }
+}
+
+fn js(s: &str) -> object::PropertyValue {
+    object::PropertyValue::Json(s.to_string())
+}
 
 fn err(code: &str, msg: &str) -> InvocationError {
     InvocationError { code: code.to_string(), message: msg.to_string() }
@@ -44,15 +71,15 @@ impl Guest for Component {
                 let mut p = rest.splitn(2, ' ');
                 let key = p.next().unwrap_or("");
                 let val = p.next().unwrap_or("");
-                object::set(key, val).map_err(|e| InvocationError { code: e.code, message: e.message })?;
+                object::set(key, &object::PropertyValue::Text(val.to_string())).map_err(|e| InvocationError { code: e.code, message: e.message })?;
                 Ok(b"ok".to_vec())
             }
-            "get" => Ok(object::get(rest.trim()).unwrap_or_else(|| "<none>".into()).into_bytes()),
+            "get" => Ok(object::get(rest.trim()).map_or_else(|| "<none>".into(), txt).into_bytes()),
             "getat" => {
                 let mut p = rest.splitn(2, ' ');
                 let path = p.next().unwrap_or("");
                 let key = p.next().unwrap_or("").trim();
-                Ok(object::get_at(path, key).unwrap_or_else(|| "<none>".into()).into_bytes())
+                Ok(object::get_at(path, key).map_or_else(|| "<none>".into(), txt).into_bytes())
             }
             // ADR-0033: write a property on ANOTHER object by path (cross-object
             // write-policy intersection). `setat <path> <key> <value...>`.
@@ -61,7 +88,7 @@ impl Guest for Component {
                 let path = p.next().unwrap_or("");
                 let key = p.next().unwrap_or("");
                 let val = p.next().unwrap_or("");
-                object::set_at(path, key, val)
+                object::set_at(path, key, &object::PropertyValue::Text(val.to_string()))
                     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
                 Ok(b"ok".to_vec())
             }
@@ -80,6 +107,53 @@ impl Guest for Component {
                 Some((ct, b)) => format!("type={} len={}", ct, b.len()).into_bytes(),
                 None => b"<none>".to_vec(),
             }),
+            "setj" => {
+                let (key, val) = rest.split_once(' ').unwrap_or((rest, ""));
+                object::set(key, &js(val)).map_err(|e| InvocationError { code: e.code, message: e.message })?;
+                Ok(b"ok".to_vec())
+            }
+            "setatj" => {
+                let mut p = rest.splitn(3, ' ');
+                let path = p.next().unwrap_or("");
+                let key = p.next().unwrap_or("");
+                let val = p.next().unwrap_or("");
+                object::set_at(path, key, &js(val)).map_err(|e| InvocationError { code: e.code, message: e.message })?;
+                Ok(b"ok".to_vec())
+            }
+            "gett" => Ok(kt_opt(object::get(rest.trim())).into_bytes()),
+            "getatt" => {
+                let (path, key) = rest.split_once(' ').unwrap_or((rest, ""));
+                Ok(kt_opt(object::get_at(path, key.trim())).into_bytes())
+            }
+            "cas" => {
+                let mut p = rest.splitn(4, ' ');
+                let (path, key, new, exp) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or("").trim());
+                let expected = match exp {
+                    "-" => None,
+                    e if e.starts_with("t:") => Some(object::PropertyValue::Text(e[2..].to_string())),
+                    e if e.starts_with("j:") => Some(js(&e[2..])),
+                    _ => return Err(err("invalid-input", "cas expected: - | t:<text> | j:<json>")),
+                };
+                object::set_at_if(path, key, &js(new), expected.as_ref())
+                    .map_err(|e| InvocationError { code: e.code, message: e.message })?;
+                Ok(b"ok".to_vec())
+            }
+            "qry" => {
+                let w: Vec<&str> = rest.split(' ').collect();
+                let order = w.get(1).copied().filter(|o| *o != "-");
+                let desc = w.get(2).copied() == Some("1");
+                let limit = w.get(3).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+                let page = object::query(w.first().copied().unwrap_or(""), order, desc, None, limit, None);
+                let lines: Vec<String> = page
+                    .objects
+                    .iter()
+                    .map(|o| {
+                        let props: Vec<String> = o.properties.iter().map(|(k, v)| format!("{k}={}", kt(v))).collect();
+                        format!("{} ov={} {}", o.path, kt(&o.order_value), props.join(","))
+                    })
+                    .collect();
+                Ok(lines.join("\n").into_bytes())
+            }
             "call" => {
                 let mut p = rest.splitn(2, ' ');
                 let route = p.next().unwrap_or("");
@@ -90,7 +164,7 @@ impl Guest for Component {
             }
             _ => Err(err(
                 "invalid-input",
-                "commands: set|get|getat|setat|shape|shapeat|bytes|bytesat|call",
+                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|call",
             )),
         }
     }

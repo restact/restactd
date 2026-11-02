@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 44 tokens, and 45 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 45 tokens, and 46 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -19,6 +19,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-private-default` | A new verb is owner-only until the deployer widens its policy. | **default** | [Authoring reference](../authoring-verbs.md) |
 | `verb-conditional-requests` | `ETag` and `If-Match` on verb code, policy and property writes, and `If-None-Match: *` to create without replacing. | **default** | [HTTP API](../http-api.md) |
 | `verb-history` | `GET :verb/history` and `POST :verb/rollback`: the deployment history of a verb and a rollback to an earlier version. | **default** | [HTTP API](../http-api.md) |
+| `verb-schemas` | `POST /v1/modules` takes `input_schema` and `output_schema` (JSON Schema 2020-12, at most 8 KiB each), carried as `inputSchema` and `outputSchema` in discovery and typing `/openapi.json` and the `restact mcp` tools. Advisory; never enforced. | **default** | [HTTP API](../http-api.md) |
 | `source-languages` | At least one source language besides `application/wasm` is accepted on upload. The accepted types are in `acceptedSourceLanguages`. | opt-in: start the host with the JavaScript runner, the Python runner, or both built | [Language tiers](../concepts/language-tiers.md) |
 | `presentation-verbs` | A function verb with `produces=application/vnd.restact.ui+json` returns a declarative UI document. | **default** | [HTTP API](../http-api.md) |
 | `openapi-document` | `service.openapi` points at `/openapi.json`, a generated OpenAPI 3.1 description of the live surface. | **default** | [HTTP API](../http-api.md) |
@@ -50,6 +51,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
 | `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-remove` | A verb can remove a property with `remove` and `remove-at`, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
+| `typed-values` | A property value is any JSON value, not only a string: the data plane stores and returns numbers, booleans, arrays and objects as sent, and a verb reads and writes them typed. A host without the token refuses non-string members, refuses typed writes with `invalid-input` and returns only text. | **default** | [Store and query object data](../guides/object-data.md) |
 | `put-null-removes` | A `null` member in a `PUT` body removes that property, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |

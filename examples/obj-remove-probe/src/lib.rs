@@ -23,7 +23,18 @@ mod bindings;
 use bindings::rest_act::plugin::{compose, object};
 use bindings::{Guest, InvocationError, Payload};
 
+/// The text of a property value of either kind (a string raw, other JSON in canonical form).
+fn txt(v: object::PropertyValue) -> String {
+    match v {
+        object::PropertyValue::Text(s) | object::PropertyValue::Json(s) => s,
+    }
+}
+
 struct Component;
+
+fn tx(s: &str) -> object::PropertyValue {
+    object::PropertyValue::Text(s.to_string())
+}
 
 fn line_err(e: object::InvocationError) -> String {
     format!("ERR:{}:{}", e.code, e.message)
@@ -45,15 +56,15 @@ impl Guest for Component {
             let w: Vec<&str> = line.split(' ').collect();
             let arg = |i: usize| w.get(i).copied().unwrap_or("");
             let res = match w[0] {
-                "set" => unit(object::set(arg(1), arg(2))),
-                "get" => object::get(arg(1)).unwrap_or_else(|| "<none>".into()),
+                "set" => unit(object::set(arg(1), &tx(arg(2)))),
+                "get" => object::get(arg(1)).map_or_else(|| "<none>".into(), txt),
                 "rm" => unit(object::remove(arg(1))),
-                "setat" => unit(object::set_at(arg(1), arg(2), arg(3))),
-                "getat" => object::get_at(arg(1), arg(2)).unwrap_or_else(|| "<none>".into()),
+                "setat" => unit(object::set_at(arg(1), arg(2), &tx(arg(3)))),
+                "getat" => object::get_at(arg(1), arg(2)).map_or_else(|| "<none>".into(), txt),
                 "rmat" => unit(object::remove_at(arg(1), arg(2))),
                 "setatif" => {
-                    let expected = if arg(4) == "-" { None } else { Some(arg(4)) };
-                    unit(object::set_at_if(arg(1), arg(2), arg(3), expected))
+                    let expected = if arg(4) == "-" { None } else { Some(tx(arg(4))) };
+                    unit(object::set_at_if(arg(1), arg(2), &tx(arg(3)), expected.as_ref()))
                 }
                 "shape" => format!("props=[{}]", object::shape().properties.join(",")),
                 "call" => {

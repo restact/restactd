@@ -28,7 +28,7 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
 }
 
 /// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
-/// `not-found` instead (the bare-path accessor arm, ADR-0136 A3) reads a typed marker, never the
+/// `not-found` instead (the bare-path accessor arm, ADR-0138 A3) reads a typed marker, never the
 /// rendered body.
 #[derive(Clone, Copy)]
 pub(crate) struct VerbNotDeployedMarker;
@@ -83,9 +83,9 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
         Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
-        // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0136 D7).
+        // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0138 D7).
         NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "not found".into()),
-        // The route resolves to no verb (ADR-0136 D1): a fixed host sentence, nothing interpolated.
+        // The route resolves to no verb (ADR-0138 D1): a fixed host sentence, nothing interpolated.
         VerbNotDeployed => (StatusCode::NOT_FOUND, "verb-not-deployed".into(), "no verb deployed".into()),
         // A guest-returned error: when the guest faithfully propagates a
         // sub-invocation's host failure, its code is reserved — honor the

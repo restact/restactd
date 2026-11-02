@@ -79,7 +79,7 @@ discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` ru
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `CORE/OBJBIND-TOKEN`, `CORE/OBJBIND-IMPLICIT-DELETE`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
-description item is `OPT/VERB-DESCRIPTION`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
+description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the secret-value check.
 
 ## Status

@@ -7,7 +7,7 @@ summary: >-
   the caller named only: a verb's result carrying it is answered not-found. Resolution reads only
   the verb registry, which discovery already lists, so it reveals nothing new. No WIT change.
 ---
-# ADR-0136 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
+# ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
 Proposed 2026-10-30; accepted 2026-10-30. Chris approved the standard change on 2026-10-29
 (stackumi/restact#30, ruling on stackumi/stackumi#746), and on 2026-10-30 accepted this design as
@@ -285,7 +285,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
    never means that. A verb that ran never passes the code to its caller, which gets not-found
    instead, so a composing verb may read verb-not-deployed, and only that, as "nothing is deployed
    there". Without the token an absent verb is answered not-found, which a client cannot tell from
-   a refusal. | provisional | draft §Errors, §Composition; ADR-0136 |`
+   a refusal. | provisional | draft §Errors, §Composition; ADR-0138 |`
 7. **No change** to §IANA (the Error Codes registry is seeded from the §Errors table) or Appendix
    WIT. In this repo, add the token to the `featureToken` enum of
    `openapi/x-restact-extension.schema.json` and run `python3 openapi/scripts/validate.py`. The

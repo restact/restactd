@@ -40,7 +40,7 @@ discovery descriptor.
 
 | What | Request | Notes |
 |---|---|---|
-| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties, a `null` member removes one; per-property write ACL + `final` honored |
+| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
 | Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
@@ -67,7 +67,7 @@ Deploy a new verb:
 
 ```
 POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
-     [&description=<text>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
+     [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
      [&object=deny][&compose=deny][&event=deny][&llm=deny]
 Content-Type: application/wasm | text/javascript | text/x-python
@@ -80,7 +80,7 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 |---|---|---|---|
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers (omitted actions keep their value) → `204`; bad matcher → `400` | — |
-| `…:<verb>/meta` | owner, kind, limits, caps, call graph, description (if declared) | — | — |
+| `…:<verb>/meta` | owner, kind, limits, caps, call graph, description, inputSchema, outputSchema (each if declared) | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
@@ -113,7 +113,7 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | What | Request |
 |---|---|
 | Service manifest | `GET /.well-known/restact` |
-| Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too) |
+| Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too; a verb with declared schemas has them once under `components.schemas`) |
 | Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |

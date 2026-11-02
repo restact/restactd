@@ -4,7 +4,7 @@
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-verb-types.py"
-base="$(mktemp -d)"; trap 'rm -rf "$base"' EXIT
+base="$(mktemp -d "${TMPDIR:-/tmp}/check-verb-types-test.XXXXXX")"; trap 'rm -rf "$base"' EXIT
 t=""
 
 mkfix() {

@@ -10,8 +10,8 @@ WT=$(cd "$POC/../../.." && pwd)
 HOST_PORT="${HOST_PORT:-9348}"
 BR_PORT="${BR_PORT:-9349}"
 PER="${PER:-1100}"
-LOGDIR=$(mktemp -d)
-DATA=$(mktemp -d)
+LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/poc-stalled-listener.XXXXXX")
 PIDS=()
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done

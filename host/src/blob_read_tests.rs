@@ -10,7 +10,7 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd blob_read`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -54,13 +54,13 @@ impl Store for CountingStore {
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> { self.inner.put_attrs(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
@@ -105,6 +105,7 @@ fn opts(media: &str) -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,
         paused: false,

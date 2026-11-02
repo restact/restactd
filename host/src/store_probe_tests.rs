@@ -9,9 +9,9 @@ use crate::store::{FsStore, MemStore, Probe, Store};
 
 fn put(s: &dyn Store, path: &str, owner: Option<&str>) {
     let mut a = BTreeMap::new();
-    a.insert("k".to_string(), "v".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     if let Some(o) = owner {
-        a.insert("$owner".to_string(), o.to_string());
+        a.insert("$owner".to_string(), serde_json::Value::from(o.to_string()));
     }
     s.put_attrs(path, &a).unwrap();
 }

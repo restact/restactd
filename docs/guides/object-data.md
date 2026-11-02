@@ -11,7 +11,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
 ## Write, read and delete an object
 
-1. Store properties with `PUT`. The body is a JSON object whose members are strings, or `null` to remove a property, and the write merges into whatever is already there.
+1. Store properties with `PUT`. The body is a JSON object whose members are any JSON value (stored typed), or `null` to remove a property, and the write merges into whatever is already there.
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
@@ -244,7 +244,7 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
-Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) when you order by them. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
+A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
 

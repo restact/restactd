@@ -44,7 +44,7 @@ A verb can read the concrete path of the object it is bound to, so it can addres
 
 ## Object data as a plain noun
 
-A path without a verb is the object's data. It is a JSON object of string-valued properties.
+A path without a verb is the object's data. It is a JSON object of typed properties (any JSON value; a top-level `null` removes one).
 
 ```sh
 curl -X PUT -H 'Content-Type: application/json' \

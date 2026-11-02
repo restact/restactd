@@ -27,7 +27,7 @@ Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE
 with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
 only links the imports a component actually declares, so deny-by-default falls out of the linker
 for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the plugin world: `wit/world.wit`
-(`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need Chris's approval; ADR-0116), and new capabilities are added additively in
+(`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need a maintainer's approval; ADR-0116), and new capabilities are added additively in
 sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
 
 The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
@@ -48,4 +48,4 @@ with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.
 component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace and outside the
 graph) interprets the stored source under the same limits (ADR-0024/0025). Native verbs
 (ADR-0052) are a `DeployedVerb` kind dispatched to a host fn through `wasm_exec/native.rs`'s
-`NativeCtx`, and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).
+`NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).

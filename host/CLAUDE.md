@@ -77,7 +77,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   so a function's advertised call graph stays function-only. The declared call list may include
   **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
   verb of that name; actions only — a function with a wildcard is a deploy `400`; `call_allowed` in
-  `types.rs`). **Absent routes (ADR-0136, feature `verb-not-deployed`):** `resolve_route_def` is the one
+  `types.rs`). **Absent routes (ADR-0138, feature `verb-not-deployed`):** `resolve_route_def` is the one
   resolution step (`NotFound` for an unaddressable object part, `VerbNotDeployed` when no definition
   resolves); `invoke_core` mints the variant for its own route only and rewrites a `verb-not-deployed`
   from the verb that ran to `not-found`, at every frame, so no verb can tell its caller the route it was
@@ -146,6 +146,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal; the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
+  `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule
+  (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`)
+  that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the

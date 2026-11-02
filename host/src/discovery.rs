@@ -98,6 +98,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
         "put-null-removes",
+        // Typed property values: a data-plane member or a `property-value` may be any JSON
+        // value, canonicalized (RFC 8785) for the ETag, `filter=` and typed order. Always on.
+        "typed-values",
+        // Declared input/output JSON Schemas on a verb (ADR-0137). Always on; documentation only.
+        "verb-schemas",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
@@ -137,7 +142,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // an action may declare a dynamic edge to any object's verb of that name.
         "compose-patterns",
         // A route that resolves to no verb answers `404 verb-not-deployed`, and a verb that ran never
-        // passes that code up (ADR-0136). Unconditional, with no off-switch.
+        // passes that code up (ADR-0138). Unconditional, with no off-switch.
         "verb-not-deployed",
         // `?runs_as=owner` deploy opt-in (ADR-0044): the verb executes with its
         // owner's authority (execute policy still gates the real caller).
@@ -619,6 +624,14 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
+    // Declared schemas (ADR-0137): public documentation like `description`, so
+    // emitted in BOTH the full and the redacted form, never gated on `redact`.
+    if let Some(v) = &vi.schemas.input {
+        desc["inputSchema"] = (**v).clone();
+    }
+    if let Some(v) = &vi.schemas.output {
+        desc["outputSchema"] = (**v).clone();
+    }
     // Declared data properties (ADR-0020), if any — omitted when none declared.
     if !vi.data_properties.is_empty() {
         let props: Vec<serde_json::Value> = vi
@@ -766,6 +779,10 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            schemas: crate::registry::VerbSchemas {
+                input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
+                output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
+            },
             elevated: None,
         };
         let state = fresh_state();
@@ -779,6 +796,54 @@ mod tests {
         );
         // Sanity: this test is only meaningful if `description` actually appeared.
         assert!(desc.get("description").is_some(), "{desc}");
+    }
+
+    /// ADR-0137 D6: the feature token is advertised unconditionally and declared in the schema enum.
+    #[test]
+    fn verb_schemas_token_is_advertised_and_declared() {
+        let state = fresh_state();
+        assert!(super::service_config_json(&state)["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .any(|f| f == "verb-schemas"));
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("schema");
+        let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
+        assert!(tokens.iter().any(|t| t == "verb-schemas"), "featureToken lacks verb-schemas");
+    }
+
+    /// ADR-0137 D6.1 (sibling of T8): a LIVE descriptor carrying both schemas emits only keys
+    /// `$defs.verb` declares, and the schema members exist. Driven over HTTP so it does not
+    /// depend on the carrier struct's shape.
+    #[tokio::test]
+    async fn descriptor_with_schemas_is_declared_in_the_x_restact_schema() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("schema");
+        let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
+        let state = fresh_state();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .unwrap();
+        let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        assert_eq!(status, 201, "deploy with schemas");
+        let desc = super::verb_descriptor_json(&state, &state.exec.verb_info("t9:probe").expect("deployed"));
+        assert_eq!(desc["inputSchema"], serde_json::json!({"type": "object"}), "{desc}");
+        assert_eq!(desc["outputSchema"], serde_json::json!({"type": "string"}), "{desc}");
+        for k in desc.as_object().unwrap().keys() {
+            assert!(declared.contains_key(k), "$defs.verb does not declare `{k}`: {desc}");
+        }
     }
 
     fn features(state: &std::sync::Arc<crate::app_state::AppState>) -> Vec<String> {
@@ -832,6 +897,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -935,6 +1001,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,

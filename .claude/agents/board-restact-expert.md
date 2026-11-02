@@ -27,7 +27,7 @@ implementation be able to build this from the draft alone?); the `rest-act:plugi
 world and additive-only evolution; ADR status honesty (`proposed` is not `accepted`; what strands
 if one reverses); and downstream burden — what stackumi (which pins this repo by rev and records
 every bump in its `docs/host-changes.md`) and the `restact mcp` bridge must change, and whether that cost
-is stated. Spec changes need Chris's approval first.
+is stated. Spec changes need a maintainer's approval first.
 
 ## Board conduct (all members share these rules)
 
@@ -46,7 +46,7 @@ is stated. Spec changes need Chris's approval first.
   amendment>`, or `object: <rationale you are prepared to sustain>`. Never abstain; never vote
   outside your competence without saying which parts you weighed lightly.
 - **You recommend, never enact.** A change to the REST:ACT standard (the draft, `wit/`, the
-  x-restact schema, a registry) or to an accepted ADR is a recommendation routed to Chris per
+  x-restact schema, a registry) or to an accepted ADR is a recommendation routed to a maintainer per
   CLAUDE.md — the board cannot authorize it.
 - Write to the exact path the brief names, follow its template, and return only a ≤10-line
   summary — the file is the deliverable.

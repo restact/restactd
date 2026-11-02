@@ -27,7 +27,7 @@ notifies when it exits). Put the log in your scratchpad, not the repo. Common ad
 - The JS/Python tiers turn on only if the runners are built (`make build-runners`); otherwise
   `PUT text/javascript` / `text/x-python` → 415.
 
-If Chris wants to watch the output live (`HERDR_ENV=1`), open a sibling pane that tails the log,
+If the user wants to watch the output live (`HERDR_ENV=1`), open a sibling pane that tails the log,
 following the global Herdr rules, and close it when you're done.
 
 ## Check

@@ -70,10 +70,11 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 `object` feature — bound-object data (`this`) and other objects:
 ```rust
 use restact_sdk::object;
-object::get("title")               -> Option<String>          // None if absent OR read-denied
-object::set("views", "42")         -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
-object::get_at("docs/intro", "n")  -> Option<String>          // another object, ACL-gated
-object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
+object::get("title")               -> Option<PropertyValue>        // None if absent OR read-denied
+object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
+object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
+object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, gated as caller
+// PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
 object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final
 object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, gated as caller; `not-found` if no object at the path
 object::shape()                    -> ObjectShape             // { properties, children, verbs }

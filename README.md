@@ -130,21 +130,20 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = Number(obj.get("visits") ?? 0) + 1;
-  obj.set("visits", String(n));
+  const n = (obj.get("visits") ?? 0) + 1;
+  obj.set("visits", n);
   return { visits: n };
 }
 EOF
 restact deploy visit.js --verb 'pages/{id}:visit' --kind action
 restact call pages/home:visit                         # {"visits":1}
 restact call pages/home:visit                         # {"visits":2}
-restact get pages/home                                # {"visits":"2"}
+restact get pages/home                                # {"visits":2}
 ```
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
 the URL names, and its writes are that object's data, readable with a plain GET. (With curl, `{id}`
-needs `-g`; `restact` sends it as written.) Object properties are stored as strings, so the verb returns the number `2`
-and the object holds `"2"`.
+needs `-g`; `restact` sends it as written.) Object properties are typed, so the verb stores the number `2` and a plain GET returns it as `2`.
 
 A verb that never returns is cut off:
 

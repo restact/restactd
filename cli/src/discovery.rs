@@ -107,6 +107,9 @@ pub struct VerbDescriptor {
     pub runs_as: Option<String>,
     pub description: Option<String>,
     pub data_properties: Option<Value>,
+    /// Verb-declared schemas (ADR-0137, feature `verb-schemas`); advisory.
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so
@@ -263,5 +266,30 @@ mod tests {
             .find(|entry| entry.route == "demo:greet")
             .expect("demo:greet route must be present");
         assert_eq!(greet.verb.kind, VerbKind::Function);
+    }
+
+    /// Verb-declared schemas (ADR-0137) parse into the descriptor; absent stays `None`.
+    #[test]
+    fn parses_declared_input_and_output_schemas() {
+        let doc: DiscoveryDoc = serde_json::from_value(serde_json::json!({
+            "service": {"features": ["verb-schemas"]},
+            "verbs": [
+                {"route": "demo:a", "verb": {"name": "a", "kind": "function",
+                    "inputSchema": {"type": "string"},
+                    "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}}},
+                {"route": "demo:b", "verb": {"name": "b", "kind": "function"}}
+            ]
+        }))
+        .unwrap();
+        let a = &doc.verbs[0].verb;
+        assert_eq!(a.input_schema, Some(serde_json::json!({"type": "string"})));
+        assert_eq!(
+            a.output_schema,
+            Some(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}}))
+        );
+        let b = &doc.verbs[1].verb;
+        assert_eq!((&b.input_schema, &b.output_schema), (&None, &None));
+        assert!(doc.service.has_feature(crate::host::VERB_SCHEMAS));
+        assert_eq!(crate::host::VERB_SCHEMAS, "verb-schemas");
     }
 }

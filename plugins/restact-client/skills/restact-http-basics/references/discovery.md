@@ -85,6 +85,7 @@ owner-only, `403` for others).
 | `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
 | `query-input` | function input via `?input=` |
 | `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host); merged with an operator-supplied base document when `RESTACT_OPENAPI_SPEC` is set (ADR-0055) |
+| `verb-schemas` | a deploy may declare `input_schema`/`output_schema` (JSON Schema 2020-12, ≤ 8 KiB each, advisory, never enforced); they appear as `inputSchema`/`outputSchema` in the verb's discovery entry and `meta`, and type `/openapi.json` and `restact mcp` tools. Send the parameters only when this token is present |
 
 A host may omit any of these. An optional feature that is not advertised is not
 a bug — calling it anyway typically yields `501`, `415`, or `404`.

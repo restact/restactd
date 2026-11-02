@@ -75,6 +75,7 @@
         "object-self-path",
         "object-remove",
         "put-null-removes",
+        "typed-values",
         "binary-values",
         "object-binary",
         "object-binding",
@@ -117,7 +118,8 @@
         "delegated-tokens",
         "delegated-client-actors",
         "identity-actor",
-        "object-provenance"
+        "object-provenance",
+        "verb-schemas"
       ]
     },
     "world": {
@@ -332,7 +334,15 @@
           "description": "The invoker grant (ADR-0084, feature `identity-invoker`): `true` = this verb was deployed with `?invoker=1` and may read `identity.invoker()` — the frame originator of an authority-switched invocation (`runsAs: \"owner\"`, or the synthesized registrant for a server-initiated tree). Deny-by-default: absent or `false` = not granted, so `identity.invoker()` returns none in every frame this verb runs in.",
           "type": "boolean"
         },
-        "description": { "type": "string" }
+        "description": { "type": "string" },
+        "inputSchema": {
+          "description": "JSON Schema (draft 2020-12) describing the verb's invocation input when that input is a JSON document: the request body, or a function's decoded `?input=` value (feature `verb-schemas`, ADR-0137). Documentation only: a server does not validate invocations against it. Self-contained: no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or `$vocabulary`, `$schema` only at the root and only the 2020-12 URI, and every `$ref` is `#` or an in-document JSON Pointer fragment. Absent = none declared.",
+          "allOf": [{ "$ref": "#/$defs/verbSchema" }]
+        },
+        "outputSchema": {
+          "description": "JSON Schema (draft 2020-12) describing the verb's invocation response when that response is a JSON document (feature `verb-schemas`, ADR-0137). Documentation only: a server does not validate responses against it. The same self-containment rules as `inputSchema`. Absent = none declared.",
+          "allOf": [{ "$ref": "#/$defs/verbSchema" }]
+        }
       },
       "allOf": [
         {
@@ -463,6 +473,10 @@
           }
         }
       ]
+    },
+    "verbSchema": {
+      "description": "A JSON Schema document (draft 2020-12): an object or a boolean (JSON Schema Core §4.3.1). This extension schema checks only that shape; the declaring server enforces the self-contained profile (ADR-0137 D2).",
+      "type": ["object", "boolean"]
     },
     "reference": {
       "description": "A JSON Reference to a reusable verb definition under components.x-restact-verbs.",
