@@ -1470,8 +1470,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
         let want = serde_json::json!({"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5});
-        for (k, w) in want.as_object().unwrap() {
-            if &v[k] != w || v[k].to_string() != w.to_string() {
+        let Some(want) = want.as_object() else { return Err("want must be an object".to_string()) };
+        for (k, w) in want {
+            // serde_json number equality is variant-sensitive, so 5.0 stored as 5 passes and 5 vs "5" fails.
+            if &v[k] != w {
                 return Err(format!("member {k} must read back as {w}: {}", got.body));
             }
         }

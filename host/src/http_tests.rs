@@ -4460,9 +4460,9 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("document") && b.contains("body"), "{b}");
 
-    // Validation: non-string value, non-object body, reserved $ field → 400.
+    // A non-string member is a typed value (admitted); a non-object body and a reserved $ field → 400.
     let (s, _, _) = send(&st, put_json("/v1/things/2", br#"{"document":123}"#)).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // A reserved system field (other than the writable `$policy`/`$owner`) → 400.

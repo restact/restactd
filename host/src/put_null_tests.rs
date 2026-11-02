@@ -436,9 +436,10 @@ async fn pn_owner_and_other_dollar_names_cannot_be_nulled() {
         }
         assert_eq!(fx.stored(&o).expect("stored").str_of("$owner"), Some("alice"), "[{n}] ownership is fixed");
         assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] a refused body writes nothing, `a` included");
-        // A non-null non-string is still the 400 it was.
+        // A non-null non-string is a typed value, stored as such.
         let r = fx.put(&fx.alice, &o, r#"{"a":1}"#).await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] control: {}", r.body);
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: {}", r.body);
+        assert_eq!(fx.members(&o).await, json!({"a":1}), "[{n}] typed member stored");
     }
 }
 
@@ -855,10 +856,12 @@ async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
         assert_eq!(after.change_events, before.change_events + 1, "[{n}] one write: one event");
         assert_eq!(after.change_hooks, before.change_hooks + 1, "[{n}] one write: one onChange");
         assert_eq!(after.updated["subject"], "bob", "[{n}] one stamp");
-        // An array member is still not a string: the whole PUT is refused and the null removes nothing.
+        // An array member is a typed value: it is stored as an array and the null still removes.
         let arr = fx.put(&fx.bob, &o, r#"{"secretRefs":["a"],"name":null}"#).await;
-        assert_eq!(arr.status, StatusCode::BAD_REQUEST, "[{n}] {}", arr.body);
-        assert_eq!(fx.members(&o).await, m, "[{n}] nothing set or removed by the refused PUT");
+        assert_eq!(arr.status, StatusCode::NO_CONTENT, "[{n}] {}", arr.body);
+        let m = fx.members(&o).await;
+        assert_eq!(m["secretRefs"], json!(["a"]), "[{n}] typed array stored: {m}");
+        assert!(m.get("name").is_none(), "[{n}] the null removed name: {m}");
     }
 }
 
@@ -885,7 +888,6 @@ async fn pn_one_refused_member_leaves_every_other_member_untouched() {
             ("ACL-refused set", r#"{"gone":null,"fresh":"f","locked":"x"}"#, StatusCode::FORBIDDEN),
             ("final removal", r#"{"gone":null,"fresh":"f","once":null}"#, StatusCode::CONFLICT),
             ("$owner null", r#"{"gone":null,"fresh":"f","$owner":null}"#, StatusCode::BAD_REQUEST),
-            ("non-string value", r#"{"gone":null,"fresh":"f","keep":3}"#, StatusCode::BAD_REQUEST),
         ] {
             let r = fx.put(&fx.bob, &o, body).await;
             assert_eq!(r.status, want, "[{n}] {what}: {}", r.body);
