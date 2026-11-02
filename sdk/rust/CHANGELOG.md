@@ -7,7 +7,7 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Added
 
-- Typed property values (ADR-0136): `object::PropertyValue` (`Text`/`Json`), and an optional `json` Cargo feature with `TryFrom` conversions to and from `serde_json::Value`.
+- Typed property values (ADR-0136): `object::PropertyValue` (`Text`/`Json`), and an optional `json` Cargo feature with `TryFrom` conversions to and from `serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload, and the host refuses a bad one with `invalid-input`.
 - `object::remove` and `object::remove_at` wrap the `object` interface's `remove` and `remove-at`, which remove a property under the authority that sets it.
 - Package metadata (`description`, `repository`, `readme`, `documentation`, `keywords`, `categories`), a README with an example verb, crate-level docs and `[package.metadata.docs.rs]` settings so the crate can be published and documented on docs.rs (#497).
 

@@ -69,7 +69,7 @@
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
 //! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
 
-#[cfg(feature = "json")]
+#[cfg(all(feature = "json", feature = "object"))]
 mod canonical;
 
 /// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
