@@ -150,7 +150,7 @@ use bindings::rest_act::plugin::object;
 
 // inside invoke():
 let doc = object::get("document");                 // Option<PropertyValue>: Text(s) for a string, Json(t) otherwise
-object::set("views", object::PropertyValue::Json((n + 1).to_string()))  // Result<_, error>: write this.views (a number)
+object::set("views", &object::PropertyValue::Json((n + 1).to_string()))  // Result<_, error>: write this.views (a number)
     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
 ```
 

@@ -4462,7 +4462,11 @@ mod tests {
             exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
             let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
             let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
-            assert_eq!(r.is_ok(), matches, "[{i}] {r:?}");
+            if matches {
+                assert!(r.is_ok(), "[{i}] {r:?}");
+            } else {
+                assert!(matches!(r, Err(InvokeError::PreconditionFailed(_))), "[{i}] {r:?}");
+            }
         }
     }
 

@@ -509,11 +509,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "setAtIf",
         Function::new(
             ctx.clone(),
-            // `expected` is `Option<String>` (NOT `Opt`): a caller-passed `null`/
-            // `undefined` maps to `None` = "iff the property is absent" — the exact
-            // create-if-absent encoding, and what a `getAt` of an absent property
-            // yields in the retry-loop pattern. `Opt` only elides a MISSING trailing
-            // arg and would reject an explicit `undefined`.
+            // `expected` is `Opt<Value>`: `js_to_expected` maps a caller-passed `null`/
+            // `undefined` to absent ("iff the property is absent", the create-if-absent
+            // encoding, and what a `getAt` of an absent property yields in the retry-loop
+            // pattern); any other value is a typed `property-value`.
             |ctx: Ctx<'js>,
              path: String,
              key: String,
