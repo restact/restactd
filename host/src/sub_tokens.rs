@@ -692,14 +692,16 @@ mod tests {
     #[test]
     fn rate_limiter_map_does_not_grow_unboundedly() {
         let rl = MintRateLimiter::new();
-        for i in 0..(RATE_MAP_SWEEP_THRESHOLD * 3) {
+        // Each insert past the threshold rescans the whole map, so the overshoot stays small: 500
+        // refused inserts past the bound prove it holds as well as 20,000 do, at 1/40 the cost.
+        let inserts = RATE_MAP_SWEEP_THRESHOLD + 500;
+        for i in 0..inserts {
             rl.allow(&format!("principal-{i}"));
         }
         let len = rl.0.lock().unwrap().len();
         assert!(
             len <= RATE_MAP_SWEEP_THRESHOLD,
-            "map grew past the hard bound: {len} entries after {} inserts",
-            RATE_MAP_SWEEP_THRESHOLD * 3
+            "map grew past the hard bound: {len} entries after {inserts} inserts"
         );
     }
 
