@@ -37,7 +37,7 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 
 ## Licence and sign-off
 
-restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your real name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff main` adds it to the commits already on your branch.
+restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
 
 ## Tests are the source of truth
 
