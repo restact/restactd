@@ -164,6 +164,7 @@ TJ='function invoke(i){ var o=JSON.parse(i);
 typed_matrix() {
   local p="$1" A; A="$(mint alice)"
   local AH=(-H "Authorization: Bearer $A") J=(-H 'Content-Type: application/json')
+  local cas_ok=1; case "$p" in */atomic-invocation) cas_ok=0 ;; esac
   say "[$p] (4) typed property values: the Rust probe"
   probe_build
   code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
@@ -188,16 +189,18 @@ typed_matrix() {
   body   "[$p] the refusal names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data-binary 'setj kn null' "$B/v1/tp/1:probe"
   nbody  "[$p] and nothing was stored under it" '"kn"' "${AH[@]}" "$B/v1/tp/1"
   prcode "[$p] set of malformed json is refused 422" 422 'setj kb {oops'
-  exp1 "[$p] set-at-if with a typed expected matches the canonical form" 'ok' 'cas tp/1 n 6 j:5'
-  body "[$p] and the swap landed typed" '"n":6' "${AH[@]}" "$B/v1/tp/1"
-  prcode "[$p] a TEXT expected never matches a number (412)" 412 'cas tp/1 n 7 t:6'
-  body   "[$p] and the number is unchanged" '"n":6' "${AH[@]}" "$B/v1/tp/1"
-  prcode "[$p] a JSON expected never matches a stored string (412)" 412 'cas tp/1 s 9 j:5'
-  exp1 "[$p] a text expected matches the stored string" 'ok' 'cas tp/1 s 9 t:5'
-  body "[$p] and the new json value landed" '"s":9' "${AH[@]}" "$B/v1/tp/1"
-  exp1 "[$p] an object expected matches canonically (key order and whitespace are irrelevant)" 'ok' 'cas tp/1 o 1 j:{"z":1,"a":2}'
-  prcode "[$p] expected none on a present member is 412" 412 'cas tp/1 n 1 -'
-  exp1 "[$p] expected none on an absent member creates it" 'ok' 'cas tp/1 fresh 1 -'
+  if [ "$cas_ok" = 1 ]; then  # set-at-if is refused 501 unsupported-consistency at atomic-invocation (ADR-0061)
+    exp1 "[$p] set-at-if with a typed expected matches the canonical form" 'ok' 'cas tp/1 n 6 j:5'
+    body "[$p] and the swap landed typed" '"n":6' "${AH[@]}" "$B/v1/tp/1"
+    prcode "[$p] a TEXT expected never matches a number (412)" 412 'cas tp/1 n 7 t:6'
+    body   "[$p] and the number is unchanged" '"n":6' "${AH[@]}" "$B/v1/tp/1"
+    prcode "[$p] a JSON expected never matches a stored string (412)" 412 'cas tp/1 s 9 j:5'
+    exp1 "[$p] a text expected matches the stored string" 'ok' 'cas tp/1 s 9 t:5'
+    body "[$p] and the new json value landed" '"s":9' "${AH[@]}" "$B/v1/tp/1"
+    exp1 "[$p] an object expected matches canonically (key order and whitespace are irrelevant)" 'ok' 'cas tp/1 o 1 j:{"z":1,"a":2}'
+    prcode "[$p] expected none on a present member is 412" 412 'cas tp/1 n 1 -'
+    exp1 "[$p] expected none on an absent member creates it" 'ok' 'cas tp/1 fresh 1 -'
+  fi
 
   say "[$p] (4) typed property values: the JavaScript tier"
   code "[$p] deploy ty/{id}:js" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TJ" "$B/v1/modules?verb=ty/{id}:js&kind=action&exec=public&lang=text/javascript&$WALL"
@@ -224,12 +227,14 @@ typed_matrix() {
   jcode "[$p] js obj.set(k, null) is refused 422" 422 '{"op":"setnull","k":"nl"}'
   body  "[$p] and it names invalid-input" 'invalid-input' "${AH[@]}" -X POST --data '{"op":"setnull","k":"nl"}' "$B/v1/ty/1:js"
   nbody "[$p] and neither stored a member" '"nl"' "${AH[@]}" "$B/v1/ty/1"
-  jbody "[$p] js setAtIf with an object expected matches canonically (reordered keys)" 'ok' '{"op":"cas","path":"ty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
-  body  "[$p] and the swap landed" '"z":{"w":0}' "${AH[@]}" "$B/v1/ty/1"
-  jcode "[$p] js setAtIf with the STRING \"5\" never matches the number 5 (412)" 412 '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":"5"}'
-  jbody "[$p] js setAtIf with the number 5 matches the number 5" 'ok' '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":5}'
-  body  "[$p] and the number landed" '"n":6' "${AH[@]}" "$B/v1/ty/1"
-  jcode "[$p] js setAtIf with a number expected never matches the string \"abc\" (412)" 412 '{"op":"cas","path":"ty/1","k":"s","v":"x","exp":5}'
+  if [ "$cas_ok" = 1 ]; then  # set-at-if is refused 501 unsupported-consistency at atomic-invocation (ADR-0061)
+    jbody "[$p] js setAtIf with an object expected matches canonically (reordered keys)" 'ok' '{"op":"cas","path":"ty/1","k":"z","v":{"w":0},"exp":{"a":2,"z":1}}'
+    body  "[$p] and the swap landed" '"z":{"w":0}' "${AH[@]}" "$B/v1/ty/1"
+    jcode "[$p] js setAtIf with the STRING \"5\" never matches the number 5 (412)" 412 '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":"5"}'
+    jbody "[$p] js setAtIf with the number 5 matches the number 5" 'ok' '{"op":"cas","path":"ty/1","k":"n","v":6,"exp":5}'
+    body  "[$p] and the number landed" '"n":6' "${AH[@]}" "$B/v1/ty/1"
+    jcode "[$p] js setAtIf with a number expected never matches the string \"abc\" (412)" 412 '{"op":"cas","path":"ty/1","k":"s","v":"x","exp":5}'
+  fi
 }
 
 for CONS in conditional atomic-invocation; do
