@@ -2395,15 +2395,23 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
 
 /// Parse the body of a `PUT …/props`: a JSON array of data-property
 /// declarations, or an object `{ "dataProperties": [...] }`.
-fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
+pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
         crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let arr = match v.get("dataProperties") {
         Some(a) => a.clone(),
         None => v,
     };
-    let props: Vec<store::PropertyDefRecord> =
+    let mut props: Vec<store::PropertyDefRecord> =
         serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
+    // ADR-0136 D7: a `default` may be any JSON value but null, under the same number rule as a stored one.
+    for p in &mut props {
+        if let Some(d) = p.default.take() {
+            p.default = Some(
+                crate::canonical_json::normalize_value(d).map_err(|e| format!("property '{}': default: {e}", p.name))?,
+            );
+        }
+    }
     // `inherit` (ADR-0031) is value inheritance up the concrete-object ancestry; it
     // is meaningful only for `instance` scope. A `shared` property already has one
     // value on its definition object, so `inherit` on it is contradictory — reject

@@ -75,6 +75,7 @@
         "object-self-path",
         "object-remove",
         "put-null-removes",
+        "typed-values",
         "binary-values",
         "object-binary",
         "object-binding",

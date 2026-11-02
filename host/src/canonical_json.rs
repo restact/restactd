@@ -49,7 +49,10 @@ fn norm_number(n: &Number) -> Result<Number, CanonicalError> {
     }
     match n.as_f64() {
         Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE as f64 => Ok(Number::from(f as i64)),
-        Some(f) if f.is_finite() => Ok(n.clone()),
+        // An integral double past 2^53-1 is an integer literal out of range (serde_json parses an
+        // oversized digit string to a double, so the literal's form is gone by now).
+        Some(f) if f.is_finite() && f.fract() != 0.0 => Ok(n.clone()),
+        Some(f) if f.is_finite() => err("integer outside +-(2^53-1)"),
         _ => err("non-finite number"),
     }
 }

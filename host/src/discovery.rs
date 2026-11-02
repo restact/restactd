@@ -98,6 +98,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
         "put-null-removes",
+        // Typed property values: a data-plane member or a `property-value` may be any JSON
+        // value, canonicalized (RFC 8785) for the ETag, `filter=` and typed order. Always on.
+        "typed-values",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
