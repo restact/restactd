@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Self-test for the suite-lane manifest scripts/ci/lanes.txt and its runner scripts/ci/lanes.sh
+# (restact#872, #881). Run by `make check-lanes` and CI's `static` job. Needs no host and no build.
+#
+# MANIFEST FORMAT (scripts/ci/lanes.txt): one suite run per line, `lane|label|command`.
+#   - `#` starts a comment line; blank lines are ignored.
+#   - lane is one of warmup, A, B, C. The command is everything after the second `|`.
+#   - an optional gate is a `?gate` suffix on the LABEL (`mcp?mcp`, `plugins-e2e?plugins_e2e`); the
+#     runner skips the entry when that classify output is false. Gates: mcp, plugins_e2e.
+#   - a suite is "placed" when its `scripts/<name>` path appears in some entry's command.
+# lanes.sh must carry one greppable line: LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
+#   (each lane's base port P; a lane uses P..P+3).
+#
+# The checker is check_lanes MANIFEST LANES_SH, so the negative cases run it on mutated temp copies
+# of a synthetic known-good manifest (built from the same glob), independent of the real manifest.
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+fail=0
+
+# Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
+EXCLUDE="postgres-test.sh check-verb-types-test.sh"
+#   postgres-test.sh          own CI job (postgres), needs a database service
+#   check-verb-types-test.sh  a static-gate self-test (Makefile check-verb-types), starts no host
+
+suites() { # the expected placed set: every scripts/*-test.sh minus EXCLUDE, plus spike-smoke.sh
+  local f b
+  for f in scripts/*-test.sh scripts/spike-smoke.sh; do
+    b="$(basename "$f")"
+    case " $EXCLUDE " in *" $b "*) continue ;; esac
+    echo "$b"
+  done
+}
+
+# check_lanes MANIFEST LANES_SH: print each problem, return 1 if any.
+check_lanes() {
+  local m="$1" lsh="$2" bad=0
+  err() { echo "  - $*"; bad=1; }
+  [ -f "$m" ] || { echo "  - manifest $m missing"; return 1; }
+  [ -f "$lsh" ] || { echo "  - runner $lsh missing"; return 1; }
+  local rows line lane rest label cmd gate n s dup
+  rows="$(grep -vE '^[[:space:]]*(#|$)' "$m")"
+  local alllabels="" allcmds=""
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    lane="${line%%|*}"; rest="${line#*|}"; label="${rest%%|*}"; cmd="${rest#*|}"
+    if [ "$rest" = "$line" ] || [ "$cmd" = "$rest" ]; then err "malformed line (want lane|label|command): $line"; continue; fi
+    case "$lane" in warmup|A|B|C) ;; *) err "bad lane '$lane': $line" ;; esac
+    gate=""
+    case "$label" in *'?'*) gate="${label#*\?}"; label="${label%%\?*}" ;; esac
+    case "$gate" in ""|mcp|plugins_e2e) ;; *) err "unknown gate '$gate': $line" ;; esac
+    { [ -n "$label" ] && [ -n "$cmd" ]; } || err "empty label or command: $line"
+    alllabels="$alllabels$label"$'\n'; allcmds="$allcmds$cmd"$'\n'
+  done <<<"$rows"
+  dup="$(printf '%s' "$alllabels" | sort | uniq -d)"; [ -z "$dup" ] || err "duplicate label(s): $dup"
+  dup="$(printf '%s' "$allcmds" | sort | uniq -d)"; [ -z "$dup" ] || err "duplicate command(s): $dup"
+
+  lane_of() { grep -E "^[^|]*\|[^|]*\|.*($1)" <<<"$rows" | cut -d'|' -f1; }
+  # 1. every suite placed; exactly once except conformance (legs) and cli-test (variants + run).
+  for s in $(suites); do
+    n="$(grep -cE "scripts/$s([^A-Za-z0-9_.-]|\$)" <<<"$allcmds")"
+    case "$s" in
+      conformance-test.sh|cli-test.sh) [ "$n" -ge 1 ] || err "$s is not in the manifest" ;;
+      *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
+    esac
+  done
+  grep -qE 'mcp-black-box|cli/scripts/mcp/' <<<"$allcmds" || err "no mcp black-box entry"
+  for s in cas-test.sh checkpoint-test.sh; do grep -q "scripts/$s" <<<"$allcmds" || err "$s (restact#881) not in the manifest"; done
+  # 3. lane constraints
+  [ "$(lane_of 'scripts/spike-smoke.sh')" = "warmup" ] || err "spike-smoke.sh must be in lane warmup"
+  for s in $(lane_of 'mcp-black-box|cli/scripts/mcp/|scripts/plugins-e2e.sh'); do
+    [ "$s" = "C" ] || err "an mcp / plugins-e2e entry is in lane $s (fixed 18xxx ports and shared target/debug/restact: lane C only)"
+  done
+  local cliruns; cliruns="$(grep -E 'scripts/cli-test.sh' <<<"$rows")"
+  grep -qE '^warmup\|[^|]*\|.*RESTACT_CLI_TEST_ONLY=build-variants' <<<"$cliruns" || err "no warmup cli-test entry with RESTACT_CLI_TEST_ONLY=build-variants"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in *RESTACT_CLI_TEST_ONLY=build-variants*) continue ;; esac
+    case "$line" in C\|*) ;; *) err "cli-test run outside lane C: $line" ;; esac
+    case "$line" in *RESTACT_CLI_TEST_NO_BUILD=1*) ;; *) err "cli-test run without RESTACT_CLI_TEST_NO_BUILD=1: $line" ;; esac
+  done <<<"$cliruns"
+  # 4. conformance legs
+  local legs="" lanes_in="" lg l conf li lo
+  conf="$(grep -E 'scripts/conformance-test.sh' <<<"$rows")"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in *RESTACT_CONFORMANCE_LEGS=*) ;; *) err "conformance entry without RESTACT_CONFORMANCE_LEGS=: $line"; continue ;; esac
+    lg="${line#*RESTACT_CONFORMANCE_LEGS=}"; lg="${lg%%[[:space:]]*}"; l="${line%%|*}"
+    for s in $(tr ',' ' ' <<<"$lg"); do legs="$legs $s"; lanes_in="$lanes_in $s=$l"; done
+  done <<<"$conf"
+  for s in inproc iso objbind; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
+  li="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^inproc=//p' | sort -u)"
+  lo="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^iso=//p' | sort -u)"
+  { [ -n "$li" ] && [ -n "$lo" ] && [ "$li" != "$lo" ]; } || err "conformance inproc (lane '$li') and iso (lane '$lo') must be in DIFFERENT lanes"
+  # 5. port blocks
+  local pl; pl="$(sed -n 's/^LANE_PORTS="\(.*\)"$/\1/p' "$lsh" | head -1)"
+  if [ -z "$pl" ]; then err "lanes.sh has no LANE_PORTS=\"warmup=N A=N B=N C=N\" line"; else
+    local ports="" kv k p q
+    for kv in $pl; do
+      k="${kv%%=*}"; p="${kv#*=}"
+      case "$p" in ''|*[!0-9]*) err "bad port in LANE_PORTS: $kv"; continue ;; esac
+      ports="$ports $p"
+      for q in 8080 8087 9180; do
+        if [ "$q" -ge "$p" ] && [ "$q" -le $((p+3)) ]; then err "lane $k block $p..$((p+3)) hits reserved port $q"; fi
+      done
+      if [ "$((p+3))" -ge 18080 ] && [ "$p" -le 18196 ]; then err "lane $k block hits the fixed 18080-18196 mcp ports"; fi
+    done
+    for l in warmup A B C; do case " $pl " in *" $l="*) ;; *) err "LANE_PORTS lacks lane $l" ;; esac; done
+    for p in $ports; do for q in $ports; do
+      if [ "$p" -lt "$q" ] && [ $((q-p)) -lt 10 ]; then err "port blocks $p and $q are less than 10 apart"; fi
+    done; done
+  fi
+  return $bad
+}
+
+expect() { # expect pass|fail DESC MANIFEST LANES_SH
+  local want="$1" desc="$2" out rc
+  out="$(check_lanes "$3" "$4")"; rc=$?
+  if [ "$want" = pass ] && [ "$rc" -eq 0 ]; then echo "ok   $desc"
+  elif [ "$want" = fail ] && [ "$rc" -ne 0 ]; then echo "ok   $desc (rejected)"
+  else echo "FAIL $desc (want $want, rc=$rc)"; printf '%s\n' "$out"; fail=1; fi
+}
+
+# --- the real files ---
+expect pass "scripts/ci/lanes.txt + lanes.sh" scripts/ci/lanes.txt scripts/ci/lanes.sh
+[ -x scripts/ci/lanes.sh ] || { echo "FAIL scripts/ci/lanes.sh missing or not executable"; fail=1; }
+
+# --- synthetic known-good manifest, then one mutation per negative case ---
+T="$(mktemp -d "${TMPDIR:-/tmp}/test-lanes.XXXXXX")" || exit 2
+trap 'rm -rf "$T"' EXIT
+good="$T/good.txt"
+{
+  echo "warmup|spike-smoke|./scripts/spike-smoke.sh"
+  echo "warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh"
+  echo "A|conformance-iso|RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh"
+  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh"
+  echo "C|cli-test|RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh"
+  echo "C|mcp?mcp|make mcp-black-box"
+  for s in $(suites); do
+    case "$s" in spike-smoke.sh|conformance-test.sh|cli-test.sh) continue ;; esac
+    echo "B|$s|./scripts/$s"
+  done
+} >"$good"
+echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"' >"$T/lanes.sh"
+expect pass "synthetic good manifest" "$good" "$T/lanes.sh"
+
+grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
+expect fail "negative: a suite missing (cas-test)" "$T/neg-missing.txt" "$T/lanes.sh"
+{ cat "$good"; echo "A|dup|./scripts/auth-test.sh"; } >"$T/neg-dup.txt"
+expect fail "negative: a duplicate (auth-test twice)" "$T/neg-dup.txt" "$T/lanes.sh"
+sed 's/^C|mcp?mcp/A|mcp?mcp/' "$good" >"$T/neg-mcp.txt"
+expect fail "negative: mcp in lane A" "$T/neg-mcp.txt" "$T/lanes.sh"
+sed 's/^C|cli-test/A|cli-test/' "$good" >"$T/neg-cli.txt"
+expect fail "negative: cli-test in lane A" "$T/neg-cli.txt" "$T/lanes.sh"
+sed 's/RESTACT_CLI_TEST_NO_BUILD=1 //' "$good" >"$T/neg-nobuild.txt"
+expect fail "negative: cli-test without NO_BUILD" "$T/neg-nobuild.txt" "$T/lanes.sh"
+sed 's/^B|conformance-inproc/A|conformance-inproc/' "$good" >"$T/neg-legs.txt"
+expect fail "negative: inproc and iso conformance in one lane" "$T/neg-legs.txt" "$T/lanes.sh"
+sed 's/^warmup|spike-smoke/A|spike-smoke/' "$good" >"$T/neg-spike.txt"
+expect fail "negative: spike-smoke outside warmup" "$T/neg-spike.txt" "$T/lanes.sh"
+echo 'LANE_PORTS="warmup=9171 A=9181 B=9185 C=9201"' >"$T/ports-overlap.sh"
+expect fail "negative: port blocks overlap" "$good" "$T/ports-overlap.sh"
+echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=8080"' >"$T/ports-8080.sh"
+expect fail "negative: a block on 8080" "$good" "$T/ports-8080.sh"
+echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=18150"' >"$T/ports-mcp.sh"
+expect fail "negative: a block on the fixed mcp ports" "$good" "$T/ports-mcp.sh"
+
+if [ "$fail" -eq 0 ]; then echo "test-lanes: all ok"; else echo "test-lanes: FAILED"; fi
+exit "$fail"
