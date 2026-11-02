@@ -302,7 +302,7 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 # row with no readable member. See object-parity-test.sh (4) for the whole extension.
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 # One line per row: name=<typeof orderValue>:<json orderValue>/<json properties>
-Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.map(function(r){ return r.path.split("/")[2]+"="+typeof r.orderValue+":"+JSON.stringify(r.orderValue)+"/"+JSON.stringify(r.properties); }).join(";"); }'
+Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.map(function(r){ return r.path.split("/")[1]+"="+typeof r.orderValue+":"+JSON.stringify(r.orderValue)+"/"+JSON.stringify(r.properties); }).join(";"); }'
 
 typed_query_matrix() {
   local p="$1" g want J=(-H 'Content-Type: application/json')

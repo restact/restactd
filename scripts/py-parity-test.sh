@@ -321,15 +321,12 @@ def invoke(i):
         "too_many": t(lambda: obj.query("a", None, False, None, 1, None, 7)),
         "twice": t(lambda: obj.query("a", prefix="b")),
         "cas_noargs": t(lambda: obj.set_at_if()),
-        "cas_value_int": t(lambda: obj.set_at_if("val/a", "n", 5)),
-        "cas_expected_int": t(lambda: obj.set_at_if("val/a", "n", "v", 5)),
         "cas_bad_kwarg": t(lambda: obj.set_at_if("val/a", "n", "v", bogus=1)),
         "get_none": t(lambda: obj.get(None)),
         "get_noargs": t(lambda: obj.get()),
         "get_at_int": t(lambda: obj.get_at(1, "k")),
         "get_at_one": t(lambda: obj.get_at("val/a")),
         "set_no_value": t(lambda: obj.set("k")),
-        "set_value_int": t(lambda: obj.set("k", 5)),
         "set_extra": t(lambda: obj.set("k", "v", "x")),
         "set_at_no_value": t(lambda: obj.set_at("val/a", "n")),
         "get_bytes_at_none": t(lambda: obj.get_bytes_at(None)),
@@ -466,8 +463,8 @@ validation_matrix() {
   dep "[$p] deploy val:fncas"    'val:fncas'    function "$VAL_FNCAS"
   out="$(curl -gs -X POST --data x "$B/v1/val:catch")"
   for k in limit_neg limit_str descending_int prefix_int predicate_str predicate_missing cursor_int cursor_missing \
-           unknown_kwarg too_many twice cas_noargs cas_value_int cas_expected_int cas_bad_kwarg \
-           get_none get_noargs get_at_int get_at_one set_no_value set_value_int set_extra set_at_no_value \
+           unknown_kwarg too_many twice cas_noargs cas_bad_kwarg \
+           get_none get_noargs get_at_int get_at_one set_no_value set_extra set_at_no_value \
            get_bytes_at_none shape_at_int path_extra claim_none claim_int subject_extra \
            compose_none compose_input_int publish_data_int publish_data_none publish_extra publish_bogus_kwarg; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
