@@ -93,7 +93,7 @@ the registry's permanence rule) is part of the pending schema change.
 ### D2 — The connector record, extended
 
 [ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`; the reference host
-honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3) and its three birth
+honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3; a `pathPrefixes` that is not a non-empty JSON array of strings is `egress-connector-invalid`, restactd#832) and its three birth
 rules (own explicit `$policy`; the use-grant is that policy's `read` list; `write`/`delete` are
 owner-only, so a write grant can never move the credential's slots or paths) are reused verbatim. A
 typed connector **MUST NOT carry `splice`**: the typed interface's registry row names the
@@ -108,7 +108,7 @@ used through a typed interface additionally carries (string values; JSON-encoded
 | `purity` | no | `"safe"` or `"effectful"`; **absent is `"effectful"`**. An author declaration the host *narrows*, never widens: an operation the host knows to be effectful (D4) is effectful whatever the member says. |
 | `meterTier` | no | `"0"`, `"1"` or `"2"` (D5); absent is `"0"`. |
 | `budget` | yes for `llm` | The object path of a **budget root** (D6) whose `<b>/state` has the same effective `$owner` as the connector object itself. |
-| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. |
+| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. A `models` that is not a JSON object, a non-string `default`, an `allowed` that is not an array, or a non-string `allowed` entry is `egress-connector-invalid` (restactd#832). |
 | `pricing` | no | JSON-encoded per-million-token USD micros `{"inputPerMTok", "outputPerMTok", "cacheReadPerMTok"}`: the owner's statement of the counterparty's price list, used for Tier-2 reconciliation (D5). The host never knows true billing; every usd figure it records is a **vendor estimate** and is labeled so. |
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 

@@ -2378,7 +2378,7 @@ mod tests {
             (r#"{"a":"/base"}"#, "`pathPrefixes` is not a JSON array"),
             (r#"7"#, "`pathPrefixes` is not a JSON array"),
             (r#"null"#, "`pathPrefixes` is not a JSON array"),
-            (r#"[]"#, "`pathPrefixes`"),
+            (r#"[]"#, "`pathPrefixes` is an empty array"),
             (r#"[7]"#, "a `pathPrefixes` entry is not a string"),
             (r#"[null,"/base"]"#, "a `pathPrefixes` entry is not a string"),
         ] {
