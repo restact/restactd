@@ -69,7 +69,6 @@
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
 //!   is advertised by the host (`discovery.rs`) whenever the connector is available.
 
-use crate::store::AttrsExt;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -848,7 +847,8 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
 /// `"llm"`, `provider` must be a registered/implemented row, `destination`
 /// is ADR-0094 D1's member reused verbatim, exactly one `secretRefs` entry
 /// with NO `splice` present (a typed connector MUST NOT carry one), and an
-/// optional `models`/`pathPrefixes`.
+/// optional `models`/`pathPrefixes`. Every host-read member fails closed on a
+/// non-string stored value (never read as absent).
 fn validate_llm_record(
     connector: &str,
     record: &crate::store::Attrs,
@@ -859,7 +859,8 @@ fn validate_llm_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    match record.str_of("kind") {
+    let member = |key: &str, rule: &str| str_member(&invalid, record, key, rule);
+    match member("kind", "connector-kind")? {
         Some("llm") => {}
         Some(other) => {
             return Err(EgressError::new(
@@ -881,8 +882,7 @@ fn validate_llm_record(
         }
     }
     let destination = egress::parse_destination(connector, record)?;
-    let provider = record
-        .str_of("provider")
+    let provider = member("provider", "provider")?
         .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
     // Fix round 1 (I-3): D2's table and the LLM Providers registry's
     // own Notes (added by THIS commit) draw a two-arm distinction —
@@ -954,7 +954,7 @@ fn validate_llm_record(
             ),
         ));
     }
-    let (models_default, models_allowed) = match record.str_of("models") {
+    let (models_default, models_allowed) = match member("models", "models")? {
         None => (None, None),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
@@ -984,17 +984,18 @@ fn validate_llm_record(
     // path segment); changing `request_path_ok` itself to close that would
     // touch every existing untyped-connector call site for a risk that is
     // specific to concatenation, not containment.
-    let path_prefix = record
-        .str_of("pathPrefixes")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| {
+    let path_prefix = match member("pathPrefixes", "path-prefix")? {
+        None => String::new(),
+        Some(raw) => {
+            let v: Value = serde_json::from_str(raw)
+                .map_err(|_| invalid("path-prefix", "`pathPrefixes` is not JSON".into()))?;
             v.as_array()
                 .and_then(|a| a.first())
                 .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .map(|p| p.trim_end_matches('/').to_string())
-        .unwrap_or_default();
+                .map(|p| p.trim_end_matches('/').to_string())
+                .unwrap_or_default()
+        }
+    };
     if !path_prefix.is_empty() {
         if let Err(reason) = llm_path_prefix_ok(&path_prefix) {
             return Err(invalid(
@@ -1014,11 +1015,10 @@ fn validate_llm_record(
     // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
     // (`budget.rs`) validates the ROOT itself; this validator only rejects a
     // MALFORMED member, never resolves anything against the store.
-    let budget = record
-        .str_of("budget")
+    let budget = member("budget", "budget")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let meter_tier: u8 = match record.str_of("meterTier") {
+    let meter_tier: u8 = match member("meterTier", "meter-tier")? {
         None | Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
@@ -1029,7 +1029,7 @@ fn validate_llm_record(
             ))
         }
     };
-    let estimate_usd_micros_per_call = match record.str_of("estimateUsdMicrosPerCall") {
+    let estimate_usd_micros_per_call = match member("estimateUsdMicrosPerCall", "estimate-usd-micros-per-call")? {
         None if meter_tier == 0 => None,
         None => {
             return Err(invalid(
@@ -1048,7 +1048,7 @@ fn validate_llm_record(
             )
         })?),
     };
-    let pricing = match record.str_of("pricing") {
+    let pricing = match member("pricing", "pricing")? {
         None if meter_tier < 2 => None,
         None => {
             return Err(invalid(
@@ -1094,11 +1094,25 @@ fn validate_llm_record(
     })
 }
 
+/// A host-read record member as a string: absent is `None`, a non-string is refused.
+fn str_member<'a>(
+    invalid: &impl Fn(&str, String) -> LlmError,
+    record: &'a crate::store::Attrs,
+    key: &str,
+    rule: &str,
+) -> Result<Option<&'a str>, LlmError> {
+    match record.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(invalid(rule, format!("`{key}` is not a string"))),
+    }
+}
+
 fn parse_secret_refs(
     invalid: &impl Fn(&str, String) -> LlmError,
     record: &crate::store::Attrs,
 ) -> Result<Vec<String>, LlmError> {
-    match record.str_of("secretRefs") {
+    match str_member(invalid, record, "secretRefs", "secret-refs")? {
         None => Ok(Vec::new()),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
@@ -1298,6 +1312,7 @@ fn parse_anthropic_response(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::AttrsExt;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
