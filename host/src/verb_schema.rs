@@ -1,8 +1,8 @@
 //! Verb-schema profile validator and `$ref` relocation (ADR-0137 D2/D7).
-#![allow(dead_code)] // callers land in tasks 02/03
 
 use crate::canonical_json::MAX_VALUE_DEPTH;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// How a keyword's value is walked.
 enum Kind {
@@ -26,20 +26,24 @@ fn esc(k: &str) -> String {
     k.replace('~', "~0").replace('/', "~1")
 }
 
+/// A pointer for a message; the root is the empty pointer.
+fn loc(ptr: &str) -> &str {
+    if ptr.is_empty() { "(root)" } else { ptr }
+}
+
 /// Depth (whole value, data included) and U+0000 (strings and keys) checks.
 fn scan(v: &Value, depth: usize, ptr: &str) -> Result<(), String> {
     match v {
-        Value::String(s) if s.contains('\0') => Err(format!("{ptr}: U+0000 is not allowed")),
+        Value::String(s) if s.contains('\0') => Err(format!("{}: U+0000 is not allowed", loc(ptr))),
         Value::Array(_) | Value::Object(_) if depth > MAX_VALUE_DEPTH => {
-            Err(format!("{ptr}: nests deeper than {MAX_VALUE_DEPTH} levels"))
+            Err(format!("{}: nests deeper than {MAX_VALUE_DEPTH} levels", loc(ptr)))
         }
         Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| scan(x, depth + 1, &format!("{ptr}/{i}"))),
         Value::Object(o) => o.iter().try_for_each(|(k, x)| {
-            let p = format!("{ptr}/{}", esc(k));
             if k.contains('\0') {
-                return Err(format!("{p}: U+0000 is not allowed in a key"));
+                return Err(format!("{}: a member name contains U+0000, which is not allowed", loc(ptr)));
             }
-            scan(x, depth + 1, &p)
+            scan(x, depth + 1, &format!("{ptr}/{}", esc(k)))
         }),
         _ => Ok(()),
     }
@@ -51,50 +55,98 @@ fn is_schema(v: &Value) -> bool {
 
 fn uniq_strings(v: &Value) -> bool {
     v.as_array().is_some_and(|a| {
-        a.iter().all(Value::is_string) && a.iter().enumerate().all(|(i, x)| !a[..i].contains(x))
+        let mut seen = HashSet::new();
+        a.iter().all(|x| x.as_str().is_some_and(|s| seen.insert(s)))
     })
 }
 
-fn num(v: &Value) -> Option<f64> {
-    v.as_f64()
-}
-
-/// Check one non-walked keyword's shape; `Err` is the rule text.
+/// Check one non-walked keyword's shape; `Err` names the expected shape.
 fn shape(k: &str, v: &Value) -> Result<(), &'static str> {
-    let ok = match k {
+    let (ok, want) = match k {
         "type" => {
             let name = |x: &Value| matches!(x.as_str(), Some("array" | "boolean" | "integer" | "null" | "number" | "object" | "string"));
-            name(v) || (v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(name)) && uniq_strings(v))
+            (
+                name(v) || (v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(name)) && uniq_strings(v)),
+                "must be a JSON Schema type name or a non-empty array of unique names",
+            )
         }
         "maxLength" | "minLength" | "maxItems" | "minItems" | "maxContains" | "minContains" | "maxProperties"
-        | "minProperties" => v.is_number() && num(v).is_some_and(|n| n >= 0.0 && n.fract() == 0.0),
-        "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => v.is_number(),
-        "multipleOf" => num(v).is_some_and(|n| n > 0.0),
+        | "minProperties" => (v.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0), "must be a non-negative integer"),
+        "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => (v.is_number(), "must be a number"),
+        "multipleOf" => (v.as_f64().is_some_and(|n| n > 0.0), "must be a number greater than 0"),
         "$comment" | "pattern" | "format" | "title" | "description" | "contentEncoding" | "contentMediaType" => {
-            v.is_string()
+            (v.is_string(), "must be a string")
         }
-        "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => v.is_boolean(),
-        "enum" | "examples" => v.is_array(),
-        "required" => uniq_strings(v),
-        "dependentRequired" => v.as_object().is_some_and(|o| o.values().all(uniq_strings)),
-        _ => true,
+        "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => (v.is_boolean(), "must be a boolean"),
+        "enum" | "examples" => (v.is_array(), "must be an array"),
+        "required" => (uniq_strings(v), "must be an array of unique strings"),
+        "dependentRequired" => (
+            v.as_object().is_some_and(|o| o.values().all(uniq_strings)),
+            "must be an object whose values are arrays of unique strings",
+        ),
+        _ => (true, ""),
     };
-    if ok { Ok(()) } else { Err("keyword value has the wrong shape") }
+    if ok { Ok(()) } else { Err(want) }
 }
 
+const NOT_SCHEMA: &str = "$ref must point at a schema (use $defs)";
+
+/// Unescape one RFC 6901 token of an already percent-decoded pointer; `~` must be `~0` or `~1`.
+fn unescape(t: &str) -> Option<String> {
+    let mut out = String::with_capacity(t.len());
+    let mut cs = t.chars();
+    while let Some(c) = cs.next() {
+        out.push(if c == '~' {
+            match cs.next()? {
+                '0' => '~',
+                '1' => '/',
+                _ => return None,
+            }
+        } else {
+            c
+        });
+    }
+    Some(out)
+}
+
+/// Resolve `$ref` token by token from the root: each step must land on a schema through a
+/// schema keyword, a schema-map keyword + member, or a schema-array keyword + index (ADR-0137 D2).
 fn check_ref(r: &Value, root: &Value) -> Result<(), &'static str> {
     let s = r.as_str().ok_or("$ref must be a string")?;
     let frag = s.strip_prefix('#').filter(|f| f.is_empty() || f.starts_with('/')).ok_or("$ref must be \"#\" or start with \"#/\"")?;
-    let dec = percent_encoding::percent_decode_str(frag).decode_utf8().map_err(|_| "$ref is not valid percent-encoded UTF-8")?;
-    match root.pointer(&dec) {
-        Some(t) if is_schema(t) => Ok(()),
-        _ => Err("$ref does not resolve to a schema in this document"),
+    let b = frag.as_bytes();
+    if b.iter().enumerate().any(|(i, &c)| c == b'%' && !b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))) {
+        return Err("$ref has a malformed percent-escape");
     }
+    let dec = percent_encoding::percent_decode_str(frag).decode_utf8().map_err(|_| "$ref is not valid percent-encoded UTF-8")?;
+    let mut toks = Vec::new();
+    for t in dec.split('/').skip(1) {
+        toks.push(unescape(t).ok_or("$ref has a malformed ~ escape")?);
+    }
+    let mut it = toks.iter();
+    let mut cur = root;
+    while let Some(t) = it.next() {
+        let x = cur.as_object().and_then(|o| o.get(t)).ok_or(NOT_SCHEMA)?;
+        cur = match kind(t) {
+            Kind::Schema => x,
+            Kind::Map => it.next().and_then(|m| x.as_object()?.get(m)).ok_or(NOT_SCHEMA)?,
+            Kind::Arr => it
+                .next()
+                .filter(|i| i.bytes().all(|c| c.is_ascii_digit()) && (*i == "0" || !i.starts_with('0')))
+                .and_then(|i| x.as_array()?.get(i.parse::<usize>().ok()?))
+                .ok_or(NOT_SCHEMA)?,
+            Kind::Other => return Err(NOT_SCHEMA),
+        };
+        if !is_schema(cur) {
+            return Err(NOT_SCHEMA);
+        }
+    }
+    Ok(())
 }
 
 fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
     let Value::Object(o) = v else {
-        return if v.is_boolean() { Ok(()) } else { Err(format!("{ptr}: a schema must be an object or a boolean")) };
+        return if v.is_boolean() { Ok(()) } else { Err(format!("{}: a schema must be an object or a boolean", loc(ptr))) };
     };
     for (k, x) in o {
         let p = format!("{ptr}/{}", esc(k));
@@ -124,14 +176,17 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
 }
 
 /// Check `v` against the self-contained 2020-12 profile (ADR-0137 D2). `Err` names the JSON
-/// Pointer of the offending node and the rule broken.
+/// Pointer of the offending node and the rule broken. Callers bound the input first (the host
+/// uses `MAX_VERB_SCHEMA_BYTES`): pointer building is quadratic in nesting.
 pub(crate) fn validate_schema(v: &Value) -> Result<(), String> {
     scan(v, 1, "")?;
-    walk(v, v, "").map_err(|e| if e.starts_with(':') { format!("(root){e}") } else { e })
+    walk(v, v, "")
 }
 
 /// Rewrite every schema-position `$ref` `#P` to `#<prefix>P` (ADR-0137 D7). `prefix` is already
-/// RFC 6901-escaped and URI-fragment-encoded and is inserted verbatim.
+/// RFC 6901-escaped and URI-fragment-encoded and is inserted verbatim. `v` must have passed
+/// [`validate_schema`].
+#[cfg_attr(not(test), expect(dead_code, reason = "task 03 wires the OpenAPI relocation"))]
 pub(crate) fn relocate_refs(v: &Value, prefix: &str) -> Value {
     let Value::Object(o) = v else { return v.clone() };
     Value::Object(
@@ -254,7 +309,7 @@ mod tests {
 
     #[test]
     fn refuses_wrong_root_dollar_schema() {
-        refused_any(json!({"$schema": "http://json-schema.org/draft-07/schema#"}));
+        refused(json!({"$schema": "http://json-schema.org/draft-07/schema#"}), "/$schema");
     }
 
     #[test]
@@ -298,14 +353,14 @@ mod tests {
 
     #[test]
     fn refuses_depth_65() {
-        refused_any(nest(65));
+        refused(nest(65), &"/not".repeat(64));
     }
 
     #[test]
     fn refuses_nul_in_key_and_in_values() {
-        refused_any(json!({"properties": {"a\u{0}b": {}}}));
+        refused(json!({"properties": {"a\u{0}b": {}}}), "/properties");
         refused(json!({"properties": {"a": {"description": "x\u{0}y"}}}), "/properties/a/description");
-        refused_any(json!({"enum": ["ok", {"k": "v\u{0}"}]}));
+        refused(json!({"enum": ["ok", {"k": "v\u{0}"}]}), "/enum/1/k");
     }
 
     #[test]
@@ -384,5 +439,80 @@ mod tests {
             relocate_refs(&s, p),
             json!({"$ref": format!("#{p}/$defs/A"), "$defs": {"A": {}}})
         );
+    }
+
+    // ---- review fixes ----
+
+    #[test]
+    fn ref_must_resolve_to_a_subschema() {
+        for r in ["#/x-foo", "#/enum/0", "#/default", "#/definitions/X", "#/properties", "#/examples/0", "#/allOf/01", "#/allOf/+0", "#/allOf/0/x"] {
+            refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "definitions": {"X": {}}, "examples": [{}],
+                           "allOf": [{}], "properties": {}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        for r in ["#/allOf/0", "#/prefixItems/0", "#/dependentSchemas/a", "#/$defs/T", "#/properties/a/items", "#/not"] {
+            ok(json!({"allOf": [{}], "prefixItems": [{}], "dependentSchemas": {"a": {}}, "$defs": {"T": true},
+                      "properties": {"a": {"items": {}}}, "not": {}, "contains": {"$ref": r}}));
+        }
+    }
+
+    #[test]
+    fn refuses_malformed_pointer_escapes() {
+        for r in ["#/$defs/a~2", "#/$defs/a%", "#/$defs/a%zz"] {
+            let k = &r[8..];
+            refused(json!({"$defs": {(k): {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+    }
+
+    fn arr_nest(k: usize) -> Value {
+        (1..k).fold(json!([]), |v, _| json!([v]))
+    }
+
+    #[test]
+    fn pins_depth_over_data_positions() {
+        for kw in ["default", "x-foo"] {
+            ok(json!({ kw: arr_nest(63) }));
+            refused(json!({ kw: arr_nest(64) }), &format!("/{kw}{}", "/0".repeat(63)));
+        }
+    }
+
+    #[test]
+    fn every_walked_keyword_checks_shape_and_relocates() {
+        let schema_kws = ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else", "not",
+                          "unevaluatedItems", "unevaluatedProperties", "contentSchema"];
+        let map_kws = ["$defs", "properties", "patternProperties", "dependentSchemas"];
+        let arr_kws = ["prefixItems", "allOf", "anyOf", "oneOf"];
+        for k in schema_kws {
+            refused(json!({ k: 5 }), &format!("/{k}"));
+            assert_eq!(relocate_refs(&json!({ k: {"$ref": "#/x"} }), "/p"), json!({ k: {"$ref": "#/p/x"} }));
+        }
+        for k in map_kws {
+            refused(json!({ k: {"a": 5} }), &format!("/{k}/a"));
+            refused(json!({ k: [5] }), &format!("/{k}"));
+            assert_eq!(relocate_refs(&json!({ k: {"a": {"$ref": "#"}} }), "/p"), json!({ k: {"a": {"$ref": "#/p"}} }));
+        }
+        for k in arr_kws {
+            refused(json!({ k: [5] }), &format!("/{k}/0"));
+            refused(json!({ k: 5 }), &format!("/{k}"));
+            assert_eq!(relocate_refs(&json!({ k: [{"$ref": "#"}] }), "/p"), json!({ k: [{"$ref": "#/p"}] }));
+        }
+    }
+
+    #[test]
+    fn refuses_more_bad_shapes_and_names_the_expected_one() {
+        refused(json!({"dependentRequired": {"a": ["b", "b"]}}), "/dependentRequired");
+        refused(json!({"type": ["string", 5]}), "/type");
+        match validate_schema(&json!({"type": "strnig"})) {
+            Err(e) => assert!(e.contains("type name"), "{e}"),
+            Ok(()) => panic!("accepted"),
+        }
+    }
+
+    #[test]
+    fn nul_in_key_does_not_echo_the_key_and_root_errors_are_labelled() {
+        let e = validate_schema(&json!({"properties": {"a\u{0}b": {}}})).unwrap_err();
+        assert!(!e.contains('\0') && !e.contains("a\u{0}b"), "{e:?}");
+        assert!(validate_schema(&json!({"x-foo": "a\u{0}"})).unwrap_err().contains("/x-foo"));
+        assert!(validate_schema(&json!(5)).unwrap_err().contains("(root)"));
+        assert!(validate_schema(&json!({"a\u{0}": 1})).unwrap_err().contains("(root)"));
     }
 }
