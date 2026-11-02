@@ -8,8 +8,8 @@ wasm verb. No build step, no imports.
 ```js
 // JavaScript: function invoke(input)
 function invoke(input) {
-  const n = Number(obj.get("views") ?? "0") + 1;
-  obj.set("views", String(n));
+  const n = (obj.get("views") ?? 0) + 1;
+  obj.set("views", n);
   return { views: n };            // objects/arrays are JSON-stringified
 }
 ```
@@ -17,8 +17,8 @@ function invoke(input) {
 ```python
 # Python: def invoke(input)
 def invoke(input):
-    n = int(obj.get("count") or 0) + 1
-    obj.set("count", str(n))
+    n = (obj.get("count") or 0) + 1
+    obj.set("count", n)
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
 
@@ -30,9 +30,16 @@ def invoke(input):
 - The return value becomes the body: a string passes through;
   object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
   a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes.
-- **Object property values are strings.** `obj.get("count")` returns `"3"`,
-  not `3`; a boolean you stored is the string `"true"` — compare with
-  `=== "true"`, never truthiness. Convert explicitly on every read/write.
+- **Object property values are typed** (feature `typed-values`). `obj.get("count")`
+  returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
+  `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
+  as a value are refused (`invalid-input`; use `obj.remove`). Numbers are I-JSON
+  (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
+  A property written as a string (`"3"`) reads back as a string, so check the
+  type when a client may have written it. `setAtIf`/`set_at_if` `expected`
+  matches the stored form (text vs JSON never match across kinds); `null`/`None`
+  expected means absent. **Redeploy every stored script verb after upgrading to
+  this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm.

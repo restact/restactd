@@ -32,6 +32,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 }
                 group "Capability confinement" {
                     auth = component "auth" "Authentication: forwarded-identity / bearer-JWT → principal." "Rust module" "Component"
+                    canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" "Component"
                     policy = component "policy" "Authorization: the canonical-matcher policy profile." "Rust module" "Component"
                     store = component "store" "Persistence: a content-addressed blob store + a verb-deployment manifest." "Rust module" "Component"
                 }
@@ -52,7 +53,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
-                    canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
@@ -507,6 +507,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
+            include restactd.host.canonical_json
             include restactd.host.cli
             include restactd.host.grants
             include restactd.host.pg
@@ -549,12 +550,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.ancestry_guard
             include restactd.host.bootstrap
             include restactd.host.budget
-            include restactd.host.canonical_json
             include restactd.host.checkpoint
             include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
+            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -566,11 +567,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.install_layout
@@ -582,9 +583,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.store
             exclude r_egress_store
-            exclude r_events_store
             exclude r_page_token_store
             autoLayout tb
         }
@@ -592,7 +593,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
