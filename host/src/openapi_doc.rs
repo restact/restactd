@@ -7,10 +7,9 @@
 //! sources guarantees the OpenAPI document cannot drift from discovery and never
 //! reveals more than unauthenticated discovery does.
 //!
-//! Per-verb request/response body schemas are intentionally PERMISSIVE: the ACT
-//! payload is opaque bytes at the protocol level, so the generated schema does
-//! not constrain it. Tightening per-verb input schemas is a known, separately
-//! tracked spec gap (ADR-0054), not resolved here.
+//! Per-verb request/response body schemas are PERMISSIVE unless the verb declared
+//! `inputSchema`/`outputSchema` (ADR-0137 D7): those are embedded, with their
+//! `$ref`s relocated to the embedding location ([`apply_schemas`]).
 //!
 //! The dev-mode `repo_doc` static fallback ([`crate::site`]) is NOT the canonical
 //! OpenAPI surface — this generated document is.
@@ -35,8 +34,8 @@ use axum::http::{
     HeaderMap, HeaderValue, StatusCode,
 };
 
-/// A permissive request/response body schema (ADR-0054): the ACT payload is
-/// opaque at the protocol level, so the generated schema imposes no shape.
+/// The default request/response body schema (ADR-0054) for a verb that declared
+/// none: imposes no shape. A declared schema replaces it ([`apply_schemas`]).
 fn permissive_schema() -> serde_json::Value {
     serde_json::json!({ "type": "object", "additionalProperties": true })
 }
@@ -114,6 +113,40 @@ fn verb_operation(
     op
 }
 
+/// RFC 6901 escape then RFC 3986 URI-fragment percent-encode one pointer token.
+fn frag_token(t: &str) -> String {
+    const FRAG: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'[').add(b'\\')
+        .add(b']').add(b'^').add(b'`').add(b'{').add(b'|').add(b'}');
+    percent_encoding::utf8_percent_encode(&t.replace('~', "~0").replace('/', "~1"), FRAG).to_string()
+}
+
+/// Embed a verb's declared schemas in `op` (ADR-0137 D7), refs relocated to where
+/// each lands. A function with an input schema also gets the `?input=` parameter.
+fn apply_schemas(op: &mut serde_json::Value, path_key: &str, method: &str, kind: VerbKind, schemas: &crate::registry::VerbSchemas) {
+    let base = format!("/paths/{}/{method}", frag_token(path_key));
+    if let Some(s) = &schemas.input {
+        let loc = format!("{base}/requestBody/content/application~1json/schema");
+        op["requestBody"]["content"]["application/json"]["schema"] = crate::verb_schema::relocate_refs(s, &loc);
+        if kind == VerbKind::Function {
+            // `query-input` is unconditional on this host, so the parameter is not feature-gated.
+            let param = serde_json::json!({
+                "name": "input", "in": "query", "required": false,
+                "description": "The function's input as JSON text (feature query-input); a request body wins when both are present.",
+                "content": {"application/json": {"schema": {"$ref": format!("#{loc}")}}}
+            });
+            match op.get_mut("parameters").and_then(|p| p.as_array_mut()) {
+                Some(a) => a.push(param),
+                None => op["parameters"] = serde_json::json!([param]),
+            }
+        }
+    }
+    if let Some(s) = &schemas.output {
+        let loc = format!("{base}/responses/200/content/application~1json/schema");
+        op["responses"]["200"]["content"]["application/json"]["schema"] = crate::verb_schema::relocate_refs(s, &loc);
+    }
+}
+
 /// Rename each `{id}` template segment of an object-path in path order so the
 /// result has no duplicates: the first stays `{id}`, the second becomes
 /// `{id2}`, the third `{id3}`, etc. OpenAPI 3.1 forbids two path-template
@@ -160,8 +193,9 @@ fn openapi_paths(state: &AppState) -> serde_json::Value {
         let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
-        let op = verb_operation(method, &vi.route, vi.kind, descriptor, &param_names);
+        let mut op = verb_operation(method, &vi.route, vi.kind, descriptor, &param_names);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
+        apply_schemas(&mut op, &path_key, method, vi.kind, &vi.schemas);
         paths.insert(path_key, serde_json::json!({ method: op }));
     }
     serde_json::Value::Object(paths)

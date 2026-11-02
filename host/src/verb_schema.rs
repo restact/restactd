@@ -186,7 +186,6 @@ pub(crate) fn validate_schema(v: &Value) -> Result<(), String> {
 /// Rewrite every schema-position `$ref` `#P` to `#<prefix>P` (ADR-0137 D7). `prefix` is already
 /// RFC 6901-escaped and URI-fragment-encoded and is inserted verbatim. `v` must have passed
 /// [`validate_schema`].
-#[cfg_attr(not(test), expect(dead_code, reason = "task 03 wires the OpenAPI relocation"))]
 pub(crate) fn relocate_refs(v: &Value, prefix: &str) -> Value {
     let Value::Object(o) = v else { return v.clone() };
     Value::Object(
