@@ -39,7 +39,7 @@ export_verb!(MyVerb);   // exactly once, at the crate root
 use restact_sdk::ErrorExt;
 Error::invalid_input(msg)   // code "invalid-input"  -> HTTP 422 (verb-returned)
 Error::not_found(msg)       // code "not-found"      -> HTTP 404
-Error::new(code, msg)       // arbitrary; unrecognized code -> 422
+Error::new(code, msg)       // lower-kebab-case, <= 64 bytes (else invalid-input); unrecognized code -> 422
 ```
 
 There is **no** `Error::forbidden` / `Error::final_property` helper. For any other code use

@@ -117,7 +117,8 @@ bindings::export!(Component with_types_in bindings);
 The contract is simple: `invoke(payload) -> result<payload, invocation-error>`. The payload is
 opaque bytes (`list<u8>`); encoding is an HTTP-layer concern. An `invocation-error` carries a
 stable machine `code` and a human-readable `message`, which the host maps onto an HTTP status +
-RFC 9457 Problem Details response.
+RFC 9457 Problem Details response. The code is a lower-kebab-case token of at most 64 bytes; any
+other code is reported as `invalid-input`.
 
 ### 3. Build and deploy
 
@@ -361,13 +362,16 @@ it ([js-runner](../examples/js-runner/src/lib.rs) and [py-runner](../examples/py
 mirror each other). A script can therefore return any code, as a Rust verb can: rethrowing the
 original exception, or an `Error` built from its `message`, keeps the code and the status that goes
 with it, and a message that carries a tag you wrote yourself is reported under that code, provided
-the code is a lower-kebab-case token of at most 64 bytes. Any other code, such as one with a
-trailing `\u0001` field, is reported as `invalid-input` with its message kept. An exception without a tag is reported as `script-error`.
+the code is a lower-kebab-case token of at most 64 bytes. Any other code, such as `Not_Found` or
+one longer than 64 bytes, is reported as `invalid-input` with its message kept. The code ends at the
+first `\u0001` after it, and anything past that is part of the message. An exception without a tag
+is reported as `script-error`.
 
-Three codes are asserted by the host, and a verb cannot use them to say something about itself:
+Three codes are asserted by the host:
 
-- `delegation-bound` and `verb-unlinkable` are honoured from a verb only when the host recorded the
-  refusal in the same request.
+- `delegation-bound` and `verb-unlinkable` reach the request's caller only when the host recorded
+  the refusal in the same request. A composing verb can still receive either from a callee, so treat
+  them from a composed call as a refusal like any other code.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
