@@ -79,7 +79,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
+| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -227,6 +227,37 @@ run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job.
+
+### Suite lanes
+
+The `suites` job runs every black-box suite through one script,
+[`scripts/ci/lanes.sh`](../scripts/ci/lanes.sh), from one manifest,
+[`scripts/ci/lanes.txt`](../scripts/ci/lanes.txt); `make suites` runs the same pair, so local and CI
+runs cover the same list. `make check-lanes` (a static gate) fails when a `scripts/*-test.sh` suite is
+missing or listed twice, a fixed-port or shared-binary suite (the `restact mcp` suites, `cli-test.sh`,
+`plugins-e2e.sh`) is outside lane C, or the lane port blocks overlap. A new suite goes into the manifest
+or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
+
+| Setting | Meaning |
+|---|---|
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. This is the local default and the CI kill switch. |
+| `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `$RUNNER_TEMP/lanes/<lane>`. |
+| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
+| `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips the gated entries. CI passes the classifier's `mcp` result and always skips the plugins entry, which keeps its own job. |
+| `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200). |
+
+No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
+suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
+lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
+adds a warning (restact#342: CPU starvation of the host under the shared pod quota). The lane logs
+are uploaded as the `suite-lanes` artifact for 7 days when the step fails. A suite that turns flaky only
+under lanes is moved to another lane or given a looser wall-clock margin, never retried.
+
+Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at
+least five `workflow_dispatch` soaks of `ci.yml` with the variable set to `3`: every run green, no 408
+warning, and cgroup throttling per wall-clock no worse than the serial run. Then set the variable to
+`3` in the repository settings; setting it back to `1` (or deleting it) is the rollback, with no commit.
 
 ## Conventions & constraints
 
