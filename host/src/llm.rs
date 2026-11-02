@@ -957,14 +957,24 @@ fn validate_llm_record(
     let (models_default, models_allowed) = match member("models", "models")? {
         None => (None, None),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("models", "`models` is not JSON".into()))?;
-            let default = v.get("default").and_then(Value::as_str).map(str::to_string);
-            let allowed = v.get("allowed").and_then(Value::as_array).map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
+            let bad = |why: &str| invalid("models", why.into());
+            let v: Value = serde_json::from_str(raw).map_err(|_| bad("`models` is not JSON"))?;
+            let obj = v.as_object().ok_or_else(|| bad("`models` is not a JSON object"))?;
+            let default = match obj.get("default") {
+                None => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad("`models.default` is not a string")),
+            };
+            let allowed = match obj.get("allowed") {
+                None => None,
+                Some(Value::Array(arr)) => Some(
+                    arr.iter()
+                        .map(|x| x.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad("a `models.allowed` entry is not a string"))?,
+                ),
+                Some(_) => return Err(bad("`models.allowed` is not a JSON array")),
+            };
             (default, allowed)
         }
     };
@@ -989,11 +999,13 @@ fn validate_llm_record(
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
                 .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
-            v.as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(|p| p.trim_end_matches('/').to_string())
-                .unwrap_or_default()
+            let bad = |why: &str| invalid("path-prefixes", why.into());
+            let arr = v.as_array().ok_or_else(|| bad("`pathPrefixes` is not a JSON array"))?;
+            let first = arr.first().ok_or_else(|| bad("`pathPrefixes` is an empty array"))?;
+            if arr.iter().any(|x| !x.is_string()) {
+                return Err(bad("a `pathPrefixes` entry is not a string"));
+            }
+            first.as_str().unwrap_or_default().trim_end_matches('/').to_string()
         }
     };
     if !path_prefix.is_empty() {

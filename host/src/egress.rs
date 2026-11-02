@@ -47,7 +47,6 @@
 //!   suite, and the ADR's move to `accepted`.
 
 use std::sync::Arc;
-use crate::store::AttrsExt;
 
 use base64::Engine as _;
 
@@ -1875,14 +1874,25 @@ pub(crate) fn resolve_secret_refs<'a>(
         // connectors it may ride; a grantee who creates their own connector and
         // names this reference gets nothing, because the reference does not name
         // theirs. Byte-for-byte, with no normalization on either side.
-        let bound = record
-            .str_of("connectors")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| {
-                v.as_array()
-                    .map(|a| a.iter().any(|c| c.as_str() == Some(connector)))
-            })
-            .unwrap_or(false);
+        let not_bound_why = match record.get("connectors") {
+            None => None,
+            Some(serde_json::Value::String(raw)) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Array(a)) if a.iter().all(|c| c.is_string()) => {
+                    if a.iter().any(|c| c.as_str() == Some(connector)) { Some(Ok(())) } else { None }
+                }
+                Ok(_) => Some(Err("`connectors` is not a JSON array of strings")),
+                Err(_) => Some(Err("`connectors` is not JSON")),
+            },
+            Some(_) => Some(Err("`connectors` is not a string")),
+        };
+        // A malformed member fails closed with its own reason, not "not bound".
+        if let Some(Err(why)) = not_bound_why {
+            return Err(EgressError::new(
+                SECRET_NOT_BOUND,
+                format!("the secret reference {reference:?}: {why}; rule secret-not-bound"),
+            ));
+        }
+        let bound = not_bound_why.is_some();
         if !bound {
             return Err(EgressError::new(
                 SECRET_NOT_BOUND,
@@ -2441,7 +2451,7 @@ fn validate_record(
             out
         }
     };
-    let splice = record.str_of("splice");
+    let splice = member("splice", "splice-required")?;
     match (secret_refs.is_empty(), splice) {
         (false, None) => {
             return Err(invalid(
@@ -2604,9 +2614,11 @@ pub(crate) fn parse_destination(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    let raw = record
-        .str_of("destination")
-        .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
+    let raw = match record.get("destination") {
+        None => return Err(invalid("destination", "no `destination` member".into())),
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(invalid("destination", "`destination` is not a string".into())),
+    };
     let dest: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
     let member = |name: &str| dest.get(name).and_then(|v| v.as_str()).map(str::to_string);
@@ -4471,6 +4483,8 @@ mod tests {
             (serde_json::json!([CONN]), "`connectors` is not a string"),
             (serde_json::json!(5), "`connectors` is not a string"),
             (serde_json::json!("not json"), "`connectors` is not JSON"),
+            (serde_json::json!("{}"), "`connectors` is not a JSON array of strings"),
+            (serde_json::json!("[5]"), "`connectors` is not a JSON array of strings"),
         ] {
             let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
             let mut sec = secret_obj(&[]);
