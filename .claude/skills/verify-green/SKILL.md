@@ -58,7 +58,7 @@ default port fails its preflight (exit 2, naming the process that holds the port
    18080), so check those are free too.
 2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on `arc-restact` — that is the
    authoritative run.
-3. Only with Chris's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
+3. Only with a maintainer's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).
 
 Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd

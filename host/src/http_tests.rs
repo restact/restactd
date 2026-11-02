@@ -18901,7 +18901,7 @@ async fn unreserved_root_verb_deploy_is_operator_only() {
 /// Pin of CURRENT behaviour, no ruling to change it: on an anonymous-open host
 /// (no auth configured) a root accessor deploy is accepted, because every caller
 /// is the same anonymous principal and there is no one to protect from. If the
-/// fix changes this, that is a behaviour change needing Chris's ruling first.
+/// fix changes this, that is a behaviour change needing a maintainer's ruling first.
 #[tokio::test]
 async fn anonymous_open_host_root_accessor_deploy_is_unchanged_pin() {
     if !artifact(JS_RUNNER).exists() {
