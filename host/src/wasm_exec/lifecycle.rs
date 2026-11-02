@@ -89,7 +89,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, None, key)
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key)
     }
 
     /// `with_backends` (the test-only constructor) plus the ADR-0119 disk cache, which must exist
