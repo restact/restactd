@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn ref_must_resolve_to_a_subschema() {
-        for r in ["#/x-foo", "#/enum/0", "#/default", "#/definitions/X", "#/properties", "#/examples/0", "#/allOf/01", "#/allOf/+0", "#/allOf/0/x"] {
+        for r in ["#/x-foo", "#/enum/0", "#/default", "#/definitions/X", "#/properties", "#/examples/0", "#/allOf/00", "#/allOf/+0", "#/allOf/0/x"] {
             refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "definitions": {"X": {}}, "examples": [{}],
                            "allOf": [{}], "properties": {}, "items": {"$ref": r}}), "/items/$ref");
         }
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn refuses_malformed_pointer_escapes() {
-        for r in ["#/$defs/a~2", "#/$defs/a%", "#/$defs/a%zz"] {
+        for r in ["#/$defs/a~2", "#/$defs/a%", "#/$defs/a%zz", "#/$defs/a%2z"] {
             let k = &r[8..];
             refused(json!({"$defs": {(k): {}}, "items": {"$ref": r}}), "/items/$ref");
         }
