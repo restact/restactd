@@ -1388,7 +1388,7 @@ RACE_OK=0; RACE_BAD=0
 for r in 1 2 3 4 5 6; do
   RU="ocr$r$RTAG"
   rput "$A" "$RU" "$RTAG/r$r/p1" >/dev/null; rput "$B" "$RU" "$RTAG/r$r/p2" >/dev/null
-  fa="$(mktemp)"; fb="$(mktemp)"
+  fa="$(mktemp "${TMPDIR:-/tmp}/postgres-test.XXXXXX")"; fb="$(mktemp "${TMPDIR:-/tmp}/postgres-test.XXXXXX")"
   rput "$A" "$RU" "$RTAG/r$r/x" >"$fa" &
   pa=$!
   rput "$B" "$RU" "$RTAG/r$r/y" >"$fb" &

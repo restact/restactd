@@ -250,7 +250,7 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1
 # invalid-component, like any malformed upload. The probe is the wat-compiled
 # binary of `(component (core module (func (result anyref) unreachable)))`,
 # embedded base64 so the check needs no toolchain at run time.
-GC_PROBE="$(mktemp)"
+GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
 check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"

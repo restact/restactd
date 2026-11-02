@@ -338,7 +338,7 @@ run_etag_round() {
 
   # The host's own ETag and body, via curl.
   local hdrs host_etag host_body
-  hdrs=$(mktemp)
+  hdrs=$(mktemp "${TMPDIR:-/tmp}/m7-data-tools.XXXXXX")
   host_body=$(curl -s -D "$hdrs" "$BASE/v1/etag/doc")
   host_etag=$(tr -d '\r' <"$hdrs" | awk 'tolower($1)=="etag:" {sub(/^[^:]*: */,""); print; exit}')
   rm -f "$hdrs"

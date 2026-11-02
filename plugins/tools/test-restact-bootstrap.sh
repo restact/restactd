@@ -19,7 +19,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BOOTSTRAP_SRC="$REPO_ROOT/plugins/restact-client/mcp/restact-bootstrap.sh"
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-restact-bootstrap.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 FAILURES=0
@@ -185,7 +185,7 @@ BIN
 chmod +x "$FAKE_BIN"
 rm -f "$(dirname "$S1")/restact-pins.env"   # prove it's never consulted
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$FAKE_BIN" "$S1" mcp 2>"$TMP/s1.err")"
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$FAKE_BIN" "$S1" mcp 2>"$TMP/s1.err")"
 if [ "$out" = "short-circuit-ran mcp" ]; then
   pass "RESTACT_MCP_BOOTSTRAP_BIN short-circuit execs the override directly"
 else
@@ -195,7 +195,7 @@ fi
 # Non-executable override -> clear failure, not a confusing exec error.
 NOT_EXEC="$TMP/s1-shortcircuit/not-executable"
 : >"$NOT_EXEC"
-if env -i PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$NOT_EXEC" "$S1" mcp >/dev/null 2>"$TMP/s1b.err"; then
+if env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$NOT_EXEC" "$S1" mcp >/dev/null 2>"$TMP/s1b.err"; then
   fail "RESTACT_MCP_BOOTSTRAP_BIN pointing at a non-executable file should fail"
 else
   if grep -q "not an executable file" "$TMP/s1b.err"; then
@@ -215,7 +215,7 @@ CACHE2="$(fresh_cache_home s2-emptytag)"
 CARGO_LOG2="$TMP/s2-cargo.log"
 CURL_LOG2="$TMP/s2-curl.log"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE2" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE2" \
   CARGO_LOG="$CARGO_LOG2" CURL_LOG="$CURL_LOG2" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
   "$S2" mcp 2>"$TMP/s2.err")"
@@ -260,7 +260,7 @@ CACHE3="$(fresh_cache_home s3-shamismatch)"
 CARGO_LOG3="$TMP/s3-cargo.log"
 CURL_LOG3="$TMP/s3-curl.log"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE3" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE3" \
   CARGO_LOG="$CARGO_LOG3" CURL_LOG="$CURL_LOG3" \
   CURL_FIXTURE_CONTENT="totally-not-the-pinned-release" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
@@ -299,7 +299,7 @@ CACHE4="$(fresh_cache_home s4-unsupported)"
 CARGO_LOG4="$TMP/s4-cargo.log"
 CURL_LOG4="$TMP/s4-curl.log"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4" \
   CARGO_LOG="$CARGO_LOG4" CURL_LOG="$CURL_LOG4" \
   FAKE_UNAME_S=FreeBSD FAKE_UNAME_M=riscv64 \
   "$S4" mcp 2>"$TMP/s4.err")"
@@ -326,7 +326,7 @@ CACHE4B="$(fresh_cache_home s4b-intel-mac)"
 CARGO_LOG4B="$TMP/s4b-cargo.log"
 CURL_LOG4B="$TMP/s4b-curl.log"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4B" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4B" \
   CARGO_LOG="$CARGO_LOG4B" CURL_LOG="$CURL_LOG4B" \
   FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 \
   "$S4B" mcp 2>"$TMP/s4b.err")"
@@ -419,7 +419,7 @@ echo "cache-hit-ran $*"
 BIN
 chmod +x "$CACHED_DIR/bin/restact"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE5" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE5" \
   CARGO_LOG="$CARGO_LOG5" CURL_LOG="$CURL_LOG5" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
   "$S5" mcp 2>"$TMP/s5.err")"
@@ -446,7 +446,7 @@ S6="$(scratch_bootstrap s6-nocargo)"
 write_pins "$(dirname "$S6")" ""
 CACHE6="$(fresh_cache_home s6-nocargo)"
 
-if env -i PATH="$NOCARGO_BIN:/usr/bin:/bin" HOME="$TMP" XDG_CACHE_HOME="$CACHE6" \
+if env -i TMPDIR="$TMP" PATH="$NOCARGO_BIN:/usr/bin:/bin" HOME="$TMP" XDG_CACHE_HOME="$CACHE6" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
   "$S6" mcp >/dev/null 2>"$TMP/s6.err"; then
   fail "no cargo on PATH should exit nonzero, not succeed"
@@ -483,7 +483,7 @@ CACHE7="$(fresh_cache_home s7-badtar)"
 CARGO_LOG7="$TMP/s7-cargo.log"
 CURL_LOG7="$TMP/s7-curl.log"
 
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE7" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE7" \
   CARGO_LOG="$CARGO_LOG7" CURL_LOG="$CURL_LOG7" \
   CURL_FIXTURE_CONTENT="$CORRUPT_CONTENT" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
@@ -527,7 +527,7 @@ FIX8="fixture-tarball-bytes"
 write_pins "$(dirname "$S8")" "v1.2.3" "$(printf '%s' "$FIX8" | sha256sum | awk '{print $1}')"
 CACHE8="$(fresh_cache_home s8-auth)"
 CURL_LOG8="$TMP/s8-curl.log"
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE8" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE8" \
   GH_SHOULD_FAIL=1 GITHUB_TOKEN="s3cret-token-value" CURL_LOG="$CURL_LOG8" \
   CURL_ASSET_NAME="restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz" CURL_FIXTURE_CONTENT="$FIX8" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S8" mcp 2>"$TMP/s8.err")" || true
@@ -548,7 +548,7 @@ write_pins "$(dirname "$S9")" "v1.2.3" "0000000000000000000000000000000000000000
 CACHE9="$(fresh_cache_home s9-notoken)"
 CURL_LOG9="$TMP/s9-curl.log"
 CARGO_LOG9="$TMP/s9-cargo.log"
-out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE9" \
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE9" \
   GH_SHOULD_FAIL=1 CURL_LOG="$CURL_LOG9" CARGO_LOG="$CARGO_LOG9" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S9" mcp 2>"$TMP/s9.err")" || true
 if [ "$out" = "cargo-fallback-restact-ran mcp" ] && grep -q 'GITHUB_TOKEN' "$TMP/s9.err" && [ ! -s "$CURL_LOG9" ]; then

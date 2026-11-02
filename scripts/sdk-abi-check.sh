@@ -44,7 +44,7 @@ fail=0
 check() { # check <example> <wasm>
   local ex=$1 wasm=$2 got
   [ -f "$wasm" ] || { echo "FAIL $ex: no component at $wasm"; fail=1; return; }
-  got=$(mktemp)
+  got=$(mktemp "${TMPDIR:-/tmp}/sdk-abi-check.XXXXXX")
   wasm-tools component wit "$wasm" >"$got"
   if [ "$update" = 1 ]; then
     cp "$got" "$golden/$ex.wit"

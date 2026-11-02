@@ -9,7 +9,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="$ROOT/scripts/check-unsafe.sh"
 SRC="$ROOT/host/cwasm"
-work="$(mktemp -d)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/check-unsafe-selftest.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 fail=0
 bad() { echo "check-unsafe-selftest: $*" >&2; fail=1; }

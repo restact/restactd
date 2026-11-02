@@ -74,7 +74,7 @@ run_listing_gate_round() {
 
   # a host that does not advertise the token: a stub serving only discovery + healthz, which
   # records every request path so "nothing was sent" is asserted black-box
-  STUB_LOG=$(mktemp)
+  STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/m10-provenance.XXXXXX")
   start_stub "\"data-plane\""
   mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
   mcp_req tools/list '{}'
