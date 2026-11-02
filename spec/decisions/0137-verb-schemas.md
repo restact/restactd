@@ -89,8 +89,11 @@ JSON Pointer of the node. The checks run in this order:
    - **(c) Banned keywords.** No `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or `$vocabulary`
      in a schema position.
    - **(d) `$ref`.** Every schema-position `$ref` is `#` or `#/…`, a JSON Pointer fragment
-     (RFC 6901, read as a percent-encoded URI fragment). It resolves within the document to an
-     object or a boolean.
+     (RFC 6901, read as a percent-encoded URI fragment). The pointer is resolved token by token from
+     the root, and each step must be a schema keyword, a schema-map keyword and a member, or a
+     schema-array keyword and an index without a leading zero. So it resolves within the document
+     to a subschema, never to a value under an unknown or data keyword. A malformed `~` or `%`
+     escape is refused. Legacy `definitions` is not a schema position here; authors use `$defs`.
    - **(e) Depth.** At most 64 levels (`canonical_json::MAX_VALUE_DEPTH`, ADR-0136 D6).
    - **(f) No U+0000** in any string or member name. PostgreSQL `jsonb` refuses it, so the stores
      stay in step.
@@ -200,7 +203,7 @@ The exact text is in the design D6.2.
 
 For a verb with no schemas, the output is byte-identical to today's. Otherwise:
 
-**The request body.** `requestBody.content."application/json".schema` is `inputSchema`, relocated.
+**The request body.** `requestBody.content."application/json".schema` is `inputSchema`, relocated. This is sound because D2 limits every `$ref` to a walked schema position.
 - Each schema-position `$ref` `#P` becomes `#LP`.
 - `L` is the embedding site's JSON Pointer: RFC 6901-escaped, then percent-encoded for a URI
   fragment.
