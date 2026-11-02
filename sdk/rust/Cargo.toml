@@ -22,6 +22,9 @@ all-features = true
 # `bitflags` and `macro-string`, none of which the generated code uses (the WIT has no
 # `flags` types). `cabi_realloc` is linked by wit-bindgen's build script from the target.
 wit-bindgen = { version = "0.63", default-features = false }
+# Only for the `json` feature (PropertyValue <-> serde_json::Value, ADR-0136 D7).
+serde_json = { version = "1", optional = true }
+ryu = { version = "1", optional = true }
 
 [build-dependencies]
 wit-bindgen-rust = "0.63"
@@ -33,5 +36,7 @@ object = []
 # The `event` (publish) capability lives only in worlds that also include `object`
 # (`plugin-object-event` / `plugin-object-compose-event`), so it implies `object`.
 event = ["object"]
+# `PropertyValue` <-> `serde_json::Value` conversions (canonical RFC 8785 text); independent of the world.
+json = ["dep:serde_json", "dep:ryu"]
 
 [workspace]
