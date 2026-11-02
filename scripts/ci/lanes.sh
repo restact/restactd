@@ -14,12 +14,14 @@
 #
 # Each entry runs as `bash -c COMMAND` with RESTACT_TEST_PORT = its lane's base port (a lane owns P..P+3)
 # and TMPDIR = <base>/<lane>/tmp, where <base> is $RUNNER_TEMP/lanes, else a fresh mktemp -d under $TMPDIR (printed).
-# Local runs use ports 9171-9204 (do not overlap a run-host on 9180-9183). After every
+# Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, which per-entry cleanup also SIGTERMs
+# restactd on: do not hand-run a suite on those (run-host's 9180 is in no block). RESTACT_LANES_PORTS overrides. After every
 # entry the lane's ports are cleaned port-scoped (scripts/lib/test-host.sh, never pkill -f).
 # A lane never stops at its first failure; the exit status is non-zero if any entry failed or did not run.
 # shortcut: no setsid; GNU timeout puts the entry in its own process group and kills it, which is enough on Linux CI.
 # shellcheck disable=SC2034  # LANE_PORTS is also read by scripts/ci/test-lanes.sh
 LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
+LANE_PORTS="${RESTACT_LANES_PORTS:-$LANE_PORTS}"   # override (the runner self-tests use unused high ports)
 
 cd "$(dirname "$0")/../.." || exit 2
 ROOT="$PWD"
@@ -82,12 +84,17 @@ exec_entry() { # index port dir
 }
 
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
-  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q
+  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
   read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
   if [ "$STREAM" = 1 ]; then
     if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::[$lane] $lab"; else echo "=== [$lane] $lab"; fi
-    exec_entry "$i" "$p" "$d" 2>&1 | tee "$d/$lab.log"; rc=${PIPESTATUS[0]}
+    # The entry writes the log file; a background tail follows it to the console. Not a pipe to tee: the shell
+    # would wait for every holder of the pipe (a suite's leaked background child) after the entry returned,
+    # stalling the timeout and the port cleanup. Here only the entry's own exit is waited on.
+    : >"$d/$lab.log"; tail -n +1 -f "$d/$lab.log" & tp=$!
+    exec_entry "$i" "$p" "$d" >>"$d/$lab.log" 2>&1; rc=$?
+    sleep 0.6; kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null   # let tail print the last lines, then stop it
     [ "${GITHUB_ACTIONS:-}" = true ] && echo "::endgroup::"
   else
     exec_entry "$i" "$p" "$d" >"$d/$lab.log" 2>&1; rc=$?
@@ -95,7 +102,8 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
   t1=$((SECONDS - t0))
   # 124 = timeout's own, 137 = killed after --kill-after
   if [ -n "$TO" ] && { [ "$rc" = 124 ] || [ "$rc" = 137 ]; }; then
-    echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"
+    if [ "$t1" -ge "$TMO" ]; then echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"
+    else echo "FAIL lanes.sh: $lab was killed after ${t1}s (rc=$rc; OOM or an outside signal, not the ${TMO}s timeout)" | tee -a "$d/$lab.log"; fi
   fi
   read -r a b <<<"$(throttle)"
   echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"

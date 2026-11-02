@@ -251,7 +251,7 @@ No suite stops its lane at the first failure; the step fails if any suite failed
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
 lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
 adds a warning (restact#342: CPU starvation of the host under the shared pod quota). The lane logs
-(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171 to 9204, so do not run a `run-host` host on 9180 to 9183 at the same time. A suite that turns flaky only
+(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile (`run-host`'s 9180 is in no block). `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
 Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at

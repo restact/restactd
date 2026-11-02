@@ -6,7 +6,7 @@
 #   - `#` starts a comment line; blank lines are ignored.
 #   - lane is one of warmup, A, B, C. The command is everything after the second `|`.
 #   - an optional gate is a `?gate` suffix on the LABEL (`mcp?mcp`, `plugins-e2e?plugins_e2e`); the
-#     runner skips the entry when that classify output is false. Gates: mcp, plugins_e2e.
+#     runner skips ?mcp when RESTACT_GATE_MCP is false and runs ?plugins_e2e only when RESTACT_GATE_PLUGINS_E2E is true.
 #   - the LAST warmup entry must be exactly `cargo build -p restactd` ("settle": the unified -p restactd -p restact
 #     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C (its
 #     `-p restactd -p restact` build swaps that binary).
@@ -186,8 +186,10 @@ runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-outpu
   local desc="$1" want="$2" content="$3" pat="${4:-}" out rc
   shift 4
   printf '%s\n' "$content" >"$T/rm.txt"
-  out="$(env -u GITHUB_ACTIONS RUNNER_TEMP="$T/rt" RESTACT_LANES_MANIFEST="$T/rm.txt" "$@" bash scripts/ci/lanes.sh 2>&1)"; rc=$?
-  if [ "$want" = pass ] && [ "$rc" -ne 0 ]; then echo "FAIL runner: $desc (want exit 0, got $rc)"; fail=1
+  # to a file, not $(...): a leaked background child would hold a command substitution's pipe open
+  env -u GITHUB_ACTIONS RUNNER_TEMP="$T/rt" RESTACT_LANES_PORTS="warmup=39171 A=39181 B=39191 C=39201" RESTACT_LANES_MANIFEST="$T/rm.txt" "$@" bash scripts/ci/lanes.sh >"$T/out.txt" 2>&1; rc=$?
+  out="$(cat "$T/out.txt")"
+  if [ "$want" = pass ] && [ "$rc" -ne 0 ]; then echo "FAIL runner: $desc (want exit 0, got $rc)"; printf '%s\n' "$out" | tail -8; fail=1
   elif [ "$want" = fail ] && [ "$rc" -eq 0 ]; then echo "FAIL runner: $desc (want non-zero, got 0)"; fail=1
   elif [ -n "$pat" ] && ! grep -qE "$pat" <<<"$out"; then echo "FAIL runner: $desc (output lacks /$pat/)"; printf '%s\n' "$out" | tail -8; fail=1
   else echo "ok   runner: $desc"; fi
@@ -197,6 +199,11 @@ runner "a failing entry -> non-zero (serial)" fail $'warmup|w|true\nA|bad|exit 1
 runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exit 1\nA|after|echo ran' "after PASS" RESTACT_LANES=3
 runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
 runner "a gated entry with its gate false -> exit 0 and SKIP" pass $'A|ok|true\nC|m?mcp|exit 1' "SKIP" RESTACT_LANES=3 RESTACT_GATE_MCP=false
+runner "an entry no lane runner serves is NOT RUN -> non-zero (warmup fine)" fail $'warmup|w|true\nA|a|true\nD|orphan|true' "orphan NOT RUN" RESTACT_LANES=3
+# A suite that leaks a background child holding stdout must not stall serial mode past its own exit.
+t0=$SECONDS
+runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
+[ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
