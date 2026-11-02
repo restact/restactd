@@ -147,7 +147,7 @@ async fn a_non_json_schema_file_is_a_usage_error_naming_it() {
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("bad.json"), "stderr must name the file: {err}");
-    assert!(uploads(&h).is_empty(), "nothing may be sent");
+    assert!(h.requests().is_empty(), "no request at all: {:?}", h.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -163,7 +163,7 @@ async fn update_with_a_schema_flag_is_a_usage_error() {
         assert!(!err.contains("unexpected argument"), "flag must exist: {err}");
         assert!(err.contains("--update"), "{flag}: {err}");
     }
-    assert!(uploads(&h).is_empty(), "nothing may be sent");
+    assert!(h.requests().is_empty(), "no request at all: {:?}", h.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,5 +180,43 @@ async fn a_schema_file_over_max_bytes_is_refused_like_the_source() {
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("--max-bytes"), "{err}");
+    assert!(err.contains("big.json"), "{err}");
+    assert!(h.requests().is_empty(), "no request at all: {:?}", h.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_with_a_schema_is_gated_and_sent_like_source() {
+    let w = Work::new("wasm");
+    let s = w.file("in.json", PRETTY_IN);
+    let src = w.file("v.wasm", "\0asm");
+    let h = host(false).await;
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    let (code, err) = exit_and_err(&out);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("verb-schemas"), "{err}");
     assert!(uploads(&h).is_empty(), "nothing may be sent");
+    let h = host(true).await;
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
+    assert!(out.status.success(), "{}", exit_and_err(&out).1);
+    let up = uploads(&h);
+    assert_eq!(up.len(), 1, "{up:?}");
+    assert_eq!(param(&up[0], "input_schema"), Some(compact(PRETTY_IN)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn description_and_input_schema_travel_together() {
+    let w = Work::new("desc");
+    let s = w.file("in.json", PRETTY_IN);
+    let src = w.file("v.js", "function invoke() {}");
+    let h = host(true).await;
+    let out = run(
+        &w,
+        &h.url,
+        &["deploy", "--verb", "e2e:v", "--description", "hello", "--input-schema", &s, &src],
+    );
+    assert!(out.status.success(), "{}", exit_and_err(&out).1);
+    let up = uploads(&h);
+    assert_eq!(up.len(), 1, "{up:?}");
+    assert_eq!(param(&up[0], "description"), Some("hello".into()));
+    assert_eq!(param(&up[0], "input_schema"), Some(compact(PRETTY_IN)));
 }

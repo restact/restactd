@@ -67,10 +67,10 @@ pub struct DeployArgs {
     /// A description for people and models
     #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
-    /// JSON Schema file for the verb's input (needs verb-schemas on the server)
+    /// JSON Schema (draft 2020-12) file for the verb's JSON input (needs verb-schemas on the server)
     #[arg(long, value_name = "FILE")]
     pub input_schema: Option<String>,
-    /// JSON Schema file for the verb's output (needs verb-schemas on the server)
+    /// JSON Schema (draft 2020-12) file for the verb's JSON output (needs verb-schemas on the server)
     #[arg(long, value_name = "FILE")]
     pub output_schema: Option<String>,
     /// Who may invoke it: public, or owner (the default)
