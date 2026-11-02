@@ -103,7 +103,7 @@ fn pdef(name: &str, scope: PropScope, final_: bool, inherit: bool, default: Opti
         scope,
         final_,
         ty: None,
-        default: default.map(String::from),
+        default: default.map(serde_json::Value::from),
         inherit,
         acl: PropAcl { read: vec![Subject::Public], write: vec![write] },
     }

@@ -419,7 +419,7 @@ async fn engine_reads_hide_an_at_attribute() {
             sub_scope: None,
         };
         let ctx = fx.exec.ctx();
-        assert_eq!(ctx.object_get_at(&path, "a", &alice).as_deref(), Some("1"), "[{}] control", be.name);
+        assert_eq!(ctx.object_get_at(&path, "a", &alice).as_ref().and_then(|v| v.as_str()), Some("1"), "[{}] control", be.name);
         assert_eq!(ctx.object_get_at(&path, "@x", &alice), None, "[{}] get-at returned an @ attribute", be.name);
 
         let prefix = format!("{}/", fx.root);

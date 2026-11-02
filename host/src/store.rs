@@ -485,7 +485,7 @@ pub struct PropertyDefRecord {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<serde_json::Value>,
     /// Value inheritance (ADR-0031). Absent in older manifests → false, so
     /// behavior is unchanged unless the declaration opts in.
     #[serde(default)]
@@ -5393,7 +5393,7 @@ mod tests {
             scope: "shared".to_string(),
             final_: true,
             ty: Some("string".to_string()),
-            default: Some("d".to_string()),
+            default: Some(serde_json::json!("d")),
             inherit: true,
             acl: AclRecord {
                 read: vec!["public".to_string()],
