@@ -33,6 +33,9 @@
 #
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
+# RESTACT_CLI_TEST_ONLY=build-variants runs ONLY that build-variant section and exits (scripts/ci/lanes.sh
+# warmup, restact#872); it ends by rebuilding the plain binary, so target/debug/restact is the normal
+# mcp-enabled one for the later NO_BUILD=1 run and the mcp suites.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -123,6 +126,9 @@ file_hasnt() { if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1: $2 contains '
 mode_is() { local m; m="$(stat -c %a "$2" 2>/dev/null)"; [ "$m" = "$3" ] && ok "$1 (mode $m)" || bad "$1: $2 is mode '$m', wanted $3"; }
 eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted '$2', got '$3'"; }
 
+[ "${RESTACT_CLI_TEST_ONLY:-}" = build-variants ] && [ -n "${RESTACT_CLI_TEST_NO_BUILD:-}" ] && { echo "cli-test: RESTACT_CLI_TEST_ONLY=build-variants contradicts RESTACT_CLI_TEST_NO_BUILD"; exit 2; }
+case "${RESTACT_CLI_TEST_ONLY:-}" in ""|build-variants) ;; *) echo "cli-test: unknown RESTACT_CLI_TEST_ONLY='$RESTACT_CLI_TEST_ONLY' (want build-variants)"; exit 2 ;; esac
+
 # ---- builds ----------------------------------------------------------------------------------
 if [ -z "${RESTACT_CLI_TEST_NO_BUILD:-}" ]; then
   say "building restactd and restact"
@@ -192,6 +198,10 @@ if [ -z "${RESTACT_CLI_TEST_NO_BUILD:-}" ]; then
   cargo build -p restact >"$TMP/b4.log" 2>&1
   out="$("$CLI" --version 2>&1)"
   case "$out" in "restact dev "*) ok "the plain rebuild is dev again" ;; *) bad "plain rebuild version: $out" ;; esac
+fi
+if [ "${RESTACT_CLI_TEST_ONLY:-}" = build-variants ]; then
+  echo "cli-test (build-variants only): $PASS passed, $FAIL failed"
+  [ "$FAIL" -eq 0 ] && exit 0 || exit 1
 fi
 
 # ---- 2. config location, context add/use/ls/rm/show -----------------------------------------
