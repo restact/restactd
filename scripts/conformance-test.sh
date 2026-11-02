@@ -140,8 +140,9 @@ run_against() {
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
-leg() { case ",${RESTACT_CONFORMANCE_LEGS:-all}," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-for l in $(echo "${RESTACT_CONFORMANCE_LEGS:-all}" | tr ',' ' '); do
+LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
+leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
+for l in $(echo "$LEGS" | tr ',' ' '); do
   case "$l" in all|inproc|iso|objbind) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind or all)"; exit 2 ;; esac
 done
 

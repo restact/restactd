@@ -7,6 +7,9 @@
 #   - lane is one of warmup, A, B, C. The command is everything after the second `|`.
 #   - an optional gate is a `?gate` suffix on the LABEL (`mcp?mcp`, `plugins-e2e?plugins_e2e`); the
 #     runner skips the entry when that classify output is false. Gates: mcp, plugins_e2e.
+#   - the LAST warmup entry must be exactly `cargo build -p restactd` ("settle": the unified -p restactd -p restact
+#     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C (its
+#     `-p restactd -p restact` build swaps that binary).
 #   - a suite is "placed" when its `scripts/<name>` path appears in some entry's command.
 # lanes.sh must carry one greppable line: LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
 #   (each lane's base port P; a lane uses P..P+3).
@@ -78,6 +81,13 @@ check_lanes() {
     case "$line" in C\|*) ;; *) err "cli-test run outside lane C: $line" ;; esac
     case "$line" in *RESTACT_CLI_TEST_NO_BUILD=1*) ;; *) err "cli-test run without RESTACT_CLI_TEST_NO_BUILD=1: $line" ;; esac
   done <<<"$cliruns"
+  local lastw lastc
+  lastw="$(grep -E '^warmup\|' <<<"$rows" | tail -1)"
+  [ "${lastw#*|*|}" = "cargo build -p restactd" ] || err "the last warmup entry must be 'cargo build -p restactd' (settle), got: $lastw"
+  if grep -qE '^C\|[^|]*\|.*scripts/plugins-e2e.sh' <<<"$rows"; then
+    lastc="$(grep -E '^C\|' <<<"$rows" | tail -1)"
+    case "$lastc" in *scripts/plugins-e2e.sh*) ;; *) err "plugins-e2e must be the last entry of lane C, got last: $lastc" ;; esac
+  fi
   # 4. conformance legs
   local legs="" lanes_in="" lg l conf li lo
   conf="$(grep -E 'scripts/conformance-test.sh' <<<"$rows")"
@@ -131,6 +141,7 @@ good="$T/good.txt"
 {
   echo "warmup|spike-smoke|./scripts/spike-smoke.sh"
   echo "warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh"
+  echo "warmup|settle|cargo build -p restactd"
   echo "A|conformance-iso|RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh"
   echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh"
   echo "C|cli-test|RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh"
@@ -141,6 +152,12 @@ good="$T/good.txt"
   done
 } >"$good"
 echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"' >"$T/lanes.sh"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; } >"$T/pe-last.txt"
+expect pass "plugins-e2e last in lane C" "$T/pe-last.txt" "$T/lanes.sh"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; echo "C|late|echo late"; } >"$T/neg-pe.txt"
+expect fail "negative: plugins-e2e not last in lane C" "$T/neg-pe.txt" "$T/lanes.sh"
+grep -v 'warmup|settle' "$good" >"$T/neg-settle.txt"
+expect fail "negative: no settle as the last warmup entry" "$T/neg-settle.txt" "$T/lanes.sh"
 expect pass "synthetic good manifest" "$good" "$T/lanes.sh"
 
 grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
@@ -163,6 +180,26 @@ echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=8080"' >"$T/ports-8080.sh"
 expect fail "negative: a block on 8080" "$good" "$T/ports-8080.sh"
 echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=18150"' >"$T/ports-mcp.sh"
 expect fail "negative: a block on the fixed mcp ports" "$good" "$T/ports-mcp.sh"
+
+# --- the runner fails closed (RESTACT_LANES_MANIFEST + RUNNER_TEMP point it at temp state; no host starts) ---
+runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-output] [ENV=VAL ...]
+  local desc="$1" want="$2" content="$3" pat="${4:-}" out rc
+  shift 4
+  printf '%s\n' "$content" >"$T/rm.txt"
+  out="$(env -u GITHUB_ACTIONS RUNNER_TEMP="$T/rt" RESTACT_LANES_MANIFEST="$T/rm.txt" "$@" bash scripts/ci/lanes.sh 2>&1)"; rc=$?
+  if [ "$want" = pass ] && [ "$rc" -ne 0 ]; then echo "FAIL runner: $desc (want exit 0, got $rc)"; fail=1
+  elif [ "$want" = fail ] && [ "$rc" -eq 0 ]; then echo "FAIL runner: $desc (want non-zero, got 0)"; fail=1
+  elif [ -n "$pat" ] && ! grep -qE "$pat" <<<"$out"; then echo "FAIL runner: $desc (output lacks /$pat/)"; printf '%s\n' "$out" | tail -8; fail=1
+  else echo "ok   runner: $desc"; fi
+}
+runner "all entries pass -> exit 0" pass $'warmup|w|true\nA|a|true' "PASS" RESTACT_LANES=3
+runner "a failing entry -> non-zero (serial)" fail $'warmup|w|true\nA|bad|exit 1\nB|b|true' "FAIL\(rc=1\)" RESTACT_LANES=1
+runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exit 1\nA|after|echo ran' "after PASS" RESTACT_LANES=3
+runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
+runner "a gated entry with its gate false -> exit 0 and SKIP" pass $'A|ok|true\nC|m?mcp|exit 1' "SKIP" RESTACT_LANES=3 RESTACT_GATE_MCP=false
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+  runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
+else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
 
 if [ "$fail" -eq 0 ]; then echo "test-lanes: all ok"; else echo "test-lanes: FAILED"; fi
 exit "$fail"

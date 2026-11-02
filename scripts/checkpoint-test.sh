@@ -2,7 +2,7 @@
 # Durable checkpoints (ADR-0048): `POST /admin/checkpoint` snapshots the durable
 # store; `@host/checkpoint` carries the started/finished lifecycle events.
 #
-# Starts its own host (port 8085, so a dev host on 8080 is undisturbed) over a
+# Starts its own host (RESTACT_TEST_PORT, default 8085, so a dev host on 8080 is undisturbed) over a
 # durable store and asserts:
 #   (1) OFF by default: the route 404s (OPTIONS too) and discovery omits the token;
 #   (2) auth gating with HS256 + role:wizard: anonymous -> 401 (M3), wrong
@@ -21,7 +21,9 @@ export RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$ROOT/scripts/fixtures/docs}"   # f
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-B=localhost:8085
+RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
+. ./scripts/lib/test-host.sh   # cwd is the repo root (cd above); RESTACT_TEST_PORT knob + port-scoped cleanup (restact#300)
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-checkpoint.log"
 
@@ -46,7 +48,7 @@ start_host() {
 # start_host_same [env...] — restart over the CURRENT data dir (persistence).
 start_host_same() {
   stop_host
-  env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 "$@" \
+  env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -137,7 +139,7 @@ say "(5) the format stamp guards the root"
 [ -f "$DATA/format.json" ] && ok "restored root carries format.json" || bad "format.json missing after restore"
 stop_host
 printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
-env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 ./target/debug/restactd >"$LOG" 2>&1 &
+env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT ./target/debug/restactd >"$LOG" 2>&1 &
 FOREIGN=$!; sleep 1
 # ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
 # ephemeral MemStore on ANY FsStore::open failure (including this foreign

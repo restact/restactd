@@ -2,16 +2,19 @@
 # lanes.sh: run the black-box suites listed in scripts/ci/lanes.txt, serially or in concurrent lanes
 # (restact#872). CI's `suites` job and `make suites` both call it.
 #
-#   RESTACT_LANES=1   (default, and the kill switch) every entry serially, in manifest order, on the warmup port
-#   RESTACT_LANES=3   warmup serially (a failure aborts), then lanes A, B, C concurrently
+#   RESTACT_LANES=1   (default, and the kill switch) every entry serially, in manifest order (warmup, A, B, C), on the
+#                     warmup port; each entry's output streams live
+#   RESTACT_LANES=3   warmup serially (a failure aborts), then lanes A, B, C concurrently (logs go to files, replayed at the end)
 #   RESTACT_LANES_DRY_RUN=1   print the plan (lane, port, TMPDIR, command) and exit
 #   RESTACT_LANES_ONLY=a,b    run only the entries with these labels
-#   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200; only where `timeout` exists)
-#   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E   `false` skips the gated entries (default: run)
+#   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
+#   RESTACT_GATE_MCP (default: run) / RESTACT_GATE_PLUGINS_E2E (default: OFF until restact#876 folds the
+#     plugins-e2e job in; `true` runs it)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
 #
 # Each entry runs as `bash -c COMMAND` with RESTACT_TEST_PORT = its lane's base port (a lane owns P..P+3)
-# and TMPDIR = <base>/lanes/<lane>/tmp, where <base> is $RUNNER_TEMP, else $TMPDIR, else /tmp. After every
+# and TMPDIR = <base>/<lane>/tmp, where <base> is $RUNNER_TEMP/lanes, else a fresh mktemp -d under $TMPDIR (printed).
+# Local runs use ports 9171-9204 (do not overlap a run-host on 9180-9183). After every
 # entry the lane's ports are cleaned port-scoped (scripts/lib/test-host.sh, never pkill -f).
 # A lane never stops at its first failure; the exit status is non-zero if any entry failed or did not run.
 # shortcut: no setsid; GNU timeout puts the entry in its own process group and kills it, which is enough on Linux CI.
@@ -23,7 +26,7 @@ ROOT="$PWD"
 MANIFEST="${RESTACT_LANES_MANIFEST:-scripts/ci/lanes.txt}"
 NLANES="${RESTACT_LANES:-1}"
 case "$NLANES" in 1|3) ;; *) echo "lanes: RESTACT_LANES must be 1 or 3, got '$NLANES'" >&2; exit 2 ;; esac
-BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/lanes"
+BASE="${RUNNER_TEMP:+$RUNNER_TEMP/lanes}"   # else a fresh mktemp dir, after the dry-run exit
 TMO="${RESTACT_LANES_TIMEOUT:-1200}"
 TO=""
 if command -v timeout >/dev/null 2>&1; then TO="timeout --kill-after=30 $TMO"
@@ -39,7 +42,7 @@ LANE=(); LABEL=(); CMD=(); STATUS=()
 gate_open() { # gate -> 0 if the entry may run
   case "$1" in
     mcp) [ "${RESTACT_GATE_MCP:-true}" != false ] ;;
-    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-true}" != false ] ;;
+    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-false}" = true ] ;;
     *) return 0 ;;
   esac
 }
@@ -55,29 +58,45 @@ N=${#LABEL[@]}
 [ "$N" -gt 0 ] || { echo "lanes: no entries selected from $MANIFEST" >&2; exit 2; }
 
 if [ "${RESTACT_LANES_DRY_RUN:-}" = 1 ]; then
-  echo "lanes plan: RESTACT_LANES=$NLANES, base $BASE, timeout $([ -n "$TO" ] && echo "${TMO}s" || echo 'none (no timeout binary)')"
+  echo "lanes plan: RESTACT_LANES=$NLANES, base ${BASE:-${TMPDIR:-/tmp}/lanes.XXXXXX}, timeout $([ -n "$TO" ] && echo "${TMO}s" || echo 'none (no timeout binary)')"
   for ((i=0; i<N; i++)); do
     s="run "; [ -n "${STATUS[$i]}" ] && s="skip"
-    printf '%s [%s] %-18s port=%s TMPDIR=%s\n      %s\n' "$s" "${LANE[$i]}" "${LABEL[$i]}" "$(eff_port "${LANE[$i]}")" "$BASE/${LANE[$i]}/tmp" "${CMD[$i]}"
+    printf '%s [%s] %-18s port=%s TMPDIR=%s\n      %s\n' "$s" "${LANE[$i]}" "${LABEL[$i]}" "$(eff_port "${LANE[$i]}")" "${BASE:-${TMPDIR:-/tmp}/lanes.XXXXXX}/${LANE[$i]}/tmp" "${CMD[$i]}"
   done
   exit 0
 fi
 
-rm -rf "$BASE"; mkdir -p "$BASE"
+if [ -n "$BASE" ]; then rm -rf "$BASE"; mkdir -p "$BASE"; else BASE="$(mktemp -d "${TMPDIR:-/tmp}/lanes.XXXXXX")" || exit 2; fi
+echo "lanes: logs under $BASE"
+STREAM=0; [ "$NLANES" = 1 ] && STREAM=1
 mins() { echo "$(($1 / 60)).$((($1 % 60) * 10 / 60))m"; }
 throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
   if [ -r /sys/fs/cgroup/cpu.stat ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' /sys/fs/cgroup/cpu.stat; else echo "0 0"; fi
 }
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
 
+exec_entry() { # index port dir
+  # $TO is deliberately unquoted: it is "timeout --kill-after=30 N" or empty.
+  # shellcheck disable=SC2086
+  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" $TO bash -c "${CMD[$1]}" ) </dev/null
+}
+
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
   local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
   read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
-  # $TO is deliberately unquoted: it is "timeout --kill-after=30 N" or empty.
-  # shellcheck disable=SC2086
-  ( cd "$ROOT" && RESTACT_TEST_PORT="$p" TMPDIR="$d/tmp" $TO bash -c "${CMD[$i]}" ) >"$d/$lab.log" 2>&1 </dev/null
-  rc=$?; t1=$((SECONDS - t0))
+  if [ "$STREAM" = 1 ]; then
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::[$lane] $lab"; else echo "=== [$lane] $lab"; fi
+    exec_entry "$i" "$p" "$d" 2>&1 | tee "$d/$lab.log"; rc=${PIPESTATUS[0]}
+    [ "${GITHUB_ACTIONS:-}" = true ] && echo "::endgroup::"
+  else
+    exec_entry "$i" "$p" "$d" >"$d/$lab.log" 2>&1; rc=$?
+  fi
+  t1=$((SECONDS - t0))
+  # 124 = timeout's own, 137 = killed after --kill-after
+  if [ -n "$TO" ] && { [ "$rc" = 124 ] || [ "$rc" = 137 ]; }; then
+    echo "FAIL lanes.sh: $lab timed out after ${TMO}s (rc=$rc)" | tee -a "$d/$lab.log"
+  fi
   read -r a b <<<"$(throttle)"
   echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"
   for q in "$p" $((p+1)) $((p+2)) $((p+3)); do
@@ -119,12 +138,14 @@ for ((i=0; i<N; i++)); do
   thr="n/a"; if [ "$HAVE_CG" = 1 ]; then thr="$nt periods / ${tu} ms"; hdr="$hdr (cpu throttled: $thr)"; fi
   sumrows="$sumrows| $lane | $lab | $res | $(mins "$s") | $thr |"$'\n'
   if [ "$res" = SKIP ]; then echo "$hdr (gated off)"; continue; fi
-  if [ "$GH" = 1 ]; then echo "::group::$hdr"; else echo "=== $hdr"; fi
-  cat "$d/$lab.log" 2>/dev/null
-  [ "$GH" = 1 ] && echo "::endgroup::"
+  if [ "$STREAM" = 0 ]; then
+    if [ "$GH" = 1 ]; then echo "::group::$hdr"; else echo "=== $hdr"; fi
+    cat "$d/$lab.log" 2>/dev/null
+    [ "$GH" = 1 ] && echo "::endgroup::"
+  fi
   if [ "$res" != PASS ]; then
     fl="$(grep -E 'FAIL' "$d/$lab.log" 2>/dev/null | tail -30)"; [ -n "$fl" ] || fl="$(tail -30 "$d/$lab.log" 2>/dev/null)"
-    if [ "$GH" = 1 ]; then printf '::error title=%s::%s\n' "$lab" "$(printf '%s\n' "$fl" | awk 'BEGIN{ORS="%0A"}{print}')"
+    if [ "$GH" = 1 ]; then printf '::error title=%s::%s\n' "$lab" "$(printf '%s\n' "$fl" | sed 's/%/%25/g; s/\r/%0D/g' | awk 'BEGIN{ORS="%0A"}{print}')"
     else echo "--- $lab $res; last FAIL lines:"; printf '%s\n' "$fl"; fi
     # A FAIL line naming 408 is the restact#342 CPU-starvation signature (body-deadline's expected 408 PASS lines don't count).
     if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])408([^0-9]|$)'; then

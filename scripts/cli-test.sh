@@ -195,9 +195,13 @@ if [ -z "${RESTACT_CLI_TEST_NO_BUILD:-}" ]; then
     out="$(timeout 20 env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$TMP/restact-nomcp" --version 2>&1)"
     case "$out" in "restact "*) ok "the mcp-less build still runs its other commands (--version)" ;; *) bad "mcp-less --version: $out" ;; esac
   else bad "cargo build -p restact --no-default-features --features cli failed: $(grep -E '^error' "$TMP/b6.log" | head -3)"; fi
-  cargo build -p restact >"$TMP/b4.log" 2>&1
+  if cargo build -p restact >"$TMP/b4.log" 2>&1; then ok "the plain rebuild succeeds"
+  else bad "the plain cargo build -p restact failed: $(grep -E '^error' "$TMP/b4.log" | head -3)"; fi
   out="$("$CLI" --version 2>&1)"
   case "$out" in "restact dev "*) ok "the plain rebuild is dev again" ;; *) bad "plain rebuild version: $out" ;; esac
+  # The suites after this (and the mcp suites) need the mcp-enabled binary, not the --features cli one.
+  mcp_out="$(timeout 20 env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$CLI" mcp --help 2>&1 </dev/null)"
+  case "$mcp_out" in *'`mcp` feature'*) bad "the final binary was built without the mcp feature" ;; *) ok "the final binary has the mcp feature" ;; esac
 fi
 if [ "${RESTACT_CLI_TEST_ONLY:-}" = build-variants ]; then
   echo "cli-test (build-variants only): $PASS passed, $FAIL failed"

@@ -4,14 +4,19 @@
 # RESTACT_LANES=3, and everything runs serially in THIS order when RESTACT_LANES=1 (the default).
 # Within a lane the order is longest first. Gates: ?mcp, ?plugins_e2e (skipped when the matching
 # RESTACT_GATE_* env var is `false`). Each entry gets RESTACT_TEST_PORT = its lane's port block and a
-# per-lane TMPDIR, so no suite may hard-code a port or a /tmp name. No entry may run cargo except in
-# warmup: the lanes share target/ and target/debug/restact (cli-test's builds happen in warmup).
+# per-lane TMPDIR, so no suite may hard-code a port or a /tmp name.
 # Lane C only: the fixed 18xxx mcp ports and anything that runs the shared target/debug/restact.
+# Cargo rule: warmup makes every build the lanes need. `cargo build -p restactd -p restact` unifies features
+# (rmcp transport-io) and yields a DIFFERENT target/debug/restactd than `cargo build -p restactd`, so the
+# warmup ends with the plain restactd build ("settle"); after that a lane's cargo call must be a no-op of a
+# build warmup already made. plugins-e2e builds `-p restactd -p restact` (swapping the restactd binary
+# under any host still starting), so it stays LAST in lane C.
 
 # --- warmup: builds + the cheap fixed-port smoke (spike-smoke binds 8087) -----------------------
 warmup|build|cargo build -p restactd -p restact -p restact-conformance
 warmup|spike-smoke|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh
+warmup|settle|cargo build -p restactd
 
 # --- lane A: timing-sensitive, CPU-light --------------------------------------------------------
 A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh
