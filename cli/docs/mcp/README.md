@@ -300,4 +300,4 @@ behavior. Record non-obvious design decisions the way the parent repos do.
 
 ## License
 
-TODO(#471): the licence is undecided.
+Licensed under the [Apache License, Version 2.0](../../../LICENSE), like the rest of restactd.

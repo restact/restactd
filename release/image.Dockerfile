@@ -45,11 +45,10 @@ ENV HOME=/home/nonroot \
 
 EXPOSE 8080
 
-# licenses is NOASSERTION until the licence is chosen (restact#471).
 LABEL org.opencontainers.image.source="https://github.com/stackumi/restactd" \
       org.opencontainers.image.version="${RESTACT_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${RESTACT_BUILD_COMMIT}" \
-      org.opencontainers.image.licenses="NOASSERTION" \
+      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="restactd (${FLAVOUR}): the REST:ACT reference host"
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \

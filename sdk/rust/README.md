@@ -73,4 +73,6 @@ from its actual imports and still grant-gates `compose`, `object` and `event`.
 - Authoring guide: [authoring verbs](https://github.com/stackumi/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/stackumi/restactd/blob/main/docs/guides/rust.md).
 - The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
 
-<!-- TODO(#471): licence line once the licence is decided -->
+## License
+
+Licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE).

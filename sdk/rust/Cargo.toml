@@ -2,7 +2,7 @@
 name = "restact-sdk"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 rust-version = "1.88"
 description = "Write REST:ACT verbs in Rust: a Verb trait, host capability wrappers and one export macro, built for wasm32-wasip2"
 repository = "https://github.com/stackumi/restactd"

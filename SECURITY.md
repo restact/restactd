@@ -6,6 +6,8 @@ restactd runs untrusted code in a sandbox, so security reports are welcome and t
 
 Report privately through GitHub. Open the repository's **Security** tab and choose **Report a vulnerability**, or go straight to <https://github.com/stackumi/restactd/security/advisories/new>.
 
+If you cannot use GitHub private reporting, email <security@restact.org> instead. GitHub is preferred because the report, the discussion and the fix stay in one private advisory.
+
 Please do not open a public issue or pull request for a vulnerability, and do not post details anywhere public until a fix is available.
 
 ### What to include

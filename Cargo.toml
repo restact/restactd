@@ -18,7 +18,7 @@ version = "0.0.0"
 edition = "2021"
 # Provisional license — conventional Rust dual-license. Confirm before any
 # public release / RFC submission (see /spec/decisions).
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 repository = "https://github.com/stackumi/restactd"
 rust-version = "1.99"
 

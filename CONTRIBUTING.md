@@ -14,4 +14,13 @@ In short:
 
 By contributing you agree to the project's [code of conduct](CODE_OF_CONDUCT.md).
 
-Inbound licence terms for contributions: TODO(#471).
+## Licence and sign-off
+
+restactd is licensed under the [Apache License, Version 2.0](LICENSE), and a contribution is
+licensed under the same terms (section 5 of the licence).
+
+Every commit must carry a `Signed-off-by:` line with your real name and email, certifying the
+[Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the
+change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds
+the line. To sign off commits you have already made on a branch, run
+`git rebase --signoff main` and force-push the branch.
