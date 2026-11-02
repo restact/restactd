@@ -110,8 +110,7 @@ fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: 
     set_dec(map, "spentUsdMicros", corrected);
 }
 
-/// A top-level `<b>/state` property (owner-written configuration, never inside
-/// `totals`) as a decimal-integer string. Absent is `Ok(None)`; present but not a
+/// A JSON member as a decimal-integer string. Absent is `Ok(None)`; present but not a
 /// usable decimal-integer string (number, bool, null, object, array, signed/empty text)
 /// refuses `budget-unconfigured` (#882), so a malformed ceiling never reads as "none".
 fn dec_member(v: Option<&Value>, key: &str) -> Result<Option<u128>, InvokeError> {
@@ -125,6 +124,7 @@ fn dec_member(v: Option<&Value>, key: &str) -> Result<Option<u128>, InvokeError>
     }
 }
 
+/// A top-level `<b>/state` property (owner-written configuration, never inside `totals`).
 fn attr_dec(attrs: &crate::store::Attrs, key: &str) -> Result<Option<u128>, InvokeError> {
     dec_member(attrs.get(key), key)
 }
@@ -1881,6 +1881,10 @@ mod tests {
     /// Seed a state with `totals` plus the given extra members, then `reserve`
     /// as bob at tier 1. Returns (result, stored totals string before, after).
     fn reserve_with(extra: Vec<(&str, Value)>) -> (Result<Reservation, InvokeError>, String, String) {
+        reserve_with_tier(1, extra)
+    }
+
+    fn reserve_with_tier(tier: u8, extra: Vec<(&str, Value)>) -> (Result<Reservation, InvokeError>, String, String) {
         let e = exec();
         let mut attrs = BTreeMap::new();
         let t = totals_str(&base_totals(0));
@@ -1890,7 +1894,7 @@ mod tests {
         }
         seed_state(&e, "ws/b", "alice", attrs);
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER);
+        let r = reserve(e.ctx(), &b, req("bob", tier, 10), WALL, 1_000, FOLD_AFTER);
         let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
         (r, t, after)
     }
@@ -1928,14 +1932,9 @@ mod tests {
 
     #[test]
     fn reserve_refuses_a_malformed_ceiling_at_tier_zero_too() {
-        let e = exec();
-        let mut attrs = BTreeMap::new();
-        attrs.insert("totals".to_string(), Value::from(totals_str(&base_totals(0))));
-        attrs.insert("ceilingUsdMicros".to_string(), json!(5));
-        seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER);
-        assert_unconfigured_naming("tier 0", "ceilingUsdMicros", (r, String::new(), String::new()));
+        assert_unconfigured_naming("tier 0", "ceilingUsdMicros", reserve_with_tier(0, vec![("ceilingUsdMicros", json!(5))]));
+        let sub = Value::from(json!({"bob": {"ceilingUsdMicros": 100}}).to_string());
+        assert_unconfigured_naming("tier 0 sub", "ceilingUsdMicros", reserve_with_tier(0, vec![("subCeilings", sub)]));
     }
 
     #[test]
