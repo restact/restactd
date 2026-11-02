@@ -833,7 +833,7 @@ fn deploy_verb_tool(
             key.to_string(),
             serde_json::json!({
                 "type": "object",
-                "description": format!("A JSON Schema (2020-12, no $id/anchors, same-document pointer $refs only; `true`/`false` allowed) declaring the verb's {what}. Advisory: the host does not enforce it; `tools/list` shows it. Needs the host's `verb-schemas` feature (refused, nothing sent, without it). A non-object-rooted input schema is exposed to agents as a single `input` argument. Counts as an option on an existing verb.")
+                "description": format!("A JSON Schema (2020-12, no $id/anchors, same-document pointer $refs only; pass {{}} for `true` and {{\"not\":{{}}}} for `false`) declaring the verb's {what}. Advisory: the host does not enforce it; `tools/list` shows it. Needs the host's `verb-schemas` feature (refused, nothing sent, without it). A non-object-rooted input schema is exposed to agents as a single `input` argument. Counts as an option on an existing verb.")
             }),
         );
     }
@@ -1297,7 +1297,8 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // structured output, and no pretty-printed or summary copy of the same bytes (an
     // agent paid for every duplicate).
     let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
-    result.structured_content = Some(body);
+    // MCP types `structuredContent` as an object: a string/array/number body is text only.
+    result.structured_content = body.is_object().then_some(body);
     result
 }
 
@@ -1530,20 +1531,15 @@ fn describe(
     parts.join("\n\n")
 }
 
-/// Every REST:ACT verb accepts an unconstrained JSON object as input — the discovery
-/// document carries no per-verb input schema (see draft; verbs are typed at the host,
-/// not advertised to callers) — so every tool gets the same maximally permissive
-/// schema.
 /// `{"input": S'}` for a declared input schema whose root is not an object (ADR-0137 D8).
 fn wrap_input_schema(declared: &Value) -> JsonObject {
-    let Value::Object(w) = json!({
-        "type": "object",
-        "properties": {"input": relocate_refs(declared, "/properties/input")},
-        "required": ["input"],
-        "additionalProperties": false,
-    }) else {
-        unreachable!()
-    };
+    let mut props = serde_json::Map::new();
+    props.insert("input".to_string(), relocate_refs(declared, "/properties/input"));
+    let mut w = serde_json::Map::new();
+    w.insert("type".to_string(), json!("object"));
+    w.insert("properties".to_string(), Value::Object(props));
+    w.insert("required".to_string(), json!(["input"]));
+    w.insert("additionalProperties".to_string(), json!(false));
     w
 }
 
@@ -1558,8 +1554,10 @@ fn relocate_refs(v: &Value, prefix: &str) -> Value {
             .map(|(k, x)| {
                 let nx = match (k.as_str(), x) {
                     ("$ref", Value::String(r)) => match r.strip_prefix('#') {
-                        Some(f) => Value::String(format!("#{prefix}{f}")),
-                        None => x.clone(),
+                        Some(f) if f.is_empty() || f.starts_with('/') => {
+                            Value::String(format!("#{prefix}{f}"))
+                        }
+                        _ => x.clone(),
                     },
                     (
                         "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then"
@@ -1580,6 +1578,8 @@ fn relocate_refs(v: &Value, prefix: &str) -> Value {
     )
 }
 
+/// The fallback input schema: with no declared or OpenAPI-derived schema, a tool takes an
+/// unconstrained JSON object.
 fn permissive_schema() -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
@@ -3935,6 +3935,36 @@ mod tests {
         );
         assert!(!text.contains('\n'));
         assert_eq!(result.structured_content, Some(body));
+    }
+
+    #[test]
+    fn only_an_object_body_is_structured_content() {
+        for body in [json!("hi"), json!([1]), json!(3), json!(null), json!(true)] {
+            let r = json_success_result(body.clone());
+            assert_eq!(r.structured_content, None, "{body}");
+            assert_eq!(r.content[0].as_text().unwrap().text, body.to_string());
+        }
+        assert_eq!(json_success_result(json!({"a": 1})).structured_content, Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn relocate_refs_covers_every_schema_keyword_and_leaves_data_and_anchors() {
+        let r = || json!({"$ref": "#/x"});
+        let want = || json!({"$ref": "#/p/x"});
+        for k in ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else",
+                  "not", "unevaluatedItems", "unevaluatedProperties", "contentSchema"] {
+            assert_eq!(relocate_refs(&json!({ k: r() }), "/p"), json!({ k: want() }), "{k}");
+        }
+        for k in ["$defs", "properties", "patternProperties", "dependentSchemas"] {
+            assert_eq!(relocate_refs(&json!({ k: {"a": r()} }), "/p"), json!({ k: {"a": want()} }), "{k}");
+        }
+        for k in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+            assert_eq!(relocate_refs(&json!({ k: [r()] }), "/p"), json!({ k: [want()] }), "{k}");
+        }
+        assert_eq!(relocate_refs(&json!({"$ref": "#"}), "/p"), json!({"$ref": "#/p"}));
+        let data = json!({"const": r(), "enum": [r()], "default": r(), "examples": [r()], "x-a": r(),
+                          "$ref": "#anchor", "properties": {"$ref": "http://e/x"}});
+        assert_eq!(relocate_refs(&data, "/p"), data);
     }
 
     #[test]

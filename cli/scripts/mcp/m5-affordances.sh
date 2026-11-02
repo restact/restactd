@@ -484,8 +484,8 @@ run_suite() {
   deploy_schema_js "demo:typedStr" function '{"type":"string"}' ""
   if [ "$RC" = 201 ]; then ok "seed demo:typedStr with a string input_schema (201)"; else bad "seed demo:typedStr ($RC): $BODY"; fi
 
-  # The OpenAPI fixture does not mention these routes; a declared schema must still be used, and
-  # (precedence) must also beat the fixture's entry for demo:greet, redeployed here with a schema.
+  # The OpenAPI fixture does not mention these routes; a declared schema must still be used
+  # (precedence over a fixture entry is pinned by the tools.rs unit tests).
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$FIXTURE"
   mcp_req tools/list '{}'
 
@@ -514,6 +514,7 @@ run_suite() {
   mcp_req tools/call '{"name":"demo__typedStr","arguments":{"input":"hello"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and ((.result.content[0].text | fromjson?) == "hello")
+      and (.result.structuredContent == null)
     ' >/dev/null 2>&1; then
     ok "demo__typedStr call {input:\"hello\"} echoes the JSON string \"hello\" (body unwrapped)"
   else
