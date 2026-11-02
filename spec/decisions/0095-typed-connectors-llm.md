@@ -275,6 +275,12 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
 
+An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
+present one that is not a decimal-integer string (for `subCeilings`: not a JSON object, or the caller's
+entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses every call at any
+tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
+(restactd#882).
+
 A top-level member this list does not name is neither read nor written by the host. A `state`
 carrying any of `periodStart`, `spentUsdMicros`, `calls` or `bySubject` **at the top level** (the
 pre-envelope spelling) is refused `budget-unconfigured` with the member named, never read past. A
