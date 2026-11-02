@@ -54,6 +54,7 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+mod verb_schema;
 mod checkpoint;
 mod compile_cache;
 mod coordinator;
