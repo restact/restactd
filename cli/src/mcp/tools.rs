@@ -508,7 +508,7 @@ pub fn build_catalog_with_gates(
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
         }
-        let declared_output_schema = tool.output_schema.is_some() && declared_output;
+        let declared_output_schema = declared_output;
         tools.push(tool);
         by_name.insert(
             name,
@@ -1311,11 +1311,10 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 
 /// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
 /// reject a result without an object `structuredContent`, so a non-object body (string, array,
-/// empty, or the host's `{"$raw": ...}` wrapper for non-JSON) is a tool error. The body text is
+/// empty, or non-JSON as reported by the invocation's `is_json`) is a tool error. The body text is
 /// kept for debugging. An object body passes through unvalidated.
-pub(crate) fn object_output_result(body: Value, route: &str) -> CallToolResult {
-    let raw_only = body.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$raw"));
-    if body.is_object() && !raw_only {
+pub(crate) fn object_output_result(body: Value, is_json: bool, route: &str) -> CallToolResult {
+    if is_json && body.is_object() {
         return json_success_result(body);
     }
     let route = restact::output::sanitize_line(route);
@@ -3971,13 +3970,17 @@ mod tests {
     #[test]
     fn a_tool_with_an_output_schema_errors_on_a_non_object_body() {
         for body in [json!("hi"), json!([1]), json!(null), json!({"$raw": "plain"})] {
-            let r = object_output_result(body.clone(), "demo:x");
+            let r = object_output_result(body.clone(), body.get("$raw").is_none(), "demo:x");
             assert_eq!(r.is_error, Some(true), "{body}");
             assert_eq!(r.structured_content, None);
             assert!(r.content[0].as_text().unwrap().text.contains("outputSchema"));
             assert_eq!(r.content[1].as_text().unwrap().text, body.to_string());
         }
-        let ok = object_output_result(json!({"a": 1}), "demo:x");
+        // A verb whose real JSON is `{"$raw": ...}` is an object, not a non-JSON fallback.
+        let real = object_output_result(json!({"$raw": "x"}), true, "demo:x");
+        assert_ne!(real.is_error, Some(true));
+        assert_eq!(real.structured_content, Some(json!({"$raw": "x"})));
+        let ok = object_output_result(json!({"a": 1}), true, "demo:x");
         assert_ne!(ok.is_error, Some(true));
         assert_eq!(ok.structured_content, Some(json!({"a": 1})));
     }
@@ -3992,6 +3995,13 @@ mod tests {
         let plain = doc_with_declared("demo:p", None, None);
         let c = build_catalog(&[hd(0, "default", &plain)], false, true, true);
         assert!(!c.by_name["demo__p"].declared_output_schema);
+        // An OpenAPI-derived outputSchema (present on the tool) is not a declared one.
+        let index = schema_index_with_docs_summarize();
+        let oa = doc_with_declared("docs:summarize", None, None);
+        let docs = vec![HostDiscovery { host: 0, name: "default", doc: &oa, schemas: Some(&index) }];
+        let c = build_catalog(&docs, false, true, true);
+        assert!(c.tools[0].output_schema.is_some());
+        assert!(!c.by_name["docs__summarize"].declared_output_schema);
         let non_object = doc_with_declared("demo:s", None, Some(json!({"type": "string"})));
         let c = build_catalog(&[hd(0, "default", &non_object)], false, true, true);
         assert!(!c.by_name["demo__s"].declared_output_schema);

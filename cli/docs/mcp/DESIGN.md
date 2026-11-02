@@ -1290,7 +1290,7 @@ Multi-host addressing is `deploy_verb`'s convention verbatim: an optional `host`
 (enum-constrained, defaults to the first configured host) that only exists in multi-host mode,
 resolved by the same `resolve_host` with the same invalid-params-naming-valid-hosts refusal.
 Bearer propagation is the same `with_bearer` threading every host call gets. Success and problem
-shaping are byte-identical to the dynamic tools — the success path now shares one helper
+shaping are identical to the dynamic tools (apart from D29's declared-object-outputSchema check) — the success path now shares one helper
 (`tools::json_success_result`, the renamed M7 `data_read_result`) with `call_tool`'s dynamic arm
 and the data-plane reads, and a REST:ACT problem becomes the same `isError: true` tool error with
 the problem document as structured content (status included), per M0's posture. Annotations:

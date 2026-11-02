@@ -2688,6 +2688,15 @@ mod m9_deploy_tests {
         }
     }
 
+    /// `null` ("declare none") sends nothing, so a host without the token is not refused.
+    #[tokio::test]
+    async fn a_null_schema_needs_no_token() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(&host, json!({"input_schema": null})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(!query(&one_post(&host)).contains_key("input_schema"));
+    }
+
     /// Without any schema argument a host lacking the token is deployed to as before.
     #[tokio::test]
     async fn no_schema_argument_needs_no_token() {

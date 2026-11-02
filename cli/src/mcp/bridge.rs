@@ -1111,7 +1111,8 @@ impl BridgeServer {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `json_success_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
-            // surfaces sees byte-identical result shapes.
+            // surfaces sees the same result shapes, except that a tool with a declared
+            // object outputSchema also turns a non-object body into a tool error.
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
             Err(err) => tools::host_failure(err),
@@ -1181,9 +1182,10 @@ impl BridgeServer {
             .await
         {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
-            // success shape for a JSON host response (see `tools::json_success_result`).
-            Ok(Invocation::Ok { body, .. }) if entry.declared_output_schema => {
-                Ok(tools::object_output_result(body, &entry.route))
+            // success shape for a JSON host response (see `tools::json_success_result`),
+            // except a declared object outputSchema, which makes a non-object body an error.
+            Ok(Invocation::Ok { body, is_json, .. }) if entry.declared_output_schema => {
+                Ok(tools::object_output_result(body, is_json, &entry.route))
             }
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             // A REST:ACT problem is the tool having run and failed — a tool-level
