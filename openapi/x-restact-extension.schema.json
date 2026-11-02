@@ -76,7 +76,6 @@
         "object-remove",
         "put-null-removes",
         "typed-values",
-        "verb-schemas",
         "binary-values",
         "object-binary",
         "object-binding",
@@ -118,7 +117,8 @@
         "delegated-tokens",
         "delegated-client-actors",
         "identity-actor",
-        "object-provenance"
+        "object-provenance",
+        "verb-schemas"
       ]
     },
     "world": {

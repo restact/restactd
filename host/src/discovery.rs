@@ -776,7 +776,10 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
-            schemas: Default::default(),
+            schemas: crate::registry::VerbSchemas {
+                input: Some(serde_json::json!({"type": "object"})),
+                output: Some(serde_json::json!({"type": "string"})),
+            },
             elevated: None,
         };
         let state = fresh_state();

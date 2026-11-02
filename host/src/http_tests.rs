@@ -833,6 +833,11 @@ async fn schemas_lifecycle_post_code_rollback_and_policy() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "policy rewrite");
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"[{"name":"ok"}]"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "props rewrite");
     let (s, body) = upload_as(
         &st,
         &format!("verb=vs:lc&output_schema={}", pct_encode_bytes(r#"{"type":"boolean"}"#)),
@@ -901,7 +906,8 @@ async fn invalid_schema_parameters_are_refused_before_deploy() {
         let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
         assert!(body.contains("invalid-input"), "{route}: {body}");
-        assert!(body.contains(param), "{route} must name {param}: {body}");
+        let pj: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert!(pj["detail"].as_str().is_some_and(|d| d.starts_with(param)), "{route} detail must start with {param}: {body}");
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
     }

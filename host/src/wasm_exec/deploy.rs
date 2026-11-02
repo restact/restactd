@@ -1203,6 +1203,10 @@ mod tests {
             "an absent description must reload as none, as a pre-grant record reloads as \
              not granted"
         );
+        assert!(
+            rec.input_schema.is_none() && rec.output_schema.is_none(),
+            "absent schemas must reload as none"
+        );
     }
 
     /// ADR-0102 T6 (persistence, half 2): a description survives a durable

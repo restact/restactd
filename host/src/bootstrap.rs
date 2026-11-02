@@ -113,8 +113,8 @@ impl BootVerb {
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
-    /// (a grant is the capability the component declares AND the option), produces, description,
-    /// runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
+    /// (a grant is the capability the component declares AND the option), produces, description, the declared input/output
+    /// schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
     /// property. The times, the provenance of the version and the history ring are not compared.
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
         use crate::policy::render_subjects;
@@ -719,6 +719,12 @@ mod tests {
         let mut r = rec.clone();
         r.description = Some("x".into());
         assert!(!v.matches_record("h", &r), "description");
+        let mut r = rec.clone();
+        r.input_schema = Some(serde_json::json!(true));
+        assert!(!v.matches_record("h", &r), "input schema");
+        let mut r = rec.clone();
+        r.output_schema = Some(serde_json::json!(true));
+        assert!(!v.matches_record("h", &r), "output schema");
         let mut r = rec.clone();
         r.deployed_by = Some("alice".into());
         assert!(!v.matches_record("h", &r), "deployer");

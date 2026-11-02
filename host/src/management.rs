@@ -53,12 +53,13 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
-    // NOTE: `description` (ADR-0102) is deliberately NOT a field here. Axum's
+    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137) are
+    // deliberately NOT fields here. Axum's
     // typed `Query<UploadParams>` extractor decodes every string field via
     // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
     // (`form_urlencoded`'s `decode_utf8_lossy`) — the ADR requires a
-    // deployer-authored description to be REFUSED, not silently mangled, when
-    // it isn't valid UTF-8. `upload_module` reads it from the raw query string
+    // deployer-authored description or schema to be REFUSED, not silently mangled,
+    // when it isn't valid UTF-8. `upload_module` reads them from the raw query string
     // instead (`RawQuery` + `strict_decode_param`), so it gets this
     // host's own non-lossy decode.
 }
@@ -95,7 +96,8 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
     crate::wasm_exec::is_lifecycle_hook(leaf)
 }
 
-/// Strictly decode the `description` upload param straight from the raw query
+/// Strictly decode a text upload param (`description`, ADR-0102; `input_schema` and
+/// `output_schema`, ADR-0137) straight from the raw query
 /// string (ADR-0102 D1/S1) — bypassing `Query<UploadParams>`'s lossy UTF-8
 /// fallback for this one field (see the NOTE on `UploadParams` above). Applies
 /// form-encoding semantics — `+` decodes to a literal space, applied BEFORE
@@ -105,11 +107,11 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// U+FFFD. No query string, `description` absent from it, or present with an
 /// empty value, all decode to `Ok(None)` — the ADR draws no distinction
 /// between "omitted" and "empty" ("Absent/empty = none declared"). The first
-/// `description=` pair wins if the param repeats (undefined by the ADR; this
+/// `<name>=` pair wins if the param repeats (undefined by the ADR; this
 /// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
 /// for every OTHER param would need a second field on `UploadParams`, so
 /// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
-/// The KEY, `description`, is matched LITERALLY against each `pair`'s text
+/// The KEY, `name`, is matched LITERALLY against each `pair`'s text
 /// before the `=` — never percent-decoded itself. A percent-encoded key
 /// spelling (e.g. `%64escription=…`, `d` percent-encoded) does not match, so
 /// it is silently treated as an unrelated, ignored query param — exactly as
