@@ -74,7 +74,7 @@ pub(crate) fn parse_dec(s: &str) -> Option<u128> {
 /// Read a decimal-integer sub-member of a JSON object (the `totals` envelope, a
 /// `bySubject` entry, a `subCeilings` entry, an `openReservations` entry).
 fn json_dec(map: &Map<String, Value>, key: &str) -> Option<u128> {
-    map.get(key).and_then(Value::as_str).and_then(parse_dec)
+    dec_member(map.get(key)).ok().flatten()
 }
 
 /// [`json_dec`], defaulted to zero — for accrual sub-members that may be
@@ -113,20 +113,17 @@ fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: 
 /// A JSON member as a decimal-integer string. Absent is `Ok(None)`; present but not a
 /// usable decimal-integer string (number, bool, null, object, array, signed/empty text)
 /// refuses `budget-unconfigured` (#882), so a malformed ceiling never reads as "none".
-fn dec_member(v: Option<&Value>, key: &str) -> Result<Option<u128>, InvokeError> {
-    match v {
-        None => Ok(None),
-        Some(v) => v
-            .as_str()
-            .and_then(parse_dec)
-            .map(Some)
-            .ok_or_else(|| unconfigured(format!("`{key}` is not a decimal-integer string"))),
-    }
+fn dec_member(v: Option<&Value>) -> Result<Option<u128>, ()> {
+    v.map(|v| v.as_str().and_then(parse_dec).ok_or(())).transpose()
+}
+
+fn bad_dec(path: &str, key: &str) -> InvokeError {
+    unconfigured(format!("the budget at {path:?}: `{key}` is not a decimal-integer string"))
 }
 
 /// A top-level `<b>/state` property (owner-written configuration, never inside `totals`).
-fn attr_dec(attrs: &crate::store::Attrs, key: &str) -> Result<Option<u128>, InvokeError> {
-    dec_member(attrs.get(key), key)
+fn attr_dec(attrs: &crate::store::Attrs, path: &str, key: &str) -> Result<Option<u128>, InvokeError> {
+    dec_member(attrs.get(key)).map_err(|()| bad_dec(path, key))
 }
 
 /// A row past which no further host
@@ -197,18 +194,21 @@ fn put_obj(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
 /// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
 /// only); a present-but-malformed map, caller entry or field refuses (#882). Other
 /// principals' entries are not inspected.
-fn subject_ceiling(attrs: &crate::store::Attrs, principal: &str) -> Result<Option<u128>, InvokeError> {
+fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> Result<Option<u128>, InvokeError> {
     let Some(raw) = attrs.get("subCeilings") else { return Ok(None) };
     let v: Value = raw
         .as_str()
         .and_then(|s| serde_json::from_str(s).ok())
-        .ok_or_else(|| unconfigured("`subCeilings` is not a JSON-encoded string"))?;
-    let map = v.as_object().ok_or_else(|| unconfigured("`subCeilings` is not a JSON object"))?;
-    let Some(entry) = map.get(principal) else { return Ok(None) };
-    let entry = entry
+        .ok_or_else(|| unconfigured(format!("the budget at {path:?}: `subCeilings` is not a JSON-encoded string")))?;
+    let map = v
         .as_object()
-        .ok_or_else(|| unconfigured(format!("`subCeilings` entry for {principal:?} is not an object")))?;
-    dec_member(entry.get("ceilingUsdMicros"), "subCeilings.ceilingUsdMicros")
+        .ok_or_else(|| unconfigured(format!("the budget at {path:?}: `subCeilings` is not a JSON object")))?;
+    let Some(entry) = map.get(principal) else { return Ok(None) };
+    let entry = entry.as_object().ok_or_else(|| {
+        unconfigured(format!("the budget at {path:?}: `subCeilings` entry for {principal:?} is not an object"))
+    })?;
+    dec_member(entry.get("ceilingUsdMicros"))
+        .map_err(|()| bad_dec(path, "subCeilings entry `ceilingUsdMicros`"))
 }
 
 fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
@@ -420,17 +420,17 @@ pub(crate) fn reserve(
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
-        let period_seconds = attr_dec(&attrs, "periodSeconds")?;
-        let ceiling_calls = attr_dec(&attrs, "ceilingCalls")?;
-        let ceiling_usd = attr_dec(&attrs, "ceilingUsdMicros")?;
-        let sub_ceiling = subject_ceiling(&attrs, &req.principal)?;
+        let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
+        let ceiling_calls = attr_dec(&attrs, &budget.state_path, "ceilingCalls")?;
+        let ceiling_usd = attr_dec(&attrs, &budget.state_path, "ceilingUsdMicros")?;
+        let sub_ceiling = subject_ceiling(&attrs, &budget.state_path, &req.principal)?;
 
         // §8 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
         let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
 
         // Amendment item 3 / §8's rollover, grid-aligned.
-        apply_rollover_if_due(&mut env, now_ms, period_seconds)?;
+        apply_rollover_if_due(&budget.state_path, &mut env, now_ms, period_seconds)?;
 
         // Two independent ceiling comparisons.
         let root_calls = json_dec0(&env, "calls");
@@ -894,22 +894,28 @@ fn fold_expired(
 /// CONTAINING `now_ms`, not `now_ms` itself). `reservedUsdMicros`, every
 /// `bySubject[*].reservedUsdMicros`, `nextLedgerSeq`, and `openReservations` are
 /// carried untouched. A missing/zero `periodSeconds` never rolls (no configured
-/// period).
+/// period); arithmetic overflow refuses `budget-unconfigured` (#887).
 fn apply_rollover_if_due(
+    path: &str,
     env: &mut Map<String, Value>,
     now_ms: u128,
     period_seconds: Option<u128>,
 ) -> Result<(), InvokeError> {
     let Some(period_seconds) = period_seconds.filter(|s| *s > 0) else { return Ok(()) };
     let Some(period_start) = json_dec(env, "periodStart") else { return Ok(()) };
-    let overflow = || unconfigured("`periodSeconds` overflows the rollover arithmetic");
+    let overflow = || {
+        unconfigured(format!(
+            "the budget at {path:?}: `periodSeconds`/`totals.periodStart` overflow the rollover arithmetic"
+        ))
+    };
     let period_ms = period_seconds.checked_mul(1000).ok_or_else(overflow)?;
     if now_ms < period_start.checked_add(period_ms).ok_or_else(overflow)? {
         return Ok(());
     }
     let elapsed = now_ms - period_start;
     let periods = elapsed / period_ms;
-    let new_start = periods.checked_mul(period_ms).and_then(|d| period_start.checked_add(d)).ok_or_else(overflow)?;
+    // cannot overflow: periods * period_ms <= elapsed <= now_ms.
+    let new_start = period_start + periods * period_ms;
 
     let spent = json_dec0(env, "spentUsdMicros");
     set_dec(env, "lastPeriodSpentUsdMicros", spent);
@@ -1940,13 +1946,36 @@ mod tests {
     fn reserve_refuses_a_malformed_ceiling_at_tier_zero_too() {
         assert_unconfigured_naming("tier 0", "ceilingUsdMicros", reserve_with_tier(0, vec![("ceilingUsdMicros", json!(5))]));
         let sub = Value::from(json!({"bob": {"ceilingUsdMicros": 100}}).to_string());
-        assert_unconfigured_naming("tier 0 sub", "ceilingUsdMicros", reserve_with_tier(0, vec![("subCeilings", sub)]));
+        assert_unconfigured_naming("tier 0 sub", "subCeilings entry", reserve_with_tier(0, vec![("subCeilings", sub)]));
     }
 
     #[test]
     fn reserve_refuses_a_period_that_overflows_the_rollover_arithmetic() {
         let huge = json!("42535295865117307932921825928971026432"); // 2^125
         assert_unconfigured_naming("overflow", "periodSeconds", reserve_with(vec![("periodSeconds", huge)]));
+    }
+
+    #[test]
+    fn reserve_refuses_a_period_start_that_overflows_the_rollover_arithmetic() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), Value::from(totals_str(&base_totals(u128::MAX - 5))));
+        attrs.insert("periodSeconds".to_string(), json!("10"));
+        let t = attrs.get("totals").and_then(|v| v.as_str()).unwrap().to_string();
+        seed_state(&e, "ws/b", "alice", attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER);
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        assert_unconfigured_naming("period start", "overflow", (r, t, after));
+    }
+
+    #[test]
+    fn reserve_admits_a_zero_period_without_rolling() {
+        let (r, _, after) = reserve_with(vec![("periodSeconds", json!("0"))]);
+        r.expect("periodSeconds 0 means no period");
+        let v: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(v["periodStart"], json!("0"));
+        assert!(v.get("lastPeriodSpentUsdMicros").is_none());
     }
 
     #[test]
