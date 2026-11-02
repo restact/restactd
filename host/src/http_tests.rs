@@ -27712,3 +27712,201 @@ async fn issue_816_non_string_value_counts_canonical_bytes_against_the_cap() {
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text.chars().take(200).collect::<String>());
     assert_eq!(t816_get(&st, "/v1/t816/cap").await.status, StatusCode::NOT_FOUND, "nothing stored");
 }
+
+// ---- ADR-0137 D7: /openapi.json embeds the verb's schemas (restactd#808, closes #239) ----
+
+const OA_SCHEMA: &str = r##"{"type":"object","properties":{"self":{"$ref":"#"},"q":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","description":"s"}}}"##;
+const OA_BODY: &str = "/requestBody/content/application~1json/schema";
+
+async fn oa_doc(st: &Arc<AppState>) -> serde_json::Value {
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Resolve a document-local `#…` ref: strip `#`, percent-decode, JSON Pointer.
+fn oa_resolve<'a>(doc: &'a serde_json::Value, r: &str) -> Option<&'a serde_json::Value> {
+    let frag = r.strip_prefix('#')?;
+    let dec = percent_encoding::percent_decode_str(frag).decode_utf8().ok()?;
+    doc.pointer(&dec)
+}
+
+/// Every `$ref` string under `v`, skipping the unrelocated `x-restact-verb` descriptors.
+fn oa_refs(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                if k == "x-restact-verb" {
+                    continue;
+                }
+                match (k.as_str(), x) {
+                    ("$ref", serde_json::Value::String(s)) => out.push(s.clone()),
+                    _ => oa_refs(x, out),
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| oa_refs(x, out)),
+        _ => {}
+    }
+}
+
+fn oa_q(route: &str, kind: &str, extra: &str) -> String {
+    format!("verb={route}&kind={kind}{extra}")
+}
+
+fn oa_schema_q(which: &str, s: &str) -> String {
+    format!("&{which}={}", pct_encode_bytes(s))
+}
+
+/// A verb with no schemas yields exactly today's operation (permissive, no `input` param).
+#[tokio::test]
+async fn openapi_schemaless_verb_operation_is_unchanged() {
+    let st = fresh_state();
+    deploy_demo(&st, &oa_q("docs/{id}:plain", "function", ""), &component_with_no_imports()).await;
+    let mut op = oa_doc(&st).await["paths"]["/v1/docs/{id}:plain"]["get"].clone();
+    op.as_object_mut().unwrap().remove("x-restact-verb");
+    let permissive = serde_json::json!({"type":"object","additionalProperties":true});
+    assert_eq!(
+        op,
+        serde_json::json!({
+            "operationId": "get_docs__id__plain",
+            "summary": "Invoke the function verb docs/{id}:plain",
+            "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+            "requestBody": {"required": false, "content": {"application/json": {"schema": permissive}}},
+            "responses": {"200": {"description": "Invocation result",
+                "content": {"application/json": {"schema": permissive}}}}
+        })
+    );
+}
+
+/// An action at an entity route: body schema embedded, refs relocated and resolving, no `input` param.
+#[tokio::test]
+async fn openapi_action_input_schema_is_embedded_with_relocated_refs() {
+    let st = fresh_state();
+    let q = oa_q("docs/{id}:act", "action", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/docs/{id}:act"]["post"];
+    let loc = format!("/paths/~1v1~1docs~1%7Bid%7D:act/post{OA_BODY}");
+    let sch = &op["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(op["requestBody"]["required"], false);
+    assert_eq!(sch["properties"]["q"]["$ref"], format!("#{loc}/$defs/S"), "{sch}");
+    assert_eq!(sch["properties"]["self"]["$ref"], format!("#{loc}"), "{sch}");
+    let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
+    assert_eq!(oa_resolve(&doc, sch["properties"]["q"]["$ref"].as_str().unwrap()), Some(&s["$defs"]["S"]));
+    assert_eq!(sch["$defs"], s["$defs"], "$defs travel with the schema");
+    let params = op["parameters"].as_array().unwrap();
+    assert!(params.iter().all(|p| p["name"] != "input"), "an action never gets ?input=: {params:?}");
+    assert_eq!(params.len(), 1, "only the path parameter: {params:?}");
+}
+
+/// A function with an inputSchema gets a `?input=` parameter referencing the body schema.
+#[tokio::test]
+async fn openapi_function_gets_input_query_parameter_referencing_the_body_schema() {
+    let st = fresh_state();
+    let q = oa_q("docs/{id}:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/docs/{id}:fn"]["get"];
+    let params = op["parameters"].as_array().unwrap();
+    assert!(params.iter().any(|p| p["name"] == "id" && p["in"] == "path"), "{params:?}");
+    let p = params.iter().find(|p| p["name"] == "input").unwrap_or_else(|| panic!("no input param: {params:?}"));
+    assert_eq!(p["in"], "query");
+    assert_eq!(p["required"], false);
+    let r = p["content"]["application/json"]["schema"]["$ref"].as_str().expect("$ref");
+    assert_eq!(r, format!("#/paths/~1v1~1docs~1%7Bid%7D:fn/get{OA_BODY}"));
+    assert_eq!(
+        oa_resolve(&doc, r),
+        Some(&op["requestBody"]["content"]["application/json"]["schema"]),
+        "the parameter points at the request-body schema"
+    );
+}
+
+/// outputSchema is embedded (relocated) as the 200 schema; a function without an inputSchema gets no `input` param.
+#[tokio::test]
+async fn openapi_output_schema_is_the_200_schema_with_resolving_refs() {
+    let st = fresh_state();
+    let q = oa_q("o:out", "function", &oa_schema_q("output_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:out"]["get"];
+    let sch = &op["responses"]["200"]["content"]["application/json"]["schema"];
+    let loc = "/paths/~1v1~1o:out/get/responses/200/content/application~1json/schema";
+    assert_eq!(sch["properties"]["q"]["$ref"], format!("#{loc}/$defs/S"), "{sch}");
+    assert_eq!(oa_resolve(&doc, &format!("#{loc}/$defs/S")), Some(&sch["$defs"]["S"]));
+    assert!(
+        op.get("parameters").is_none_or(|p| p.as_array().unwrap().iter().all(|x| x["name"] != "input")),
+        "no inputSchema, no ?input= parameter"
+    );
+}
+
+/// Boolean schemas are embedded as booleans.
+#[tokio::test]
+async fn openapi_boolean_schemas_embed_as_booleans() {
+    let st = fresh_state();
+    let q = oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let op = oa_doc(&st).await["paths"]["/v1/o:bool"]["post"].clone();
+    assert_eq!(op["requestBody"]["content"]["application/json"]["schema"], true, "{op}");
+    assert_eq!(op["responses"]["200"]["content"]["application/json"]["schema"], false, "{op}");
+}
+
+/// `x-restact-verb` keeps the ORIGINAL (unrelocated) schemas, equal to discovery's.
+#[tokio::test]
+async fn openapi_x_restact_verb_keeps_unrelocated_schemas() {
+    let st = fresh_state();
+    let q = oa_q("o:xv", "action", &(oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA)));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let xv = oa_doc(&st).await["paths"]["/v1/o:xv"]["post"]["x-restact-verb"].clone();
+    let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
+    assert_eq!(xv["inputSchema"], s, "{xv}");
+    assert_eq!(xv["outputSchema"], s, "{xv}");
+    assert_eq!(xv, vs_disc_verb(&st, "o:xv").await);
+}
+
+/// Every relocated `$ref` in the generated document resolves within it: a templated
+/// `{id}` route, a multi-wildcard `{id2}` route, `$defs` + root self-ref, input and output.
+#[tokio::test]
+async fn openapi_every_relocated_ref_resolves_in_the_document() {
+    let st = fresh_state();
+    let both = oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA);
+    let c = component_with_no_imports();
+    deploy_demo(&st, &oa_q("docs/{id}:act", "action", &both), &c).await;
+    deploy_demo(&st, &oa_q("docs/{id}:fn", "function", &both), &c).await;
+    deploy_demo(&st, &oa_q("a/{id}/b/{id}:act", "action", &both), &c).await;
+    let doc = oa_doc(&st).await;
+    assert!(doc["paths"]["/v1/a/{id}/b/{id2}:act"]["post"].is_object(), "disambiguated key");
+    let mut refs = Vec::new();
+    oa_refs(&doc["paths"], &mut refs);
+    // 3 verbs x (input + output) x (self + q) + 1 ?input= param on the function.
+    assert!(refs.len() >= 13, "expected relocated refs in the document, got {}: {refs:?}", refs.len());
+    for r in &refs {
+        assert!(r.starts_with("#/paths/"), "ref not relocated into the document: {r}");
+        assert!(oa_resolve(&doc, r).is_some(), "dangling ref {r}");
+    }
+}
+
+/// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched)
+/// even when the verb declares schemas.
+#[tokio::test]
+async fn openapi_operator_documented_route_keeps_its_request_body_over_verb_schemas() {
+    let base = serde_json::json!({
+        "openapi": "3.1.0", "info": {"title": "T", "version": "1"},
+        "paths": {"/v1/api:wc": {"post": {
+            "operationId": "ops",
+            "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}},
+            "responses": {"200": {"description": "operator's own"}}
+        }}}
+    });
+    let st = with_openapi_base(fresh_state(), base);
+    let q = oa_q("api:wc", "action", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let op = oa_doc(&st).await["paths"]["/v1/api:wc"]["post"].clone();
+    assert_eq!(op["operationId"], "ops");
+    assert_eq!(
+        op["requestBody"],
+        serde_json::json!({"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}})
+    );
+    assert_eq!(op["x-restact-verb"]["inputSchema"], serde_json::from_str::<serde_json::Value>(OA_SCHEMA).unwrap());
+}
