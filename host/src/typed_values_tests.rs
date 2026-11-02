@@ -518,3 +518,31 @@ fn object_policy_from_attrs_denies_on_a_non_string_policy() {
     let ok = object_policy_from_attrs(&one("$policy", json!(r#"{"read":["owner"]}"#)));
     assert!(!ok.read.is_empty());
 }
+
+// ---- 8. #816: the WIT boundary and typed defaults -------------------------------------------
+
+#[test]
+fn property_value_boundary_follows_d1() {
+    use crate::wasm_exec::rest_act::plugin::object::PropertyValue::{Json, Text};
+    use crate::wasm_exec::{value_in, value_out};
+    // A string is `text`; anything else is `json` in canonical form.
+    assert!(matches!(value_out(&json!("a")), Text(s) if s == "a"));
+    assert!(matches!(value_out(&json!({"b": 1, "a": [true]})), Json(t) if t == r#"{"a":[true],"b":1}"#));
+    // Writes: text is a string; json is parsed, normalized, and a json string is the string.
+    assert_eq!(value_in(Text("[1]".into())).unwrap(), json!("[1]"));
+    assert_eq!(value_in(Json("[1,2.0]".into())).unwrap(), json!([1, 2]));
+    assert_eq!(value_in(Json("\"s\"".into())).unwrap(), json!("s"));
+    for bad in ["null", "{", "9007199254740992", "1e400", ""] {
+        match value_in(Json(bad.into())) {
+            Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_non_string_default_is_admitted_and_normalized() {
+    let ps = crate::management::parse_props_body(br#"[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]"#).unwrap();
+    assert_eq!(ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(), [json!(0), json!(5), json!({"a": [1]})]);
+    assert!(crate::management::parse_props_body(br#"[{"name":"c","default":9007199254740992}]"#).is_err());
+}

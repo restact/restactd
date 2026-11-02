@@ -71,7 +71,9 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb. | `object-self-path` |
 
-Properties are UTF-8 strings. `set-at-if` is refused under the `atomic-invocation` consistency level, and the host stops advertising `object-cas` at that level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+A property value is a `property-value` variant (feature `typed-values`): `text(string)` for a JSON string, carried raw, and `json(string)` for any other JSON value as JSON text, which the host emits in RFC 8785 canonical form. A stored string reads as `text`; anything else reads as `json`. On a write, `json` must parse and every integer must lie within ±(2^53−1), else `invalid-input`; `json("null")` is refused with `invalid-input` (a stored property is never null); a `json` payload that parses to a string is stored as that string; the host folds integral doubles to integers and `-0` to `0`. `set-at-if` compares stored forms: `text` byte for byte, `json` by canonical form, and a `text` never equals a `json`. A `query` row's `properties` and `order-value` carry `property-value` too: the order value is `text` for a string, an absent property (`text("")`) or the path, and `json` otherwise.
+
+`set-at-if` is refused under the `atomic-invocation` consistency level, and the host stops advertising `object-cas` at that level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
 
 ### identity
 

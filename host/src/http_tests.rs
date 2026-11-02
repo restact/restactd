@@ -26355,36 +26355,39 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 // =========================================================================
 // restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
 // ==================================================================
-/// A regression pin, not a new behaviour: in #815 the data plane STILL refuses a non-string
-/// member with `400 invalid-input` and stores nothing. #816 lifts this refusal and flips this test.
+/// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
+/// stores it typed; before #816 it answered `400 must be a string value`.
 #[tokio::test]
 async fn issue_815_data_plane_still_refuses_non_string_members() {
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    for (n, body) in [
-        ("number", &br#"{"n":5}"#[..]),
-        ("bool", br#"{"n":true}"#),
+    for (n, body, want) in [
+        ("number", &br#"{"n":5}"#[..], serde_json::json!(5)),
+        ("bool", br#"{"n":true}"#, serde_json::json!(true)),
         // `null` is a removal, not a value (ADR-0127 `put-null-removes`), so it is not a cell here.
-        ("array", br#"{"n":[1]}"#),
-        ("object", br#"{"n":{"a":1}}"#),
+        ("array", br#"{"n":[1]}"#, serde_json::json!([1])),
+        ("object", br#"{"n":{"a":1}}"#, serde_json::json!({"a": 1})),
     ] {
+        let uri = format!("/v1/t815/{n}");
         let req = Request::builder()
             .method("PUT")
-            .uri("/v1/t815/obj")
+            .uri(&uri)
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_vec()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
         let b = String::from_utf8_lossy(&b).to_string();
-        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {b}");
-        assert!(b.contains("must be a string value"), "[{n}] {b}");
-        assert_eq!(get_as(&st, "/v1/t815/obj", &alice).await.0, StatusCode::NOT_FOUND, "[{n}] nothing stored");
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {b}");
+        let (s, got) = get_as(&st, &uri, &alice).await;
+        assert_eq!(s, StatusCode::OK, "[{n}] {got}");
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(got["n"], want, "[{n}] stored typed");
     }
 }
 
-/// The embedding seam keeps `Attrs` signatures but the write core refuses a non-string value until
-/// #816 lifts it (ADR-0136 D8 step 1): nothing stores `5` to be read back as "5".
+/// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
+/// number rule still refuses one outside the range.
 #[tokio::test]
 async fn issue_815_route_executor_object_put_refuses_non_string_values() {
     let st = auth_state();
@@ -26392,12 +26395,15 @@ async fn issue_815_route_executor_object_put_refuses_non_string_values() {
     let anon = crate::auth::Principal::anonymous();
     for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
         let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
-        match r {
-            Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
-            other => panic!("[{v}] expected invalid-input, got {other:?}"),
-        }
+        assert!(r.is_ok(), "[{v}] {r:?}");
+        assert_eq!(re.object_get("t815/route", &anon).unwrap()["n"], v, "[{v}] reads back typed");
     }
-    assert!(re.object_get("t815/route", &anon).is_none(), "nothing stored");
+    let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
+    match r {
+        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        other => panic!("expected invalid-input, got {other:?}"),
+    }
+    assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
 }
 
 /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
@@ -27262,8 +27268,11 @@ async fn issue_816_dollar_members() {
     assert!(r.status.is_success(), "{} {}", r.status, r.text);
     let g = t816_get(&st, "/v1/t816/pol").await;
     assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
-    let pol = g.json["$policy"].as_str().unwrap_or_else(|| panic!("$policy is returned as a JSON string: {}", g.text));
-    assert!(serde_json::from_str::<serde_json::Value>(pol).unwrap()["read"] == serde_json::json!(["public"]), "{pol}");
+    // `$policy` is never part of the representation (ADR-0031); its read-back is the policy facet.
+    assert!(g.json.get("$policy").is_none(), "{}", g.text);
+    let pol = t816_get(&st, "/v1/t816/pol?meta=policy&raw=1").await;
+    assert_eq!(pol.status, StatusCode::OK, "{}", pol.text);
+    assert_eq!(pol.json["read"], serde_json::json!(["public"]), "{}", pol.text);
     for (name, body) in [
         ("owner-num", r#"{"n":5,"$owner":5}"#),
         ("owner-obj", r#"{"n":5,"$owner":{"a":1}}"#),
