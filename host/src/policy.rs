@@ -560,9 +560,9 @@ pub struct PropertyDef {
     pub final_: bool,
     /// Optional declared type (advisory; e.g. "integer", "string").
     pub ty: Option<String>,
-    /// Optional default value (string-encoded). When `inherit` is set this is the
+    /// Optional default value (any JSON value but null, ADR-0136 D7). When `inherit` is set this is the
     /// base-case fallback if no ancestor holds a value (ADR-0031).
-    pub default: Option<String>,
+    pub default: Option<serde_json::Value>,
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the

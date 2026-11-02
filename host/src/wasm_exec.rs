@@ -119,6 +119,29 @@ wasmtime::component::bindgen!({
 // `InvocationError` is brought into module scope by `bindgen!` (the world
 // `use`s it); only `LogLevel` needs importing.
 use rest_act::plugin::types::LogLevel;
+use rest_act::plugin::object::PropertyValue;
+
+/// A stored value as it crosses the WIT boundary (ADR-0136 D1): a string as `text`, anything else
+/// as `json` carrying its canonical text.
+pub(crate) fn value_out(v: &serde_json::Value) -> PropertyValue {
+    match v {
+        serde_json::Value::String(s) => PropertyValue::Text(s.clone()),
+        other => PropertyValue::Json(crate::store::value_text(other)),
+    }
+}
+
+/// A guest's `property-value` as a stored value: `text` is a string; `json` must parse, pass the
+/// number rule and not be `null`, and a `json` string is stored as that string (ADR-0136 D1, D2).
+pub(crate) fn value_in(pv: PropertyValue) -> std::result::Result<serde_json::Value, InvokeError> {
+    let bad = |detail: String| InvokeError::Refused { code: "invalid-input".into(), detail };
+    match pv {
+        PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
+        PropertyValue::Json(t) => {
+            let v: serde_json::Value = crate::strict_json::from_slice(t.as_bytes()).map_err(|e| bad(format!("property value is not valid JSON: {e}")))?;
+            crate::canonical_json::normalize_value(v).map_err(|e| bad(e.to_string()))
+        }
+    }
+}
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginObjectComposeEventLlmPre<HostState>>;
@@ -972,7 +995,7 @@ struct ObjData {
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
-    inherited: BTreeMap<String, (String, String)>,
+    inherited: BTreeMap<String, (String, serde_json::Value)>,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
 }
@@ -2043,6 +2066,283 @@ impl HostState {
 }
 
 impl HostState {
+    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+        // Attenuation: only reachable if `object` is in the effective set.
+        if !self.effective.data {
+            return None;
+        }
+        // restact#451: resolve (and remember, a miss included) an inherited member the
+        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        {
+            let d = self.data.as_mut()?;
+            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+                if let Some(found) =
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                {
+                    d.inherit_checked.insert(name.clone());
+                    if let Some(hv) = found {
+                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    }
+                }
+            }
+        }
+        let d = self.data.as_ref()?;
+        self.ctx.buffered_prop_read(
+            &d.object_path,
+            &d.instance_attrs,
+            &d.shared_attrs,
+            &d.inherited,
+            &d.def_path,
+            &self.principal,
+            &name,
+            d.pending_create,
+        )
+    }
+
+    fn set_value(&mut self, name: String, value: serde_json::Value) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a `function` verb may not mutate observable state,
+        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // Decide first (immutable view of the buffer + the shared enforcement core),
+        // then route the write into the buffer (mutable) — the borrows don't overlap.
+        let decision = {
+            let d = match self.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
+            self.ctx.buffered_prop_write_check(
+                &d.object_path,
+                &d.stored_instance,
+                &d.shared_attrs,
+                &d.def_path,
+                &self.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        match decision {
+            Ok(true) => {
+                // restact#450: the per-object size caps apply to the shared scope too.
+                if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((name.as_str(), &value))) {
+                    return Err(invoke_error_to_ie(e));
+                }
+                d.shared_attrs.insert(name.clone(), value);
+                d.wrote_shared.insert(name);
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
+                // restact#262: the per-object size caps apply to a bound `set` at
+                // EVERY consistency level, at the call (same refusal as a foreign
+                // `set-at` and the data-plane PUT), so the guest sees the error.
+                // M1b (restact#295): a create also stamps `$owner` at commit, so the
+                // call-time check counts it (the commit's check would otherwise drop
+                // a write the guest saw succeed).
+                let stamp = d.pending_create.then(|| self.principal.label().to_string());
+                let sized = data::check_object_size_stamped(
+                    &d.instance_attrs,
+                    Some((name.as_str(), &value)),
+                    stamp.as_deref(),
+                );
+                if let Err(e) = sized {
+                    return Err(invoke_error_to_ie(e));
+                }
+                // The ancestor-creation guard, asked once per invocation when this write would
+                // create the bound object; the answer is reused for every later `set`.
+                if d.pending_create {
+                    let verdict = match &d.ancestry_checked {
+                        Some(v) => v.clone(),
+                        None => {
+                            // Foreign creations already staged count against the owner too.
+                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+                            let v = match self.ctx.admit_creation_pending(
+                                &d.object_path,
+                                &self.principal,
+                                true,
+                                crate::ancestry_guard::CreateOrigin::VerbFrame,
+                                "verb set",
+                                staged,
+                            ) {
+                                Ok(()) => None,
+                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
+                                Err(e) => return Err(invoke_error_to_ie(e)),
+                            };
+                            d.ancestry_checked = Some(v.clone());
+                            v
+                        }
+                    };
+                    if let Some(detail) = verdict {
+                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
+                    }
+                }
+                d.instance_attrs.insert(name.clone(), value);
+                d.wrote_instance.insert(name);
+                Ok(())
+            }
+            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
+            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
+        }
+    }
+
+    fn get_at_value(&mut self, path: String, name: String) -> Option<serde_json::Value> {
+        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
+        // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
+        // `object_set_at`, so it is the single source of truth shared with any other
+        // caller and is unit-testable without a full `HostState`.
+        if !self.effective.data {
+            return None;
+        }
+        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
+        // buffered writes to reads through the buffer (read-your-writes), with
+        // the same gates over the buffered view.
+        if self.ctx.atomic_invocation {
+            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
+                return self
+                    .ctx
+                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
+            }
+        }
+        self.ctx.object_get_at(&path, &name, &self.principal)
+    }
+
+    fn set_at_value(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a `function` may not write any object's data. (The
+        // bound branch below also routes through `set`, which refuses; checked here
+        // too so the FOREIGN write path is covered.)
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // A `set-at` targeting the verb's OWN bound object routes to the buffered
+        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
+        // same key never has divergent in-invocation views; only writes to a
+        // FOREIGN object commit synchronously (ADR-0033).
+        let is_bound = self
+            .data
+            .as_ref()
+            .map(|d| d.object_path == path)
+            .unwrap_or(false);
+        if is_bound {
+            return self.set_value(name, value);
+        }
+        // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
+        // write set (bound + foreign) commits together at frame success, and a
+        // trap discards everything. The write-check runs NOW against the buffered
+        // snapshot (same `check_object_write` core as the synchronous path) so a
+        // refusal still surfaces to the guest immediately.
+        if self.ctx.atomic_invocation {
+            return self.buffer_foreign_set(path, name, value);
+        }
+        // Default (`conditional`) level: the foreign write runs as the caller and
+        // commits synchronously, gated exactly as a data-plane PUT by that caller
+        // (cross-object write-policy intersection; ADR-0033) — a verb is never a
+        // confused deputy.
+        // The bound object's buffered create is not in the owner's count yet; the call-time
+        // count check adds it.
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+        self.ctx
+            .object_set_at(&path, &name, value, &self.principal, pending)
+            .map_err(object_write_error_to_ie)
+    }
+
+    fn set_at_if_value(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at/set-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a compare-and-swap is a write; a `function` may not
+        // mutate observable state, so a `GET` stays safe/cacheable.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
+        // invocation executes at the `atomic-invocation` level — no compare, no
+        // write. A CAS against committed state cannot join a buffered frame:
+        // ADR-0061's always-synchronous commit would otherwise durably land a
+        // CAS *reference* mid-frame while its buffered *referent* waits for
+        // frame end, so a mere trap (no crash needed) could manufacture a
+        // durable dangling reference. The refusal is interim by declaration —
+        // the write-intent journal (#229) lifts it by admitting CAS
+        // into the atomic write set. Discovery withdraws the `object-cas`
+        // token at this same level (`discovery.rs`, same `consistency_from_env()`
+        // seam) so the incompatibility is discoverable before any call.
+        if self.ctx.atomic_invocation {
+            return Err(ie(
+                "unsupported-consistency",
+                "set-at-if is not admitted under the atomic-invocation level; \
+                 a compare-and-swap commits synchronously and cannot join a \
+                 buffered frame"
+                    .to_string(),
+            ));
+        }
+        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
+        // even for the verb's OWN bound object — a CAS against committed state is
+        // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
+        // buffered-`set` reroute: the compare + write happen as one atomic step
+        // under the target's write lock, an explicit external effect that is not
+        // rolled back if the invocation later traps. Gated exactly as `set-at`
+        // (cross-object write-policy intersection).
+        self.ctx
+            .object_set_at_if(&path, &name, value, expected, &self.principal)
+            .map_err(object_write_error_to_ie)
+    }
+
+}
+
+impl HostState {
     /// Buffer a FOREIGN `set-at` under atomic-invocation (ADR-0046): load the
     /// target's snapshot on first touch (brief lock, like the bound snapshot),
     /// run the SAME write-authorization core the synchronous path applies
@@ -2055,7 +2355,7 @@ impl HostState {
         &mut self,
         path: String,
         name: String,
-        value: String,
+        value: serde_json::Value,
     ) -> std::result::Result<(), InvocationError> {
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
@@ -2085,7 +2385,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         {
             let mut probe = BTreeMap::new();
-            probe.insert(name.clone(), serde_json::Value::String(value.clone()));
+            probe.insert(name.clone(), value.clone());
             if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
@@ -2135,7 +2435,7 @@ impl HostState {
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
         let mut incoming = crate::store::Attrs::new();
-        incoming.insert(name.clone(), serde_json::Value::String(value.clone()));
+        incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
         // + object-level write gate on the EFFECTIVE policy (own/inherited/
         // default). A verb never writes `$policy`, so `policy_write_authorized=
@@ -2210,7 +2510,7 @@ impl HostState {
         }
         // Size caps against the candidate post-merge view.
         let mut candidate = buf.attrs.clone();
-        candidate.insert(name.clone(), serde_json::Value::String(value.clone()));
+        candidate.insert(name.clone(), value.clone());
         // M1b: a create also stamps `$owner` at commit; count it now.
         if buf.pending_create && !candidate.contains_key("$owner") {
             candidate.insert("$owner".to_string(), self.principal.label().into());
@@ -2218,7 +2518,7 @@ impl HostState {
         if let Err(e) = data::check_object_size(&candidate) {
             return Err(invoke_error_to_ie(e));
         }
-        buf.attrs.insert(name.clone(), serde_json::Value::String(value));
+        buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
         Ok(())
     }
@@ -2379,221 +2679,39 @@ impl rest_act::plugin::object::Host for HostState {
         Some(p.clone())
     }
 
-    fn get(&mut self, name: String) -> Option<String> {
-        // Attenuation: only reachable if `object` is in the effective set.
-        if !self.effective.data {
-            return None;
-        }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
-        {
-            let d = self.data.as_mut()?;
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
-                if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
-                {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, crate::store::value_text(&hv.1)));
-                    }
-                }
-            }
-        }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            &d.inherited,
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
+    fn get(&mut self, name: String) -> Option<PropertyValue> {
+        self.get_value(name).map(|v| value_out(&v))
     }
 
-    fn set(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` verb may not mutate observable state,
-        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // Decide first (immutable view of the buffer + the shared enforcement core),
-        // then route the write into the buffer (mutable) — the borrows don't overlap.
-        let decision = {
-            let d = match self.data.as_ref() {
-                Some(d) => d,
-                None => return Err(ie("forbidden", "object-data state unavailable".into())),
-            };
-            self.ctx.buffered_prop_write_check(
-                &d.object_path,
-                &d.stored_instance,
-                &d.shared_attrs,
-                &d.def_path,
-                &self.principal,
-                &name,
-                d.pending_create,
-            )
-        };
-        let d = match self.data.as_mut() {
-            Some(d) => d,
-            None => return Err(ie("forbidden", "object-data state unavailable".into())),
-        };
-        match decision {
-            Ok(true) => {
-                // restact#450: the per-object size caps apply to the shared scope too.
-                if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((&name, &value))) {
-                    return Err(invoke_error_to_ie(e));
-                }
-                d.shared_attrs.insert(name.clone(), serde_json::Value::String(value));
-                d.wrote_shared.insert(name);
-                Ok(())
-            }
-            Ok(false) => {
-                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
-                }
-                // restact#262: the per-object size caps apply to a bound `set` at
-                // EVERY consistency level, at the call (same refusal as a foreign
-                // `set-at` and the data-plane PUT), so the guest sees the error.
-                // M1b (restact#295): a create also stamps `$owner` at commit, so the
-                // call-time check counts it (the commit's check would otherwise drop
-                // a write the guest saw succeed).
-                let stamp = d.pending_create.then(|| self.principal.label().to_string());
-                let sized = data::check_object_size_stamped(
-                    &d.instance_attrs,
-                    Some((&name, &value)),
-                    stamp.as_deref(),
-                );
-                if let Err(e) = sized {
-                    return Err(invoke_error_to_ie(e));
-                }
-                // The ancestor-creation guard, asked once per invocation when this write would
-                // create the bound object; the answer is reused for every later `set`.
-                if d.pending_create {
-                    let verdict = match &d.ancestry_checked {
-                        Some(v) => v.clone(),
-                        None => {
-                            // Foreign creations already staged count against the owner too.
-                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
-                            let v = match self.ctx.admit_creation_pending(
-                                &d.object_path,
-                                &self.principal,
-                                true,
-                                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                                "verb set",
-                                staged,
-                            ) {
-                                Ok(()) => None,
-                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                                Err(e) => return Err(invoke_error_to_ie(e)),
-                            };
-                            d.ancestry_checked = Some(v.clone());
-                            v
-                        }
-                    };
-                    if let Some(detail) = verdict {
-                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
-                    }
-                }
-                d.instance_attrs.insert(name.clone(), serde_json::Value::String(value));
-                d.wrote_instance.insert(name);
-                Ok(())
-            }
-            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
-            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
-        }
+    fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        self.set_value(name, value)
     }
 
-    fn get_at(&mut self, path: String, name: String) -> Option<String> {
-        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
-        // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
-        // `object_set_at`, so it is the single source of truth shared with any other
-        // caller and is unit-testable without a full `HostState`.
-        if !self.effective.data {
-            return None;
-        }
-        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
-        // buffered writes to reads through the buffer (read-your-writes), with
-        // the same gates over the buffered view.
-        if self.ctx.atomic_invocation {
-            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
-                return self
-                    .ctx
-                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
-            }
-        }
-        self.ctx.object_get_at(&path, &name, &self.principal)
+    fn get_at(&mut self, path: String, name: String) -> Option<PropertyValue> {
+        self.get_at_value(path, name).map(|v| value_out(&v))
     }
 
     fn set_at(
         &mut self,
         path: String,
         name: String,
-        value: String,
+        value: PropertyValue,
     ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` may not write any object's data. (The
-        // bound branch below also routes through `set`, which refuses; checked here
-        // too so the FOREIGN write path is covered.)
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // A `set-at` targeting the verb's OWN bound object routes to the buffered
-        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
-        // same key never has divergent in-invocation views; only writes to a
-        // FOREIGN object commit synchronously (ADR-0033).
-        let is_bound = self
-            .data
-            .as_ref()
-            .map(|d| d.object_path == path)
-            .unwrap_or(false);
-        if is_bound {
-            return self.set(name, value);
-        }
-        // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
-        // write set (bound + foreign) commits together at frame success, and a
-        // trap discards everything. The write-check runs NOW against the buffered
-        // snapshot (same `check_object_write` core as the synchronous path) so a
-        // refusal still surfaces to the guest immediately.
-        if self.ctx.atomic_invocation {
-            return self.buffer_foreign_set(path, name, value);
-        }
-        // Default (`conditional`) level: the foreign write runs as the caller and
-        // commits synchronously, gated exactly as a data-plane PUT by that caller
-        // (cross-object write-policy intersection; ADR-0033) — a verb is never a
-        // confused deputy.
-        // The bound object's buffered create is not in the owner's count yet; the call-time
-        // count check adds it.
-        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
-        self.ctx
-            .object_set_at(&path, &name, value, &self.principal, pending)
-            .map_err(object_write_error_to_ie)
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        self.set_at_value(path, name, value)
+    }
+
+    fn set_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
+    ) -> std::result::Result<(), InvocationError> {
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+        self.set_at_if_value(path, name, value, expected)
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
@@ -2735,63 +2853,6 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(())
     }
 
-    fn set_at_if(
-        &mut self,
-        path: String,
-        name: String,
-        value: String,
-        expected: Option<String>,
-    ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at/set-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a compare-and-swap is a write; a `function` may not
-        // mutate observable state, so a `GET` stays safe/cacheable.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
-        // invocation executes at the `atomic-invocation` level — no compare, no
-        // write. A CAS against committed state cannot join a buffered frame:
-        // ADR-0061's always-synchronous commit would otherwise durably land a
-        // CAS *reference* mid-frame while its buffered *referent* waits for
-        // frame end, so a mere trap (no crash needed) could manufacture a
-        // durable dangling reference. The refusal is interim by declaration —
-        // the write-intent journal (#229) lifts it by admitting CAS
-        // into the atomic write set. Discovery withdraws the `object-cas`
-        // token at this same level (`discovery.rs`, same `consistency_from_env()`
-        // seam) so the incompatibility is discoverable before any call.
-        if self.ctx.atomic_invocation {
-            return Err(ie(
-                "unsupported-consistency",
-                "set-at-if is not admitted under the atomic-invocation level; \
-                 a compare-and-swap commits synchronously and cannot join a \
-                 buffered frame"
-                    .to_string(),
-            ));
-        }
-        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
-        // even for the verb's OWN bound object — a CAS against committed state is
-        // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
-        // buffered-`set` reroute: the compare + write happen as one atomic step
-        // under the target's write lock, an explicit external effect that is not
-        // rolled back if the invocation later traps. Gated exactly as `set-at`
-        // (cross-object write-policy intersection).
-        self.ctx
-            .object_set_at_if(&path, &name, value, expected, &self.principal)
-            .map_err(object_write_error_to_ie)
-    }
-
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
         if !self.effective.data {
             return empty_object_shape();
@@ -2886,8 +2947,9 @@ impl rest_act::plugin::object::Host for HostState {
                     path: o.path,
                     // `BTreeMap` iteration order — the pairs cross the boundary sorted
                     // by name, so a guest sees a deterministic shape.
-                    properties: o.readable.iter().map(|(k, v)| (k.clone(), crate::store::value_text(v))).collect(),
-                    order_value: o.order_value,
+                    properties: o.readable.iter().map(|(k, v)| (k.clone(), value_out(v))).collect(),
+                    // Rank 1 (a string, the path, or an absent property) is `text`; 2-5 hold canonical JSON.
+                    order_value: if o.order_rank >= 2 { PropertyValue::Json(o.order_value) } else { PropertyValue::Text(o.order_value) },
                 })
                 .collect(),
             cursor: next.map(|t| rest_act::plugin::object::QueryCursor {
@@ -3875,7 +3937,7 @@ fn load_object_snapshot(
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
                 if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), (hv.0, crate::store::value_text(&hv.1)));
+                    inherited.insert(p.name.clone(), (hv.0, hv.1));
                 }
             }
         }

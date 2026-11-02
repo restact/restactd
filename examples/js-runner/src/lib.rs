@@ -127,6 +127,46 @@ fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::
     Ok(out.into_value())
 }
 
+/// ADR-0136 D1: a `property-value` crossing into JS. `text` is the plain string; `json` is parsed
+/// by the engine's own `JSON.parse` inside this sandboxed context (a malicious value cannot run code).
+fn pv_to_js<'js>(ctx: &Ctx<'js>, v: object::PropertyValue) -> rquickjs::Result<Value<'js>> {
+    match v {
+        object::PropertyValue::Text(t) => t.into_js(ctx),
+        object::PropertyValue::Json(j) => ctx.json_parse(j),
+    }
+}
+
+fn opt_pv_to_js<'js>(ctx: &Ctx<'js>, v: Option<object::PropertyValue>) -> rquickjs::Result<Value<'js>> {
+    match v {
+        Some(v) => pv_to_js(ctx, v),
+        None => Ok(Value::new_undefined(ctx.clone())),
+    }
+}
+
+/// A JS value leaving as a `property-value`: a string is `text`, anything else is `json` of
+/// `JSON.stringify`. `undefined`/`null` (and anything with no JSON form) is `invalid-input`.
+fn js_to_pv<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<object::PropertyValue> {
+    if let Some(s) = v.as_string() {
+        return Ok(object::PropertyValue::Text(s.to_string()?));
+    }
+    let bad = || throw(ctx, "invalid-input", "a property value must be a string, number, boolean, array or object (not null/undefined)");
+    if v.is_undefined() || v.is_null() {
+        return Err(bad());
+    }
+    match ctx.json_stringify(v) {
+        Ok(Some(j)) => Ok(object::PropertyValue::Json(j.to_string()?)),
+        _ => Err(bad()),
+    }
+}
+
+/// An `expected` for `setAtIf`: `null`/`undefined` is "iff absent".
+fn js_to_expected<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Option<object::PropertyValue>> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    js_to_pv(ctx, v).map(Some)
+}
+
 /// An object-shape (ADR-0033) crossing into JS as a plain object
 /// `{ properties, children, verbs }` (each a string array). A local newtype so we
 /// can `impl IntoJs` (rquickjs threads the `Ctx`, avoiding lifetime-bound returns
@@ -157,12 +197,12 @@ impl<'js> IntoJs<'js> for JsQueryPage {
         for (i, row) in self.0.objects.into_iter().enumerate() {
             let props = Object::new(ctx.clone())?;
             for (k, v) in row.properties {
-                props.set(k, v)?;
+                props.set(k, pv_to_js(ctx, v)?)?;
             }
             let o = Object::new(ctx.clone())?;
             o.set("path", row.path)?;
             o.set("properties", props)?;
-            o.set("orderValue", row.order_value)?;
+            o.set("orderValue", pv_to_js(ctx, row.order_value)?)?;
             objects.set(i, o)?;
         }
         let page = Object::new(ctx.clone())?;
@@ -407,10 +447,12 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    obj.set("get", Function::new(ctx.clone(), |key: String| object::get(&key))?)?;
+    obj.set("get", Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| opt_pv_to_js(&ctx, object::get(&key)))?)?;
     obj.set(
         "getAt",
-        Function::new(ctx.clone(), |path: String, key: String| object::get_at(&path, &key))?,
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| {
+            opt_pv_to_js(&ctx, object::get_at(&path, &key))
+        })?,
     )?;
     obj.set(
         "getBytes",
@@ -426,7 +468,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     obj.set(
         "set",
-        Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String, val: Value<'js>| -> rquickjs::Result<()> {
+            let val = js_to_pv(&ctx, val)?;
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -450,7 +493,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "setAt",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx, path: String, key: String, val: String| -> rquickjs::Result<()> {
+            |ctx: Ctx<'js>, path: String, key: String, val: Value<'js>| -> rquickjs::Result<()> {
+                let val = js_to_pv(&ctx, val)?;
                 object::set_at(&path, &key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,
@@ -465,18 +509,22 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "setAtIf",
         Function::new(
             ctx.clone(),
-            // `expected` is `Option<String>` (NOT `Opt`): a caller-passed `null`/
-            // `undefined` maps to `None` = "iff the property is absent" — the exact
-            // create-if-absent encoding, and what a `getAt` of an absent property
-            // yields in the retry-loop pattern. `Opt` only elides a MISSING trailing
-            // arg and would reject an explicit `undefined`.
-            |ctx: Ctx,
+            // `expected` is `Opt<Value>`: `js_to_expected` maps a caller-passed `null`/
+            // `undefined` to absent ("iff the property is absent", the create-if-absent
+            // encoding, and what a `getAt` of an absent property yields in the retry-loop
+            // pattern); any other value is a typed `property-value`.
+            |ctx: Ctx<'js>,
              path: String,
              key: String,
-             val: String,
-             expected: Option<String>|
+             val: Value<'js>,
+             expected: Opt<Value<'js>>|
              -> rquickjs::Result<()> {
-                object::set_at_if(&path, &key, &val, expected.as_deref())
+                let val = js_to_pv(&ctx, val)?;
+                let expected = match expected.0 {
+                    Some(v) => js_to_expected(&ctx, v)?,
+                    None => None,
+                };
+                object::set_at_if(&path, &key, &val, expected.as_ref())
                     .map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,

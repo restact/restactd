@@ -2628,7 +2628,7 @@ mod tests {
         // I4 (fix round 1): see `if_match_write`'s comment -- same widened
         // read-to-write window, same reason.
         std::thread::sleep(Duration::from_millis(2));
-        exec.object_set_at_if("ws/b/state", "totals", next_raw, Some(prev_raw), p)
+        exec.object_set_at_if("ws/b/state", "totals", next_raw.into(), Some(prev_raw.into()), p)
     }
 
     #[test]

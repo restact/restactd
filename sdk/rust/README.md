@@ -58,6 +58,11 @@ With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get
 `groups`, `claim`). `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.
 
+`get`, `set`, `get_at`, `set_at`, `set_at_if` and `query` rows carry an `object::PropertyValue` (`Text(String)` for a
+JSON string, `Json(String)` for any other JSON value as text; ADR-0136). The optional `json` feature (adds `serde_json`) implements `TryFrom<serde_json::Value> for PropertyValue` (a string is `Text`,
+anything else `Json` in RFC 8785 canonical form, top-level null is `invalid-input`) and the reverse
+`TryFrom<PropertyValue> for serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload (range ±(2^53−1), depth 64, well-formedness); the host refuses a bad one with `invalid-input`.
+
 Keep the verb crate a leaf of its build: Cargo unifies features across a dependency graph, so a
 transitive dependency that enables one widens the world. The host derives a component's capabilities
 from its actual imports and still grant-gates `compose`, `object` and `event`.

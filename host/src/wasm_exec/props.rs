@@ -52,7 +52,7 @@ pub(crate) fn prop_read(
     instance: &crate::store::Attrs,
     shared: &crate::store::Attrs,
     name: &str,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     if is_reserved_property(name) {
         return None;
     }
@@ -65,9 +65,9 @@ pub(crate) fn prop_read(
                 return None;
             }
             let map = if p.scope == PropScope::Shared { shared } else { instance };
-            map.get(name).map(crate::store::value_text).or_else(|| p.default.clone())
+            map.get(name).cloned().or_else(|| p.default.clone())
         }
-        None => instance.get(name).map(crate::store::value_text),
+        None => instance.get(name).cloned(),
     }
 }
 
@@ -153,15 +153,15 @@ mod tests {
         let empty: HashMap<String, PropertyDef> = HashMap::new();
 
         // Undeclared instance property → public read.
-        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
         // Reserved system field → never readable.
         assert_eq!(prop_read(&empty, &alice, "alice", &instance, &shared, "$owner"), None);
         // Declared shared, public-read → reads the shared map.
         let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Owner));
-        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_deref(), Some("5"));
+        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_ref().and_then(|v| v.as_str()), Some("5"));
         // Declared read:owner → owner sees it, non-owner does not.
         let op = pmap(pdef("doc", PropScope::Instance, false, Subject::Owner, Subject::Owner));
-        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
         assert_eq!(prop_read(&op, &anon, "alice", &instance, &shared, "doc"), None);
     }
 
@@ -173,23 +173,23 @@ mod tests {
         let shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
         let mut withdef = pdef("aura", PropScope::Instance, false, Subject::Public, Subject::Public);
-        withdef.default = Some("an unremarkable aura".to_string());
+        withdef.default = Some(serde_json::json!("an unremarkable aura"));
         let p = pmap(withdef);
         // absent value -> the inherited default
         assert_eq!(
-            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_deref(),
+            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_ref().and_then(|v| v.as_str()),
             Some("an unremarkable aura")
         );
         // a stored value overrides the default
         let mut over = instance.clone();
         over.insert("aura".to_string(), serde_json::Value::from("a rosy glow".to_string()));
         assert_eq!(
-            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_deref(),
+            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_ref().and_then(|v| v.as_str()),
             Some("a rosy glow")
         );
         // read-denied still returns None, never the default
         let mut secret = pdef("aura", PropScope::Instance, false, Subject::Owner, Subject::Owner);
-        secret.default = Some("hidden".to_string());
+        secret.default = Some(serde_json::json!("hidden"));
         assert_eq!(prop_read(&pmap(secret), &anon, "alice", &instance, &shared, "aura"), None);
         // undeclared property: no declaration, so no default
         let empty: HashMap<String, PropertyDef> = HashMap::new();

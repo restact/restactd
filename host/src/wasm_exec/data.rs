@@ -316,8 +316,8 @@ impl WasmtimeExecutor {
         &self,
         path: &str,
         name: &str,
-        value: String,
-        expected: Option<String>,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
         self.ctx.object_set_at_if(path, name, value, expected, principal)
@@ -1557,7 +1557,7 @@ impl ExecCtx {
                 readable.insert(p.name.clone(), v);
             } else if let Some(d) = &p.default {
                 if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
-                    readable.insert(p.name.clone(), serde_json::Value::String(d.clone()));
+                    readable.insert(p.name.clone(), d.clone());
                 }
             }
         }
@@ -1875,6 +1875,18 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
+        // ADR-0136 D2/D6: every writer's values pass the number rule here, and a `$` member stays a string.
+        let incoming = incoming
+            .into_iter()
+            .map(|(k, v)| {
+                if k.starts_with('$') && !v.is_string() {
+                    return Err(InvokeError::Refused { code: "invalid-input".into(), detail: format!("'{k}' must be a string") });
+                }
+                crate::canonical_json::normalize_value(v)
+                    .map(|v| (k, v))
+                    .map_err(|e| InvokeError::Refused { code: "invalid-input".into(), detail: e.to_string() })
+            })
+            .collect::<std::result::Result<crate::store::Attrs, _>>()?;
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
@@ -1883,14 +1895,6 @@ impl ExecCtx {
             is_addressable_object_path(object_path),
             "write_object_props: unaddressable path"
         );
-        // #816 lifts this: ADR-0136 D8 step 1 (the WIT boundary is still string-typed, so a
-        // non-string must not be stored and read back as its text).
-        if incoming.values().any(|v| !v.is_string()) {
-            return Err(InvokeError::Refused {
-                code: "invalid-input".into(),
-                detail: "a property value must be a string".into(),
-            });
-        }
         // The write-authorization core lives in `check_object_write` (shared with
         // the atomic-invocation buffered/commit paths, ADR-0046).
         // Was-created (ADR-0035): true iff the object had NO stored data before this
@@ -2343,7 +2347,7 @@ impl ExecCtx {
         path: &str,
         name: &str,
         principal: &Principal,
-    ) -> Option<String> {
+    ) -> Option<serde_json::Value> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return None;
         }
@@ -2367,7 +2371,7 @@ impl ExecCtx {
         principal: &Principal,
         attrs: &crate::store::Attrs,
         pending_create: bool,
-    ) -> Option<String> {
+    ) -> Option<serde_json::Value> {
         if !is_addressable_object_path(path)
             || is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
@@ -2397,7 +2401,7 @@ impl ExecCtx {
                         return None;
                     }
                     let key = format!("@shared/{def_path}");
-                    return self.store.get_attrs(&key).ok()?.get(name).map(crate::store::value_text);
+                    return self.store.get_attrs(&key).ok()?.get(name).cloned();
                 }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
                 // same whole-object baseline the data plane's `read_object` applies).
@@ -2408,7 +2412,7 @@ impl ExecCtx {
                 match attrs.get(name) {
                     // The target's own value, or the declared default: gated by the
                     // declaration in effect at THIS object.
-                    Some(v) => p.acl.allows_read_ctx(principal, &owner, Some(attrs)).then(|| crate::store::value_text(v)),
+                    Some(v) => p.acl.allows_read_ctx(principal, &owner, Some(attrs)).then(|| v.clone()),
                     // An `inherit` property on an object that EXISTS (`!attrs.is_empty()`
                     // is the existence gate): the nearest holder value the caller could
                     // read on the holder (ADR-0112 Amendment), else the default gated
@@ -2418,7 +2422,7 @@ impl ExecCtx {
                         .map(|(holder, v)| {
                             // restact#449: the read depends on the holder.
                             observe_read(&holder);
-                            crate::store::value_text(&v)
+                            v
                         })
                         .or_else(|| {
                             p.default
@@ -2436,7 +2440,7 @@ impl ExecCtx {
                 if !self.object_read_allowed(path, attrs, principal) {
                     return None;
                 }
-                attrs.get(name).map(crate::store::value_text)
+                attrs.get(name).cloned()
             }
         }
     }
@@ -2474,12 +2478,12 @@ impl ExecCtx {
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
         shared_attrs: &crate::store::Attrs,
-        inherited: &BTreeMap<String, (String, String)>,
+        inherited: &BTreeMap<String, (String, serde_json::Value)>,
         def_path: &str,
         principal: &Principal,
         name: &str,
         pending_create: bool,
-    ) -> Option<String> {
+    ) -> Option<serde_json::Value> {
         if is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
         {
@@ -2517,7 +2521,7 @@ impl ExecCtx {
                         .get_attrs(&format!("@shared/{p_def_path}"))
                         .ok()?
                         .get(name)
-                        .map(crate::store::value_text)
+                        .cloned()
                         .or_else(|| p.default.clone());
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACL,
@@ -2548,7 +2552,7 @@ impl ExecCtx {
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (The object `$policy.read` gate above already ran.)
-            None => instance_attrs.get(name).map(crate::store::value_text),
+            None => instance_attrs.get(name).cloned(),
         }
     }
 
@@ -2842,7 +2846,7 @@ impl ExecCtx {
         &self,
         path: &str,
         name: &str,
-        value: String,
+        value: serde_json::Value,
         principal: &Principal,
         pending: u64,
     ) -> std::result::Result<(), InvokeError> {
@@ -2870,7 +2874,7 @@ impl ExecCtx {
             )));
         }
         let mut incoming = BTreeMap::new();
-        incoming.insert(name.to_string(), serde_json::Value::from(value));
+        incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
         self.write_object_props_as(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending)
             .map(|_| ())
@@ -2922,8 +2926,8 @@ impl ExecCtx {
         &self,
         path: &str,
         name: &str,
-        value: String,
-        expected: Option<String>,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
         if !is_addressable_object_path(path) {
@@ -2944,7 +2948,7 @@ impl ExecCtx {
             )));
         }
         let mut incoming = BTreeMap::new();
-        incoming.insert(name.to_string(), serde_json::Value::from(value));
+        incoming.insert(name.to_string(), value);
         self.write_object_props_pre(
             path,
             principal,
@@ -3671,7 +3675,7 @@ pub(crate) enum WritePrecondition {
     /// currently absent).
     Cas {
         name: String,
-        expected: Option<String>,
+        expected: Option<serde_json::Value>,
     },
 }
 
@@ -4160,7 +4164,7 @@ pub(crate) fn check_object_size(
 /// it — without cloning the map, for the per-call bound `set` check.
 pub(crate) fn check_object_size_with(
     base: &crate::store::Attrs,
-    extra: Option<(&str, &str)>,
+    extra: Option<(&str, &serde_json::Value)>,
 ) -> std::result::Result<(), InvokeError> {
     check_object_size_stamped(base, extra, None)
 }
@@ -4169,7 +4173,7 @@ pub(crate) fn check_object_size_with(
 /// commit (`owner_stamp` = the label), when `base` does not hold one yet.
 pub(crate) fn check_object_size_stamped(
     base: &crate::store::Attrs,
-    extra: Option<(&str, &str)>,
+    extra: Option<(&str, &serde_json::Value)>,
     owner_stamp: Option<&str>,
 ) -> std::result::Result<(), InvokeError> {
     let host_owned = |k: &str| k == crate::provenance::ATTR;
@@ -4183,7 +4187,7 @@ pub(crate) fn check_object_size_stamped(
     if let Some((n, v)) = extra {
         if !host_owned(n) {
             keys += 1;
-            bytes += n.len() + v.len();
+            bytes += n.len() + crate::store::value_size(v);
         }
     }
     if let Some(label) = owner_stamp {
@@ -4255,7 +4259,7 @@ mod tests {
             scope: PropScope::Instance,
             final_: false,
             ty: None,
-            default: Some(default.to_string()),
+            default: Some(serde_json::Value::from(default)),
             inherit: true,
             acl: PropAcl::default_acl(),
         }
@@ -4422,6 +4426,50 @@ mod tests {
         exec.ctx.store.put_attrs(path, &attrs).expect("seed");
     }
 
+    /// Review fix (#816): the `$` members stay strings on the embedding seam, and nothing is stored.
+    #[test]
+    fn object_put_refuses_non_string_dollar_members() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        for (k, v) in [("$owner", serde_json::json!(5)), ("$policy", serde_json::json!({"read": ["public"]}))] {
+            let path = format!("dollar/{}", &k[1..]);
+            let r = exec.object_put(&path, &anon, BTreeMap::from([(k.to_string(), v)]), None);
+            match r {
+                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{k}"),
+                other => panic!("[{k}] expected invalid-input, got {other:?}"),
+            }
+            assert!(exec.ctx.store.get_attrs(&path).map_or(true, |a| a.is_empty()), "[{k}] nothing stored");
+        }
+    }
+
+    /// Review fix (#816, ADR-0136 D1): the typed CAS compares canonical values, not text.
+    #[test]
+    fn set_at_if_compares_typed_canonical_values() {
+        use serde_json::json;
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        use crate::wasm_exec::rest_act::plugin::object::PropertyValue as pv;
+        let cases = [
+            (json!(5), pv::Text("5".into()), false),
+            (json!(5), pv::Json("5.0".into()), true),
+            (json!({"a": 2, "b": 1}), pv::Json("{\"b\":1,\"a\":2}".into()), true),
+            (json!("s"), pv::Json("\"s\"".into()), true),
+        ];
+        for (i, (stored, expected, matches)) in cases.into_iter().enumerate() {
+            let path = format!("cas/{i}");
+            exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
+            let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
+            let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
+            if matches {
+                assert!(r.is_ok(), "[{i}] {r:?}");
+            } else {
+                assert!(matches!(r, Err(InvokeError::PreconditionFailed(_))), "[{i}] {r:?}");
+            }
+        }
+    }
+
     /// C1 (get-at): an object protected purely by `$policy.read:[owner]` is NOT
     /// readable through `object.get-at` by a non-owner — the capability now applies
     /// the same whole-object baseline the data plane does. The owner still reads it.
@@ -4451,7 +4499,7 @@ mod tests {
         assert_eq!(
             exec.ctx
                 .object_get_at("vault/1", "body", &alice())
-                .as_deref(),
+                .as_ref().and_then(|v| v.as_str()),
             Some("top secret"),
             "the owner still reads it"
         );
@@ -4485,7 +4533,7 @@ mod tests {
         assert_eq!(
             exec.ctx
                 .buffered_prop_read("vault/1", &instance, &shared, &BTreeMap::new(), "vault/1", &alice(), "body", false)
-                .as_deref(),
+                .as_ref().and_then(|v| v.as_str()),
             Some("top secret"),
             "the owner reads it through the capability"
         );
@@ -4529,7 +4577,7 @@ mod tests {
         assert_eq!(
             exec.ctx
                 .buffered_prop_read("doc/1", &instance, &shared, &BTreeMap::new(), "doc/1", &alice(), "secret", false)
-                .as_deref(),
+                .as_ref().and_then(|v| v.as_str()),
             Some("classified"),
             "the object's `$owner` reads it"
         );
@@ -4671,7 +4719,7 @@ mod tests {
         assert_eq!(
             exec.ctx
                 .buffered_prop_read("mail/1", &instance, &shared, &BTreeMap::new(), "mail/1", &bob(), "body", false)
-                .as_deref(),
+                .as_ref().and_then(|v| v.as_str()),
             Some("meet at dawn"),
             "the addressee the instance names reads it through the capability"
         );
@@ -4711,7 +4759,7 @@ mod tests {
         assert_eq!(
             exec.ctx
                 .buffered_prop_read("notes/1", &instance, &shared, &BTreeMap::new(), "notes/1", &anon, "note", false)
-                .as_deref(),
+                .as_ref().and_then(|v| v.as_str()),
             Some("hi"),
         );
         assert!(matches!(
@@ -5365,7 +5413,7 @@ mod tests {
             .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon)
             .expect("matching expected commits");
         assert_eq!(
-            exec.ctx.object_get_at("list/1", "items", &anon).as_deref(),
+            exec.ctx.object_get_at("list/1", "items", &anon).as_ref().and_then(|v| v.as_str()),
             Some("[\"a\",\"b\"]")
         );
 
@@ -5376,7 +5424,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, InvokeError::PreconditionFailed(_)), "stale CAS → 412");
         assert_eq!(
-            exec.ctx.object_get_at("list/1", "items", &anon).as_deref(),
+            exec.ctx.object_get_at("list/1", "items", &anon).as_ref().and_then(|v| v.as_str()),
             Some("[\"a\",\"b\"]"),
             "the refused CAS left the value untouched"
         );
@@ -5481,13 +5529,13 @@ mod tests {
                     loop {
                         let prev = exec.ctx.object_get_at("coll/1", "ids", &who);
                         let mut list: Vec<String> =
-                            serde_json::from_str(prev.as_deref().unwrap_or("[]")).unwrap();
+                            serde_json::from_str(prev.as_ref().and_then(|v| v.as_str()).unwrap_or("[]")).unwrap();
                         list.push(id.clone());
                         let next = serde_json::to_string(&list).unwrap();
                         match exec.ctx.object_set_at_if(
                             "coll/1",
                             "ids",
-                            next,
+                            next.into(),
                             prev.clone(),
                             &who,
                         ) {
@@ -5503,7 +5551,7 @@ mod tests {
             h.join().expect("writer thread");
         }
         let final_list: Vec<String> = serde_json::from_str(
-            exec.ctx.object_get_at("coll/1", "ids", &anon).as_deref().unwrap(),
+            exec.ctx.object_get_at("coll/1", "ids", &anon).as_ref().and_then(|v| v.as_str()).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -5576,10 +5624,10 @@ mod tests {
         // Equality over the readable view: the number 3 matches the literal `3` and nothing else.
         let (page, _) = exec.query_objects("tv/", None, false, Some(("v", "3")), 10, None, &anon).expect("filter");
         assert_eq!(page.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["tv/n3"]);
-        // The string-typed boundary: canonical text for a typed value, verbatim for a string.
-        assert_eq!(exec.ctx.object_get_at("tv/arr", "v", &anon).as_deref(), Some("[1]"));
-        assert_eq!(exec.ctx.object_get_at("tv/n10", "v", &anon).as_deref(), Some("10"));
-        assert_eq!(exec.ctx.object_get_at("tv/s", "v", &anon).as_deref(), Some("a"));
+        // The typed boundary (ADR-0136 D1): a typed value reads typed, a string reads as a string.
+        assert_eq!(exec.ctx.object_get_at("tv/arr", "v", &anon), Some(serde_json::json!([1])));
+        assert_eq!(exec.ctx.object_get_at("tv/n10", "v", &anon), Some(serde_json::json!(10)));
+        assert_eq!(exec.ctx.object_get_at("tv/s", "v", &anon), Some(serde_json::json!("a")));
         let (page, _) = exec.query_objects("tv/obj", None, false, None, 10, None, &anon).expect("one");
         assert_eq!(crate::store::value_text(&page[0].readable["v"]), r#"{"a":1}"#);
     }
@@ -6197,7 +6245,7 @@ mod tests {
         // get-at honors the inherited gate too.
         assert!(exec.ctx.object_get_at("ws/pages/p1", "body", &bob()).is_none());
         assert_eq!(
-            exec.ctx.object_get_at("ws/pages/p1", "body", &alice()).as_deref(),
+            exec.ctx.object_get_at("ws/pages/p1", "body", &alice()).as_ref().and_then(|v| v.as_str()),
             Some("hi")
         );
     }
@@ -6630,7 +6678,7 @@ mod tests {
             .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob())
             .expect("admitted editor bob may create-if-absent under the governed tree");
         assert_eq!(exec.object_owner("ws/new").as_deref(), Some("bob"), "creator owns it");
-        assert_eq!(exec.ctx.object_get_at("ws/new", "items", &bob()).as_deref(), Some("[\"a\"]"));
+        assert_eq!(exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()), Some("[\"a\"]"));
 
         // --- Leg 2: CAS on a governed EXISTING object obeys inherited write policy. ---
         // Read-only carol supplies a MATCHING expected (she can read the value via
@@ -6645,7 +6693,7 @@ mod tests {
             "carol's matching-CAS on a governed object is still write-denied by the inherited policy, got {err:?}"
         );
         assert_eq!(
-            exec.ctx.object_get_at("ws/new", "items", &bob()).as_deref(),
+            exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()),
             Some("[\"a\"]"),
             "the write-denied CAS left the value untouched"
         );
@@ -6656,7 +6704,7 @@ mod tests {
             .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob())
             .expect("admitted editor's matching CAS commits");
         assert_eq!(
-            exec.ctx.object_get_at("ws/new", "items", &bob()).as_deref(),
+            exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()),
             Some("[\"a\",\"b\"]")
         );
     }
@@ -6949,7 +6997,7 @@ mod tests {
         exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
         let err = exec
             .ctx
-            .object_set_at("ws/1/connectors/new", "k", "v".to_string(), &alice(), 0)
+            .object_set_at("ws/1/connectors/new", "k", serde_json::json!("v"), &alice(), 0)
             .expect_err("a verb-tier create under the prefix must refuse");
         match &err {
             InvokeError::Refused { code, .. } => {
@@ -6959,7 +7007,7 @@ mod tests {
         }
         // Outside the prefix the same write is ordinary.
         exec.ctx
-            .object_set_at("ws/1/plain/new", "k", "v".to_string(), &alice(), 0)
+            .object_set_at("ws/1/plain/new", "k", serde_json::json!("v"), &alice(), 0)
             .expect("an ordinary verb-tier create is untouched");
         // And an UPDATE under the prefix is untouched too: seed the object with
         // its own owner-only policy first, then write a property.
@@ -6977,7 +7025,7 @@ mod tests {
             .put_attrs("ws/1/connectors/api", &governed)
             .expect("seed");
         exec.ctx
-            .object_set_at("ws/1/connectors/api", "k", "v".to_string(), &alice(), 0)
+            .object_set_at("ws/1/connectors/api", "k", serde_json::json!("v"), &alice(), 0)
             .expect("an update under the prefix is not a birth");
     }
 
@@ -7273,22 +7321,22 @@ mod tests {
     #[test]
     fn verb_tier_set_at_refuses_value_and_version_on_a_mount_path() {
         let (exec, _backend) = exec_secrets();
-        let err = exec.ctx.object_set_at(MOUNT_PATH, "value", "sneaky".to_string(), &alice(), 0);
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "value", serde_json::json!("sneaky"), &alice(), 0);
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-        let err = exec.ctx.object_set_at(MOUNT_PATH, "version", "99".to_string(), &alice(), 0);
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "version", serde_json::json!("99"), &alice(), 0);
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
         // A non-reserved name is unaffected.
         exec.ctx
-            .object_set_at(MOUNT_PATH, "notes", "hi".to_string(), &alice(), 0)
+            .object_set_at(MOUNT_PATH, "notes", serde_json::json!("hi"), &alice(), 0)
             .expect("a non-reserved name on a mount path is an ordinary write");
     }
 
     #[test]
     fn verb_tier_set_at_if_refuses_value_and_version_on_a_mount_path() {
         let (exec, _backend) = exec_secrets();
-        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", "sneaky".to_string(), None, &alice());
+        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice());
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", "99".to_string(), None, &alice());
+        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice());
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
     }
 
@@ -7300,10 +7348,10 @@ mod tests {
         let exec = exec_inherit();
         exec.object_put("things/1", &alice(), BTreeMap::new(), None).unwrap();
         exec.ctx
-            .object_set_at("things/1", "value", "ordinary".to_string(), &alice(), 0)
+            .object_set_at("things/1", "value", serde_json::json!("ordinary"), &alice(), 0)
             .expect("no mount configured: 'value' is just a property name");
         exec.ctx
-            .object_set_at("things/1", "version", "1".to_string(), &alice(), 0)
+            .object_set_at("things/1", "version", serde_json::json!("1"), &alice(), 0)
             .expect("no mount configured: 'version' is just a property name");
     }
 
@@ -7313,7 +7361,7 @@ mod tests {
         // A path that does NOT match the configured mount pattern: 'value' is
         // just an ordinary property name there.
         exec.ctx
-            .object_set_at("ws/w1/pages/1", "value", "ordinary".to_string(), &alice(), 0)
+            .object_set_at("ws/w1/pages/1", "value", serde_json::json!("ordinary"), &alice(), 0)
             .expect("off-mount path: 'value' is unaffected");
     }
 
@@ -7951,7 +7999,7 @@ mod tests {
             "bob cannot read doc/1 (policy.read=[owner]); the shared arm must not bypass that"
         );
         assert_eq!(
-            exec.ctx.object_get_at("doc/1", "pub", &alice()).as_deref(),
+            exec.ctx.object_get_at("doc/1", "pub", &alice()).as_ref().and_then(|v| v.as_str()),
             Some("counter=7"),
             "the owner still reads the shared value"
         );
@@ -8053,7 +8101,7 @@ mod tests {
             &[("pub", "hidden")],
         );
         assert_eq!(
-            exec.ctx.object_get_at("doc/1", "pub", &alice()).as_deref(),
+            exec.ctx.object_get_at("doc/1", "pub", &alice()).as_ref().and_then(|v| v.as_str()),
             Some("hidden"),
             "get-at: the object's owner reads it"
         );
@@ -8094,7 +8142,7 @@ mod tests {
         );
         // Control: a reader who CAN read the ancestor still inherits.
         assert_eq!(
-            exec.ctx.object_get_at("a/b", "x", &alice()).as_deref(),
+            exec.ctx.object_get_at("a/b", "x", &alice()).as_ref().and_then(|v| v.as_str()),
             Some("ancestor-secret"),
             "a reader of the ancestor inherits"
         );
@@ -8646,7 +8694,7 @@ mod tests {
         let mut fin = inh_def("fin", vec![Subject::Public], vec![Subject::Public]);
         fin.final_ = true;
         let mut dflt = inh_def("dflt", own(), own());
-        dflt.default = Some("DEF".to_string());
+        dflt.default = Some(serde_json::json!("DEF"));
         vec![
             inh_def("sec", own(), own()),
             inh_def("pub", vec![Subject::Public], own()),
@@ -8677,6 +8725,7 @@ mod tests {
             name,
             d.pending_create,
         )
+        .map(|v| crate::store::value_text(&v))
     }
 
     fn probe_dv() -> DeployedVerb {
@@ -8851,11 +8900,11 @@ mod tests {
         put_protected(&exec, "a/m", "alice", pubr, &[("sec", "INNER")]);
         put_protected(&exec, "a/m/x", "carol", pubr, &[("y", "1")]);
         assert_eq!(
-            exec.ctx.object_get_at("a/m/x", "sec", &bob()).as_deref(),
+            exec.ctx.object_get_at("a/m/x", "sec", &bob()).as_ref().and_then(|v| v.as_str()),
             Some("OUTER"),
             "a/m refuses bob (alice owns it); a, which bob owns, supplies OUTER"
         );
-        assert_eq!(exec.ctx.object_get_at("a/m/x", "sec", &alice()).as_deref(), Some("INNER"));
+        assert_eq!(exec.ctx.object_get_at("a/m/x", "sec", &alice()).as_ref().and_then(|v| v.as_str()), Some("INNER"));
         assert_eq!(
             exec.ctx.object_get_at("a/m/x", "sec", &carol()),
             None,
@@ -9287,7 +9336,7 @@ mod tests {
         OracleView {
             repr: format!("{repr:?}"),
             repr_pub: repr.and_then(|m| m.get("pub").map(crate::store::value_text)),
-            get_at: exec.ctx.object_get_at("o/c", "pub", &bob()),
+            get_at: exec.ctx.object_get_at("o/c", "pub", &bob()).map(|v| crate::store::value_text(&v)),
             shape: exec.ctx.object_shape("o/c", &bob()).properties,
             bound: bound_get(&exec, &d, &bob(), "pub"),
         }
@@ -9372,7 +9421,7 @@ mod tests {
         assert_eq!(bound_get(&exec, &d, &bob(), "open"), None);
         let c = exec.object_get("h3/c", &carol()).expect("carol reads h3/c");
         assert_eq!(c.str_of("open"), Some("OV"));
-        assert_eq!(exec.ctx.object_get_at("h3/c", "open", &carol()).as_deref(), Some("OV"));
+        assert_eq!(exec.ctx.object_get_at("h3/c", "open", &carol()).as_ref().and_then(|v| v.as_str()), Some("OV"));
         let d = super::load_object_snapshot(&exec.ctx, "h3/c", "h3/{id}", &tight, &carol());
         assert_eq!(bound_get(&exec, &d, &carol(), "open").as_deref(), Some("OV"));
     }
@@ -9386,7 +9435,7 @@ mod tests {
         let exec = narrow_fixture("carol", Subject::Public, Subject::Public, None, &[("pub", "orig")]);
         let r = exec.object_set_at_if("doc/1", "pub", "x".into(), Some("orig".into()), &bob());
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
-        assert_eq!(exec.ctx.object_get_at("doc/1", "pub", &alice()).as_deref(), Some("orig"));
+        assert_eq!(exec.ctx.object_get_at("doc/1", "pub", &alice()).as_ref().and_then(|v| v.as_str()), Some("orig"));
         let exec = narrow_fixture("carol", Subject::Public, Subject::Public, None, &[]);
         let r = exec.object_set_at_if("doc/1", "pub", "x".into(), None, &bob());
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");

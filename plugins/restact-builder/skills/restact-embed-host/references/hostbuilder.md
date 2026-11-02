@@ -83,7 +83,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 |---|---|
 | `input() -> &[u8]` | the request payload bytes |
 | `object_path() -> &str` | the bound object's path (for accessor verbs) |
-| `get(name) -> Option<String>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success |
+| `get(name) -> Option<String>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success; a non-string reads as its canonical text. `get_value`/`set_value`/`get_value_at`/`set_value_at` carry `serde_json::Value` (typed values) |
 | `get_at(path, name)` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller) |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
 | `get_bytes(path) -> Option<(String, Vec<u8>)>` | read a binary object value `(content_type, bytes)` |

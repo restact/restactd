@@ -1459,6 +1459,58 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    // Typed property values (ADR-0136, feature `typed-values`): members keep their JSON types.
+    r.run("OPT/TYPED-01", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        let put = c.send("PUT", "/v1/conftyped/1", j, Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#))?;
+        if ![200, 204].contains(&put.status) {
+            return Err(format!("a typed PUT must be admitted, got {}: {}", put.status, put.body));
+        }
+        let got = c.send("GET", "/v1/conftyped/1", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let want = serde_json::json!({"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5});
+        let Some(want) = want.as_object() else { return Err("want must be an object".to_string()) };
+        for (k, w) in want {
+            // serde_json number equality is variant-sensitive, so 5.0 stored as 5 passes and 5 vs "5" fails.
+            if &v[k] != w {
+                return Err(format!("member {k} must read back as {w}: {}", got.body));
+            }
+        }
+        Ok(())
+    });
+    // The number rule: an integer beyond +-(2^53-1) and a non-finite literal are refused, nothing stored.
+    r.run("OPT/TYPED-02", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        for (i, body) in [&br#"{"n":9007199254740993}"#[..], br#"{"n":1e400}"#].iter().enumerate() {
+            let put = c.send("PUT", &format!("/v1/conftyped/bad{i}"), j, Some(body))?;
+            status(&put, 400)?;
+            contains(&put.body, "invalid-input")?;
+            status(&c.send("GET", &format!("/v1/conftyped/bad{i}"), &[], None)?, 404)?;
+        }
+        Ok(())
+    });
+    // The filter literal matches a string byte for byte and a non-string by canonical JSON.
+    r.run("OPT/TYPED-03", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?, 204)?;
+        let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
+        status(&five, 200)?;
+        contains(&five.body, "conftypedf/s")?;
+        contains(&five.body, "conftypedf/n")?;
+        if five.body.contains("conftypedf/x") {
+            return Err(format!("n=5 must not match \"abc\": {}", five.body));
+        }
+        let abc = c.send("GET", "/v1?prefix=conftypedf/&filter=n=abc", &[], None)?;
+        status(&abc, 200)?;
+        contains(&abc.body, "conftypedf/x")?;
+        if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
+            return Err(format!("n=abc matches only the string: {}", abc.body));
+        }
+        Ok(())
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {

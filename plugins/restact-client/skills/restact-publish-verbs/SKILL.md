@@ -57,7 +57,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    (`hello`, `counter`, `whoami` in both JS and Python). The contract and
    capability globals (`obj`, `caller`, `compose`, `log`): 
    `references/script-verb-contract.md`. **Traps:** input is a string (parse
-   JSON yourself); stored property values are strings (`"true"`, not `true`).
+   JSON yourself); stored property values are typed (`obj.get` returns `3`, `true`, lists; a string stays a string).
 3. **Deploy**:
 
    ```sh

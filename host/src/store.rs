@@ -38,8 +38,8 @@ impl AttrsExt for Attrs {
 /// no subject may carry, so it equals no caller and `Subject::Owner` matches nobody, anonymous included.
 pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
 
-/// A value as text for the string-typed WIT boundary: a string verbatim, anything else its canonical
-/// JSON (ADR-0136 D7). No path stores a non-string yet, so this is the identity in practice.
+/// A value as text for the text-only readers (`get`, the string shims): a string verbatim, anything
+/// else its canonical JSON (ADR-0136 D7).
 pub fn value_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
@@ -485,7 +485,7 @@ pub struct PropertyDefRecord {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<serde_json::Value>,
     /// Value inheritance (ADR-0031). Absent in older manifests → false, so
     /// behavior is unchanged unless the declaration opts in.
     #[serde(default)]
@@ -5393,7 +5393,7 @@ mod tests {
             scope: "shared".to_string(),
             final_: true,
             ty: Some("string".to_string()),
-            default: Some("d".to_string()),
+            default: Some(serde_json::json!("d")),
             inherit: true,
             acl: AclRecord {
                 read: vec!["public".to_string()],

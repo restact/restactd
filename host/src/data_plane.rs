@@ -363,7 +363,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "body must be a JSON object of string-valued properties".into(),
+                    "body must be a JSON object of properties".into(),
                     object_path,
                 );
             };
@@ -536,18 +536,21 @@ pub(crate) fn data_plane_op(
                         object_path,
                     );
                 }
-                match v.as_str() {
-                    Some(s) => {
-                        incoming.insert(k.clone(), s.into());
+                // ADR-0136 D6: any JSON value but a top-level `null` (which removes). The number
+                // rule and normalization run on admission, so each stored state has one form.
+                if v.is_null() {
+                    removals.insert(k.clone());
+                    continue;
+                }
+                match crate::canonical_json::normalize_value(v.clone()) {
+                    Ok(nv) => {
+                        incoming.insert(k.clone(), nv);
                     }
-                    None if v.is_null() => {
-                        removals.insert(k.clone());
-                    }
-                    None => {
+                    Err(e) => {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            format!("property '{k}' must be a string value or null"),
+                            format!("property '{k}': {e}"),
                             object_path,
                         )
                     }

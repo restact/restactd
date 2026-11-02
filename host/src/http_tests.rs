@@ -1505,6 +1505,38 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
+/// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
+#[tokio::test]
+async fn management_props_refuses_a_default_nested_past_the_bound() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:deep&kind=function", &demo).await;
+    let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    let body = |n: usize| format!(r#"[{{"name":"d","default":{}}}]"#, nest(n));
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(65).as_bytes())).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, b) = get(&st, "/v1/propz:deep/props").await;
+    assert!(!b.contains("\"d\""), "{b}");
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(64).as_bytes())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// A double of magnitude >= 2^53 is refused as a VALUE (so `1e21` too), not only as a literal.
+#[tokio::test]
+async fn data_plane_refuses_an_integral_double_past_the_safe_range() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/t816/big")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"n":1e21}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn management_props_get_put_and_errors() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -4428,9 +4460,9 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("document") && b.contains("body"), "{b}");
 
-    // Validation: non-string value, non-object body, reserved $ field → 400.
+    // A non-string member is a typed value (admitted); a non-object body and a reserved $ field → 400.
     let (s, _, _) = send(&st, put_json("/v1/things/2", br#"{"document":123}"#)).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // A reserved system field (other than the writable `$policy`/`$owner`) → 400.
@@ -26355,49 +26387,55 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 // =========================================================================
 // restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
 // ==================================================================
-/// A regression pin, not a new behaviour: in #815 the data plane STILL refuses a non-string
-/// member with `400 invalid-input` and stores nothing. #816 lifts this refusal and flips this test.
+/// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
+/// stores it typed; before #816 it answered `400 must be a string value`.
 #[tokio::test]
-async fn issue_815_data_plane_still_refuses_non_string_members() {
+async fn issue_815_data_plane_stores_non_string_members_typed() {
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    for (n, body) in [
-        ("number", &br#"{"n":5}"#[..]),
-        ("bool", br#"{"n":true}"#),
+    for (n, body, want) in [
+        ("number", &br#"{"n":5}"#[..], serde_json::json!(5)),
+        ("bool", br#"{"n":true}"#, serde_json::json!(true)),
         // `null` is a removal, not a value (ADR-0127 `put-null-removes`), so it is not a cell here.
-        ("array", br#"{"n":[1]}"#),
-        ("object", br#"{"n":{"a":1}}"#),
+        ("array", br#"{"n":[1]}"#, serde_json::json!([1])),
+        ("object", br#"{"n":{"a":1}}"#, serde_json::json!({"a": 1})),
     ] {
+        let uri = format!("/v1/t815/{n}");
         let req = Request::builder()
             .method("PUT")
-            .uri("/v1/t815/obj")
+            .uri(&uri)
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_vec()))
             .unwrap();
         let (s, _, b) = send(&st, req).await;
         let b = String::from_utf8_lossy(&b).to_string();
-        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {b}");
-        assert!(b.contains("must be a string value"), "[{n}] {b}");
-        assert_eq!(get_as(&st, "/v1/t815/obj", &alice).await.0, StatusCode::NOT_FOUND, "[{n}] nothing stored");
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {b}");
+        let (s, got) = get_as(&st, &uri, &alice).await;
+        assert_eq!(s, StatusCode::OK, "[{n}] {got}");
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(got["n"], want, "[{n}] stored typed");
     }
 }
 
-/// The embedding seam keeps `Attrs` signatures but the write core refuses a non-string value until
-/// #816 lifts it (ADR-0136 D8 step 1): nothing stores `5` to be read back as "5".
+/// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
+/// number rule still refuses one outside the range.
 #[tokio::test]
-async fn issue_815_route_executor_object_put_refuses_non_string_values() {
+async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
     let st = auth_state();
     let re = crate::RouteExecutor { inner: st.exec.clone() };
     let anon = crate::auth::Principal::anonymous();
     for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
         let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
-        match r {
-            Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
-            other => panic!("[{v}] expected invalid-input, got {other:?}"),
-        }
+        assert!(r.is_ok(), "[{v}] {r:?}");
+        assert_eq!(re.object_get("t815/route", &anon).unwrap()["n"], v, "[{v}] reads back typed");
     }
-    assert!(re.object_get("t815/route", &anon).is_none(), "nothing stored");
+    let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
+    match r {
+        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        other => panic!("expected invalid-input, got {other:?}"),
+    }
+    assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
 }
 
 /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
@@ -27168,4 +27206,259 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
     let ok = Executor::object_put_blob(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None);
     assert!(ok.is_ok(), "{ok:?}");
+}
+
+// =========================================================================
+// restact#816 (ADR-0136 D2, D4-D7): typed property values on the data plane, feature `typed-values`.
+// Every cell here fails on a host that still refuses a non-string member with 400.
+// =========================================================================
+
+fn t816_router(st: &Arc<AppState>) -> axum::Router {
+    crate::build_router(st.clone(), Vec::new())
+}
+
+async fn t816_put(st: &Arc<AppState>, uri: &str, body: &str) -> crate::grants_tests::Resp {
+    let tok = crate::grants_tests::token("alice");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = t816_router(st).oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    crate::grants_tests::Resp { status, headers, text, json }
+}
+
+async fn t816_get(st: &Arc<AppState>, uri: &str) -> crate::grants_tests::Resp {
+    let tok = crate::grants_tests::token("alice");
+    crate::grants_tests::send(t816_router(st), "GET", uri, Some(&tok), None).await
+}
+
+/// Cell 1: typed members round-trip with their JSON types; a top-level null still removes.
+#[tokio::test]
+async fn issue_816_typed_put_round_trips_json_types() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let r = t816_put(&st, "/v1/t816/rt", r#"{"n":5,"f":1.5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str"}"#).await;
+        assert!(r.status.is_success(), "[{n}] typed PUT must be admitted: {} {}", r.status, r.text);
+        let g = t816_get(&st, "/v1/t816/rt").await;
+        assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
+        for (k, want) in [
+            ("n", serde_json::json!(5)),
+            ("f", serde_json::json!(1.5)),
+            ("b", serde_json::json!(true)),
+            ("a", serde_json::json!([1, "x"])),
+            ("o", serde_json::json!({"x": null})),
+            ("s", serde_json::json!("str")),
+        ] {
+            assert_eq!(g.json[k], want, "[{n}] member {k}: {}", g.text);
+        }
+        // A top-level null still removes (ADR-0127); the nested null above stayed data.
+        let r = t816_put(&st, "/v1/t816/rt", r#"{"n":null}"#).await;
+        assert!(r.status.is_success(), "[{n}] {}", r.text);
+        let g = t816_get(&st, "/v1/t816/rt").await;
+        assert!(g.json.get("n").is_none(), "[{n}] null removed n: {}", g.text);
+        assert_eq!(g.json["b"], serde_json::json!(true), "[{n}] other typed members survive: {}", g.text);
+    }
+}
+
+/// Cell 2 (D2): the number rule.
+#[tokio::test]
+async fn issue_816_number_rule() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let ok = t816_put(&st, "/v1/t816/num", r#"{"w":5.0,"z":-0,"edge":9007199254740991,"neg":-9007199254740991}"#).await;
+    assert!(ok.status.is_success(), "in-range numbers are admitted: {} {}", ok.status, ok.text);
+    let g = t816_get(&st, "/v1/t816/num").await;
+    assert_eq!(g.json["w"].to_string(), "5", "5.0 reads back as 5: {}", g.text);
+    assert_eq!(g.json["z"].to_string(), "0", "-0 reads back as 0: {}", g.text);
+    assert_eq!(g.json["edge"], serde_json::json!(9007199254740991i64), "{}", g.text);
+    for (name, body) in [
+        ("over", r#"{"n":9007199254740992}"#),
+        ("under", r#"{"n":-9007199254740992}"#),
+        ("huge", r#"{"n":123456789012345678901234567890}"#),
+        ("overflow-float", r#"{"n":1e400}"#),
+    ] {
+        let r = t816_put(&st, &format!("/v1/t816/bad-{name}"), body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
+        assert!(r.text.contains("invalid-input"), "[{name}] {}", r.text);
+        assert_eq!(t816_get(&st, &format!("/v1/t816/bad-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+    }
+}
+
+/// Cell 3 (D6): `$` members. `$policy` as an object is stored as its JSON text; a non-string
+/// `$owner`, and any other non-string `$` member, is refused. Negative: nothing is stored.
+#[tokio::test]
+async fn issue_816_dollar_members() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    // A typed member makes the PUT meaningful on a host that already accepts `$policy` objects.
+    let r = t816_put(&st, "/v1/t816/pol", r#"{"n":5,"$policy":{"read":["public"]}}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/pol").await;
+    assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
+    // `$policy` is never part of the representation (ADR-0031); its read-back is the policy facet.
+    assert!(g.json.get("$policy").is_none(), "{}", g.text);
+    let pol = t816_get(&st, "/v1/t816/pol?meta=policy&raw=1").await;
+    assert_eq!(pol.status, StatusCode::OK, "{}", pol.text);
+    assert_eq!(pol.json["read"], serde_json::json!(["public"]), "{}", pol.text);
+    for (name, body) in [
+        ("owner-num", r#"{"n":5,"$owner":5}"#),
+        ("owner-obj", r#"{"n":5,"$owner":{"a":1}}"#),
+        ("other-num", r#"{"n":5,"$extra":7}"#),
+        ("other-bool", r#"{"n":5,"$flag":true}"#),
+        ("other-arr", r#"{"n":5,"$list":[1]}"#),
+    ] {
+        let r = t816_put(&st, &format!("/v1/t816/d-{name}"), body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
+        assert_eq!(t816_get(&st, &format!("/v1/t816/d-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+    }
+}
+
+/// Cell 4 (D2): the ETag is sha256 of the JCS of the readable map; an all-string object's ETag is
+/// the legacy serde_json encoding.
+#[tokio::test]
+async fn issue_816_etag_is_over_the_canonical_map() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/etag").await;
+    let m: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(g.json.clone()).unwrap();
+    assert_eq!(m["n"], serde_json::json!(5), "{}", g.text);
+    let want = format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&m)));
+    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want.as_str()), "{}", g.text);
+    // Hand-written JCS for the typed members only (the read view also carries `$owner`).
+    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
+    let sub: std::collections::BTreeMap<String, serde_json::Value> =
+        m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
+
+    // All-string: unchanged from the legacy encoding. (Written after the typed PUT so this test is
+    // red on the typed half; the legacy half pins that nothing regresses.)
+    let r = t816_put(&st, "/v1/t816/etag-s", r#"{"a":"x","b":"y"}"#).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let g = t816_get(&st, "/v1/t816/etag-s").await;
+    let sm: std::collections::BTreeMap<String, String> = serde_json::from_value(g.json.clone()).unwrap();
+    let legacy = format!("\"{}\"", crate::store::sha256_hex(&serde_json::to_vec(&sm).unwrap()));
+    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(legacy.as_str()));
+}
+
+/// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
+#[tokio::test]
+async fn issue_816_filter_matches_string_and_typed_values() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (p, body) in [
+            ("str5", r#"{"n":"5","b":"true"}"#),
+            ("num5", r#"{"n":5,"b":true}"#),
+            ("abc", r#"{"n":"abc","b":1}"#),
+        ] {
+            let r = t816_put(&st, &format!("/v1/t816f/{p}"), body).await;
+            assert!(r.status.is_success(), "[{n}] seed {p}: {} {}", r.status, r.text);
+        }
+        let run = |q: &'static str| {
+            let st = st.clone();
+            async move {
+                let g = t816_get(&st, &format!("/v1?prefix=t816f/&filter={q}")).await;
+                assert_eq!(g.status, StatusCode::OK, "{}", g.text);
+                let mut v = listing_paths(&g.text);
+                v.sort();
+                v
+            }
+        };
+        assert_eq!(run("n=5").await, ["t816f/num5", "t816f/str5"], "[{n}] n=5 matches \"5\" and 5");
+        assert_eq!(run("n=abc").await, ["t816f/abc"], "[{n}] n=abc matches only the string");
+        assert_eq!(run("b=true").await, ["t816f/num5", "t816f/str5"], "[{n}] b=true matches \"true\" and true, not 1");
+    }
+}
+
+/// Cell 6 (D4): type-rank order, tie-break by path, descending reverses, keyset paging walks the
+/// same sequence. `GET /v1` orders by path only, so this drives `query_objects` (the primitive
+/// behind the native/verb `query`) over objects written through the data plane.
+#[tokio::test]
+async fn issue_816_order_by_type_rank_and_paging() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (p, body) in [
+            ("k1", r#"{"n":"b"}"#),
+            ("k2", r#"{"other":"x"}"#),
+            ("k3", r#"{"n":10}"#),
+            ("k4", r#"{"n":9}"#),
+            ("k5", r#"{"n":true}"#),
+            ("k6", r#"{"n":[2]}"#),
+            ("k7", r#"{"n":{}}"#),
+            ("k0", r#"{"n":[1]}"#),
+        ] {
+            let r = t816_put(&st, &format!("/v1/t816o/{p}"), body).await;
+            assert!(r.status.is_success(), "[{n}] seed {p}: {} {}", r.status, r.text);
+        }
+        let al = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+        let asc = ["k2", "k1", "k4", "k3", "k5", "k0", "k6", "k7"];
+        let desc: Vec<&str> = asc.iter().rev().copied().collect();
+        for (descending, want) in [(false, asc.to_vec()), (true, desc)] {
+            for limit in [50usize, 2] {
+                let (mut got, mut tok) = (Vec::new(), None::<String>);
+                for _ in 0..20 {
+                    let (rows, next) = st.exec.query_objects("t816o/", Some("n"), descending, None, limit, tok.as_deref(), &al).unwrap();
+                    got.extend(rows.iter().map(|r| r.path.trim_start_matches("t816o/").to_string()));
+                    match next {
+                        Some(t) => tok = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(got, want, "[{n}] descending={descending} limit={limit}");
+            }
+        }
+    }
+}
+
+/// Cell 7 (D5): the token is advertised.
+#[tokio::test]
+async fn issue_816_discovery_advertises_typed_values() {
+    let st = fresh_state();
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "typed-values"), "typed-values advertised: {feats:?}");
+}
+
+/// Cell 8 (D7 row 9): a non-string `default` is admitted and an inherit read returns it
+/// (through the verb tier's string boundary, its canonical text). Needs the JS runner.
+#[tokio::test]
+async fn issue_816_typed_default_is_admitted() {
+    let Some(st) = hb_c1_state(false) else { return };
+    let alice = tok("alice");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=pt816/{id}:one&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "c=" + obj.get("c"); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"[{"name":"c","inherit":true,"default":0}]"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a non-string default is admitted: {b}");
+    let (s, b) = post_as(&st, "/v1/pt816/1:one", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("c=0"), "the inherit read yields the typed default: {b}");
+}
+
+/// Cell 9 (D6): a non-string value counts its canonical bytes against the object cap.
+#[tokio::test]
+async fn issue_816_non_string_value_counts_canonical_bytes_against_the_cap() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let ok = t816_put(&st, "/v1/t816/cap-ok", r#"{"a":[10,10,10]}"#).await;
+    assert!(ok.status.is_success(), "a small array is admitted: {} {}", ok.status, ok.text);
+    // 400_000 two-digit numbers: 1_199_999 canonical bytes, over the 1 MiB object cap.
+    let big = format!("{{\"a\":[{}]}}", vec!["10"; 400_000].join(","));
+    let r = t816_put(&st, "/v1/t816/cap", &big).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text.chars().take(200).collect::<String>());
+    assert_eq!(t816_get(&st, "/v1/t816/cap").await.status, StatusCode::NOT_FOUND, "nothing stored");
 }

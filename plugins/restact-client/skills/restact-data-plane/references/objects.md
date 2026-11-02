@@ -8,9 +8,9 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
-- `PUT` **merges** the string-valued fields you send into the object (it does
+- `PUT` **merges** the members you send into the object (it does
   not replace the whole object), and a `null` member **removes** that property
-  (feature `put-null-removes`; same authority as setting it). Values are **strings**: a number or boolean member is `400`, so send `"3"`, not `3`.
+  (feature `put-null-removes`; same authority as setting it). Values are **typed** (feature `typed-values`): a string, number, boolean, array or object is stored and returned as sent; a top-level `null` removes. Numbers are I-JSON (finite, whole numbers within ±(2^53−1), else `400`), nesting is capped at 64 levels, and `filter=k=5` matches both `"5"` and `5`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
 - Per-property write ACLs and `final` (write-once) are honored per field.

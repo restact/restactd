@@ -417,6 +417,11 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  # Typed property values (ADR-0136, #816). Also the D8 redeploy cell: a JS verb deployed on THIS host
+  # runs on the current runner. obj.set(k, 5) stores a typed number (it threw before), obj.get returns the number.
+  check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
+  check_body "js obj.set(5)/get round trips a number" '["number",5]' -X POST --data x "$B/v1/jtv/1:rt"
+  check_body "js typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/jtv/1"
   check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
   check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
   check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript&$WALL"
@@ -522,6 +527,12 @@ if [ -f "$PYRUNNER" ]; then
   check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
   check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&$WALL"
   check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
+  # Typed property values (ADR-0136, #816): an int crosses as json, so obj.get returns an int; before, obj.set(k, 5) stored "".
+  check_code "deploy py typed round trip (ADR-0136)" 201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set("n", 5)
+    return {"n": obj.get("n"), "int": isinstance(obj.get("n"), int)}' "$B/v1/modules?verb=ptv/{id}:rt&kind=action&lang=text/x-python&$WALL"
+  check_body "py obj.set(5)/get round trips an int" '{"n":5,"int":true}' -X POST --data x "$B/v1/ptv/1:rt"
+  check_body "py typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/ptv/1"
   check_header "GET :code default is Python source"  "text/x-python"    "$B/v1/pyt:echo/code"
   check_header "GET :code Accept wasm is component"  "application/wasm" -H 'Accept: application/wasm' "$B/v1/pyt:echo/code"
   check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python&$WALL"
@@ -600,9 +611,15 @@ say "Object data plane (the noun; ADR-0023, feature data-plane)"
 check_code "PUT object data -> 204"        204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
 check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
-check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
+# Typed property values (ADR-0136, feature typed-values): a non-string member keeps its JSON type.
+check_body "discovery advertises typed-values"     '"typed-values"' -X GET "$B/.well-known/restact"
+check_code "PUT typed members -> 204"              204 -X PUT -H "$JA" -d '{"n":5,"b":true,"a":[1,"x"],"s":"str"}' "$B/v1/things/2"
+check_body "typed GET: number stays a number"      '"n":5,' -X GET "$B/v1/things/2"
+check_body "typed GET: array/bool keep their types" '"a":[1,"x"]' -X GET "$B/v1/things/2"
+check_code "PUT integer beyond 2^53-1 -> 400"      400 -X PUT -H "$JA" -d '{"n":9007199254740993}' "$B/v1/things/3x"
+check_code "refused typed PUT stored nothing"      404 -X GET "$B/v1/things/3x"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
-# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is still 400.
+# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is a typed value (typed-values).
 check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
 check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
 check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
@@ -613,7 +630,8 @@ check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"no
 check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
 check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
 check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
-check_code "PUT non-null non-string still 400"     400 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
+check_code "PUT non-null non-string is a typed value" 204 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
+check_body "a typed member replaced a"             '"a":1' -X GET "$B/v1/nullrule/1"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 # Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
 # Anonymous owns things/1, so it is the manager and reads the effective $policy;
