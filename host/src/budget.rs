@@ -1850,6 +1850,91 @@ mod tests {
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
+    // ---- #882: ceilings stored with the wrong shape fail closed -----------
+
+    /// Seed a state with `totals` plus the given extra members, then `reserve`
+    /// as bob at tier 1. Returns (result, stored totals string before, after).
+    fn reserve_with(extra: Vec<(&str, Value)>) -> (Result<Reservation, InvokeError>, String, String) {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        let t = totals_str(&base_totals(0));
+        attrs.insert("totals".to_string(), Value::from(t.clone()));
+        for (k, v) in extra {
+            attrs.insert(k.to_string(), v);
+        }
+        seed_state(&e, "ws/b", "alice", attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER);
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        (r, t, after)
+    }
+
+    fn assert_unconfigured_naming(case: &str, member: &str, got: (Result<Reservation, InvokeError>, String, String)) {
+        let (r, before, after) = got;
+        match r {
+            Err(InvokeError::Refused { code, detail }) => {
+                assert_eq!(code, BUDGET_UNCONFIGURED, "{case}: {detail}");
+                assert!(detail.contains(member), "{case}: detail {detail:?} must name {member}");
+            }
+            other => panic!("{case}: expected budget-unconfigured, got {other:?}"),
+        }
+        assert_eq!(before, after, "{case}: a refused reserve must write nothing");
+    }
+
+    #[test]
+    fn reserve_refuses_a_root_member_stored_with_the_wrong_shape() {
+        let bad: Vec<(&str, Value)> = vec![
+            ("number", json!(5_000_000)),
+            ("unparseable", json!("5e6")),
+            ("signed", json!("-1")),
+            ("empty", json!("")),
+        ];
+        for member in ["ceilingCalls", "ceilingUsdMicros", "periodSeconds"] {
+            for (label, v) in &bad {
+                assert!(matches!(v, Value::Number(_) | Value::String(_)));
+                let case = format!("{member} as {label}");
+                assert_unconfigured_naming(&case, member, reserve_with(vec![(member, v.clone())]));
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_refuses_malformed_sub_ceilings() {
+        let bad: Vec<(&str, Value, &str)> = vec![
+            ("non-string", json!({"bob": {"ceilingUsdMicros": "100"}}), "subCeilings"),
+            ("non-json text", json!("not json"), "subCeilings"),
+            ("json non-object", json!("[1,2]"), "subCeilings"),
+            ("caller entry non-object", json!(json!({"bob": "100"}).to_string()), "subCeilings"),
+            ("caller ceiling number", json!(json!({"bob": {"ceilingUsdMicros": 100}}).to_string()), "ceilingUsdMicros"),
+            ("caller ceiling bad string", json!(json!({"bob": {"ceilingUsdMicros": "-1"}}).to_string()), "ceilingUsdMicros"),
+        ];
+        for (label, v, member) in bad {
+            assert_unconfigured_naming(label, member, reserve_with(vec![("subCeilings", v)]));
+        }
+    }
+
+    #[test]
+    fn reserve_still_admits_absent_and_ignorable_ceiling_members() {
+        let sc = |v: Value| Value::from(v.to_string());
+        let (r, _, _) = reserve_with(vec![]);
+        r.expect("absent members mean no ceiling");
+        let (r, _, _) = reserve_with(vec![("subCeilings", sc(json!({"bob": {}})))]);
+        r.expect("caller entry without ceilingUsdMicros means no sub-ceiling");
+        let (r, _, _) = reserve_with(vec![("subCeilings", sc(json!({"carol": "junk", "dave": {"ceilingUsdMicros": 7}})))]);
+        r.expect("a malformed entry for another principal is not inspected");
+    }
+
+    #[test]
+    fn reserve_still_enforces_well_formed_string_ceilings() {
+        let (r, _, _) = reserve_with(vec![("ceilingCalls", json!("0"))]);
+        assert_eq!(refused_code(&r.unwrap_err()), BUDGET_EXHAUSTED);
+        let (r, _, _) = reserve_with(vec![("ceilingUsdMicros", json!("5"))]);
+        assert_eq!(refused_code(&r.unwrap_err()), BUDGET_EXHAUSTED);
+        let sub = Value::from(json!({"bob": {"ceilingUsdMicros": "5"}}).to_string());
+        let (r, _, _) = reserve_with(vec![("subCeilings", sub)]);
+        assert_eq!(refused_code(&r.unwrap_err()), BUDGET_EXHAUSTED);
+    }
+
     // ---- rollover ------------------------------------------------------------
 
     #[test]
