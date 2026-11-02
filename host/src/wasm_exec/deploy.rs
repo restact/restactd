@@ -482,6 +482,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            schemas,
             runs_as_owner,
             invoker_grant,
             paused,
@@ -548,6 +549,8 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            input_schema: schemas.input.as_deref().cloned(),
+            output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
             source_sha256: None,
@@ -596,6 +599,7 @@ impl WasmtimeExecutor {
                 source_sha256: None,
                 produces,
                 description,
+                schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -779,6 +783,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            schemas,
             runs_as_owner,
             invoker_grant,
             paused,
@@ -851,6 +856,8 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            input_schema: schemas.input.as_deref().cloned(),
+            output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
             runs_as_owner,
@@ -890,6 +897,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
+                schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -974,6 +982,7 @@ mod tests {
             grant_llm,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -1193,6 +1202,10 @@ mod tests {
             rec.description, None,
             "an absent description must reload as none, as a pre-grant record reloads as \
              not granted"
+        );
+        assert!(
+            rec.input_schema.is_none() && rec.output_schema.is_none(),
+            "absent schemas must reload as none"
         );
     }
 

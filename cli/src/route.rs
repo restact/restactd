@@ -175,6 +175,11 @@ pub struct CatalogEntry {
     pub host: usize,
     pub route: String,
     pub kind: VerbKind,
+    /// The MCP tool wraps the verb input as `{"input": ...}` (ADR-0137 D8).
+    pub wrapped_input: bool,
+    /// The tool advertises the verb's DECLARED object-rooted `outputSchema` (not an OpenAPI-derived
+    /// one), so a non-object body must be a tool error.
+    pub declared_output_schema: bool,
 }
 
 /// What [`resolve_route_kind`] found for a route.

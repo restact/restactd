@@ -1485,6 +1485,7 @@ mod tests {
             grant_llm: true,
             produces: Some("text/plain".to_string()),
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -2254,6 +2255,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -2999,6 +3001,7 @@ mod tests {
             paused: false,
             deployed_by: None,
             description: None,
+            schemas: Default::default(),
             stamp: Default::default(),
         }
     }

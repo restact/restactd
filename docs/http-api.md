@@ -267,7 +267,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -282,6 +282,19 @@ re-declares it (an omitted value clears a previously-declared one); `PUT :verb/c
 preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
+
+`input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
+input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
+8192 bytes after decoding. They are documentation for clients and models: the host never validates
+an invocation against them. A schema must be self-contained: a JSON object or a boolean, `$schema`
+only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or
+`$vocabulary`, every `$ref` a `#/...` JSON Pointer that resolves to a subschema inside the document
+(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, and every
+standard keyword of the right shape. A violation is `400 invalid-input` naming the parameter and
+the pointer of the node, and nothing is deployed. They are emitted unredacted as `inputSchema` and
+`outputSchema` in discovery, `:verb/meta` and `x-restact-verb`, and re-declared by every POST
+(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. A host
+without the token ignores the parameters, so clients check `service.features` first.
 
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
@@ -474,7 +487,11 @@ upload with `?lang=text/javascript` returns `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 discovered verb route as a path, `x-restact` carried through. `GET /openapi.json` serves it
-unconditionally; a client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
+unconditionally. A verb that declares `inputSchema`/`outputSchema` has each emitted once under
+`components.schemas` (named from a hash of the route, so bounded by the schema size, not the
+route length) and referenced as `{"$ref": "#/components/schemas/<name>"}` from the request body,
+the `200` response and, for a function, a `?input=` query parameter; a verb that declares none is
+unchanged. A client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
 schemas instead of guessing from the discovery document alone.
 
 An operator MAY additionally set `RESTACT_OPENAPI_SPEC=<path>` to an OpenAPI 3.1 **base document**: the host then MERGES it with the same generated parts on every request instead of serving

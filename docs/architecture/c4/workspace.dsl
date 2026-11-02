@@ -45,6 +45,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Discovery" {
                     discovery = component "discovery" "The discovery document and verb descriptors (/.well-known/restact)." "Rust module" "Component"
                     openapi_doc = component "openapi_doc" "The generated OpenAPI 3.1 document (GET /openapi.json)." "Rust module" "Component"
+                    verb_schema = component "verb_schema" "Verb-schema profile validator and $ref relocation." "Rust module" "Component"
                 }
                 group "Support" {
                     admin = component "admin" "The operator clean-reset endpoint." "Rust module" "Component"
@@ -321,6 +322,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_auth = restactd.host.telemetry -> restactd.host.auth "uses" "" "Minor"
         r_telemetry_egress = restactd.host.telemetry -> restactd.host.egress "uses" "" "Minor"
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
@@ -541,6 +543,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostDiscovery" {
             include restactd.host.discovery
             include restactd.host.openapi_doc
+            include restactd.host.verb_schema
             autoLayout tb
         }
         component restactd.host "HostSupport1" {

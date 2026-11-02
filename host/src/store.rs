@@ -143,6 +143,11 @@ pub struct DeploymentRecord {
     // `wasm_exec/deploy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    // ADR-0137: declared input/output JSON Schemas; absent = none (legacy records reload as none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
     // Content hash of the SOURCE representation for a verb deployed from a source
     // language interpreted by a shared runtime (ADR-0024). `sha256` then points at
     // the shared runner component; this points at the stored source. `None` for an
@@ -4552,6 +4557,8 @@ mod tests {
             granted_llm: true,
             produces: Some("text/html".to_string()),
             description: None,
+            input_schema: None,
+            output_schema: None,
             source_sha256: None,
             data_properties: vec![],
             runs_as_owner: false,
