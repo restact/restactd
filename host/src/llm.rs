@@ -957,14 +957,24 @@ fn validate_llm_record(
     let (models_default, models_allowed) = match member("models", "models")? {
         None => (None, None),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("models", "`models` is not JSON".into()))?;
-            let default = v.get("default").and_then(Value::as_str).map(str::to_string);
-            let allowed = v.get("allowed").and_then(Value::as_array).map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
+            let bad = |why: &str| invalid("models", why.into());
+            let v: Value = serde_json::from_str(raw).map_err(|_| bad("`models` is not JSON"))?;
+            let obj = v.as_object().ok_or_else(|| bad("`models` is not a JSON object"))?;
+            let default = match obj.get("default") {
+                None => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad("`models.default` is not a string")),
+            };
+            let allowed = match obj.get("allowed") {
+                None => None,
+                Some(Value::Array(arr)) => Some(
+                    arr.iter()
+                        .map(|x| x.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad("a `models.allowed` entry is not a string"))?,
+                ),
+                Some(_) => return Err(bad("`models.allowed` is not a JSON array")),
+            };
             (default, allowed)
         }
     };
@@ -989,11 +999,13 @@ fn validate_llm_record(
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
                 .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
-            v.as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(|p| p.trim_end_matches('/').to_string())
-                .unwrap_or_default()
+            let bad = |why: &str| invalid("path-prefixes", why.into());
+            let arr = v.as_array().ok_or_else(|| bad("`pathPrefixes` is not a JSON array"))?;
+            let first = arr.first().ok_or_else(|| bad("`pathPrefixes` is an empty array"))?;
+            if arr.iter().any(|x| !x.is_string()) {
+                return Err(bad("a `pathPrefixes` entry is not a string"));
+            }
+            first.as_str().unwrap_or_default().trim_end_matches('/').to_string()
         }
     };
     if !path_prefix.is_empty() {
@@ -2314,6 +2326,90 @@ mod tests {
                     err.detail
                 );
             }
+        }
+    }
+
+    /// `models` that parses but is not an object, `allowed` that is not an
+    /// array, and a non-string `allowed`/`default` entry all refuse instead of
+    /// reading as absent or silently dropping the entry.
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_models_member_is_refused() {
+        for raw in [
+            r#"[]"#,
+            r#""claude-3-opus""#,
+            r#"7"#,
+            r#"null"#,
+            r#"{"allowed":"claude-3-opus"}"#,
+            r#"{"allowed":{"a":"b"}}"#,
+            r#"{"allowed":["claude-3-opus",7]}"#,
+            r#"{"allowed":[null]}"#,
+            r#"{"default":5,"allowed":["claude-3-opus"]}"#,
+        ] {
+            let err = refusal_for_member("models", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
+            assert!(err.detail.contains("; rule models"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// `allowed` as a bare string used to read as "no allow-list" (any model);
+    /// a request for a model outside the intended list must now be refused.
+    /// Refs restactd#832
+    #[test]
+    fn a_string_allowed_list_does_not_open_every_model() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("models", r#"{"default":"m","allowed":"m"}"#)]);
+        let mut r = req(one_message());
+        r.model = Some("other-model".to_string());
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, r).expect_err("must refuse");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{}", err.detail);
+        assert!(err.detail.contains("; rule models"), "{}", err.detail);
+        assert!(listener.requests().is_empty());
+    }
+
+    /// `pathPrefixes` that parses but is not an array, is empty, or whose first
+    /// entry is not a string refuses (it used to read as "no prefix").
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_path_prefixes_member_is_refused() {
+        for (raw, why) in [
+            (r#""/base""#, "`pathPrefixes` is not a JSON array"),
+            (r#"{"a":"/base"}"#, "`pathPrefixes` is not a JSON array"),
+            (r#"7"#, "`pathPrefixes` is not a JSON array"),
+            (r#"null"#, "`pathPrefixes` is not a JSON array"),
+            (r#"[]"#, "`pathPrefixes` is an empty array"),
+            (r#"[7]"#, "a `pathPrefixes` entry is not a string"),
+            (r#"[null,"/base"]"#, "a `pathPrefixes` entry is not a string"),
+        ] {
+            let err = refusal_for_member("pathPrefixes", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
+            assert!(err.detail.contains("; rule path-prefixes"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains(why), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// Control for #832: well-shaped `models` and `pathPrefixes` still complete.
+    /// Refs restactd#832
+    #[test]
+    fn well_shaped_models_and_path_prefixes_still_validate() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", r#"["/base"]"#)]);
+        let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
+    }
+
+    /// A non-string `destination` is refused as such, not as "no `destination`
+    /// member" (shared `parse_destination`, reached by the typed connector).
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_destination_is_refused_as_not_a_string() {
+        for v in [serde_json::json!(5), serde_json::json!({"host":"localhost","port":"9","tls":"required"})] {
+            let err = refusal_for_member("destination", v.clone());
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
+            assert!(err.detail.contains("`destination` is not a string"), "for {v}: {}", err.detail);
         }
     }
 

@@ -47,7 +47,6 @@
 //!   suite, and the ADR's move to `accepted`.
 
 use std::sync::Arc;
-use crate::store::AttrsExt;
 
 use base64::Engine as _;
 
@@ -1875,14 +1874,24 @@ pub(crate) fn resolve_secret_refs<'a>(
         // connectors it may ride; a grantee who creates their own connector and
         // names this reference gets nothing, because the reference does not name
         // theirs. Byte-for-byte, with no normalization on either side.
-        let bound = record
-            .str_of("connectors")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| {
-                v.as_array()
-                    .map(|a| a.iter().any(|c| c.as_str() == Some(connector)))
-            })
-            .unwrap_or(false);
+        let bound = match record.get("connectors") {
+            None => Ok(false),
+            Some(serde_json::Value::String(raw)) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Array(a)) if a.iter().all(|c| c.is_string()) => {
+                    Ok(a.iter().any(|c| c.as_str() == Some(connector)))
+                }
+                Ok(_) => Err("`connectors` is not a JSON array of strings"),
+                Err(_) => Err("`connectors` is not JSON"),
+            },
+            Some(_) => Err("`connectors` is not a string"),
+        }
+        // A malformed member fails closed with its own reason, not "not bound".
+        .map_err(|why| {
+            EgressError::new(
+                SECRET_NOT_BOUND,
+                format!("the secret reference {reference:?}: {why}; rule secret-not-bound"),
+            )
+        })?;
         if !bound {
             return Err(EgressError::new(
                 SECRET_NOT_BOUND,
@@ -2441,7 +2450,7 @@ fn validate_record(
             out
         }
     };
-    let splice = record.str_of("splice");
+    let splice = member("splice", "splice-required")?;
     match (secret_refs.is_empty(), splice) {
         (false, None) => {
             return Err(invalid(
@@ -2604,9 +2613,11 @@ pub(crate) fn parse_destination(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    let raw = record
-        .str_of("destination")
-        .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
+    let raw = match record.get("destination") {
+        None => return Err(invalid("destination", "no `destination` member".into())),
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(invalid("destination", "`destination` is not a string".into())),
+    };
     let dest: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
     let member = |name: &str| dest.get(name).and_then(|v| v.as_str()).map(str::to_string);
@@ -4427,6 +4438,77 @@ mod tests {
             let st = state_with(&[(CONN, rec)]);
             let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
             assert_rule(&e, rule);
+        }
+    }
+
+    /// A non-string `destination` is refused as "not a string", not misreported
+    /// as an absent member.
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_destination_is_refused_as_not_a_string() {
+        for v in [
+            serde_json::json!(5),
+            serde_json::json!({"host":"localhost","port":"9","tls":"required"}),
+        ] {
+            let mut rec = connector(&[]);
+            rec.insert("destination".to_string(), v.clone());
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, "destination");
+            assert!(e.detail.contains("`destination` is not a string"), "for {v}: {e}");
+        }
+    }
+
+    /// A non-string `splice` (empty `secretRefs`) is refused, not read as absent
+    /// (which would accept the record and drop the owner's splice).
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_splice_with_empty_secret_refs_is_refused() {
+        for v in [serde_json::json!({"headers":{"authorization":"x"}}), serde_json::json!(5)] {
+            let mut rec = connector(&[]);
+            rec.insert("splice".to_string(), v.clone());
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert!(e.detail.contains("`splice` is not a string"), "for {v}: {e}");
+            assert!(e.detail.contains("rule splice-required"), "for {v}: {e}");
+        }
+    }
+
+    /// A secret reference whose `connectors` is non-string or unparseable fails
+    /// closed with its own reason, not the generic "does not list connector".
+    /// Refs restactd#833
+    #[test]
+    fn a_malformed_secret_connectors_member_is_refused_with_its_own_reason() {
+        for (v, why) in [
+            (serde_json::json!([CONN]), "`connectors` is not a string"),
+            (serde_json::json!(5), "`connectors` is not a string"),
+            (serde_json::json!("not json"), "`connectors` is not JSON"),
+            (serde_json::json!("{}"), "`connectors` is not a JSON array of strings"),
+            (serde_json::json!("[5]"), "`connectors` is not a JSON array of strings"),
+            (serde_json::json!(format!("[\"{CONN}\", 5]")), "`connectors` is not a JSON array of strings"),
+        ] {
+            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+            let mut sec = secret_obj(&[]);
+            sec.insert("connectors".to_string(), v.clone());
+            let conn = connector(&[
+                ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                (
+                    "splice",
+                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                ),
+            ]);
+            let st = crate::http_tests::with_secrets(
+                state_with(&[(CONN, conn), (SECRET, sec)]),
+                MOUNT,
+                backend.clone(),
+            );
+            let before = sends();
+            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("must refuse");
+            assert_eq!(e.code, SECRET_NOT_BOUND, "for {v}: {e}");
+            assert!(e.detail.contains(why), "for {v}: {e}");
+            assert!(!e.detail.contains("does not list connector"), "for {v}: {e}");
+            assert_eq!(sends(), before, "a refusal never reaches the outbound seam");
+            assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
         }
     }
 
