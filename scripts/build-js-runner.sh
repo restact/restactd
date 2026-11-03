@@ -33,4 +33,7 @@ cargo component --version
 rustc --version
 cargo component build --release --target wasm32-wasip2
 echo "built: examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
+if command -v shasum >/dev/null 2>&1; then
+  echo "sha256: $(shasum -a 256 examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm | cut -d' ' -f1)"
+fi
 echo "(set RESTACT_JS_RUNNER_WASM to override the bootstrap path)"
