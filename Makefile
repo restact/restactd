@@ -211,13 +211,13 @@ check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fire
 	./scripts/check-internal-refs-selftest.sh
 
 .PHONY: check-mktemp check-mktemp-selftest check-tmp-leaks
-check-mktemp: ## Fail on a bare mktemp in a tracked script, Makefile or workflow: give it a ${TMPDIR:-/tmp}/<name>.XXXXXX template (restact#946)
+check-mktemp: ## Fail on a bare mktemp in a tracked script, Makefile or workflow: give it a ${TMPDIR:-/tmp}/<name>.XXXXXX template
 	./scripts/check-mktemp.sh
 
 check-mktemp-selftest: ## Selftest of check-mktemp: each bare form fires; a template, -p, a comment and a prose mention do not
 	./scripts/check-mktemp-selftest.sh
 
-check-tmp-leaks: ## Run the tests that make temp dirs, each with an empty TMPDIR of its own, and fail if one leaves anything there (restact#946)
+check-tmp-leaks: ## Run the tests that make temp dirs, each with an empty TMPDIR of its own, and fail if one leaves anything there
 	./scripts/check-tmp-leaks.sh
 
 .PHONY: check-sdk-wit
