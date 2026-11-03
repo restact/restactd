@@ -68,12 +68,17 @@ if [ "${CURL_SHOULD_FAIL:-0}" = "1" ]; then
   exit 22
 fi
 out="" prev="" url=""
+# The unauthenticated public release URL fails unless $CURL_PUBLIC_OK=1, so the
+# gh and token scenarios exercise the fallbacks behind it.
+for a in "$@"; do
+  case "$a" in */releases/download/*) [ "${CURL_PUBLIC_OK:-0}" = "1" ] || { echo "curl: (22) 404" >&2; exit 22; } ;; esac
+done
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"
   case "$a" in https://*) url="$a" ;; esac
   prev="$a"
 done
-# GitHub API (private-repo path): release JSON on stdout, asset bytes via -o.
+# GitHub API (token fallback path): release JSON on stdout, asset bytes via -o.
 case "$url" in
   */releases/tags/*)
     printf '{"assets":[{"name":"%s","id":4242}]}' "${CURL_ASSET_NAME:-nope}"
@@ -341,8 +346,8 @@ if [ -f "$CURL_LOG4B" ]; then
 else
   pass "Darwin x86_64 fallback: curl was never invoked"
 fi
-# The reason must be the platform, not a failed download attempt: without gh or a token the
-# download path also lands in cargo, so only the logged reason tells the two apart.
+# The reason must be the platform, not a failed download attempt: a failed public download with
+# no gh or token also lands in cargo, so only the logged reason tells the two apart.
 if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4b.err"; then
   pass "Darwin x86_64 fallback: reason is the unsupported platform"
 else
@@ -517,9 +522,9 @@ else
 fi
 
 # ============================================================================
-# 8. Private-repo auth. gh fails + GITHUB_TOKEN -> GitHub API with a Bearer
+# 8. Token fallback. gh fails + GITHUB_TOKEN -> GitHub API with a Bearer
 #    header (token never logged); gh fails + no token -> cargo fallback with a
-#    clear stderr line, curl never invoked; the cargo fallback always sets
+#    clear stderr line, no API call (only the unauthenticated public attempt); the cargo fallback always sets
 #    CARGO_NET_GIT_FETCH_WITH_CLI=true.
 # ============================================================================
 S8="$(scratch_bootstrap s8-auth)"
@@ -537,6 +542,11 @@ if grep -q 'sha256 verified' "$TMP/s8.err" && grep -q 'Authorization: Bearer s3c
 else
   fail "expected API download with Bearer token; stderr: $(cat "$TMP/s8.err"); curl log: $(cat "$CURL_LOG8" 2>/dev/null)"
 fi
+if grep 'releases/download/' "$CURL_LOG8" | grep -q 'Authorization'; then
+  fail "the public release download carried an Authorization header: $(cat "$CURL_LOG8")"
+else
+  pass "the public release download line carries no Authorization header even with GITHUB_TOKEN set"
+fi
 if grep -q 's3cret-token-value' "$TMP/s8.err"; then
   fail "the token leaked to stderr"
 else
@@ -551,8 +561,8 @@ CARGO_LOG9="$TMP/s9-cargo.log"
 out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE9" \
   GH_SHOULD_FAIL=1 CURL_LOG="$CURL_LOG9" CARGO_LOG="$CARGO_LOG9" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S9" mcp 2>"$TMP/s9.err")" || true
-if [ "$out" = "cargo-fallback-restact-ran mcp" ] && grep -q 'GITHUB_TOKEN' "$TMP/s9.err" && [ ! -s "$CURL_LOG9" ]; then
-  pass "no gh success and no token: clear stderr line, straight to cargo, curl never invoked"
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] && grep -q 'GITHUB_TOKEN' "$TMP/s9.err" && ! grep -q 'api.github.com' "$CURL_LOG9"; then
+  pass "no gh success and no token: clear stderr line, straight to cargo after the public attempt, no API call"
 else
   fail "no-credential path wrong; out='$out' stderr: $(cat "$TMP/s9.err")"
 fi
@@ -617,6 +627,143 @@ for LAYOUT in bin flat; do
     else
       fail "flat layout: expected the cargo fallback to have run"
     fi
+  fi
+done
+
+# ============================================================================
+# 11. A public success with a token set: the token is never sent to the public
+#     URL (here a mirror base), gh is never consulted, the sha is verified.
+# ============================================================================
+S11="$(scratch_bootstrap s11-mirror)"
+FIX11="fixture-tarball-bytes-11"
+write_pins "$(dirname "$S11")" "v1.2.3" "$(printf '%s' "$FIX11" | sha256sum | awk '{print $1}')"
+CACHE11="$(fresh_cache_home s11-mirror)"
+CURL_LOG11="$TMP/s11-curl.log"; GH_LOG11="$TMP/s11-gh.log"
+env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE11" \
+  GITHUB_TOKEN="s3cret-token-value" RESTACT_MCP_RELEASE_BASE_URL="https://mirror.example/dl" \
+  CURL_PUBLIC_OK=1 CURL_LOG="$CURL_LOG11" GH_LOG="$GH_LOG11" CURL_FIXTURE_CONTENT="$FIX11" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S11" mcp >/dev/null 2>"$TMP/s11.err" || true
+if grep -q 'https://mirror.example/dl/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz' "$CURL_LOG11"; then
+  pass "RESTACT_MCP_RELEASE_BASE_URL: the mirror URL <base>/<tag>/<asset> is fetched"
+else
+  fail "mirror URL not fetched; curl log: $(cat "$CURL_LOG11" 2>/dev/null)"
+fi
+if grep 'mirror.example' "$CURL_LOG11" | grep -q 'Authorization'; then
+  fail "the token was sent to the public mirror URL: $(cat "$CURL_LOG11")"
+else
+  pass "the public download carries no Authorization header although GITHUB_TOKEN is set"
+fi
+if [ ! -s "$GH_LOG11" ]; then pass "a public success never consults gh"; else fail "gh was invoked after a public success: $(cat "$GH_LOG11")"; fi
+if grep -q 'sha256 verified' "$TMP/s11.err"; then pass "the mirror download is sha256-verified"; else fail "no sha verification: $(cat "$TMP/s11.err")"; fi
+
+# ============================================================================
+# 12. Cache integrity (verify -> extract -> atomic rename). A planted
+#     unverified tarball, a partial extract with no binary and a stale staging
+#     dir in the cache are all ignored or replaced: the verified tarball's
+#     binary runs, the partial dir is gone, and no work dir of ours is left.
+# ============================================================================
+S12="$(scratch_bootstrap s12-stale)"
+TB12="$TMP/s12.tar.gz"; mk_tarball "$TB12" bin
+write_pins "$(dirname "$S12")" "v1.2.3" "$(sha_of "$TB12")"
+CACHE12="$(fresh_cache_home s12-stale)"
+TD12="$CACHE12/restact/restact/v1.2.3"
+mkdir -p "$TD12/restact-v1.2.3-x86_64-unknown-linux-gnu/junk" "$TD12/restact-bootstrap.ABCDEF/stage" "$TD12/restact-bootstrap.OLDOLD/stage"
+touch -t 202001010000 "$TD12/restact-bootstrap.OLDOLD"   # far older than the one-hour sweep age
+: > "$TD12/restact-v1.2.3-x86_64-unknown-linux-gnu/junk/partial"
+printf 'planted-unverified' >"$TD12/restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE12" \
+  CURL_FIXTURE_FILE="$TB12" GH_LOG="$TMP/s12-gh.log" CARGO_LOG="$TMP/s12-cargo.log" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S12" mcp 2>"$TMP/s12.err")" || true
+if [ "$out" = "tarball-bin-ran mcp" ]; then
+  pass "a planted tarball and a partial extract in the cache do not stop the verified binary running"
+else
+  fail "stale cache: expected 'tarball-bin-ran mcp', got '$out' (stderr: $(cat "$TMP/s12.err"))"
+fi
+if [ ! -e "$TD12/restact-v1.2.3-x86_64-unknown-linux-gnu/junk" ] && [ -x "$TD12/restact-v1.2.3-x86_64-unknown-linux-gnu/bin/restact" ]; then
+  pass "the partial extract was replaced by the verified tree"
+else
+  fail "partial extract not replaced: $(find "$TD12" -maxdepth 3 | tr '\n' ' ')"
+fi
+if [ "$(find "$TD12" -maxdepth 1 -name 'restact-bootstrap.??????' | wc -l)" -eq 1 ] && [ -d "$TD12/restact-bootstrap.ABCDEF" ]; then
+  pass "no work dir of this run is left; the fresh pre-seeded one is untouched"
+else
+  fail "work dirs left: $(find "$TD12" -maxdepth 1 -name 'restact-bootstrap.*' | tr '\n' ' ')"
+fi
+
+if [ ! -e "$TD12/restact-bootstrap.OLDOLD" ]; then
+  pass "the sweep removed a work dir older than an hour"
+else
+  fail "the old work dir was not swept"
+fi
+
+# ============================================================================
+# 13. Placement race, made deterministic. Each mode plants a tree at the cache
+#     slot as a concurrent launch would, and pins one rule:
+#       valid  - planted during extraction (before our check): the planted
+#                binary is used and ours is dropped.
+#       broken - a planted partial tree: it is moved aside and ours replaces it
+#                (the retry path).
+#       late   - a valid tree appears after our "is a binary there?" check, at
+#                the placement step itself (mv/rm wrappers plant it once, with
+#                a winner-marker file): it is never deleted.
+#     Every mode: exit 0, the expected binary ran, no work dir left.
+# ============================================================================
+RACEBIN="$TMP/racebin"; mkdir -p "$RACEBIN"
+cat >"$RACEBIN/tar" <<'STUB'
+#!/usr/bin/env bash
+/usr/bin/tar "$@" || exit $?
+slot="$XDG_CACHE_HOME/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu"
+case "${PLANT:-}" in
+  valid) mkdir -p "$slot/bin"; printf '#!/usr/bin/env bash\necho "planted-ran $*"\n' >"$slot/bin/restact"; chmod +x "$slot/bin/restact" ;;
+  broken) mkdir -p "$slot/junk"; : >"$slot/junk/partial" ;;
+esac
+STUB
+chmod +x "$RACEBIN/tar"
+# late mode: mv and rm wrappers (real tools resolved from PATH, not hard-coded)
+# plant the winner's tree once, on the first call naming the slot or "<tagdir>/".
+RACELATE="$TMP/racelate"; mkdir -p "$RACELATE"
+REAL_MV="$(command -v mv)"; REAL_RM="$(command -v rm)"
+for w in mv rm; do
+  real="$REAL_MV"; [ "$w" = rm ] && real="$REAL_RM"
+  cat >"$RACELATE/$w" <<STUB
+#!/usr/bin/env bash
+if [ ! -e "\$PLANT_ONCE" ]; then
+  hit=0
+  for a in "\$@"; do if [ "\$a" = "\$SLOT13" ] || [ "\$a" = "\$TAGDIR13/" ]; then hit=1; fi; done
+  if [ "\$hit" = 1 ]; then
+    : >"\$PLANT_ONCE"
+    mkdir -p "\$SLOT13/bin"; printf '#!/usr/bin/env bash\\necho "planted-ran \$*"\\n' >"\$SLOT13/bin/restact"
+    chmod +x "\$SLOT13/bin/restact"; : >"\$SLOT13/winner-marker"
+  fi
+fi
+exec $real "\$@"
+STUB
+  chmod +x "$RACELATE/$w"
+done
+for PLANT in valid broken late; do
+  S13="$(scratch_bootstrap s13-$PLANT)"
+  TB13="$TMP/s13-$PLANT.tar.gz"; mk_tarball "$TB13" bin
+  write_pins "$(dirname "$S13")" "v1.2.3" "$(sha_of "$TB13")"
+  CACHE13="$(fresh_cache_home s13-$PLANT)"
+  rc=0
+  TAGDIR13="$CACHE13/restact/restact/v1.2.3"; SLOT13="$TAGDIR13/restact-v1.2.3-x86_64-unknown-linux-gnu"
+  RPATH="$RACEBIN:$STUB_PATH"; [ "$PLANT" = late ] && RPATH="$RACELATE:$STUB_PATH"
+  out="$(env -i TMPDIR="$TMP" PATH="$RPATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE13" PLANT="$PLANT" \
+    SLOT13="$SLOT13" TAGDIR13="$TAGDIR13" PLANT_ONCE="$TMP/s13-$PLANT.once" CURL_FIXTURE_FILE="$TB13" FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S13" mcp 2>"$TMP/s13-$PLANT.err")" || rc=$?
+  want="planted-ran mcp"; [ "$PLANT" = broken ] && want="tarball-bin-ran mcp"
+  if [ "$rc" -eq 0 ] && [ "$out" = "$want" ]; then
+    pass "placement race ($PLANT tree planted): exit 0 and the expected binary ran"
+  else
+    fail "placement race ($PLANT): rc=$rc out='$out' (wanted '$want'); stderr: $(cat "$TMP/s13-$PLANT.err")"
+  fi
+  if [ "$PLANT" = late ]; then
+    if [ -e "$SLOT13/winner-marker" ]; then pass "placement race (late): the winner's tree was not deleted"
+    else fail "placement race (late): the winner's tree (marker) was deleted"; fi
+  fi
+  if [ -z "$(find "$CACHE13" -name 'restact-bootstrap.??????' 2>/dev/null)" ]; then
+    pass "placement race ($PLANT): no work dir left behind"
+  else
+    fail "placement race ($PLANT): leftovers: $(find "$CACHE13" -name 'restact-bootstrap.*' | tr '\n' ' ')"
   fi
 done
 
