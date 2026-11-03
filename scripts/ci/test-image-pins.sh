@@ -138,6 +138,96 @@ verdict fail "same name:tag, two digests in two files" "postgres:16"
 mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
 verdict pass "same name:tag, same digest in two files" ""
 
+# ---- #711 hardening: cases the guard currently gets wrong. ----
+# ARG defaults in FROM. An ARG that is undeclared, or declared with no default, is empty (BuildKit), so the ref
+# is checked as written with that part removed; the LAST global declaration wins; a quoted default is the
+# unquoted value.
+docker_ fail "FROM rust:\${V}\${UNSET}: undeclared ARG is empty, floating tag still caught" "rust:1-bookworm" "$(printf 'ARG V=1-bookworm\nFROM rust:${V}${UNSET} AS builder')"
+docker_ pass "FROM rust:\${V}\${UNSET}: undeclared ARG is empty, pinned ref accepted"        ""                 "$(printf 'ARG V=1.99.1-bookworm@%s\nFROM rust:${V}${UNSET} AS builder' "$DG")"
+docker_ fail "FROM rust:\${B} with ARG B declared without a default is rust:"               "Dockerfile:2: rust:" "$(printf 'ARG B\nFROM rust:${B} AS builder')"
+docker_ pass "ARG declared twice, last wins: pinned last"                                    ""                 "$(printf 'ARG B=rust:1-bookworm\nARG B=rust:1.99.1-bookworm@%s\nFROM ${B} AS builder' "$DG")"
+docker_ fail "ARG declared twice, last wins: floating last"                                  "rust:1-bookworm"  "$(printf 'ARG B=rust:1.99.1-bookworm@%s\nARG B=rust:1-bookworm\nFROM ${B} AS builder' "$DG")"
+docker_ pass "quoted ARG default, pinned tag (no false positive)"                            ""                 "$(printf 'ARG V="1.99.1-bookworm"\nFROM rust:${V}@%s AS builder' "$DG")"
+docker_ pass "single-quoted whole-image ARG default, pinned"                                 ""                 "$(printf "ARG B='rust:1.99.1-bookworm@%s'\nFROM \${B} AS builder" "$DG")"
+docker_ fail "quoted ARG default, floating tag, reported unquoted"                           "rust:1-bookworm"  "$(printf 'ARG V="1-bookworm"\nFROM rust:${V} AS builder')"
+
+# ARG substitution in the other places an image is named.
+copyarg='ARG IMG=alpine:3'
+docker_ fail "COPY --from=\${IMG}, floating default"        "alpine:3"  "$(printf '%s\nFROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=${IMG} /bin/sh /sh' "$copyarg" "$DG")"
+docker_ pass "COPY --from=\${IMG}, pinned default"          ""          "$(printf 'ARG IMG=alpine:3.20@%s\nFROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=${IMG} /bin/sh /sh' "$DG" "$DG")"
+docker_ fail "RUN --mount=from=\${IMG}, floating default"   "alpine:3"  "$(printf '%s\nFROM rust:1.99.1-bookworm@%s AS builder\nRUN --mount=type=bind,from=${IMG},target=/m true' "$copyarg" "$DG")"
+docker_ pass "RUN --mount=from=\${IMG}, pinned default"     ""          "$(printf 'ARG IMG=alpine:3.20@%s\nFROM rust:1.99.1-bookworm@%s AS builder\nRUN --mount=type=bind,from=${IMG},target=/m true' "$DG" "$DG")"
+docker_ fail "ONBUILD COPY --from=, tag only"               "alpine:3"  "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nONBUILD COPY --from=alpine:3 /bin/sh /sh' "$DG")"
+docker_ fail "ONBUILD RUN --mount=from=, tag only"          "alpine:3"  "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nONBUILD RUN --mount=type=bind,from=alpine:3,target=/m true' "$DG")"
+docker_ pass "ONBUILD COPY --from= a pinned image"          ""          "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nONBUILD COPY --from=alpine:3.20@%s /bin/sh /sh' "$DG" "$DG")"
+docker_ pass "ONBUILD COPY --from= a stage name"            ""          "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM scratch\nONBUILD COPY --from=builder /a /a' "$DG")"
+
+# More spellings of docker run/pull/create, and shell parameter defaults.
+script_ fail "docker container run, tag only"               "postgres:16" "docker container run --rm postgres:16 true"
+script_ pass "docker container run, pinned"                 ""            "docker container run --rm postgres:16@$DG true"
+script_ fail "docker container create, tag only"            "postgres:16" "docker container create --name x postgres:16"
+script_ fail "docker image pull, tag only"                  "busybox:1"   "docker image pull busybox:1"
+script_ pass "docker image pull, pinned"                    ""            "docker image pull busybox:1@$DG"
+script_ fail "docker run \"\${X:=img}\" default, floating"  "postgres:16" 'docker run --rm "${X:=postgres:16}" true'
+script_ pass "docker run \"\${X:=img}\" default, pinned"    ""            "docker run --rm \"\${X:=postgres:16@$DG}\" true"
+script_ fail "docker run nested \${X:-\${Y:-img}}, floating" "postgres:16" 'docker run --rm "${X:-${Y:-postgres:16}}" true'
+script_ pass "docker run nested \${X:-\${Y:-img}}, pinned"  ""            "docker run --rm \"\${X:-\${Y:-postgres:16@$DG}}\" true"
+compose_ fail "compose image nested \${X:-\${Y:-img}}, floating" "postgres:16" 'image: ${X:-${Y:-postgres:16}}'
+compose_ pass "compose image nested \${X:-\${Y:-img}}, pinned"   ""            "image: \${X:-\${Y:-postgres:16@$DG}}"
+# The local marker inside a `\` continuation covers the whole command; without it the same command is refused.
+script_ pass "marker on the last physical line of a \\ continuation"  "" "$(printf 'docker run --rm \\\n  restactd-check:default \\\n  --version # image-pin: local')"
+script_ fail "same continuation WITHOUT the marker"                    "restactd-check:default" "$(printf 'docker run --rm \\\n  restactd-check:default \\\n  --version')"
+wf_ pass "workflow run: | with a marker inside a \\ continuation"       "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          docker run --rm \\\n            restactd:ci \\\n            true # image-pin: local')"
+wf_ fail "workflow run: | continuation WITHOUT the marker"              "restactd:ci" "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          docker run --rm \\\n            restactd:ci \\\n            true')"
+# A marker in one command must not excuse a different command that follows it.
+script_ fail "a marker on one docker run does not cover the next"       "postgres:16" "$(printf 'docker run --rm restactd:ci true # image-pin: local\ndocker run --rm postgres:16 true')"
+
+# docker run options that take a value: the word after one is NOT the image. Every option below is in
+# `docker run --help` (docker 29) and missing from the guard's list; the value is a plain word, so the guard
+# currently reports `v1` as the image instead of reading the real image after it.
+for opt in -c --annotation --blkio-weight-device --cgroup-parent --cgroupns --cpu-period --cpu-quota --cpu-rt-period \
+           --cpu-rt-runtime --cpu-shares --cpuset-cpus --cpuset-mems --detach-keys --device-cgroup-rule \
+           --device-read-bps --device-read-iops --device-write-bps --device-write-iops --dns-option --dns-search \
+           --domainname --expose --health-interval --health-retries --health-start-interval --health-start-period \
+           --health-timeout --ip --ip6 --isolation --label-file --link --link-local-ip --log-opt --mac-address \
+           --memory-reservation --memory-swap --memory-swappiness --network-alias --oom-score-adj --pids-limit \
+           --runtime --stop-timeout --storage-opt --sysctl --umask --userns --uts --volume-driver --volumes-from; do
+  script_ fail "docker run $opt v1 postgres:16: image after the option's value is checked" "postgres:16" "docker run --rm $opt v1 postgres:16 true"
+done
+script_ pass "docker run --domainname example.com, pinned image"  "" "docker run --rm --domainname example.com postgres:16@$DG true"
+script_ pass "docker run -c 512, pinned image"                    "" "docker run --rm -c 512 postgres:16@$DG true"
+script_ pass "docker run --opt=value forms still accepted"        "" "docker run --rm --domainname=example.com --pids-limit=10 postgres:16@$DG true"
+
+# One digest per name:tag: the same image spelled docker.io/library/x:t is x:t, and a `uses: docker://` ref
+# counts as a use of its name:tag.
+mk; printf 'services:\n  s:\n    image: docker.io/library/postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"
+verdict fail "docker.io/library/postgres:16 and postgres:16 with two digests" "postgres:16"
+mk; printf 'services:\n  s:\n    image: docker.io/library/postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
+verdict pass "docker.io/library/postgres:16 and postgres:16 with one digest" ""
+mk; printf 'services:\n  s:\n    image: docker.io/library/postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM docker.io/library/postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"
+verdict fail "docker.io/library/postgres:16 in two files, two digests" "postgres:16"
+mk; printf 'FROM alpine:3.20@%s AS x\n' "$DG" > "$D/Dockerfile"; mkdir -p "$D/.github/workflows"
+printf 'jobs:\n  j:\n    steps:\n      - uses: docker://alpine:3.20@%s\n' "$DG2" > "$D/.github/workflows/ci.yml"; run "$D"
+verdict fail "uses: docker://alpine:3.20 digest differs from the Dockerfile's" "alpine:3.20"
+mk; printf 'FROM alpine:3.20@%s AS x\n' "$DG" > "$D/Dockerfile"; mkdir -p "$D/.github/workflows"
+printf 'jobs:\n  j:\n    steps:\n      - uses: docker://alpine:3.20@%s\n' "$DG" > "$D/.github/workflows/ci.yml"; run "$D"
+verdict pass "uses: docker://alpine:3.20 with the Dockerfile's digest" ""
+
+# YAML shapes a line-by-line regex misses or misreads (compose files, workflows, composite actions): a plain
+# scalar on the next line, an anchor before the value, a quoted key. The guard should read the parsed value.
+mk; printf 'services:\n  s:\n    image:\n      postgres:16\n' > "$D/docker-compose.yml"; run "$D"
+verdict fail "compose image: value on the next line, tag only" "postgres:16"
+mk; printf 'services:\n  s:\n    image:\n      postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; run "$D"
+verdict pass "compose image: value on the next line, pinned" ""
+mk; printf 'services:\n  s:\n    image: &img postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; run "$D"
+verdict pass "compose image: with an anchor, pinned (the anchor is not the image)" ""
+mk; printf 'services:\n  s:\n    image: &img postgres:16\n' > "$D/docker-compose.yml"; run "$D"
+verdict fail "compose image: with an anchor, tag only (reported as the image, not the anchor)" "postgres:16"
+mk; printf 'services:\n  s:\n    "image": postgres:16\n' > "$D/docker-compose.yml"; run "$D"
+verdict fail "compose quoted key \"image\", tag only" "postgres:16"
+wf_ fail "workflow container: block with a quoted image key, tag only" "node:20" "$(printf 'jobs:\n  j:\n    container:\n      "image": node:20\n    steps: []')"
+wf_ fail "workflow container: image on the next line, tag only"       "node:20" "$(printf 'jobs:\n  j:\n    container:\n      image:\n        node:20\n    steps: []')"
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \

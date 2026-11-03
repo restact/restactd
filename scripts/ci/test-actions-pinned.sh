@@ -150,6 +150,124 @@ else bad "composite action.yml tag use: wanted non-zero naming the file; rc=$RC"
 wf "- run: echo a" "- uses: actions/checkout@v4"
 run "$D"; printf '%s' "$OUT" | grep -qE 't\.yml:8' && ok "violation reports file:line (t.yml:8)" || bad "no file:line in output: $OUT"
 
+# ---- #711 hardening ----
+# Local actions are scanned wherever they live, not only as .github/actions/<name>/action.yml: a nested one, and
+# any directory a `uses: ./path` points at (and the local actions THAT one uses in turn).
+lact() { # label, want(pass|fail), needle, action-path (under D), action-body-uses-line, [workflow uses line]
+  n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$D/$(dirname "$4")"
+  printf 'name: x\nruns:\n  using: composite\n  steps:\n    %s\n' "$5" > "$D/$4"
+  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: %s\n' "${6:-./.github/actions/none}" > "$D/.github/workflows/t.yml"
+  run "$D"
+  if [ "$2" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$1: accepted" || bad "$1: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+  elif [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "$3"; then ok "$1: refused, output names $3"
+  else bad "$1: wanted non-zero naming '$3'; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+}
+lact "nested .github/actions/a/b/action.yml, tag use"       fail ".github/actions/a/b/action.yml" ".github/actions/a/b/action.yml" "- uses: actions/checkout@v4"
+lact "nested .github/actions/a/b/action.yml, pinned use"    pass "" ".github/actions/a/b/action.yml" "- uses: actions/checkout@$SHA # v7.0.1"
+lact "nested action.yaml, tag use"                          fail ".github/actions/a/b/action.yaml" ".github/actions/a/b/action.yaml" "- uses: actions/checkout@v4"
+lact "uses: ./tools/act points at an action outside .github/actions, tag use"   fail "tools/act/action.yml" "tools/act/action.yml" "- uses: actions/checkout@v4" "./tools/act"
+lact "uses: ./tools/act points at an action outside .github/actions, pinned"    pass "" "tools/act/action.yml" "- uses: actions/checkout@$SHA # v7.0.1" "./tools/act"
+lact "uses: ./tools/act/ (trailing slash), tag use"                              fail "tools/act/action.yml" "tools/act/action.yml" "- uses: actions/checkout@v4" "./tools/act/"
+lact "uses: ./tools/act with action.yaml, tag use"                               fail "tools/act/action.yaml" "tools/act/action.yaml" "- uses: actions/checkout@v4" "./tools/act"
+# A local action reached from another local action.
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$D/.github/actions/outer" "$D/tools/inner"
+printf 'name: o\nruns:\n  using: composite\n  steps:\n    - uses: ./tools/inner\n' > "$D/.github/actions/outer/action.yml"
+printf 'name: i\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' > "$D/tools/inner/action.yml"
+printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/outer\n' > "$D/.github/workflows/t.yml"
+run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF 'tools/inner/action.yml'; then ok "local action used by a local action is scanned, file named"
+else bad "transitive local action: wanted non-zero naming tools/inner/action.yml; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+# Must-pass: a `uses: ./x` that points at a directory with no action file (e.g. a reusable workflow path or a
+# missing dir) is not a crash and not a violation by itself.
+passes "uses: ./.github/workflows/reuse.yml (a reusable workflow) is local"  "- uses: ./.github/workflows/reuse.yml"
+
+# PyYAML: the helper runs `python3 -E`, which ignores PYTHON* variables but NOT the user site. A PyYAML installed
+# with `pip install --user` must keep being found (so a guard change to -I or -s would break dev boxes and
+# bootstrap.sh's `pip install --user`). The shadow `yaml` below sits in a throwaway HOME's user site, which comes
+# before the real site-packages, records that it was imported, then hands over to the real PyYAML.
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/home$n"
+printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"
+us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
+mkdir -p "$us/yaml"
+cat > "$us/yaml/__init__.py" <<'PYEOF'
+import os, sys
+open(os.environ["YAMLMARK"], "a").close()
+_d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
+del sys.modules[__name__]
+import yaml as _real
+sys.modules[__name__] = _real
+PYEOF
+OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" "$guard" "$D" 2>&1)"; RC=$?
+if [ "$RC" -eq 0 ] && [ -e "$tmp/mark$n" ]; then ok "PyYAML from the user site is found under python3 -E"
+else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+
+# The helper is started with -E and -P (3.11+: no script-dir or cwd on sys.path). The floor is already 3.11:
+# check-unsafe.sh and host-tests.sh need tomllib, and CI's setup-python is pinned to 3.15.2. A stub python3
+# records its arguments and hands over to the real one; the run of the helper must carry both flags.
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/stubp$n"
+printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"
+real_py="$(command -v python3)"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexec %s "$@"\n' "$tmp/argv$n" "$real_py" > "$tmp/stubp$n/python3"
+chmod +x "$tmp/stubp$n/python3"
+OUT="$(PATH="$tmp/stubp$n:$PATH" "$guard" "$D" 2>&1)"; RC=$?
+helper_line="$(grep 'check_actions_pinned.py' "$tmp/argv$n" 2>/dev/null | head -1)"
+if [ "$RC" -eq 0 ] && [ -n "$helper_line" ] && printf '%s' "$helper_line" | grep -qE '(^| )-E( |$)' && printf '%s' "$helper_line" | grep -qE '(^| )-P( |$)'; then
+  ok "the helper runs under python3 -E -P"
+else bad "helper invocation: wanted both -E and -P before check_actions_pinned.py; rc=$RC argv='${helper_line:-<helper never run via python3 on PATH>}'"; fi
+
+# scripts/ci/requirements.txt is a hashed lock: every requirement pinned == with --hash=sha256:, and the
+# transitive dependencies of pyyaml and jsonschema present, so `pip install --require-hashes` accepts it.
+lock_check() { # file -> prints problems, exit 1 when any
+  python3 -I - "$1" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+# fold backslash continuations, drop comments and blanks
+logical = []
+buf = ""
+for line in text.splitlines():
+    s = line.rstrip()
+    if s.endswith("\\"):
+        buf += s[:-1] + " "
+        continue
+    logical.append((buf + s).strip()); buf = ""
+reqs = {}
+problems = []
+for l in logical:
+    l = re.sub(r"(^|\s)#.*$", "", l).strip()
+    if not l or l.startswith("-"):
+        continue
+    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([0-9][A-Za-z0-9.+!_-]*)(?:\s*;[^\\]*?)?\s+(--hash=sha256:[0-9a-f]{64}(?:\s+--hash=sha256:[0-9a-f]{64})*)\s*$", l)
+    if not m:
+        problems.append(f"not pinned == with --hash=sha256:<64 hex>: {l[:80]}")
+        continue
+    reqs[m.group(1).lower().replace("_", "-")] = m.group(2)
+for need in ("pyyaml", "jsonschema", "attrs", "referencing", "rpds-py", "jsonschema-specifications"):
+    if need not in reqs:
+        problems.append(f"missing requirement: {need}")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PYEOF
+}
+H1="--hash=sha256:$(printf 'a%.0s' $(seq 64))"; H2="--hash=sha256:$(printf 'b%.0s' $(seq 64))"
+good_lock() { printf 'attrs==25.4.0 \\\n    %s\njsonschema==4.26.0 \\\n    %s \\\n    %s\njsonschema-specifications==2025.9.1 \\\n    %s\npyyaml==6.0.3 \\\n    %s\nreferencing==0.37.0 \\\n    %s\nrpds-py==0.30.0 \\\n    %s\n' "$H1" "$H1" "$H2" "$H1" "$H1" "$H1" "$H1"; }
+lock_case() { # want label needle file-body
+  n=$((n+1)); printf '%s' "$4" > "$tmp/lock$n.txt"; OUT="$(lock_check "$tmp/lock$n.txt" 2>&1)"; RC=$?
+  if [ "$1" = pass ]; then [ "$RC" -eq 0 ] && ok "lock checker, $2: accepted" || bad "lock checker, $2: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -2 | tr '\n' '|')"
+  elif [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "$3"; then ok "lock checker, $2: refused, names $3"
+  else bad "lock checker, $2: wanted non-zero naming '$3'; rc=$RC out: $OUT"; fi
+}
+lock_case pass "a complete hashed lock"                     ""                          "$(good_lock)"
+lock_case fail "an unhashed requirement"                    "pyyaml==6.0.3"             "$(good_lock | sed 'N;s/pyyaml==6.0.3 \\\n *--hash=sha256:a*$/pyyaml==6.0.3/;P;D')"
+lock_case fail "a range instead of =="                      "jsonschema>=4.26.0"        "$(good_lock | sed 's/^jsonschema==4.26.0/jsonschema>=4.26.0/')"
+lock_case fail "a lock without a transitive dependency"     "missing requirement: rpds-py" "$(good_lock | sed '/^rpds-py/,$d')"
+lock_case fail "a lock without jsonschema-specifications"   "missing requirement: jsonschema-specifications" "$(good_lock | sed '/^jsonschema-specifications/,/^pyyaml/{/^pyyaml/!d}')"
+lock_case fail "a hash that is not 64 hex"                  "attrs==25.4.0"             "$(good_lock | sed '0,/--hash=sha256:a\{64\}/s//--hash=sha256:abc/')"
+lock_check "$root/scripts/ci/requirements.txt" > "$tmp/reallock.out" 2>&1; RC=$?
+if [ "$RC" -eq 0 ]; then ok "scripts/ci/requirements.txt is a hashed lock with its transitive dependencies"
+else bad "scripts/ci/requirements.txt is not a complete hashed lock: $(head -3 "$tmp/reallock.out" | tr '\n' '|')"; fi
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every third-party use is SHA-pinned" \

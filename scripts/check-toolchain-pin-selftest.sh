@@ -74,6 +74,54 @@ CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml
 CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
 
+# ---- #711 hardening: cargo-component installs in every YAML spelling and in workflows other than ci.yml. ----
+# extra_cc <relative-path> <file-body>: a consistent tree (Dockerfile cargo-component 0.21.1) plus one more
+# workflow/action file carrying the given body.
+extra_cc() { # want label path body
+  tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$D/$(dirname "$3")"; printf '%s\n' "$4" > "$D/$3"; run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qi 'cargo-component'; then ok "$2: refused, names cargo-component"
+    else bad "$2: wanted non-zero naming cargo-component; rc=$RC out: $OUT"; fi
+  fi
+}
+wfbody() { printf 'jobs:\n  a:\n    steps:\n%s\n' "$1"; }
+# list-item form
+extra_cc pass "ci.yml-style '- tool:' item, matching"      .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component@0.21.1')"
+extra_cc fail "'- tool:' item (step starts with tool:), drifted" .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component@0.21.0')"
+extra_cc fail "'- tool:' item, floating"                    .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component')"
+# quoted values
+extra_cc pass "quoted tool value, matching"                 .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-component@0.21.1"')"
+extra_cc fail "double-quoted tool value, drifted"           .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-component@0.21.0"')"
+extra_cc fail "single-quoted tool value, drifted"           .github/workflows/ci.yml "$(wfbody "      - with:
+          tool: 'cargo-component@0.21.0'")"
+extra_cc fail "quoted comma list, cargo-component drifted"  .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-nextest@0.9.100,cargo-component@0.21.0"')"
+extra_cc pass "quoted comma list, cargo-component matching" .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-nextest@0.9.100,cargo-component@0.21.1"')"
+# flow mapping
+extra_cc pass "flow with: { tool: }, matching"              .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.1 }')"
+extra_cc fail "flow with: { tool: }, drifted"               .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.0 }')"
+extra_cc fail "flow with: { tool: }, floating"              .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component }')"
+extra_cc fail "flow with: { tool: \"...\" }, drifted"        .github/workflows/ci.yml "$(wfbody '      - with: { tool: "cargo-component@0.21.0" }')"
+extra_cc pass "flow with: { tool: , other key }, matching"  .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.1, fallback: none }')"
+extra_cc fail "flow with: { tool: , other key }, drifted"   .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.0, fallback: none }')"
+# other workflows, .yaml, and composite actions
+extra_cc pass "release.yml install, matching"               .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component@0.21.1')"
+extra_cc fail "release.yml install, drifted"                .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component@0.21.0')"
+extra_cc fail "release.yml install, floating"               .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component')"
+extra_cc fail "nightly.yaml (.yaml extension) install, drifted" .github/workflows/nightly.yaml "$(wfbody '      - with:
+          tool: cargo-component@0.21.0')"
+extra_cc fail "composite action install, drifted"           .github/actions/x/action.yml "$(printf 'runs:\n  using: composite\n  steps:\n    - uses: taiki-e/install-action@%s # v2\n      with:\n        tool: cargo-component@0.21.0\n' "$(printf 'd%.0s' $(seq 40))")"
+extra_cc pass "another workflow with no cargo-component"    .github/workflows/other.yml "$(wfbody '      - with:
+          tool: cargo-nextest@0.9.100')"
+
 # Builder/runtime release pairing: the builder's Debian release (`rust:X-<codename>`) must be the release the
 # distroless runtime (`cc-debian<N>`) is built from (trixie = 13, bookworm = 12, bullseye = 11), so the
 # binary's glibc and libssl match the base it runs on. Expected to name `cc-debian` and exit non-zero on a
