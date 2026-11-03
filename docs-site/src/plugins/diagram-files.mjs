@@ -23,8 +23,9 @@
  * every empty element self-closed, under an XML declaration. Two options do that, one per space:
  * `closeEmptyElements` in SVG space, and `closeSelfClosing` inside a `<foreignObject>`, `<desc>`
  * or `<title>`, which hast-util-to-html (since 9.0.6) serialises as HTML, as the HTML spec's
- * integration points are. Without the second, a mermaid label's `<br>` stays unclosed and the
- * file is unparseable (#897). Mermaid sizes the inline copy to its column
+ * integration points are. Without the second, a raw void element there, such as a `<br>`, stays
+ * unclosed and the file is unparseable (#897). (rehype-diagram-figure already turns a mermaid
+ * label's `<br>` into a span, so this guards what a future label might carry.) Mermaid sizes the inline copy to its column
  * (`width="100%"`, `style="max-width: …"`); the standalone copy takes its natural size from its
  * `viewBox` instead, which is what "full size" means for a vector the reader can then zoom. Nothing
  * else is touched: the drawing's own corrections and backdrop already travel inside the `<svg>`.
