@@ -9444,6 +9444,61 @@ fn js_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// restactd#932: the 201 body of a SOURCE-language deploy reports the verb's
+/// EFFECTIVE imports, not the shared runner's whole list: a gated
+/// `rest-act:plugin/{compose,object,event,llm}` entry the verb does not hold is
+/// dropped (`llm` also when the host has no connector); ungated ones stay.
+async fn js_deploy_imports(st: &Arc<AppState>, query: &str) -> Vec<String> {
+    let (s, b) = upload_src(
+        st,
+        &format!("{query}&lang=text/javascript&wall_ms=30000"),
+        "text/javascript",
+        "function invoke(i){ return 1; }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).expect("201 body is JSON");
+    v["imports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("201 body has no imports array: {b}"))
+        .iter()
+        .filter_map(|i| i.as_str().map(str::to_string))
+        .collect()
+}
+
+fn has_iface(imports: &[String], name: &str) -> bool {
+    imports.iter().any(|i| i.starts_with(&format!("rest-act:plugin/{name}")))
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_js_action_on_a_no_egress_host() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:plain&kind=action").await;
+    assert!(!has_iface(&imports, "llm"), "no connector, so no llm import in the 201: {imports:?}");
+    assert!(has_iface(&imports, "host"), "ungated host import must stay: {imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_withheld_compose_and_llm_for_a_js_function() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:fn&kind=function&compose=deny").await;
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(!has_iface(&imports, "compose"), "compose=deny must drop compose: {imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let st = fresh_state_egress_configured();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let imports = js_deploy_imports(&st, "verb=imp932:egress&kind=action").await;
+    assert!(has_iface(&imports, "llm"), "granted llm on a connector host must stay listed: {imports:?}");
+}
+
 /// Like [`js_state`] but with HS256 bearer auth enabled, so a real principal can
 /// be threaded into a JS verb's `caller.*` (ADR-0027).
 fn js_auth_state() -> Option<Arc<AppState>> {
