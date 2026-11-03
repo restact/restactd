@@ -19,10 +19,13 @@
  * ITS `astro:build:done` hook, against the files in the output directory. `build:generated` runs
  * before any `build:done`, so the files exist by the time a missing one would be reported.
  *
- * WHAT CHANGES ON THE WAY OUT. A standalone SVG is parsed as XML, not HTML, so it is serialised in
- * SVG space with every empty element self-closed — the serialiser stays in SVG space inside a
- * `<foreignObject>`, so `closeEmptyElements` is what closes a mermaid label's `<br>`, which would
- * otherwise make the file unparseable — under an XML declaration. Mermaid sizes the inline copy to its column
+ * WHAT CHANGES ON THE WAY OUT. A standalone SVG is parsed as XML, not HTML, so it is serialised with
+ * every empty element self-closed, under an XML declaration. Two options do that, one per space:
+ * `closeEmptyElements` in SVG space, and `closeSelfClosing` inside a `<foreignObject>`, `<desc>`
+ * or `<title>`, which hast-util-to-html (since 9.0.6) serialises as HTML, as the HTML spec's
+ * integration points are. Without the second, a raw void element there, such as a `<br>`, stays
+ * unclosed and the file is unparseable (#897). (rehype-diagram-figure already turns a mermaid
+ * label's `<br>` into a span, so this guards what a future label might carry.) Mermaid sizes the inline copy to its column
  * (`width="100%"`, `style="max-width: …"`); the standalone copy takes its natural size from its
  * `viewBox` instead, which is what "full size" means for a vector the reader can then zoom. Nothing
  * else is touched: the drawing's own corrections and backdrop already travel inside the `<svg>`.
@@ -94,7 +97,7 @@ function standalone(svg) {
   properties.xmlns = 'http://www.w3.org/2000/svg';
   const body = toHtml(
     { ...svg, properties },
-    { space: 'svg', closeEmptyElements: true },
+    { space: 'svg', closeEmptyElements: true, closeSelfClosing: true },
   );
   return `<?xml version="1.0" encoding="UTF-8"?>\n${body}\n`;
 }

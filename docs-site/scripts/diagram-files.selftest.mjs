@@ -151,18 +151,24 @@ check("6. an svg mermaid did not draw is left alone", () => {
 });
 
 check("7. the standalone file is XML: declaration, xmlns, every void element closed", () => {
-  // A raw <br> straight into the page, not through the plugin (which removes them — case 10), so
-  // this pins the serialiser's own closing of any void element a future label carries.
+  // Raw void elements straight into the page, not through the plugin (which removes a label's
+  // <br> — case 10), so this pins the serialiser's own closing of any void element a future label
+  // carries. foreignObject, title and desc are HTML integration points, which hast-util-to-html
+  // serialises as HTML since 9.0.6 (#897).
   const html =
     '<figure data-diagram-file="0123456789abcdef.svg"><svg viewBox="0 0 10 10">' +
-    '<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">a<br>b &amp; c</div></foreignObject>' +
+    "<title>a<br>b</title><desc>c<wbr>d</desc>" +
+    '<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">a<br>b &amp; c<hr><img src="x.png" alt=""><wbr></div></foreignObject>' +
     "</svg></figure>";
   const files = diagramFilesFromHtml(html);
   assert(files.length === 1, `got ${files.length} file(s)`);
   const [, xml] = files[0];
   assert(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<svg'), xml.slice(0, 60));
   assert(xml.includes('xmlns="http://www.w3.org/2000/svg"'), "no svg xmlns");
-  assert(!/<br(\s[^>]*)?(?<!\/)>/.test(xml), "an unclosed <br> survived");
+  for (const tag of ["br", "hr", "img", "wbr"]) {
+    assert(xml.includes(`<${tag}`), `the <${tag}> under test is missing`);
+    assert(!new RegExp(`<${tag}(\\s[^>]*)?(?<!\\/)>`).test(xml), `an unclosed <${tag}> survived`);
+  }
   assert(!/&(?!#x?[0-9a-fA-F]+;|amp;|lt;|gt;|quot;|apos;)/.test(xml), "a non-XML entity survived");
 });
 

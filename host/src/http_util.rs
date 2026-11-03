@@ -27,6 +27,12 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
     resp
 }
 
+/// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
+/// `not-found` instead (the bare-path accessor arm, ADR-0138 A3) reads a typed marker, never the
+/// rendered body.
+#[derive(Clone, Copy)]
+pub(crate) struct VerbNotDeployedMarker;
+
 pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // A quota 429's Retry-After is corrected below: the generic advisory `1`
     // (MIN-8) is honest for a transient compute-budget 429 but not for a quota
@@ -45,7 +51,11 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         _ => None,
     };
     let (status, code, detail) = invoke_error_parts(e);
+    let absent = code == "verb-not-deployed";
     let mut resp = problem(status, &code, detail, verb);
+    if absent {
+        resp.extensions_mut().insert(VerbNotDeployedMarker);
+    }
     match quota_retry {
         Some(Some(secs)) => {
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
@@ -73,7 +83,10 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
         Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
-        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "no verb deployed".into()),
+        // An object or an unaddressable route: neutral text, never "no verb deployed" (ADR-0138 D7).
+        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "not found".into()),
+        // The route resolves to no verb (ADR-0138 D1): a fixed host sentence, nothing interpolated.
+        VerbNotDeployed => (StatusCode::NOT_FOUND, "verb-not-deployed".into(), "no verb deployed".into()),
         // A guest-returned error: when the guest faithfully propagates a
         // sub-invocation's host failure, its code is reserved — honor the
         // matching status; application codes fall back to 422.
@@ -141,7 +154,7 @@ fn restact_status(code: &str) -> StatusCode {
         "unsupported-consistency" => StatusCode::NOT_IMPLEMENTED,     // 501
         "conflict" | "property-final" | "ancestor-claim" => StatusCode::CONFLICT, // 409
         "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
-        "not-found" => StatusCode::NOT_FOUND,                          // 404
+        "not-found" | "verb-not-deployed" => StatusCode::NOT_FOUND,    // 404
         // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
         // ADR-0094 D9: the mediated outbound call's taxonomy. Each code maps to

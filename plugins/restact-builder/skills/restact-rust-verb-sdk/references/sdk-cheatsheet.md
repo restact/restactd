@@ -39,7 +39,7 @@ export_verb!(MyVerb);   // exactly once, at the crate root
 use restact_sdk::ErrorExt;
 Error::invalid_input(msg)   // code "invalid-input"  -> HTTP 422 (verb-returned)
 Error::not_found(msg)       // code "not-found"      -> HTTP 404
-Error::new(code, msg)       // arbitrary; unrecognized code -> 422
+Error::new(code, msg)       // lower-kebab-case, <= 64 bytes (else invalid-input); unrecognized code -> 422
 ```
 
 There is **no** `Error::forbidden` / `Error::final_property` helper. For any other code use
@@ -57,6 +57,8 @@ log(LogLevel::Debug, "msg");           // also Info / Warn / Error / Trace
 ```rust
 use restact_sdk::compose;
 let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
+// An undeployed target is Err(Error { code: "verb-not-deployed", .. }); only that code means
+// absent, any other failure (not-found included) is a refusal.
 ```
 
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
