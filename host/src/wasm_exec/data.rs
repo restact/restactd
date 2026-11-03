@@ -1171,9 +1171,10 @@ impl ExecCtx {
         // restact#261: ordering must not leak what the caller cannot read. A reserved
         // `$`-key (`$policy`, `$owner`, `$provenance`, …) is never an ordering column
         // (refused as an empty page, like any read-denied result). A declared member
-        // whose read ACL does not STATICALLY admit this caller on every declaration
-        // (a hidden, or row-dependent `owner`/`prop:` ACL) is ordered as ABSENT: the
-        // scan falls back to path order, and `orderValue` is the path, never the value.
+        // is ordered as ABSENT unless EVERY declaration of it is instance-scoped and has a
+        // read ACL that STATICALLY admits this caller (`shared` state is never part of an
+        // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
+        // row). Absent means the scan falls back to path order, and `orderValue` is the path, never the value.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
@@ -1185,7 +1186,7 @@ impl ExecCtx {
                     .registry
                     .declarations_named(col)
                     .iter()
-                    .all(|d| acl_statically_admits_read(&d.acl, principal))
+                    .all(|d| d.statically_admits_member_read(principal))
         });
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
@@ -1264,8 +1265,9 @@ impl ExecCtx {
                     break 'fetch;
                 }
                 scanned += 1;
-                // Order value from RAW attrs so ordering + cursor stay consistent
-                // even if `order_by` names a property this caller can't read.
+                // Order value from RAW attrs, by design: the gate above has already
+                // dropped `order_by` unless the caller may see that column on every
+                // row, so a raw value here is never one the caller cannot read.
                 let (order_rank, order_value) = match order_by {
                     Some(col) => crate::store::order_key(row.attrs.get(col)),
                     None => (1, row.path.clone()),
@@ -1300,6 +1302,11 @@ impl ExecCtx {
                 observe_read(&row.path);
                 // restact#449: an inherited value in the row depends on its holder.
                 holders.iter().for_each(|h| observe_read(h));
+                // Fail closed if a column the gate kept is hidden on this row (only a redeploy
+                // racing the scan can do that): its raw value would rank and label the row.
+                if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
+                    return Err(PageTokenError::StoreUnavailable);
+                }
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -1393,7 +1400,7 @@ impl ExecCtx {
     ) -> bool {
         match self.registry.resolve_property(path, name) {
             Some((p, _decl_owner, _def)) => {
-                p.scope != PropScope::Shared
+                p.in_instance_representation()
                     && p.acl.allows_read_ctx(principal, acl_owner, Some(attrs))
             }
             None => true, // undeclared: instance-scoped, public read
@@ -3751,10 +3758,6 @@ impl EffectivePolicy<'_> {
     }
 }
 
-fn acl_statically_admits_read(acl: &crate::policy::PropAcl, principal: &Principal) -> bool {
-    acl.statically_admits_read(principal)
-}
-
 /// The object's own write decision on the EFFECTIVE policy, computed and spanned
 /// ONCE per call (ADR-0100 D4: one `restact.policy` span per call) and cached in
 /// `cache`. `allows_write` does not depend on the member name.
@@ -6041,6 +6044,107 @@ mod tests {
             ),
             "after `m` became owner-only the effective order is path: the m-order token is stale"
         );
+    }
+
+    /// `ord/1` (m=b), `ord/2` (m=SECRET, sorts first), `ord/3` (m=z): all public-read objects,
+    /// so the only thing hiding `m` is its declaration. m order (2,1,3) differs from path order (1,2,3).
+    const STALE_SECRET: &str = "0-stale-instance-secret-4b2e";
+
+    fn stale_order_fixture() -> WasmtimeExecutor {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        for (p, m) in [("ord/1", "b"), ("ord/2", STALE_SECRET), ("ord/3", "z")] {
+            // `body` stays readable, so a row survives when `m` is hidden (an empty map drops the row).
+            put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+        }
+        exec
+    }
+
+    /// The effective-ordering gate must match the row filter: a `scope: shared` declaration hides
+    /// `m` from every instance representation, so a STALE instance value of `m` (written before the
+    /// redeploy that made it shared) must neither rank the rows nor ride out as `order_value` or in
+    /// the page token. Both planes, both directions.
+    #[test]
+    fn shared_scope_order_column_never_discloses_a_stale_instance_value() {
+        for plane_is_query in [false, true] {
+            for descending in [false, true] {
+                let what = format!("query={plane_is_query} desc={descending}");
+                let exec = stale_order_fixture();
+                exec.ctx.registry.insert(
+                    "ord",
+                    "decl",
+                    verb_owned_by(
+                        "alice",
+                        acl_pdef("m", PropScope::Shared, Subject::Public, Subject::Public),
+                    ),
+                );
+                let bob = bob();
+                let run = |limit: u32, token: Option<&str>| {
+                    if plane_is_query {
+                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob)
+                    } else {
+                        exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
+                    }
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                };
+                let want: Vec<&str> =
+                    if descending { vec!["ord/3", "ord/2", "ord/1"] } else { vec!["ord/1", "ord/2", "ord/3"] };
+
+                let (rows, _) = run(10, None);
+                for r in &rows {
+                    assert!(
+                        !r.order_value.contains(STALE_SECRET),
+                        "{what}: order_value of {} discloses the stale instance value: {}",
+                        r.path,
+                        r.order_value
+                    );
+                    assert!(!r.readable.contains_key("m"), "{what}: precondition, {} shows no m", r.path);
+                }
+                let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+                assert_eq!(paths, want, "{what}: rows follow path order, not the hidden m");
+
+                // A one-row page's continuation token carries no part of the stale value.
+                let (_, tok) = run(1, None);
+                let tok = tok.unwrap_or_else(|| panic!("{what}: a token"));
+                assert!(!tok.contains(STALE_SECRET), "{what}: token text");
+                assert!(!has_sub(&token_bytes(&tok), STALE_SECRET), "{what}: token bytes");
+                let (next, _) = run(1, Some(&tok));
+                assert_eq!(next[0].path, want[1], "{what}: the token resumes in path order");
+            }
+        }
+    }
+
+    /// Guard: an INSTANCE-scope member with a statically public read ACL still orders the page
+    /// (the column is not dropped needlessly by the scope rule). No earlier test pins the declared
+    /// public case (`token_is_bound_to_the_effective_ordering` leaves `m` undeclared until it
+    /// turns owner-only).
+    #[test]
+    fn instance_scope_public_order_column_still_orders() {
+        for plane_is_query in [false, true] {
+            let exec = stale_order_fixture();
+            exec.ctx.registry.insert(
+                "ord",
+                "decl",
+                verb_owned_by(
+                    "alice",
+                    acl_pdef("m", PropScope::Instance, Subject::Public, Subject::Public),
+                ),
+            );
+            let bob = bob();
+            let (rows, _) = if plane_is_query {
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob)
+            } else {
+                exec.query_objects("ord/", Some("m"), false, None, 10, None, &bob)
+            }
+            .expect("page");
+            let got: Vec<(&str, &str)> =
+                rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+            assert_eq!(
+                got,
+                vec![("ord/2", STALE_SECRET), ("ord/1", "b"), ("ord/3", "z")],
+                "query={plane_is_query}: ordered by the readable m"
+            );
+        }
     }
 
     /// A reserved `$` ordering column is an empty page BEFORE the token is looked at

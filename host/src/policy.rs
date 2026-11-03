@@ -581,6 +581,21 @@ pub struct PropertyDef {
     pub acl: PropAcl,
 }
 
+impl PropertyDef {
+    /// Whether a stored member of this declaration can be part of an instance
+    /// representation at all: `shared` state never is. The one scope clause behind
+    /// both the per-row member gate and the static ordering gate.
+    pub fn in_instance_representation(&self) -> bool {
+        self.scope != PropScope::Shared
+    }
+    /// Whether a direct read would show this member to `principal` on EVERY row it
+    /// could sit on, without consulting the row: instance scope AND a read ACL that
+    /// statically admits the caller. A column that fails this orders as absent.
+    pub fn statically_admits_member_read(&self, principal: &Principal) -> bool {
+        self.in_instance_representation() && self.acl.statically_admits_read(principal)
+    }
+}
+
 /// A baseline object-level authorization policy (ADR-0031). Gates the bare-object
 /// data plane (`GET`/`PUT`/`DELETE /v1/<obj>`) at the OBJECT level, layered under
 /// the per-property ACLs (ADR-0020) and, when a CRUD request dispatches to an
@@ -641,6 +656,27 @@ impl ObjectPolicy {
 
 #[cfg(test)]
 mod tests {
+    /// The one predicate behind both the ordering gate and the row filter's scope clause.
+    #[test]
+    fn statically_admits_member_read_truth_table() {
+        let def = |scope, read| PropertyDef {
+            name: "m".into(),
+            scope,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
+        };
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob), "shared is never instance-visible");
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
+        assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
+    }
+
     #[test]
     fn readers_matches_nobody_without_a_resolver() {
         let s = Subject::Readers("ws/a".to_string());

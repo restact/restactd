@@ -79,6 +79,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A query orders by a property only when the caller could read it on every object: a property declared `shared`, or whose read ACL does not admit the caller on every object, is ignored as an ordering (path order, and each row's order value is its path).
 - The `restact mcp` bridge returned `structuredContent` for any JSON body; it now does so only when the body is a JSON object, as MCP types it, and a string, array or number body keeps only the text block (#808).
 - A secrets-mount slot never serves binary content, and a mediated write drops it.
 - The Python tier checks the arguments of `obj` and `caller` methods: a missing argument, a non-string, an extra positional or an unknown keyword raises `invalid-input` instead of acting on an empty string, and a method called on the wrong object (`caller.get(...)`, `obj.subject()`, `.get` on a query row) raises `AttributeError` (#752).
