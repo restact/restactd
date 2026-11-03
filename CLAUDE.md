@@ -37,7 +37,7 @@ one.
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
   **Bumping Rust = edit all four together** (the fourth is the Dockerfile builder stage's tag and digest), fix whatever the new clippy reports, and re-run
-  `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
+  `make clippy clippy-otel clippy-guests` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).

@@ -69,6 +69,9 @@ mutant "SDK checksum failure aborts the build (sha256sum -c ... && ...)" sum_abo
 mutant "cargo install cargo-component is --locked" install_locked 's/ --locked( --version)/\1/'
 mutant "js runner build is --locked" locked_both '/js-runner/ s/ --locked//'
 mutant "py runner build is --locked" locked_both '/py-runner/ s/ --locked//'
+for s in js py; do
+  chk "scripts/build-$s-runner.sh builds --locked" grep -qE 'cargo component build .*--locked' "$R/scripts/build-$s-runner.sh"
+done
 
 chk "release/build.Dockerfile exists" test -f "$DF"
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
