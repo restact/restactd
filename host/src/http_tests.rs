@@ -12411,7 +12411,8 @@ async fn invoker_grant_is_descriptor_visible() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let (_, disc) = get(&st, "/.well-known/restact").await;
+    // ADR-0139: discovery lists a born-private verb only to its owner, so read it as alice.
+    let (_, disc) = get_as(&st, "/.well-known/restact", &alice).await;
     let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
     let entry = |route: &str| {
         v["verbs"]

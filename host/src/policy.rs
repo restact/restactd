@@ -184,6 +184,15 @@ impl Policy {
                 .any(|s| s.matches_verb(p, &self.owner, readers)),
         }
     }
+
+    /// ADR-0139 D1: whether discovery lists this verb to `p` -- the policy admits `p` for read or
+    /// execute, or `p` owns it. A path-scoped sub-token reaches no verb route, so it sees none.
+    pub fn visible_to(&self, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+        if p.sub_scope.is_some() {
+            return false;
+        }
+        self.allows(Action::Read, p, readers) || self.allows(Action::Execute, p, readers) || self.allows(Action::Manage, p, readers)
+    }
 }
 
 // ---- canonical subject matchers (ADR-0007) ----------------------------------

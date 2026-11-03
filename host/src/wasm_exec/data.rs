@@ -2320,7 +2320,8 @@ impl ExecCtx {
                 None => false,
             })
             .collect();
-        let verbs = self.registry.resolvable_verbs(object_path);
+        // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
+        let verbs = self.registry.visible_resolvable_verbs(object_path, principal, self);
         ObjShape {
             properties,
             children,

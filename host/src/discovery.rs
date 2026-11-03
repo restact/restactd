@@ -15,19 +15,89 @@ pub(crate) const PRESENTATION_MEDIA_TYPE: &str = "application/vnd.restact.ui+jso
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
-pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // ADR-0139 D2: the same identity chain as every other request. No credential is the anonymous
+    // caller; a credential that fails is the helper's `401`, never a downgrade to anonymous.
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
+        Ok((p, _delegation)) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
-    let verbs: Vec<serde_json::Value> = state
-        .exec
-        .descriptors()
+    let verbs: Vec<serde_json::Value> = visible_descriptors(&state, &principal)
         .iter()
         .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
         .collect();
-    Json(serde_json::json!({
+    let body = Json(serde_json::json!({
         "service": service_config_json(&state),
         "verbs": verbs,
-    }))
+    }));
+    with_identity_headers(&state, body.into_response(), principal.subject.is_some())
+}
+
+/// The `readers:<path>` resolver for one request: asks the executor's live store once per distinct
+/// path and remembers the answer for the rest of that request (the principal is fixed), so a
+/// listing reads the store at most once per distinct `readers:` path.
+pub(crate) struct RequestReaders<'a> {
+    inner: crate::executors::ExecutorReaders<'a>,
+    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl<'a> RequestReaders<'a> {
+    pub(crate) fn new(exec: &'a dyn crate::executors::Executor) -> Self {
+        Self { inner: crate::executors::ExecutorReaders(exec), seen: Default::default() }
+    }
+}
+
+impl crate::policy::ReadersResolver for RequestReaders<'_> {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        if let Some(v) = self.seen.borrow().get(path) {
+            return *v;
+        }
+        let v = self.inner.principal_can_read(path, principal);
+        self.seen.borrow_mut().insert(path.to_string(), v);
+        v
+    }
+}
+
+/// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
+    let readers = RequestReaders::new(state.exec.as_ref());
+    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+}
+
+/// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
+/// OIDC header when it is another one, and each configured trusted identity header.
+fn identity_vary(state: &AppState) -> String {
+    let mut names: Vec<String> = vec!["Authorization".to_string()];
+    if let Some(o) = &state.oidc {
+        let h = o.header_name();
+        if !h.eq_ignore_ascii_case("authorization") {
+            names.push(h.to_string());
+        }
+    }
+    let t = &state.trusted_headers;
+    for h in [&t.subject_header, &t.roles_header, &t.scopes_header, &t.groups_header].into_iter().flatten() {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
+            names.push(h.clone());
+        }
+    }
+    names.join(", ")
+}
+
+/// Marks a discovery or OpenAPI response (ADR-0139 D5): `Vary` on the identity headers, appended
+/// to any a CORS layer sets, and `Cache-Control: private, no-cache` when it was computed for a
+/// non-anonymous caller.
+pub(crate) fn with_identity_headers(state: &AppState, mut resp: Response, authenticated: bool) -> Response {
+    let h = resp.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&identity_vary(state)) {
+        h.append(axum::http::header::VARY, v);
+    }
+    if authenticated {
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-cache"));
+    }
+    resp
 }
 
 /// The `service` object of the discovery document — the machine-readable
@@ -657,7 +727,6 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
 }
 
 #[cfg(test)]
-#[path = "discovery_visibility_tests.rs"]
 mod visibility_tests;
 
 #[cfg(test)]
@@ -788,6 +857,7 @@ mod tests {
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
             },
             elevated: None,
+            policy: crate::policy::Policy::owner_only("alice"),
         };
         let state = fresh_state();
         let desc = super::verb_descriptor_json(&state, &vi);
@@ -1010,6 +1080,7 @@ mod tests {
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
+            policy: crate::policy::Policy::owner_only("alice"),
         }
     }
 
