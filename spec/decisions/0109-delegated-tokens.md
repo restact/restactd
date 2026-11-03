@@ -576,14 +576,14 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
 
 ## Normative text
 
-The rules above live in the Delegation draft: §Delegated tokens (D1 to D7, D9, D12, D13, with `delegation-bound`,
+The rules above live in the Delegation draft: §Delegated tokens (D1 to D7, D9, D12, D13, with the delegated-request
+rule that a delegated request runs as its subject and the bounds follow every frame it causes, `delegation-bound`,
 `boundVia`, `deployedVia` and the delegation actor of the `identity` interface, the reserved paths and the two
 `urn:restact:` token-type URIs), §Client actors (D8), §The provenance facet (D10), §Path-scoped sub-tokens rule 2
 (D7's converse) and §Security Considerations (a Delegation bullet stating the honest limits, chiefly what survives
 revocation, and that a server accepting cookie-borne sessions on the grants API MUST apply its cross-site request
-forgery defense there). Three more sit elsewhere. The core draft keeps §Execution identity (a delegated request runs
-as its subject, and the bounds follow every frame it causes), §Caller Identity (the `identity` interface, which now
-names the delegation actor only as extension point E9) and §Verb declaration. The Events draft carries the hook
+forgery defense there). The rest sit in three other drafts. The core draft keeps §Caller Identity (the `identity`
+interface, which now names the delegation actor only as extension point E9) and §Verb declaration. The Events draft carries the hook
 code-replacement rule in §Events, Triggers, and Scheduling (owner-only, including rollback) and the `actor` member of
 the auto-published payload in §Publishing events (MAY carry `actor`, and MUST for a mutation made under delegation on a
 server advertising `delegated-tokens` and `targeted-invalidation`). The Objects draft's §Deployment history and
