@@ -534,3 +534,28 @@ fn the_default_run_labels_checks_with_their_defining_document() {
     assert!(line("OPT/OBJLIST-01").contains(" objects §Object collection listing"), "{}", rep.dump());
     assert!(line("OPT/EVENT-PUBLISH").contains(" events §"), "{}", rep.dump());
 }
+
+/// #811: the core requires `query-input`. A server whose discovery omits it fails the core profile
+/// (the token is reported missing and its checks run instead of skipping); the default run still
+/// skips those checks and reports no token failure.
+#[test]
+fn profile_core_fails_a_server_that_omits_a_core_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let env = as_env(&with_all_fixtures(dir.path()));
+    let default = run_conformance(&srv.base, &env);
+    assert_eq!(default.tag("OPT/QINPUT-01"), "SKIP", "the default run gates on the token: {}", default.dump());
+    assert!(
+        !default.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
+        "the default run must not fail for a missing token: {}",
+        default.dump()
+    );
+    let core = run_conformance_args(&srv.base, &env, &["--profile", "core"]);
+    assert_eq!(core.tag("OPT/QINPUT-01"), "FAIL", "a core-token check runs under the profile: {}", core.dump());
+    assert!(
+        core.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
+        "the profile names the missing core token: {}",
+        core.dump()
+    );
+    assert_eq!(core.code, Some(1), "{}", core.dump());
+}

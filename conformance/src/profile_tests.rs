@@ -13,6 +13,11 @@
 //! * `fn check_doc(id: &str) -> Option<&'static CheckDoc>`.
 //! * `fn check_label(id: &str) -> String`: the label the report prints, `"<slug> §<section>"`
 //!   (for example `core §Discovery`, `delegation §Delegated tokens`).
+//! * `static CORE_TOKENS: &[&str]`: the tokens a core-conformant server advertises.
+//! * `fn missing_core_tokens(profile: Profile, advertised: &HashSet<String>) -> Vec<&'static str>`:
+//!   the core tokens the profile requires and the server lacks (empty unless `Profile::Core`).
+//! * `fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<String>) -> bool`:
+//!   whether a check gated on `token` is skipped as unadvertised (today: `!advertised.contains`).
 //! * `enum Profile { Full, Core }` (`Copy`, `PartialEq`, `Debug`), `Profile::includes(self, id)`,
 //!   and `fn parse_args(args: &[String]) -> Result<Profile, String>` (argv without the program
 //!   name): no args is `Full`; `--profile core` is `Core`; an unknown profile value, a missing
@@ -23,7 +28,8 @@
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
 
-use crate::{check_doc, check_label, parse_args, Doc, Profile, CHECK_DOCS};
+use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
+use std::collections::HashSet;
 
 const SPEC_HEADINGS: &[(&str, &[&str])] = &[
     ("core", &[
@@ -616,4 +622,68 @@ fn a_profile_flag_without_a_value_is_rejected() {
 fn an_unknown_flag_is_rejected_and_named() {
     let e = parse_args(&args(&["--no-such-flag"])).expect_err("an unknown flag is a usage error");
     assert!(e.contains("--no-such-flag"), "{e}");
+}
+
+// ---- core tokens (#811: the tokens the core requires) -----------------------------------------
+
+/// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
+/// stackumi/restact-specs commit 255a0e9. `code-management` and `verb-reference-deployment` await a
+/// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
+const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
+
+fn feats(v: &[&str]) -> HashSet<String> {
+    v.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn the_core_tokens_are_the_registry_table() {
+    assert_eq!(CORE_TOKENS, SPEC_CORE_TOKENS);
+    assert_eq!(CORE_TOKENS, ["query-input"]);
+}
+
+/// (a) Under the profile a discovery document without a core token is a failure.
+#[test]
+fn the_core_profile_requires_each_core_token_to_be_advertised() {
+    assert_eq!(missing_core_tokens(Profile::Core, &feats(&[])), vec!["query-input"]);
+    assert_eq!(missing_core_tokens(Profile::Core, &feats(&["event-subscriptions"])), vec!["query-input"]);
+    assert!(missing_core_tokens(Profile::Core, &feats(&["query-input"])).is_empty());
+}
+
+/// Without the profile nothing is required: today's gating is unchanged.
+#[test]
+fn the_default_run_requires_no_token() {
+    assert!(missing_core_tokens(Profile::Full, &feats(&[])).is_empty());
+}
+
+/// (b) Under the profile a check gated on a core token runs even if unadvertised (so it fails
+/// rather than skips); every other token still gates as before; the default run is unchanged.
+#[test]
+fn a_core_token_gate_does_not_skip_under_the_profile() {
+    let none = feats(&[]);
+    assert!(!skips_for_token(Profile::Core, "query-input", &none), "a core-token check must run under --profile core");
+    assert!(skips_for_token(Profile::Core, "event-subscriptions", &none), "a non-core token still gates under the profile");
+    assert!(skips_for_token(Profile::Full, "query-input", &none), "the default run still skips an unadvertised token");
+    assert!(!skips_for_token(Profile::Full, "query-input", &feats(&["query-input"])));
+    assert!(!skips_for_token(Profile::Core, "event-subscriptions", &feats(&["event-subscriptions"])));
+}
+
+/// The `?input=` checks test a core token, so they belong to the core profile (Verb invocation).
+#[test]
+fn the_query_input_checks_are_core() {
+    for id in ["OPT/QINPUT-01", "OPT/QINPUT-02"] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, "Verb invocation (the bare verb)"), "{id}");
+        assert!(Profile::Core.includes(id), "{id}");
+    }
+}
+
+/// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
+/// compute budget, `429 cpu-budget`; whether a wall-clock bound may satisfy it is a maintainer's
+/// ruling, so it is not pinned here.)
+#[test]
+fn the_limit_checks_are_core_limits() {
+    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
+    }
 }
