@@ -466,7 +466,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
             Arc::new(MemStore::with_object_cap(object_cap))
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -604,6 +604,7 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
 fn select_fs_coordinator(
     fs_dir: Option<&str>,
     wanted: bool,
+    is_worker: bool,
     store: Arc<dyn Store>,
 ) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
@@ -611,7 +612,7 @@ fn select_fs_coordinator(
             let path = std::path::Path::new(dir);
             // The worker only loads the server's stripe seed; the server creates it, at boot,
             // before any worker can be spawned.
-            let opened = if std::env::var("RESTACT_WORKER").is_ok_and(|v| !v.is_empty()) {
+            let opened = if is_worker {
                 FileLockCoordinator::open_worker(path, store.clone())
             } else {
                 FileLockCoordinator::open_server(path, store.clone())
@@ -3247,6 +3248,7 @@ fn build_worker_executor(
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
+        true,
         store.clone(),
     );
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));

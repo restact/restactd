@@ -9159,6 +9159,7 @@ mod tests {
             fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
                 self.inner.lock_for(key)
             }
+            fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
             fn with_locks(
                 &self,
                 keys: &[&str],

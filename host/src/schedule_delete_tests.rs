@@ -110,6 +110,7 @@ impl HoldCoord {
 
 impl Coordinator for HoldCoord {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> { self.inner.lock_for(key) }
+    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.hold();
         self.inner.with_locks(keys, body)

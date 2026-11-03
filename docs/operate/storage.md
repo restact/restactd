@@ -227,7 +227,7 @@ A snapshot holds the store: deployed verbs and their records, objects, registrat
 
 - `page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
 - The compile cache (`RESTACT_COMPILE_CACHE_DIR`). Verbs recompile once after a restore.
-- `locks/`, which belongs to the directory and not to its contents. It holds the lock files and `stripe.key`, the seed that keys the write-lock stripe hash; the server creates a new seed at boot when none exists.
+- `locks/`, which belongs to the directory and not to its contents. Under `RESTACT_ISOLATION=process` it holds the lock files and `stripe.key`, the seed that keys the write-lock stripe hash; the server creates a new seed at boot when none exists. Without process isolation, and on PostgreSQL, the host draws a random seed per process and writes no file. Never delete or replace `stripe.key` while the server runs: its isolation workers fail every invocation until it restarts, and a replaced seed would give the server and its workers different lock mappings.
 
 JavaScript and Python verbs come back bound to the runner build recorded in their deployment record, and schedules come back with their stored last-fire time, so a schedule fires at most once to catch up.
 

@@ -26,6 +26,8 @@
 //! * [`Coordinator::lock_for`] — a single-key lock for a SNAPSHOT read
 //!   (`wasm_exec`'s foreign-object load), where a per-node lock is sufficient (a
 //!   row read is atomic; the commit path below is what guarantees write correctness).
+//! * [`Coordinator::stripe_of`] — the stripe index a key maps to under the coordinator's own
+//!   keyed hash; `lock_set_for` and `with_locks` both order by it.
 //! * [`Coordinator::lock_set_for`] — the distinct `lock_for` locks for a SET of keys, in
 //!   `with_locks` stripe order, so the snapshot takes each stripe once and cannot deadlock
 //!   against a writer.
@@ -68,11 +70,9 @@ pub trait Coordinator: Send + Sync {
     /// The index of the stripe `key` maps to under this coordinator's own keyed hash. The
     /// stripe hash is seeded per data directory, so the order can only come from the
     /// instance. A coordinator that maps keys through a `LockStripes` returns its index; a
-    /// wrapper forwards to what it wraps. The default (every key on one index, so the
-    /// order falls back to the key string) is for a coordinator with no stripes of its own.
-    fn stripe_of(&self, _key: &str) -> usize {
-        0
-    }
+    /// wrapper must forward to what it wraps, or the snapshot order disagrees with the
+    /// wrapped `with_locks` order.
+    fn stripe_of(&self, key: &str) -> usize;
 
     /// The snapshot-read locks for a SET of keys: the distinct `lock_for` mutexes, in the
     /// global order a caller must take them in. The mutexes are non-reentrant, and two
@@ -167,9 +167,9 @@ impl LockStripes {
     /// Stripes keyed by a random per-process seed (no data directory to persist one in).
     pub(crate) fn new() -> Self {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        // `new` is infallible by contract, and a fixed fallback would reintroduce the
-        // predictable mapping, so a failing OS random source stops startup loudly.
-        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed[..]).is_err() {
+        // `new` is infallible (it has many callers), and a fixed fallback would reintroduce
+        // a predictable mapping, so a failing OS random source stops startup loudly.
+        if getrandom::fill(&mut seed[..]).is_err() {
             eprintln!("restactd: the OS random source failed; cannot seed the lock stripes");
             std::process::exit(1);
         }
@@ -417,7 +417,7 @@ pub(crate) fn locks_dir_error(dir: &Path, e: &io::Error) -> io::Error {
 }
 
 impl FileLockCoordinator {
-    /// Establish cross-process locks under `data_dir`, or fail.
+    /// Establish cross-process locks under `data_dir` with the given stripe seed, or fail.
     ///
     /// Returns `Err` when the lock directory cannot be created OR when a lock cannot
     /// actually be taken there. The caller MUST treat that as fatal: silently
@@ -703,6 +703,22 @@ mod tests {
             !FileLockCoordinator::stripe_seed_path(dir.path()).exists(),
             "the failed worker open created a seed file"
         );
+    }
+
+    #[test]
+    fn a_short_seed_file_is_refused_by_server_and_worker_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(LOCK_SUBDIR)).unwrap();
+        let path = FileLockCoordinator::stripe_seed_path(dir.path());
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+            f.write_all(&[7u8; 31]).unwrap();
+        }
+        assert!(FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).is_err());
+        assert!(FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 31], "the bad seed file was rewritten");
     }
 
     #[test]
