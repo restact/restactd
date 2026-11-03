@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0122 — Rename the MCP bridge to restact-mcp (restact#376)
 
-Accepted 2026-10-20 (Chris). Driven by restact#376.
+Accepted 2026-10-20. Driven by restact#376.
 
 ## Context
 

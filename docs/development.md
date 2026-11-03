@@ -17,7 +17,7 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 ```
 
 This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
-component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
+component tooling (`cargo-component` at the version CI uses and `wasm-tools` at the version `mise.toml` pins), and the
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
 (the pre-commit secret scan), cargo-deny, cargo-nextest (parallel `host-tests`), shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
@@ -73,7 +73,8 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 
 | Target | Runs |
 |---|---|
-| `make build` / `make build-release` | `cargo build -p restactd` (debug / release) |
+| `make build` | `cargo build -p restactd`, then `cargo build -p restact` (the client), debug |
+| `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
 | `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
@@ -92,6 +93,10 @@ cargo build -p restactd          # or: make build
 cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
                                       # (RESTACT_BUILTIN_SITE=1)
 ```
+
+Build `restactd` and `restact` with separate commands. A single `cargo build -p restactd -p restact`
+merges the two packages' dependency features, so the `cargo run -p restactd` after it recompiles about
+twenty shared crates.
 
 Build an example verb (from its own directory, since it's outside the workspace):
 

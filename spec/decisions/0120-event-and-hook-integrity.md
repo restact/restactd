@@ -10,13 +10,12 @@ summary: >-
 # ADR-0120 — Event and hook integrity (restact#311, restact#307, restact#310)
 
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
-Chris ruled the direction on 2026-10-18: options (b) and (c) of #311, the hook skip of #307, and
-#310's single draft-wide rule. He accepted this ADR the same day, with the five rulings recorded
-under Rulings. Amends ADR-0039 (hooks can be skipped; the auto-published payload
-gains `$publisher`), ADR-0045 (the delivered `data` carries it) and ADR-0110 (its deny clause moves
-to the draft's §Authorization, and residuals 3, 4, 5 and 7 are answered here). No new feature token
-(D10). restact#408, found while drafting this, is the host-side half of D2 and does not wait for
-this ADR.
+The direction: options (b) and (c) of #311, the hook skip of #307, and #310's single draft-wide
+rule. Accepted 2026-10-18, with the five rulings recorded under Rulings. Amends ADR-0039 (hooks
+can be skipped; the auto-published payload gains `$publisher`), ADR-0045 (the delivered `data`
+carries it) and ADR-0110 (its deny clause moves to the draft's §Authorization, and residuals 3, 4,
+5 and 7 are answered here). No new feature token (D10). restact#408, found while drafting this, is
+the host-side half of D2 and does not wait for this ADR.
 
 ## Context
 
@@ -32,7 +31,7 @@ dropping its copy of an object, or a stackumi view that reads the payload's `obj
 refresh one node, acts on a forgery exactly as on the real event. ADR-0110 D3 already skips a
 forged `onDelete` for verb subscriptions (it carries no pre-delete snapshot), so the read gate is
 not widened, but ADR-0110 residual 3 records that an exact-topic SSE subscriber still receives it.
-Chris rejected option (a), write authority over the topic, because applications where readers
+Option (a), write authority over the topic, is rejected because applications where readers
 publish (a chat room, a shared board) depend on publishing without owning the topic.
 
 **Framing.** The name goes straight into axum's `Event::event`, which panics on a carriage return
@@ -82,7 +81,7 @@ The first three names are the ruling. `gap` is added because it is the other nam
 the wire (the lagging-subscriber signal of §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
-`gap`. Chris approved this extension of the ruling (Rulings, item 1).
+`gap`. This extends the ruling (Rulings, item 1).
 
 After D1, on every topic, an event carrying one of these names came from the server.
 
@@ -107,7 +106,7 @@ is the empty object. An object with a top-level member whose name starts with `$
 `invalid-input`, mirroring the data plane's rule that `$`-prefixed names are system fields
 (`data_plane.rs`, "a reserved system field and cannot be set"). The check runs on decoded member
 names, so the escaped spelling `"\u0024publisher"` is caught too. A `$` name deeper in the object
-is the publisher's own business and passes through. Chris approved this narrowing of the payload
+is the publisher's own business and passes through. This narrowing of the payload is approved
 (Rulings, item 4).
 
 The host then inserts one member, `"$publisher": {…}`, as the object's first member. It does not
@@ -233,7 +232,7 @@ A client re-invokes the current view on `onCreate`, `onChange`, `onDelete`, `gap
 and still interprets nothing else about the event.
 
 Rejected: re-invoking on any event (alternative O), and reusing a lifecycle name (ruled out by D1).
-Chris approved the name and the catalog amendment (Rulings, item 2).
+Rulings, item 2 settles the name and the catalog amendment.
 
 stackumi migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
 Its client can add `invalidate` to the names it listens for and its verbs can switch names against
@@ -296,7 +295,7 @@ process backend, data-plane hooks fire in the parent and capability-write hooks 
 evaluate the same predicate against the same store.
 
 The draft's MUST ("invoke that object's matching hook if one resolves") becomes "if one resolves
-and its registrant may read the object". Chris approved that relaxation with the ruling.
+and its registrant may read the object". The ruling includes that relaxation.
 
 Edge cases, stated so tests can pin them:
 
@@ -333,15 +332,14 @@ refuse (D3's order) and then publishes nothing, and there is no stream to stamp.
 
 This departs from the feature-token registry's rule that a contract changing incompatibly takes a
 new token. That rule protects deployed clients and other servers. The draft is at -00, the
-reference host is the only implementation, and there are no deployments (Chris, 2026-10-17: no
-compatibility tokens or shims). The registry rows for `event-subscriptions` and `lifecycle-hooks`
-are updated to describe the new contract, and this ADR records the departure, which Chris
-approved (Rulings, item 3).
+reference host is the only implementation, and there are no deployments, so no compatibility
+tokens or shims are added. The registry rows for `event-subscriptions` and `lifecycle-hooks` are
+updated to describe the new contract, and this ADR records the departure (Rulings, item 3).
 
 ## Rulings
 
-Chris accepted this ADR on 2026-10-18 and settled the five points the draft left open (recorded on
-PR #410 and stackumi/restact-specs#13):
+The acceptance on 2026-10-18 settled the five points the draft left open (recorded on PR #410 and
+stackumi/restact-specs#13):
 
 1. `gap` is reserved along with the three lifecycle names (D1).
 2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
@@ -352,7 +350,7 @@ PR #410 and stackumi/restact-specs#13):
 
 ## Alternatives considered
 
-- **A. Require write on the topic to publish** (#311 option (a)). Rejected by Chris: it breaks
+- **A. Require write on the topic to publish** (#311 option (a)). Rejected: it breaks
   applications where readers publish.
 - **B. An envelope, `data: {"publisher": …, "data": …}`.** It nests every payload one level down,
   breaking the payload `object` member that `targeted-invalidation` makes normative and every
@@ -432,8 +430,8 @@ the `plugins/` skills. Edits:
 - `docs/configuration.md`'s `RESTACT_LIFECYCLE_HOOKS` row and the lifecycle-hook text in the
   `restact-schedules-events` skill: a hook is skipped when its owner cannot read the object.
 - `wit/event.wit`: a comment-only change to `publish`'s doc comment (the data rule, the refused
-  names, the name rule). `world.wit` is untouched. Chris approved this `wit/` edit (Rulings,
-  item 5); it lands with brief 2.
+  names, the name rule). `world.wit` is untouched. This `wit/` edit is approved (Rulings, item 5);
+  it lands with brief 2.
 
 ## Residual risk
 

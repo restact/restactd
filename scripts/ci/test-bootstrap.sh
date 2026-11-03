@@ -3,6 +3,7 @@
 # need, and the versions it and mise.toml pin match what CI installs. Reads files only; installs nothing.
 # shellcheck disable=SC2015  # `cond && ok || bad` is the reporting idiom; ok never fails
 set -u
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/../.." || exit 2
 fail=0
 ok()  { echo "ok   $1"; }
@@ -77,6 +78,94 @@ ci_al=$(sed -n 's/^ *ACTIONLINT_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 [ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
   && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"
+
+# Every install in bootstrap.sh is --locked at an exact version: the cargo install/binstall lines are the ones
+# inside install_pinned, and each install_pinned call passes one of the two pins (or a literal X.Y.Z).
+# shellcheck disable=SC2016 # the literal text is what we look for
+unpinned=$(code "$B" | grep -E 'cargo[[:space:]]+b?install([[:space:]]|$)|(^[[:space:]]*|[;&|][[:space:]]*)cargo-binstall([[:space:]]|$)' \
+  | grep -vxE '[[:space:]]*cargo (binstall -y --locked "\$bin@\$ver"|install --locked --version "\$ver" "\$bin")' || true)
+[ -z "$unpinned" ] && ok "every cargo install in bootstrap.sh is --locked at a pinned version" \
+  || bad "bootstrap.sh installs without --locked at a pinned version: $unpinned"
+# shellcheck disable=SC2016
+loose=$(code "$B" | grep -E '^[[:space:]]*install_pinned[[:space:]]' \
+  | grep -vxE '[[:space:]]*install_pinned [a-z-]+ ("\$WASM_TOOLS_VERSION"|"\$CARGO_COMPONENT_VERSION"|[0-9]+\.[0-9]+\.[0-9]+)' || true)
+[ -z "$loose" ] && ok "every install_pinned call passes an exact version" \
+  || bad "an install_pinned call passes something other than an exact version: $loose"
+# shellcheck disable=SC2016
+for call in 'install_pinned wasm-tools "$WASM_TOOLS_VERSION"' 'install_pinned cargo-component "$CARGO_COMPONENT_VERSION"' \
+            'WASM_TOOLS_VERSION="$(mise_wasm_tools_pin)"'; do
+  code "$B" | grep -qxF "$call" && ok "bootstrap.sh runs: $call" || bad "bootstrap.sh does not run: $call"
+done
+wt=$(mise_ver wasm-tools)
+# No override: bootstrap.sh reads mise.toml at its own default path, beside its scripts/ directory.
+boot_wt=$(bash "$B" --print-ci-pins 2>/dev/null | sed -n 's/^wasm-tools=//p')
+[ -n "$wt" ] && [ "$boot_wt" = "$wt" ] && ok "bootstrap.sh reads the wasm-tools pin from mise.toml ($wt)" \
+  || bad "bootstrap.sh reads wasm-tools '$boot_wt' from mise.toml, the test reads '$wt'"
+# Every documented cargo-component install, in any tracked Markdown file (or a fixture tree), carries CI's pin
+# and --locked.
+docs_cc=$(ci_pin cargo-component); docs_re=${docs_cc//./\\.}
+install_re='cargo[[:space:]]+b?install[[:space:]].*cargo-component|cargo-binstall[[:space:]].*cargo-component'
+if [ -n "${RESTACT_TEST_DOCS_ROOT:-}" ]; then
+  doc_hits=$(grep -rnE --include='*.md' "$install_re" "$RESTACT_TEST_DOCS_ROOT" || true)
+else
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || bad "the docs scan needs a git checkout (or RESTACT_TEST_DOCS_ROOT)"
+  doc_hits=$(git ls-files -z -- '*.md' | xargs -0 grep -nE "$install_re" || true)
+fi
+doc_bad=$(printf '%s\n' "$doc_hits" | grep -v '^$' \
+  | grep -vE -- "--locked.*(--version[[:space:]]+$docs_re|cargo-component@$docs_re)([[:space:]]|\$)|(--version[[:space:]]+$docs_re|cargo-component@$docs_re)([[:space:]].*)?--locked" || true)
+[ -n "$docs_cc" ] && [ -z "$doc_bad" ] && ok "every documented cargo-component install is --locked at $docs_cc" \
+  || bad "a documented cargo-component install is not --locked at '$docs_cc': $doc_bad"
+
+# Mutations: each copy must turn this test red through its own check. The copies sit in a mirror of the repository
+# layout (scripts/bootstrap.sh beside mise.toml and .github/workflows/ci.yml), as bootstrap.sh reads its pins
+# relative to its own directory; an unmodified copy is the control.
+if [ -z "${RESTACT_TEST_BOOTSTRAP_MUTANT:-}" ]; then
+  mut=$(mktemp -d "${TMPDIR:-/tmp}/test-bootstrap.XXXXXX")
+  mkdir -p "$mut/scripts" "$mut/.github/workflows" "$mut/nodocs"
+  cp "$CI" "$mut/.github/workflows/ci.yml"; cp "$M" "$mut/mise.toml"
+  # run_mut LABEL EXPECTED-FAIL-TEXT [DOCS-ROOT]: red, and red through the expected check.
+  run_mut() {
+    if RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/scripts/bootstrap.sh" RESTACT_TEST_DOCS_ROOT="${3:-$mut/nodocs}" \
+         bash "$SELF" >"$mut/out" 2>&1; then
+      bad "mutant passed: $1"
+    elif grep -qF "FAIL $2" "$mut/out"; then
+      ok "mutant fails: $1"
+    else
+      bad "mutant $1 failed, but not with 'FAIL $2': $(grep FAIL "$mut/out" | head -n 3)"
+    fi
+  }
+  cp "$B" "$mut/scripts/bootstrap.sh"
+  RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/scripts/bootstrap.sh" RESTACT_TEST_DOCS_ROOT="$mut/nodocs" \
+    bash "$SELF" >"$mut/out" 2>&1 && ok "control: the unmodified copy passes" \
+    || bad "control: the unmodified copy fails: $(grep FAIL "$mut/out" | head -n 3)"
+  while IFS='|' read -r what expect expr; do
+    sed -E "$expr" "$B" > "$mut/scripts/bootstrap.sh"
+    run_mut "$what" "$expect"
+  done <<'MUTANTS'
+wasm-tools install commented out|bootstrap.sh does not run: install_pinned wasm-tools|s/^install_pinned wasm-tools/# &/
+cargo-component install deleted|bootstrap.sh does not run: install_pinned cargo-component|/^install_pinned cargo-component/d
+wasm-tools read from another file|bootstrap.sh reads wasm-tools ''|s/RESTACT_BOOTSTRAP_MISE:-mise.toml/RESTACT_BOOTSTRAP_MISE:-Cargo.toml/
+a range passed to install_pinned|an install_pinned call passes something other|s/^install_pinned cargo-component .*/&\ninstall_pinned wkg "^0.10"/
+an unlocked cargo-binstall|bootstrap.sh installs without --locked|s/^install_pinned cargo-component .*/&\ncargo-binstall -y wkg/
+an unpinned cargo install|bootstrap.sh installs without --locked|s/^install_pinned cargo-component .*/&\ncargo  install wkg/
+binstall without --locked|bootstrap.sh installs without --locked|s/cargo binstall -y --locked/cargo binstall -y/
+MUTANTS
+  cp "$B" "$mut/scripts/bootstrap.sh"
+  for line in 'cargo install --locked cargo-component' 'cargo binstall cargo-component' \
+              "cargo install cargo-component --version $docs_cc" "cargo install cargo-component --locked --version ${docs_cc%.*}.99"; do
+    rm -rf "$mut/docs"; mkdir -p "$mut/docs"
+    # shellcheck disable=SC2016 # literal Markdown fences
+    printf '```sh\n%s\n```\n' "$line" > "$mut/docs/README.md"
+    run_mut "documented '$line'" "a documented cargo-component install is not --locked" "$mut/docs"
+  done
+  for line in "cargo install cargo-component --locked --version $docs_cc" "cargo install --locked cargo-component@$docs_cc" \
+              "cargo binstall --version $docs_cc --locked cargo-component"; do
+    printf '%s\n' "$line" > "$mut/docs/README.md"
+    RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_DOCS_ROOT="$mut/docs" bash "$SELF" >"$mut/out" 2>&1 \
+      && ok "documented '$line' passes" || bad "documented '$line' fails: $(grep FAIL "$mut/out")"
+  done
+  rm -rf "$mut"
+fi
 
 # cargo-component has one version, pinned at every ci.yml install; bootstrap reads the first. A format change in ci.yml is reported apart from
 # a bootstrap failure; then bootstrap.sh's own extraction (--print-ci-pins) must return that same value.
