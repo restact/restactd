@@ -30,7 +30,7 @@ The script prints an OK/MISSING table and exits 1 on any gap. Interpreting a mis
 
 With auth on (`RESTACT_JWT_SECRET`), an anonymous caller **may not mutate** (M3): deploy,
 management-plane writes, and data-plane `PUT`/`DELETE` return `401`. So mint a bearer for the
-seeding principal ("admin"/"wizard") and use it for every write. The token's `roles` map to
+seeding principal ("admin"/"wizard") with `restactd token mint` and use it for every write. The token's `roles` map to
 `Principal.roles`, so `role:admin` property ACLs and admin verbs are enforced by the host. Use
 the same secret the host runs with. (With no auth configured the host is intentionally open and
 anonymous may write — but seed with a token anyway so the app is portable to an authed host.)
