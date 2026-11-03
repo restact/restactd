@@ -9,6 +9,12 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
+leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind or all)"; exit 2; }
+for l in $(echo "$LEGS" | tr ',' ' '); do
+  case "$l" in all|inproc|iso|objbind) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind or all)"; exit 2 ;; esac
+done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
@@ -138,22 +144,28 @@ run_against() {
 }
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind, default all) picks the legs so scripts/ci/lanes.sh
+# can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
+if leg inproc; then
 run_against "in-process executor" \
   env RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+fi
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
+if leg iso; then
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
+fi
 
 # Coupled binding modes (restact#214, #242). The shared fixtures deploy onto absent objects, which a
 # coupled host refuses, so these legs run only the object-binding items, with no fixture setup, and
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs in-process and auto-create under process isolation: each mode and each backend once.
-if [ -n "$ALICE" ]; then
+if [ -n "$ALICE" ] && leg objbind; then
   export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,CORE/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard
   run_against "strict binding, in-process executor" \
