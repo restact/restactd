@@ -2211,13 +2211,14 @@ async fn serve(
     let _stop_count = StopOnDrop(count_stop.clone());
     tokio::task::spawn_blocking(move || {
         if let Some(flipped) = precedence_registry.precedence_change_count(&count_stop) {
-            tracing::debug!(target: telemetry::facade::TARGET_BOOT, "precedence count finished: {flipped}");
             if flipped > 0 {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
                     "warning: {flipped} same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them"
                 );
             }
+            // Last, so a reader that sees it has seen the warning (the tests wait on it).
+            tracing::debug!(target: telemetry::facade::TARGET_BOOT, "precedence count finished: {flipped}");
         }
     });
     println!("REST:ACT host on http://{bound_addr}");
