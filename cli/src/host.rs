@@ -221,6 +221,25 @@ pub enum RouteProbe {
     Unknown,
 }
 
+/// The meaning of an `OPTIONS /v1/<route>` answer: `status` and the joined `Allow` header
+/// values. A 404 is the only "not deployed"; a 200 or 204 with exactly one of GET or POST names
+/// the kind; anything else is unknown. Shared by the bridge's client and the command line's.
+pub fn classify_route_probe(status: u16, allow: &str) -> RouteProbe {
+    if status == 404 {
+        return RouteProbe::NotDeployed;
+    }
+    if status != 200 && status != 204 {
+        return RouteProbe::Unknown;
+    }
+    let has = |m: &str| allow.split(',').any(|t| t.trim().eq_ignore_ascii_case(m));
+    let kind = match (has("GET"), has("POST")) {
+        (true, false) => Some(VerbKind::Function),
+        (false, true) => Some(VerbKind::Action),
+        _ => None,
+    };
+    RouteProbe::Deployed { kind }
+}
+
 /// The outcome of a bounded source read (`HostClient::verb_get_code`).
 pub enum CodeReply {
     Text {
@@ -543,13 +562,6 @@ impl HostClient {
             .send()
             .await
             .map_err(|err| self.classify(err))?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(RouteProbe::NotDeployed);
-        }
-        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::NO_CONTENT {
-            return Ok(RouteProbe::Unknown);
-        }
         let allow = response
             .headers()
             .get_all(reqwest::header::ALLOW)
@@ -557,13 +569,7 @@ impl HostClient {
             .filter_map(|v| v.to_str().ok())
             .collect::<Vec<_>>()
             .join(",");
-        let has = |m: &str| allow.split(',').any(|t| t.trim().eq_ignore_ascii_case(m));
-        let kind = match (has("GET"), has("POST")) {
-            (true, false) => Some(VerbKind::Function),
-            (false, true) => Some(VerbKind::Action),
-            _ => None,
-        };
-        Ok(RouteProbe::Deployed { kind })
+        Ok(classify_route_probe(response.status().as_u16(), &allow))
     }
 
     /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
