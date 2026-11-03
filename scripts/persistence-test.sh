@@ -63,8 +63,8 @@ stop_host
 say "Page-token key file (ADR-0071 A4)"
 KEYFILE="$DATA/page-token.key"
 if [ -f "$KEYFILE" ]; then
-  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "page-token.key is 32 bytes" || bad "page-token.key is $(stat -c %s "$KEYFILE") bytes, want 32"
-  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "page-token.key is mode 600" || bad "page-token.key is mode $(stat -c %a "$KEYFILE"), want 600"
+  [ "$(file_size "$KEYFILE")" = 32 ] && ok "page-token.key is 32 bytes" || bad "page-token.key is $(file_size "$KEYFILE") bytes, want 32"
+  [ "$(file_mode "$KEYFILE")" = 600 ] && ok "page-token.key is mode 600" || bad "page-token.key is mode $(file_mode "$KEYFILE"), want 600"
 else
   bad "no $KEYFILE: the server must create its page-token key at first boot"
 fi
