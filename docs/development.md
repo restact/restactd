@@ -37,15 +37,14 @@ Makefile). Clippy with `-D warnings` is the enforced style gate.
 
 ### How long `make ci` takes
 
-On the project's CI runner (six dedicated CPUs) with a warm build directory, the parts of `make ci`
-take roughly: 1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for
-restactd's own suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for
-cargo-deny and the secrets scan, and under 1 for the plugin lint. That is about 10 to 18 minutes on
-an unchanged tree, and about 25 after a change to the host crate, which rebuilds the test binaries.
-These are CI's job durations, not a local measurement. No recent CI run started from a cold build
-directory, so the cold figure is an estimate: about 30 minutes, and longer on a laptop with fewer
-cores. `make suites`, the black-box
-suites, add about 35 minutes on top.
+As a rough guide, on a machine with six CPUs and a warm build directory, the parts of `make ci` take:
+1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for restactd's own
+suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for cargo-deny and
+the secrets scan, and under 1 for the plugin lint. That is about 10 to 18 minutes on an unchanged
+tree, and about 25 after a change to the host crate, which rebuilds the test binaries. From a cold
+build directory, expect about 30 minutes. A machine with fewer cores, including a standard
+GitHub-hosted runner, takes longer. `make suites`, the black-box suites, add about 35 minutes on
+top.
 
 ### Gotchas (read these first)
 
@@ -55,7 +54,8 @@ suites, add about 35 minutes on top.
   on the machine. Run it in the background when it must persist across steps. The black-box
   suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
   for `conformance-test.sh`) and clean up only a restactd listening on that port.
-- The workspace members are `host` (with `host/cwasm`), `conformance`, and `mcp`.
+- The workspace members are `host`, `host/cwasm`, `conformance` and `cli` (the `restact` client and
+  its MCP bridge).
   `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
   plain `cargo build --target wasm32-wasip2` for the SDK), not the host toolchain.
 - The JavaScript tier is interpreted, not compiled. Build the trusted QuickJS runner component once with
@@ -194,12 +194,12 @@ curl localhost:8080/healthz          # -> ok
 
 ## Pull requests
 
-Open a pull request as a draft (`gh pr create --draft`). A draft runs only the light CI jobs: the
-static guards, the plugin lint and the supply-chain scans. The docs-site build
-([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the change touches its inputs.
-Test locally with `make ci` and the suites that cover your change, then mark the pull request ready
-with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
-first, then restactd's own tests and the black-box suites. Each later push runs them again.
+Before you open a pull request, run `make ci` and the suites that cover your change. A draft pull
+request runs only the light CI jobs: the static guards, the plugin lint and the supply-chain scans.
+The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs: clippy
+and the unit tests first, then restactd's own tests and the black-box suites. Each later push runs
+them again, so a draft is a cheap place for work in progress.
 
 In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
 runs, and pull requests, forks included. The self-hosted runners serve only a private repository
@@ -255,24 +255,22 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 | Setting | Meaning |
 |---|---|
-| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. This is the local default and the CI kill switch. |
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. |
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
-| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI keeps its separate `plugins-e2e` job for now). |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI runs `plugins-e2e` as a job of its own). |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
 lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
-adds a warning (a likely sign of CPU starvation of the host under the shared pod quota). The lane logs
-(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile (`run-host`'s 9180 is in no block). `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
+adds a warning (a likely sign that the host was starved of CPU). The lane logs
+(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
-Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at
-least five `workflow_dispatch` soaks of `ci.yml` with its `lanes` input set to `3` (`gh workflow run ci.yml -f lanes=3`; the input wins over the variable for that run only): every run green, no 408
-warning, and cgroup throttling per wall-clock no worse than the serial run. Then set the variable to
-`3` in the repository settings; setting it back to `1` (or deleting it) is the rollback, with no commit.
+To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
+(`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
 
 ## Conventions & constraints
 
