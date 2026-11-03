@@ -255,7 +255,7 @@ ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work d
 	./scripts/ci/test-workdir.sh
 
 .PHONY: bootstrap-test
-bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI
+bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and installs every tool --locked at its pin, and that mise.toml and the documented install commands match CI
 	bash scripts/ci/test-bootstrap.sh
 
 .PHONY: image-check-test

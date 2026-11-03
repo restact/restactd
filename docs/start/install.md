@@ -122,7 +122,7 @@ You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and networ
 git clone https://github.com/stackumi/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-cargo install cargo-component --locked   # builds the JavaScript runner; compiles from source
+cargo install cargo-component --locked --version 0.21.1   # builds the JavaScript runner; compiles from source
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
@@ -156,7 +156,7 @@ Without them the server still starts. It omits a language tier whose runner is m
 | Everything | `make build-all` | Host, example verbs and both runners. |
 | The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
 
-`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools`, `cargo-component`, `wac` and `wkg`, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
+`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
 If you use [mise](https://mise.jdx.dev), `mise.toml` in the repository pins the same toolchain.
 

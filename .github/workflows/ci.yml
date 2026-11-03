@@ -260,7 +260,8 @@ jobs:
       # runs in under a second.
       #
       # cargo-component is pinned to ONE version in every install in this file and in the
-      # Dockerfile (`make check-toolchain-pin` fails on any disagreement). This step's output
+      # Dockerfile (`make check-toolchain-pin` fails on any disagreement), and in the install
+      # commands README.md and docs/ show (`make bootstrap-test`). This step's output
       # is diffed byte-for-byte against a committed file, so a tool release must not be able
       # to turn it red. A deliberate cargo-component bump moves every pin and regenerates the
       # bindings in the same change.

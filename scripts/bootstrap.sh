@@ -41,30 +41,33 @@ cargo --version
 rustc --version
 
 # ---------------------------------------------------------------------------
-# WebAssembly component tooling
-#   - wasm-tools      : validate / inspect / compose components
-#   - cargo-component : build Rust -> WASI 0.2 components
-#   - wac             : declarative component composition
-#   - wkg             : fetch/publish WIT packages & components to OCI registries
+# WebAssembly component tooling, each at one pinned version, installed with --locked
+#   - cargo-component : build Rust -> WASI 0.2 components (pinned in ci.yml, below)
+#   - wasm-tools      : validate / inspect components; `make sdk-abi-check` diffs its output
+#                       against committed goldens (pinned in mise.toml)
 # Prefer prebuilt binaries (cargo-binstall) to avoid long source builds.
 # ---------------------------------------------------------------------------
 say "WASM component tooling"
 if ! command -v cargo-binstall >/dev/null 2>&1; then
   echo "    (tip: install cargo-binstall for fast prebuilt installs)"
 fi
-# install_tool BINARY [CRATE]: the crate defaults to the binary's name.
-install_tool() {
-  local bin="$1" crate="${2:-$1}"
-  if command -v "$bin" >/dev/null 2>&1; then echo "    $bin: present"; return; fi
-  if command -v cargo-binstall >/dev/null 2>&1; then
-    cargo binstall -y "$crate"
+# install_pinned BINARY VERSION: present at that version, else installed at it.
+install_pinned() {
+  local bin="$1" ver="$2"
+  if command -v "$bin" >/dev/null 2>&1 && [ "$("$bin" --version | awk '{print $2}')" = "$ver" ]; then
+    echo "    $bin: present ($ver)"
+  elif command -v cargo-binstall >/dev/null 2>&1; then
+    cargo binstall -y --locked "$bin@$ver"
   else
-    cargo install "$crate"
+    cargo install --locked --version "$ver" "$bin"
   fi
 }
-install_tool wasm-tools
-install_tool wac wac-cli
-install_tool wkg
+WASM_TOOLS_VERSION="$(sed -n 's/^wasm-tools = "\([0-9.]*\)".*/\1/p' mise.toml | head -n 1)"
+if [ -z "$WASM_TOOLS_VERSION" ]; then
+  echo "could not read the wasm-tools pin from mise.toml" >&2
+  exit 1
+fi
+install_pinned wasm-tools "$WASM_TOOLS_VERSION"
 
 # cargo-component is pinned to the version CI uses (the "Install cargo-component" step in
 # .github/workflows/ci.yml): `make check-bindings` diffs its output against committed files.
@@ -73,14 +76,7 @@ if [ -z "$CARGO_COMPONENT_VERSION" ]; then
   echo "could not read the cargo-component pin from .github/workflows/ci.yml" >&2
   exit 1
 fi
-if command -v cargo-component >/dev/null 2>&1 \
-   && [ "$(cargo-component --version | awk '{print $2}')" = "$CARGO_COMPONENT_VERSION" ]; then
-  echo "    cargo-component: present ($CARGO_COMPONENT_VERSION)"
-elif command -v cargo-binstall >/dev/null 2>&1; then
-  cargo binstall -y --locked "cargo-component@$CARGO_COMPONENT_VERSION"
-else
-  cargo install --locked --version "$CARGO_COMPONENT_VERSION" cargo-component
-fi
+install_pinned cargo-component "$CARGO_COMPONENT_VERSION"
 
 # ---------------------------------------------------------------------------
 # Gate tools, all pinned in mise.toml: gitleaks (the pre-commit scan and `make secrets-scan`),

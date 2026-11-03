@@ -71,6 +71,25 @@ ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 [ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
   && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"
 
+# Every cargo install in bootstrap.sh names a version and --locked. wasm-tools comes from mise.toml's pin.
+# shellcheck disable=SC2016 # the literal text is what we look for
+unpinned=$(code "$B" | grep -E 'cargo (b)?install ' | grep -vE -- '--locked.*(--version "\$ver"|"\$bin@\$ver")' || true)
+[ -z "$unpinned" ] && ok "every cargo install in bootstrap.sh is --locked at a pinned version" \
+  || bad "bootstrap.sh has an install without --locked and a pinned version: $unpinned"
+wt=$(mise_ver wasm-tools)
+# shellcheck disable=SC2016
+[ -n "$wt" ] && grep -qF 'install_pinned wasm-tools "$WASM_TOOLS_VERSION"' "$B" \
+  && grep -qF "sed -n 's/^wasm-tools = " "$B" \
+  && ok "bootstrap.sh installs wasm-tools at mise.toml's pin ($wt)" \
+  || bad "bootstrap.sh does not install wasm-tools at mise.toml's pin ('$wt')"
+# The install commands the README and the docs show carry CI's cargo-component pin.
+D=${RESTACT_TEST_DOCS_ROOT:-.}
+docs_cc=$(ci_pin cargo-component)
+doc_bad=$(grep -rnE 'cargo install cargo-component' "$D/README.md" "$D/docs" --include='*.md' \
+  | grep -vE -- "--locked --version $docs_cc( |\$)" || true)
+[ -n "$docs_cc" ] && [ -z "$doc_bad" ] && ok "README.md and docs/ install cargo-component --locked --version $docs_cc" \
+  || bad "a documented cargo-component install is not --locked --version '$docs_cc': $doc_bad"
+
 # cargo-component has one version, pinned at every ci.yml install; bootstrap reads the first. A format change in ci.yml is reported apart from
 # a bootstrap failure; then bootstrap.sh's own extraction (--print-ci-pins) must return that same value.
 ci_cc_n=$(grep -cE '^ *tool: cargo-component@' "$CI")
