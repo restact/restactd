@@ -10,9 +10,7 @@ summary: >-
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
 Proposed 2026-10-17; accepted 2026-10-21 (Chris), restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
-adopted amendments ([board/board-report.md](board/board-report.md); votes in
-[board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
-[board/c9-review.md](board/c9-review.md)).
+adopted amendments and Chris's rulings of the same day, C1 to C9.
 
 **Implementation (2026-10-26).** Steps 1a (restact#370), 1b-i (the probe), 1b-ii (the guard, restact#292
 and #371) and 1c (restact#373) are implemented. Steps 1d and restact#213 are not.
@@ -230,7 +228,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     (`registry.rs:547`): the binding gate, the coupled-`DELETE` cascade (D6), this probe, the reown
     selection (D6) and audit item 3. There is no second anchor definition. (A
     `Registry::anchored_under(prefix)` built on it is a suggested shape, not a decision.)
-  - **PostgreSQL.** The statement is the board's bounded form (A-engineer-r1-1), with the foreign
+  - **PostgreSQL.** The statement is the board's bounded form, with the foreign
     row's path and owner added to the select list for the log line:
 
     ```sql
@@ -556,7 +554,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 - **(e) An allowlist of operator-configured creation roots.** It is coarse and was already weighed
   and set aside in ADR-0085.
 - **(f) Admit a writer who owns X's nearest existing ancestor**, even above foreign objects. Left
-  out of phase 1 (ballot B4-B, 5–1) and recorded as a design input to the parent-authority issue
+  out of phase 1 (by a 5–1 board vote) and recorded as a design input to the parent-authority issue
   (H2), where consent from the owners below can be designed with the `create` action.
 
 **Q2. Must ancestor dispatch be owned or consented to at dispatch time?**
@@ -589,7 +587,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 but clients could not tell an old, claimable server from a new one, and a new 409 on data-plane
 PUT is client-observable (the ADR-0085 precedent). An independent optional token would let a
 coupled server skip the guard. The required companion token avoids both problems. Advertising it on
-a host with no authentication, where the guard is skipped, was rejected (ballot B6-B): the token
+a host with no authentication, where the guard is skipped, was rejected by the board: the token
 would then promise a refusal the host never makes.
 
 **Q5. Migration.** Refusing at boot when a claimed ancestor exists, or re-owning it automatically,
@@ -714,8 +712,8 @@ advertise `ancestor-creation-guard`; without that companion the server predates 
 - D1 fixes the order in which a tree with more than one owner may be built: the ancestor first,
   then other principals' objects beneath it. A client that creates objects under a path before the
   principal meant to own that path has created it causes that principal's later create to be
-  refused (409 `ancestor-claim`). Every hierarchy sampled in memo B
-  ([board/research-memo-B.md](board/research-memo-B.md)) imposes the same parent-first order.
+  refused (409 `ancestor-claim`). Every hierarchy in the board's prior-art survey imposes the same
+  parent-first order.
 - The #631 plant becomes a denial instead of a hijack: the real owner's creation of
   `ws/<id>` is refused instead of silently admitting bob. That is visible and leaks nothing, but it
   is still a denial (residual H3).
@@ -995,6 +993,4 @@ restact#292, restact#213, restact#285, restact#291, restact#205, restact#307, re
 restact#371, restact#373, restact#378, restact#380, restact#388, stackumi/stackumi#631,
 stackumi/stackumi#603. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
 ADR-0052, ADR-0060, ADR-0062, ADR-0079, ADR-0085, ADR-0087, ADR-0095, ADR-0100, ADR-0109, ADR-0110,
-ADR-0111, ADR-0112, ADR-0113. RFC 4918 §9.7.1. Expert-board record:
-[board/board-report.md](board/board-report.md), [board/votes.md](board/votes.md) and the papers
-under [board/](board/).
+ADR-0111, ADR-0112, ADR-0113. RFC 4918 §9.7.1.

@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(body_string(resp).await, "INSIDE");
     }
 
-    /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
+    /// `spec/` is not a safelisted directory: the ADRs are not served
     /// same-origin, whether or not the file exists, and its listing is refused too.
     #[tokio::test]
     async fn repo_doc_in_refuses_spec_even_when_it_exists() {
