@@ -36,7 +36,9 @@ Storage is the `Store` trait in `host/src/store.rs` (property values are typed `
 (`RESTACT_DATA_DIR`: content-addressed blobs, `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`), which Postgres reuses for its per-node snapshot-read locks (`pg/coordinator.rs`; the cross-node write locks there are advisory locks). Snapshot reads take the same stripes, deduped and in ascending order, through `lock_set_for`.
+fixed striped array (`coordinator.rs`); Postgres keeps a striped array of its own for its
+per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
+locks). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,

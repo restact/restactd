@@ -59,8 +59,8 @@ use crate::wasm_exec::InvokeError;
 /// `with_locks` acquires MULTIPLE keys in **sorted order** (deadlock-free, the
 /// `persist_atomic` pattern); any implementation must honor that ordering.
 pub trait Coordinator: Send + Sync {
-    /// Get-or-create the single-key lock guarding `key`'s snapshot read. In-process
-    /// this is an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
+    /// The single-key lock (a stripe) guarding `key`'s snapshot read. In-process this is
+    /// an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
     /// — a snapshot SELECT is atomic, so the read needs no cross-node lock (the
     /// write commit in [`with_locks`](Self::with_locks) is what serializes writers).
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>>;
@@ -71,13 +71,13 @@ pub trait Coordinator: Send + Sync {
     /// itself when they collide, and takes the stripes in a different order than
     /// [`with_locks`](Self::with_locks) does, which can deadlock against a concurrent
     /// writer. A caller locks the returned mutexes front to back, once each, and holds
-    /// them across its reads. An implementation whose `lock_for` does not map keys through
-    /// `stripe_index` must override this. The default orders by the in-process stripe index (what
-    /// `with_locks` sorts by) and dedupes by identity; like `lock_for` it takes no
-    /// cross-process or cross-node lock.
+    /// them across its reads. The default orders by [`LockStripes::stripe_index`] (the order
+    /// the in-process `with_locks` takes stripes in) and dedupes by identity; an
+    /// implementation whose `lock_for` does not map keys through `LockStripes` must override
+    /// it. Like `lock_for` it takes no cross-process or cross-node lock.
     fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
         let mut by_stripe: Vec<(usize, &str)> =
-            keys.iter().map(|k| (InProcessCoordinator::stripe_index(k), *k)).collect();
+            keys.iter().map(|k| (LockStripes::stripe_index(k), *k)).collect();
         // (stripe, key) is a total order, so the result does not depend on input order.
         by_stripe.sort_unstable();
         let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
@@ -547,9 +547,15 @@ pub(crate) fn wants_cross_process_locks(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::store::MemStore;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
     #[test]
     fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
-        let stripes = super::LockStripes::new();
+        let stripes = LockStripes::new();
         let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
         for n in 0..10_000 {
             let m = stripes.lock_for(&format!("bound/{n}"));
@@ -557,14 +563,8 @@ mod tests {
                 distinct.push(m);
             }
         }
-        assert!(distinct.len() <= super::LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+        assert!(distinct.len() <= LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
     }
-
-    use super::*;
-    use crate::store::MemStore;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
 
     fn coord() -> InProcessCoordinator {
         InProcessCoordinator::new(Arc::new(MemStore::new()))

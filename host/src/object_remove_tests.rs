@@ -1526,6 +1526,8 @@ mod snapshot_stripes_955 {
             self.lock_for_keys.lock().unwrap().clone()
         }
     }
+    // `lock_set_for` is not forwarded, so these tests exercise the trait default; a coordinator
+    // that overrides it needs its own cell.
     impl Coordinator for Tap {
         fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
             self.lock_for_keys.lock().unwrap().push(key.to_string());

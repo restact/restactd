@@ -3,8 +3,8 @@
 //!
 //! * `lock_for` / `lock_set_for` — the snapshot-read locks. A snapshot SELECT is atomic,
 //!   so a per-node mutex is sufficient here (the cross-node guarantee is in `with_locks`);
-//!   they are the same fixed stripe array as in-process (bounded memory, the trait's
-//!   default `lock_set_for`).
+//!   they come from a fixed stripe array of its own (`LockStripes`), as in-process
+//!   (bounded memory, the trait's default `lock_set_for`).
 //! * `with_locks` — holds a `pg_advisory_lock` per key on ONE connection across the
 //!   (synchronous) write body. The body's `PgStore` reads/writes go through the pool
 //!   on OTHER connections while the lock is held, so two nodes writing the same object
