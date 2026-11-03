@@ -90,7 +90,7 @@ www-authenticate: Bearer
 {"detail":"authentication required to mutate on this server","restact_code":"unauthorized","restact_verb":"","status":401,"title":"Unauthorized","type":"about:blank"}
 ```
 
-Object properties are always strings. You will store counts as strings and convert them in the verbs.
+A property can hold any JSON value, so the click count in the next step is stored as a number.
 
 ## 4. Count clicks with an action
 
@@ -102,8 +102,8 @@ cat > visit.js <<'EOF'
 function invoke(input) {
   const url = obj.get("url");
   if (!url) throw new Error("this link has no url");
-  const clicks = Number(obj.get("clicks") ?? "0") + 1;
-  obj.set("clicks", String(clicks));
+  const clicks = (obj.get("clicks") ?? 0) + 1;
+  obj.set("clicks", clicks);
   return { url, clicks };
 }
 EOF
@@ -139,7 +139,7 @@ curl localhost:8080/v1/links/rust-book
 ```
 
 ```json
-{"clicks":"2","tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
+{"clicks":2,"tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
 ```
 
 ## 5. Search the collection
@@ -159,7 +159,7 @@ function invoke(input) {
     title: o.properties.title,
     url: o.properties.url,
     tag: o.properties.tag,
-    clicks: Number(o.properties.clicks ?? "0"),
+    clicks: o.properties.clicks ?? 0,
   }));
 }
 EOF
