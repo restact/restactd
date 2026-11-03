@@ -460,6 +460,10 @@ fn every_registered_check_has_exactly_one_row() {
 fn no_row_names_a_section_its_document_lacks() {
     let mut bad = Vec::new();
     for r in CHECK_DOCS {
+        // Only `Restactd` rows (behaviour no draft defines yet) are exempt; their section is a token.
+        if r.doc == Doc::Restactd {
+            continue;
+        }
         let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h);
         let heads = heads.unwrap_or_else(|| panic!("no heading list for document {}", r.doc.slug()));
         if !heads.contains(&r.section) {
@@ -685,5 +689,47 @@ fn the_limit_checks_are_core_limits() {
     for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
+    }
+}
+
+// ---- restactd-defined checks (behaviour no draft defines yet) ---------------------------------
+
+/// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
+/// The section is the feature token the check is gated on in `main.rs`.
+const RESTACTD_ROWS: [(&str, &str); 2] = [("OPT/ADMIN-RESET-01", "admin-reset"), ("OPT/OPS-LIST-01", "operations-listing")];
+
+#[test]
+fn the_restactd_document_has_the_slug_restactd() {
+    assert_eq!(Doc::Restactd.slug(), "restactd");
+}
+
+#[test]
+fn exactly_the_allowlisted_checks_are_restactd_defined() {
+    let mut got: Vec<(&str, &str)> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::Restactd).map(|r| (r.id, r.section)).collect();
+    got.sort_unstable();
+    let mut want = RESTACTD_ROWS.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want);
+    for (id, token) in RESTACTD_ROWS {
+        assert_eq!(check_label(id), format!("restactd §{token}"));
+    }
+}
+
+#[test]
+fn the_core_profile_excludes_restactd_rows() {
+    for (id, _) in RESTACTD_ROWS {
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        assert!(Profile::Full.includes(id), "the default run still runs {id}");
+    }
+}
+
+/// The heading exemption is for `Restactd` rows only: no other document has a section outside
+/// its heading list, and no heading list exists for `restactd`.
+#[test]
+fn only_restactd_rows_are_exempt_from_the_heading_rule() {
+    assert!(SPEC_HEADINGS.iter().all(|(slug, _)| *slug != "restactd"));
+    for r in CHECK_DOCS.iter().filter(|r| r.doc != Doc::Restactd) {
+        let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h).unwrap_or(&[]);
+        assert!(heads.contains(&r.section), "{} / {:?} needs an exact heading of {}", r.id, r.section, r.doc.slug());
     }
 }

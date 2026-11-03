@@ -134,7 +134,7 @@ assert_core_profile() {
   grep -qE '^ +(PASS|FAIL|SKIP|WARN) CORE/DISC-01 ' "$out" || { echo "FAIL ($1): --profile core did not list CORE/DISC-01"; RC=1; }
   # Membership is decided by the printed label alone: no result line may carry an extension's
   # label (the id prefix says nothing, e.g. OPT/EVENT-RESERVED-NAMES is a core rule).
-  if grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -qE ' (objects|events|delegation|connectors|presentation) §'; then
+  if grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -qE ' (objects|events|delegation|connectors|presentation|restactd) §'; then
     echo "FAIL ($1): --profile core listed a check labelled with an extension document"; RC=1
   fi
   for ext in AUTHZ/DELEG- OPT/ADMIN-REOWN OPT/OBJLIST OPT/OBJBIND; do
