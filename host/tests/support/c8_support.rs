@@ -100,7 +100,12 @@ static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// mutex alone no longer serializes anything (#874). Both drop together when the boot returns.
 fn boot_guard() -> (std::sync::MutexGuard<'static, ()>, std::fs::File) {
     let m = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let f = std::fs::File::create(std::env::temp_dir().join("restactd-c8-boot.lock")).expect("create the boot lock file");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("restactd-c8-boot.lock"))
+        .expect("open the boot lock file");
     f.lock().expect("take the boot file lock");
     (m, f)
 }

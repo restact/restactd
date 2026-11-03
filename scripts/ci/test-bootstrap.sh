@@ -23,7 +23,7 @@ want="actionlint cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
 # `mise install …` line: the real one, not an echo hint.
-installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sorted)
+installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sed 's#"aqua:[^"]*/\([a-z-]*\)"#\1#' | sorted)
 [ "$installed" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh runs mise install for: $installed" \
   || bad "bootstrap.sh 'mise install' installs '$installed', want '$(echo "$want" | sorted)'"
 # `for t in …; do` check loop.
@@ -31,7 +31,7 @@ checked=$(code "$B" | sed -n 's/^[[:space:]]*for t in \(.*\); do[[:space:]]*$/\1
 [ "$checked" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh checks: $checked" \
   || bad "bootstrap.sh checks '$checked' in its tool loop, want '$(echo "$want" | sorted)'"
 for t in $want; do
-  grep -qE "^$t = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
+  grep -qE "^\"?([a-z]+:[a-z/-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
 # Python gates: every real pip install line installs the pinned requirements file, which names both packages.
@@ -45,7 +45,7 @@ pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirement
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
 
 # Versions: mise.toml must equal the CI pin.
-mise_ver() { sed -n "s/^$1 = \"\\([0-9.]*\\)\".*/\\1/p" "$M" | head -n 1; }
+mise_ver() { sed -n "s/^\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\} = \"\([0-9.]*\)\".*/\2/p" "$M" | head -n 1; }
 ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
 ci_nx=$(ci_pin cargo-nextest)
 [ -n "$ci_nx" ] && [ "$(mise_ver cargo-nextest)" = "$ci_nx" ] \

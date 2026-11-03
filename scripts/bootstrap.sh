@@ -84,14 +84,14 @@ fi
 
 # ---------------------------------------------------------------------------
 # Gate tools, all pinned in mise.toml: gitleaks (the pre-commit scan and `make secrets-scan`),
-# cargo-deny (`make deny`), the shellcheck linter (`make plugins-check`), node (`make js-test`,
+# cargo-deny (`make deny`), cargo-nextest (`make host-tests`), the shellcheck linter (`make plugins-check`), node (`make js-test`,
 # scripts/oidc-test.sh), and actionlint + zizmor (`make workflow-lint`). Python's PyYAML and jsonschema serve `make openapi-validate` and
 # `make plugins-check`.
 # ---------------------------------------------------------------------------
 say "Gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor)"
 if command -v mise >/dev/null 2>&1; then
   mise trust --quiet mise.toml
-  mise install gitleaks cargo-deny cargo-nextest shellcheck node actionlint zizmor
+  mise install gitleaks cargo-deny "aqua:nextest-rs/nextest/cargo-nextest" shellcheck node actionlint zizmor
 else
   echo "    mise not found: install it from https://mise.jdx.dev and re-run, or install the versions"
   echo "    pinned in mise.toml (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor) by hand."

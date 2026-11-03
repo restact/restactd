@@ -5,7 +5,7 @@
 # (`make build-runners build-examples`); this script then requires them, so a missing
 # runner/example is a failure, never a skip.
 #
-#   * --no-fail-fast: every part runs, so one red test does not hide the rest; the exit code is the worst part's.
+#   * --no-fail-fast: every part runs, so one red test does not hide the rest; the exit code is the last failing part's.
 #   * lib + bins + doctests stay on `cargo test` (nextest cannot run doctests; the lib is one binary).
 #   * Every integration binary runs in ONE `cargo nextest run --profile ci` (#874): one process per test and
 #     the binaries overlapping, instead of ~100 binaries one after another. .config/nextest.toml carries the
@@ -39,10 +39,19 @@ done
 
 # nextest's group filters (.config/nextest.toml) must name exactly the thread-pins.sh binaries.
 python3 - "${SERIAL[*]}" "${FOUR[*]}" "${FIXED_PORT[*]}" <<'PY' || exit 2
-import re, sys, tomllib
+import re, sys
+try:
+    import tomllib
+except ImportError:
+    print("host-tests: python3 tomllib (3.11+) is required", file=sys.stderr); sys.exit(2)
 want = {"serial": sys.argv[1].split(), "four": sys.argv[2].split(), "fixed-port": sys.argv[3].split()}
 got = {g: [] for g in want}
-for o in tomllib.load(open(".config/nextest.toml", "rb"))["profile"]["ci"]["overrides"]:
+one = r"binary\(=[^)]+\)"
+for o in tomllib.load(open(".config/nextest.toml", "rb"))["profile"]["default"]["overrides"]:
+    if "test-group" not in o:
+        continue  # e.g. a slow-timeout override: not a group
+    if not re.fullmatch(one + r"( \| " + one + ")*", o["filter"]):
+        print(f"host-tests: .config/nextest.toml filter {o['filter']!r} must be only binary(=name) joined by ' | '", file=sys.stderr); sys.exit(1)
     got.setdefault(o["test-group"], []).extend(re.findall(r"binary\(=([^)]+)\)", o["filter"]))
 bad = [g for g in got if sorted(got[g]) != sorted(want.get(g, []))]
 for g in bad:
@@ -50,8 +59,9 @@ for g in bad:
 sys.exit(1 if bad else 0)
 PY
 
+nx_ver=$(sed -n 's/^"aqua:nextest-rs\/nextest\/cargo-nextest" = "\([0-9.]*\)".*/\1/p' mise.toml)
 cargo nextest --version >/dev/null 2>&1 || {
-  echo "host-tests: cargo-nextest is missing; install the version pinned in mise.toml (mise install cargo-nextest, or cargo install cargo-nextest --locked --version <that version>)" >&2
+  echo "host-tests: cargo-nextest is missing; install the pinned $nx_ver: mise install aqua:nextest-rs/nextest/cargo-nextest (or cargo install cargo-nextest --locked --version $nx_ver)" >&2
   exit 2
 }
 
