@@ -823,12 +823,17 @@ fn deploy_verb_tool(
         ("event", "event publishing"),
         ("llm", "the llm connector capability"),
     ] {
+        let extra = if key == "llm" {
+            " A verb deployed before the server offered llm-connector has no llm, and this tool cannot grant it; redeploy it with POST /v1/modules."
+        } else {
+            ""
+        };
         properties.insert(
             key.to_string(),
             serde_json::json!({
                 "type": "string",
                 "enum": ["deny"],
-                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.")
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.{extra}")
             }),
         );
     }

@@ -2398,7 +2398,12 @@ mod tests {
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
             .expect("seed budget state");
 
-        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        // The verb is only granted `llm` when the host offers the connector.
+        match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+            crate::egress::EgressBoot::On { config, .. } => inner.set_egress_config(config),
+            other => panic!("expected the feature to configure, got {other:?}"),
+        }
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
@@ -2410,6 +2415,7 @@ mod tests {
             });
         }"#;
         pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
+        assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
 
         let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
         let err = pe

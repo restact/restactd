@@ -333,7 +333,7 @@ would only re-open the disclosure.
   round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
   does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
   `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
-  replacement is undecided and tracked in stackumi#690.
+  replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
   a cursor across invocations fails until the cursor is cleared if the key is regenerated (a
   restored Fs checkpoint, a deleted key) or its effective ordering flips (a policy change on the
@@ -388,4 +388,4 @@ unchanged round trip. Python tier: no query bridge.
 
 ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,
 ADR-0070, ADR-0077, ADR-0119; Objects draft §Object Data Access; draft §Collections; restact#261, restact#291,
-restact#380, stackumi#690; RFC 8439.
+restact#380; RFC 8439.

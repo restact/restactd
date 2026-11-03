@@ -1460,7 +1460,8 @@ Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and 
 `ALLOW_VERB_ADMIN`: `runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes
 only `invoker=1`), `exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse
 time, because the host reads an unknown value as unset and a swallowed "grant" would be
-confidently false.
+confidently false. A verb deployed before the server offered `llm-connector` has no `llm`, and the bridge
+cannot grant it; redeploy it with `POST /v1/modules`.
 
 **The withhold for object data is `object_data`, not `object`.** The host's query parameter is
 `object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be

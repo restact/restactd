@@ -397,7 +397,7 @@ PR #410 and stackumi/restact-specs#13):
 
 - **Breaking for verbs.** A verb that publishes `onCreate`, `onChange`, `onDelete` or `gap` gets
   403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets `invalid-input` (422). Known
-  callers: stackumi's anchor publishes, about 85 (brief 0, stackumi/stackumi#687). No shipped verb
+  callers: stackumi's anchor publishes, about 85 (brief 0). No shipped verb
   or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
   an object. Three host tests publish `onChange` from a JavaScript guest
   (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
@@ -544,7 +544,7 @@ Black-box:
 
 Each brief is test-engineer first, then the implementer, then code-reviewer, on both backends.
 
-0. **stackumi, before brief 2 merges** (stackumi/stackumi#687). Add `invalidate` to the client's
+0. **stackumi, before brief 2 merges.** Add `invalidate` to the client's
    `EVENT_NAMES` (`client/src/subscribe.ts`), switch every verb's anchor `publish(…, "onChange", …)`
    to `invalidate`, and update `docs/cookbook.md` and `docs/catalog-patterns.md`. It works against
    today's host, so it can land first.
@@ -590,8 +590,7 @@ The byte bounds on published events (restact#645) settled these points in D3's l
 
 ## References
 
-restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221,
-stackumi/stackumi#687.
+restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221.
 ADR-0011, ADR-0039, ADR-0045, ADR-0066, ADR-0083, ADR-0100, ADR-0108, ADR-0109, ADR-0110, ADR-0111,
 ADR-0116, ADR-0118. Events draft §Events, Triggers, and Scheduling, §Publishing events, §Delivering events to clients (SSE), §Verb
 subscriptions; Delegation draft §Path-scoped sub-tokens; draft §Authorization, §Execution identity, §Security
