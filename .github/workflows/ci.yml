@@ -74,6 +74,12 @@ on:
     # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      lanes:
+        # A soak of RESTACT_LANES=3 without flipping the repository variable for every PR (restact#872).
+        description: "RESTACT_LANES for the suites step: 1 or 3 (empty = the RESTACT_CI_LANES variable, else 1)"
+        type: string
+        default: ''
 
 # Least privilege: every job only reads the repo (checkout). No job pushes, comments or
 # publishes; release.yml and docker.yml carry their own, wider grants.
@@ -484,7 +490,7 @@ jobs:
       - name: black-box suites (scripts/ci/lanes.sh)
         timeout-minutes: 55
         env:
-          RESTACT_LANES: ${{ vars.RESTACT_CI_LANES || '1' }}
+          RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
