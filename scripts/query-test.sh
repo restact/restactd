@@ -476,8 +476,8 @@ code "[worker] the server still lists (it holds the key in memory)" 200 "$B/v1?p
 code "[worker] and still accepts its own earlier token"             200 "$B/v1?pageSize=1&pageToken=$ITOK"
 KEEP_DATA=1 start_host RESTACT_ISOLATION=process || exit 1
 if [ -f "$KEYFILE" ]; then
-  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
-  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(stat -c %a "$KEYFILE"), want 600"
+  [ "$(file_size "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
+  [ "$(file_mode "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(file_mode "$KEYFILE"), want 600"
 else
   bad "[worker] a restart must re-create $KEYFILE"
 fi

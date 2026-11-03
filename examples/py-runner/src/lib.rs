@@ -383,7 +383,7 @@ fn as_text(v: Option<ObjectRef<'_>>) -> String {
 
 /// ADR-0136 D1: a stored `property-value` as the Python object a script expects. `text` is a
 /// `str`; `json` is parsed (int stays int, bool stays bool, object is a dict).
-fn pv_to_monty(v: object::PropertyValue) -> MontyObject {
+fn pv_to_monty(v: object::PropertyValue) -> Result<MontyObject, InvocationError> {
     fn conv(v: serde_json::Value) -> MontyObject {
         use serde_json::Value as J;
         match v {
@@ -396,14 +396,25 @@ fn pv_to_monty(v: object::PropertyValue) -> MontyObject {
         }
     }
     match v {
-        object::PropertyValue::Text(t) => MontyObject::string(t),
-        // The host stores canonical JSON it admitted; a text it cannot re-read is surfaced as the string.
-        object::PropertyValue::Json(j) => serde_json::from_str(&j).map(conv).unwrap_or_else(|_| MontyObject::string(j)),
+        object::PropertyValue::Text(t) => Ok(MontyObject::string(t)),
+        // The host stores canonical JSON it admitted; a text it cannot re-read is `invalid-input`
+        // (never a `str`, which a read-modify-write would store back as a string; restact#859).
+        object::PropertyValue::Json(j) => serde_json::from_str(&j)
+            .map(conv)
+            .map_err(|_| err("invalid-input", "a stored json property value could not be parsed")),
     }
 }
 
-fn opt_pv_to_obj(v: Option<object::PropertyValue>) -> MontyObject {
-    v.map(pv_to_monty).unwrap_or_else(MontyObject::none)
+fn opt_pv_to_obj(v: Option<object::PropertyValue>) -> Result<MontyObject, InvocationError> {
+    v.map(pv_to_monty).unwrap_or_else(|| Ok(MontyObject::none()))
+}
+
+/// A value-or-error conversion as the script sees it: the value, or a raised host error.
+fn conv_result(r: Result<MontyObject, InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(v) => ExtFunctionResult::Return(v),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
 }
 
 /// A script value leaving as a `property-value`: a `str` is `text`, anything else its JSON.
@@ -649,13 +660,13 @@ fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
 /// `.path`, `.properties` (a dict of the caller-readable values) and `.order_value`;
 /// `.cursor` is None once the result set is exhausted, else a value to pass straight
 /// back as `cursor=`. Every instance gets its own id so no two rows alias.
-fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
+fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x100);
     let id = || MontyUuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut rows = Vec::with_capacity(p.objects.len());
     for row in p.objects {
         let props = MontyObject::dict(
-            row.properties.into_iter().map(|(k, v)| (MontyObject::string(k), pv_to_monty(v))),
+            row.properties.into_iter().map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o))).collect::<Result<Vec<_>, _>>()?,
         );
         rows.push(MontyObject::class_instance(
             host_class("QueryRow", QUERY_ROW_CLASS),
@@ -663,7 +674,7 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
             [
                 (MontyObject::string("path"), MontyObject::string(row.path)),
                 (MontyObject::string("properties"), props),
-                (MontyObject::string("order_value"), pv_to_monty(row.order_value)),
+                (MontyObject::string("order_value"), pv_to_monty(row.order_value)?),
             ],
         ));
     }
@@ -678,11 +689,11 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
         ),
         None => MontyObject::none(),
     };
-    MontyObject::class_instance(
+    Ok(MontyObject::class_instance(
         host_class("QueryPage", QUERY_PAGE_CLASS),
         id(),
         [(MontyObject::string("objects"), MontyObject::list(rows)), (MontyObject::string("cursor"), cursor)],
-    )
+    ))
 }
 
 fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
@@ -765,7 +776,7 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
         Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
-            ExtFunctionResult::Return(query_page_to_monty(page))
+            conv_result(query_page_to_monty(page))
         }
         Err(m) => invalid_input(m),
     }
@@ -920,8 +931,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_pv_to_obj(object::get(&n)))),
-        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_pv_to_obj(object::get_at(&p, &n)))),
+        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| conv_result(opt_pv_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| conv_result(opt_pv_to_obj(object::get_at(&p, &n)))),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
         "set" if on(OBJ_INSTANCE) => set_call(function_name, args),
@@ -1541,6 +1552,90 @@ mod tests {
         let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
         assert_eq!(e.code, "forbidden", "{e:?}");
         assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
+    }
+
+    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
+    /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
+    /// (which a read-modify-write would store back as a string). The host never emits one today,
+    /// so the double supplies it verbatim.
+    #[test]
+    fn an_unparsable_json_property_value_raises_invalid_input() {
+        use super::test_host::set_json;
+        for (label, bad) in [("truncated", "{\"a\":"), ("garbage", "not json"), ("empty", "")] {
+            for read in ["obj.get('k')", "obj.get_at('p', 'k')"] {
+                set_json(Some(bad));
+                take_calls();
+                // Uncaught: the invocation fails with the code.
+                let src = format!("def invoke(i):\n    return {read}\n");
+                let e = run(src.as_bytes(), b"").expect_err(&format!("{label} {read}: returned a value instead of failing"));
+                assert_eq!(e.code, "invalid-input", "{label} {read}: {e:?}");
+                // Caught: the script sees an exception naming the code, not a str.
+                let src = format!(
+                    "def invoke(i):\n    try:\n        v = {read}\n        return 'no-error:' + str(v)\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+                );
+                let out = String::from_utf8(run(src.as_bytes(), b"").unwrap()).unwrap();
+                assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label} {read}: {out}");
+            }
+        }
+        set_json(None);
+    }
+
+    /// restact#859: reading an unparsable `json` value and writing it back must fail before any
+    /// `set`, so the JSON text is never stored back as a string.
+    #[test]
+    fn a_read_modify_write_of_an_unparsable_json_value_never_writes() {
+        use super::test_host::set_json;
+        set_json(Some("{\"a\":"));
+        take_calls();
+        let e = run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        let calls = take_calls();
+        assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
+        set_json(None);
+    }
+
+    /// restact#859: `query_page_to_monty` converts both row property-values and the row's
+    /// order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
+    /// `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
+    #[test]
+    fn a_query_page_with_an_unparsable_json_value_raises_invalid_input() {
+        use super::{object, query_page_to_monty};
+        let page = |props: &str, order: &str| object::QueryPage {
+            objects: vec![crate::bindings::rest_act::plugin::object::QueryObject {
+                path: "p/1".into(),
+                properties: vec![("k".into(), object::PropertyValue::Json(props.into()))],
+                order_value: object::PropertyValue::Json(order.into()),
+            }],
+            cursor: None,
+        };
+        for bad in ["{\"a\":", "not json", ""] {
+            let e = query_page_to_monty(page(bad, "1")).expect_err(&format!("property {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "property {bad:?}: {e:?}");
+            let e = query_page_to_monty(page("1", bad)).expect_err(&format!("order-value {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "order-value {bad:?}: {e:?}");
+        }
+        // Control: valid json in both converts.
+        assert!(query_page_to_monty(page("{\"a\":1}", "2")).is_ok());
+    }
+
+    /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
+    /// `text` value stays a `str`.
+    #[test]
+    fn a_valid_json_property_value_still_round_trips() {
+        use super::test_host::{set_json, set_text};
+        set_json(Some("{\"b\":true,\"l\":[1,2],\"n\":5}"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "[true,true,2]");
+        take_calls();
+        run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").unwrap();
+        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("object::set", &["k", "json:{\"b\":true,\"l\":[1,2],\"n\":5}"])]);
+        set_json(None);
+        set_text(Some("plain"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    return obj.get('k')\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "plain");
+        set_text(None);
     }
 
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
