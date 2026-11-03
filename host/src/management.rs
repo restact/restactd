@@ -734,6 +734,11 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
+    // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
+    if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "upload parameters may not contain U+0000".into(), "");
+    }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
@@ -1546,6 +1551,14 @@ fn property_op_locked(
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
         if let Some(resp) = route_too_long(state, route) {
             return resp;
+        }
+    }
+    // #863: a JSON body holding U+0000 is refused before the existence lookup (it is the caller's own input).
+    if matches!((prop, method), ("policy", &Method::PUT) | ("props", &Method::PUT) | ("rollback", &Method::POST)) {
+        if let Err(e) = crate::strict_json::from_slice(&body) {
+            if crate::strict_json::is_nul_refusal(&e) {
+                return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), route);
+            }
         }
     }
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a

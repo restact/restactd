@@ -80,10 +80,11 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
 /// (review C1/C2). MOD-S10: the `@` check is per-SEGMENT (not just leading), so a
-/// path like `foo/@bar` is rejected too — matching the draft's "a segment beginning
+/// path like `foo/@bar` is rejected too; a path containing U+0000 is refused (#863) — matching the draft's "a segment beginning
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains('\0')
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
 }
 

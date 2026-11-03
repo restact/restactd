@@ -2330,6 +2330,16 @@ pub(crate) fn build_router_with(
     build_router_assembled(state, custom_routes, builtin_site, grants_live)
 }
 
+/// #863: PostgreSQL cannot store U+0000, so a URL path naming it (`%00` is the only spelling of a
+/// decoded U+0000 in a path) is refused on every method and route. Only the path, never the query:
+/// verb input travels in `?input=`. The detail does not echo the path.
+async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.uri().path().contains("%00") {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "a URL path may not contain U+0000".into(), "");
+    }
+    next.run(req).await
+}
+
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
 /// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
 pub(crate) fn build_router_assembled(
@@ -2504,6 +2514,8 @@ pub(crate) fn build_router_rooted(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
+        // #863: innermost, so the transport guards keep precedence; refused before auth.
+        .layer(axum::middleware::from_fn(nul_path_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
         // first, then the cross-origin guard, then the handlers. Neither reads the body.
         .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::cross_origin_guard))

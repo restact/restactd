@@ -135,12 +135,27 @@ pub(crate) fn value_out(v: &serde_json::Value) -> PropertyValue {
 pub(crate) fn value_in(pv: PropertyValue) -> std::result::Result<serde_json::Value, InvokeError> {
     let bad = |detail: String| InvokeError::Refused { code: "invalid-input".into(), detail };
     match pv {
-        PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
+        PropertyValue::Text(s) => crate::canonical_json::normalize_value(serde_json::Value::String(s)).map_err(|e| bad(e.to_string())),
         PropertyValue::Json(t) => {
             let v: serde_json::Value = crate::strict_json::from_slice(t.as_bytes()).map_err(|e| bad(format!("property value is not valid JSON: {e}")))?;
             crate::canonical_json::normalize_value(v).map_err(|e| bad(e.to_string()))
         }
     }
+}
+
+/// #863: PostgreSQL cannot store U+0000, so the verb tier refuses it in a path, a property name or a
+/// value before anything is buffered. Never echoes the offending text.
+fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> std::result::Result<(), InvocationError> {
+    if path.is_some_and(|p| p.contains('\0')) {
+        return Err(ie("invalid-input", "an object path contains U+0000, which is not allowed".into()));
+    }
+    if name.contains('\0') {
+        return Err(ie("invalid-input", "a property name contains U+0000, which is not allowed".into()));
+    }
+    if values.iter().any(|v| crate::canonical_json::contains_nul(v)) {
+        return Err(ie("invalid-input", "a value contains U+0000, which is not allowed".into()));
+    }
+    Ok(())
 }
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
@@ -2117,6 +2132,7 @@ impl HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
+        refuse_nul(None, &name, &[&value])?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
         let decision = {
@@ -2251,6 +2267,7 @@ impl HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
+        refuse_nul(Some(&path), &name, &[&value])?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
         // same key never has divergent in-invocation views; only writes to a
@@ -2307,6 +2324,10 @@ impl HostState {
                 "forbidden-side-effect",
                 format!("function '{}' may not write object data", self.verb),
             ));
+        }
+        refuse_nul(Some(&path), &name, &[&value])?;
+        if let Some(e) = &expected {
+            refuse_nul(None, "", &[e])?;
         }
         // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
         // invocation executes at the `atomic-invocation` level — no compare, no
@@ -2732,6 +2753,7 @@ impl rest_act::plugin::object::Host for HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
+        refuse_nul(None, &name, &[])?;
         // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
         if is_reserved_property(&name) {
             return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
@@ -2835,6 +2857,7 @@ impl rest_act::plugin::object::Host for HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
+        refuse_nul(Some(&path), &name, &[])?;
         // A `remove-at` of the verb's own bound object is `remove`.
         let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
         if is_bound {
@@ -3026,7 +3049,7 @@ impl rest_act::plugin::event::Host for HostState {
         if !is_addressable_object_path(&topic) {
             return Err(ie(
                 "invalid-input",
-                format!("'{topic}' is not an addressable topic path"),
+                "the topic is not an addressable topic path (empty, '.'/'..'/'@' segment, or U+0000)".to_string(),
             ));
         }
         if !crate::events::event_name_is_valid(&name) {
