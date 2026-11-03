@@ -102,7 +102,13 @@ fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
         return;
     }
     put("vis:public", pol(owner, &["public"], &["public"]), &[], false);
-    put("vis:private", Policy::owner_only(owner), &[], false);
+    // The private verb declares a schema, so a leak of its components would be visible.
+    let mut private = opts(Policy::owner_only(owner), &[], false);
+    private.schemas = crate::registry::VerbSchemas {
+        input: Some(Arc::new(json!({"type": "object", "properties": {"hiddenSchemaField": {"type": "string"}}}))),
+        output: None,
+    };
+    exec.deploy("vis:private", &comp, private).unwrap_or_else(|e| panic!("deploy vis:private: {e:?}"));
     // The owner emptied read and execute: the owner still lists it.
     put("vis:emptied", Policy { owner: owner.into(), read: vec![], execute: vec![], write: subjects(&["owner"]) }, &[], false);
     put("vis:execonly", pol(owner, &["owner"], &["sub:dave"]), &[], false);
@@ -166,11 +172,13 @@ struct Cfg {
     open: bool,
     /// `RESTACT_ADMIN_REOWN=sub:op`: an operator principal that does not own the fixtures.
     operator: bool,
+    /// An OIDC verifier over this JWKS document, reading its token from the named header.
+    oidc: Option<(String, &'static str)>,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { jwt: true, mcp: false, trusted: Default::default(), base: None, open: false, operator: false }
+        Cfg { jwt: true, mcp: false, trusted: Default::default(), base: None, open: false, operator: false, oidc: None }
     }
 }
 
@@ -188,6 +196,18 @@ fn world(process: bool, cfg: Cfg) -> World {
     let mut st = Arc::try_unwrap(crate::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = cfg.mcp;
     st.openapi_base = cfg.base;
+    if let Some((jwks, header)) = &cfg.oidc {
+        let ocfg = crate::oidc::OidcConfig {
+            issuer: "https://issuer.test/".into(),
+            jwks_url: "https://issuer.test/unused".into(),
+            audience: "restact-test".into(),
+            header: header.to_string(),
+            subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+            ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+        };
+        let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(jwks));
+        st.oidc = Some(Arc::new(crate::oidc::OidcVerifier::new(&ocfg, provider)));
+    }
     if cfg.operator {
         st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
     }
@@ -466,6 +486,42 @@ async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
     has_all("openapi 401", &h);
 }
 
+/// An OIDC token that fails verification (signed by a key the verifier does not trust) is a `401` on
+/// both endpoints, never a degraded anonymous listing; a good one still lists.
+#[tokio::test]
+async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
+    use crate::sec_principal_tests::OidcKey;
+    let trusted = OidcKey::generate();
+    let stranger = OidcKey::generate();
+    let w = world(false, Cfg { oidc: Some((trusted.jwks.clone(), "authorization")), ..Default::default() });
+    let (s, _, _) = w.disc(Some(&trusted.token("alice"))).await;
+    assert_eq!(s, StatusCode::OK, "control: a valid OIDC token is served");
+    let (s, _, _) = w.openapi(Some(&trusted.token("alice")), None).await;
+    assert_eq!(s, StatusCode::OK, "control: a valid OIDC token is served on openapi");
+    let bad = stranger.token("alice");
+    let (s, _, _) = w.disc(Some(&bad)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "discovery with an untrusted OIDC token");
+    let (s, _, _) = w.openapi(Some(&bad), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "openapi with an untrusted OIDC token");
+}
+
+/// When the OIDC token comes from its own header, `Vary` names that header as well as `Authorization`.
+#[tokio::test]
+async fn vary_names_a_separate_oidc_header() {
+    use crate::sec_principal_tests::OidcKey;
+    let key = OidcKey::generate();
+    let w = world(false, Cfg { oidc: Some((key.jwks.clone(), "x-vis-oidc")), ..Default::default() });
+    let tk = key.token("alice");
+    let (s, h, _) = w.call("GET", "/.well-known/restact", None, &[("x-vis-oidc", &tk)], b"").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = vary(&h);
+    assert!(v.contains("x-vis-oidc") && v.contains("authorization"), "discovery Vary: {v:?}");
+    let (s, h, _) = w.call("GET", "/openapi.json", None, &[("x-vis-oidc", &tk)], b"").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = vary(&h);
+    assert!(v.contains("x-vis-oidc") && v.contains("authorization"), "openapi Vary: {v:?}");
+}
+
 // ---- check 4: the operator base ----------------------------------------------------------
 
 fn base_doc() -> Value {
@@ -487,13 +543,15 @@ async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
         let authored = base_doc()["paths"]["/v1/vis:private"].clone();
         let (_, _, anon) = w.openapi(None, None).await;
         assert_eq!(anon["paths"]["/v1/vis:private"], authored, "{b}: anonymous sees the path as the operator wrote it");
-        assert!(!anon.to_string().contains("\"vis:private\"") || anon["paths"]["/v1/vis:private"] == authored, "{b}: no live descriptor for a hidden verb");
+        assert!(!anon.to_string().contains("hiddenSchemaField"), "{b}: a hidden verb's schema is not in components for anonymous: {anon}");
         let (_, _, bob) = w.openapi(Some(&tok("bob")), None).await;
         assert_eq!(bob["paths"]["/v1/vis:private"], authored, "{b}: bob too");
+        assert!(!bob.to_string().contains("hiddenSchemaField"), "{b}: nor for bob");
         let (_, _, alice) = w.openapi(Some(&tok("alice")), None).await;
         let op = &alice["paths"]["/v1/vis:private"]["post"];
         assert_eq!(op["operationId"], "operatorPrivate", "{b}: the operator's operation object is kept");
         assert!(op.get("x-restact-verb").is_some(), "{b}: alice gets the live x-restact-verb: {op}");
+        assert!(alice.to_string().contains("hiddenSchemaField"), "{b}: the owner's document carries the verb's components: {alice}");
     }
 }
 
@@ -588,7 +646,7 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
     let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("bob")), &[], b"").await;
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(s, StatusCode::OK, "the composer itself is public: {text}");
-    assert!(text.starts_with("ERR:"), "bob's composed call to alice's private verb is refused: {text}");
+    assert!(text.starts_with("ERR:forbidden:"), "bob's composed call to alice's private verb is refused as forbidden: {text}");
     assert!(!text.contains("verb-not-deployed"), "never reported as absent: {text}");
     let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("alice")), &[], b"").await;
     assert_eq!(s, StatusCode::OK);

@@ -35,17 +35,17 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     with_identity_headers(&state, body.into_response(), principal.subject.is_some())
 }
 
-/// The `readers:<path>` resolver for one request: asks the executor's live store once per distinct
-/// path and remembers the answer for the rest of that request (the principal is fixed), so a
-/// listing reads the store at most once per distinct `readers:` path.
+/// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
+/// remembers the answer for its own lifetime (the principal is fixed), so a listing, or one
+/// `shape` call, reads the store at most once per distinct `readers:` path.
 pub(crate) struct RequestReaders<'a> {
-    inner: crate::executors::ExecutorReaders<'a>,
+    inner: &'a dyn crate::policy::ReadersResolver,
     seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
 }
 
 impl<'a> RequestReaders<'a> {
-    pub(crate) fn new(exec: &'a dyn crate::executors::Executor) -> Self {
-        Self { inner: crate::executors::ExecutorReaders(exec), seen: Default::default() }
+    pub(crate) fn new(inner: &'a dyn crate::policy::ReadersResolver) -> Self {
+        Self { inner, seen: Default::default() }
     }
 }
 
@@ -63,7 +63,8 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
 /// `/openapi.json` and the `/mcp` facet's `list_verbs`.
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
-    let readers = RequestReaders::new(state.exec.as_ref());
+    let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
+    let readers = RequestReaders::new(&exec_readers);
     state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
 }
 
