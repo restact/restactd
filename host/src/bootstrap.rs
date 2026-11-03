@@ -110,6 +110,14 @@ impl BootVerb {
         }
     }
 
+    /// [`options`](Self::options) for a deploy on `state`: a script verb is granted `llm`
+    /// only when the host offers `llm-connector`.
+    fn options_on(&self, state: &AppState) -> DeployOptions {
+        let mut o = self.options();
+        o.grant_llm = o.grant_llm && (self.media == MEDIA_WASM || crate::egress::llm_connector_available(state.egress.as_ref()));
+        o
+    }
+
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
@@ -174,7 +182,9 @@ impl BootVerb {
             && *granted_compose == (declares_compose(imports) && o.grant_compose)
             && *granted_data == (declares_data(imports) && o.grant_data)
             && *granted_event == (declares_event(imports) && o.grant_event)
-            && *granted_llm == llm
+            // Not exact for a script verb's `llm`: the record reflects the connector at the last
+            // boot, not this (possibly offline) audit's environment, and a narrower grant can do less.
+            && (*granted_llm == llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
             && input_schema.as_ref() == o.schemas.input.as_deref()
@@ -380,7 +390,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
     let paths = BootPaths { demo_wasm: Some(path.to_string()), ..BootPaths::from_env() };
     for v in paths.demo_verbs() {
         ensure_backing_object(state, &v.route);
-        state.exec.deploy(&v.route, &bytes, v.options())?;
+        state.exec.deploy(&v.route, &bytes, v.options_on(state))?;
     }
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
@@ -512,7 +522,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
     for v in paths.js_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options()) {
+        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;
@@ -539,7 +549,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
     for v in paths.py_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy_source(&v.route, &bytes, v.options()) {
+        match state.exec.deploy_source(&v.route, &bytes, v.options_on(state)) {
             Ok(_) => done.push(v.route.clone()),
             Err(e) => {
                 let route = &v.route;
@@ -584,7 +594,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
     let deploy_renderer = |v: &BootVerb| -> bool {
         let Ok(wasm) = std::fs::read(&v.file) else { return false };
         ensure_backing_object(state, &v.route);
-        match state.exec.deploy(&v.route, &wasm, v.options()) {
+        match state.exec.deploy(&v.route, &wasm, v.options_on(state)) {
             Ok(_) => true,
             Err(e) => {
                 let route = &v.route;
@@ -759,6 +769,28 @@ mod tests {
         r.created_at_unix = 7;
         r.first_deployed_at_unix = Some(7);
         assert!(v.matches_record("h", &r), "times are not compared");
+    }
+
+    /// A script verb's stored `llm` may be narrower than the declared grant (the connector
+    /// was absent at that boot); a wasm verb's must match exactly.
+    #[test]
+    fn matches_record_tolerates_a_withheld_llm_only_for_a_script_verb() {
+        let with_llm = |v: &BootVerb, granted: bool| {
+            let mut j = serde_json::to_value(stored_like(v, "h")).unwrap();
+            j["imports"] = serde_json::json!(["rest-act:plugin/llm@0.1.0"]);
+            j["granted_llm"] = serde_json::json!(granted);
+            serde_json::from_value::<store::DeploymentRecord>(j).unwrap()
+        };
+        let mut v = BootVerb::new("demo:x", "x".to_string(), MEDIA_JS, VerbKind::Action);
+        assert!(v.matches_record("h", &with_llm(&v, true)), "script, granted");
+        assert!(v.matches_record("h", &with_llm(&v, false)), "script, withheld");
+        v.media = MEDIA_WASM;
+        let mut j = serde_json::to_value(with_llm(&v, false)).unwrap();
+        j["sha256"] = serde_json::json!("h");
+        j["source_sha256"] = serde_json::Value::Null;
+        j["source_media_type"] = serde_json::json!(MEDIA_WASM);
+        let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+        assert!(!v.matches_record("h", &r), "a wasm verb stored without the llm it should hold");
     }
 
     #[test]
