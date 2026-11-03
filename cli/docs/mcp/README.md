@@ -79,11 +79,11 @@ otherwise:
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
-| `get_policy` | An object's policy. | the server's `object-policy-read` feature |
+| `get_policy` | An object's policy. Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
 | `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
-| `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules`, `verb-subscriptions` or `async-operations` |
+| `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
 | `host_features` | The features the server advertises. | |
 
 After a successful deploy, rollback or delete, the bridge sends `notifications/tools/list_changed`
@@ -94,10 +94,11 @@ never refresh it; `invoke_verb` reaches a new verb in that case.
 and a `restact-object` resource template gives the URL shape. The bridge also serves
 `restact-mcp:guide/authoring`, a short guide to writing a verb (the `invoke(input)` entry point, the
 `obj.*` API and the verb-name rules), and `restact-mcp:spec/openapi`, the server's OpenAPI document
-when it has one.
+when it has one (`restact-mcp:spec/openapi/<name>` for each server under `RESTACT_MCP_HOSTS`).
 
 **Instructions.** The bridge's `initialize` response tells the agent to read the OpenAPI resource
-first, then use the data tools, then call verbs, and only then, if deploy is allowed, write a verb.
+first, then use the data tools, then call verbs, and only then, if deploy is allowed, write a verb
+after reading the authoring guide.
 
 ## Configuration
 
@@ -114,9 +115,9 @@ Unset keeps the default; an empty value is an error.
 
 ### Server
 
-- `RESTACT_MCP_HOST_URL`: the server to bridge. When this, `RESTACT_MCP_HOSTS` and every
-  `RESTACT_MCP_BEARER*` variable are unset, the URL and token come from the selected `restact`
-  context (`--context`, `--url`), and the context's token goes only to that context's own URL. With
+- `RESTACT_MCP_HOST_URL`: the server to bridge. When neither this nor `RESTACT_MCP_HOSTS` is set,
+  the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
+  unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
 - `RESTACT_MCP_HOSTS`: several servers at once, as `alpha=http://a:8080,beta=http://b:8080`. It
   replaces `RESTACT_MCP_HOST_URL`. Each name matches `^[a-zA-Z0-9_-]{1,32}$`, and a duplicate or
@@ -142,7 +143,8 @@ Unset keeps the default; an empty value is an error.
   request.
 
 The bridge picks the first that applies: the request's header (HTTP only), then
-`RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER`, then anonymous. A session id is never a
+`RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER`, then (over stdio, with one server taken
+from the context) `RESTACT_TOKEN` or the context's stored token, then anonymous. A session id is never a
 credential: a request that arrives without its own header gets the configured token, not the token
 of an earlier request in the same session.
 
@@ -175,7 +177,8 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   `delete_registration` when the server advertises the feature. Off by default.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. `put_blob` reads files from it and `get_blob` writes files
-  to it; a path that would leave it, through `..`, an absolute path or a symbolic link, is refused.
+  to it. A path with `..` in it, an absolute path, or one that leaves the root through a symbolic link is
+  refused.
   Unset leaves both tools out.
 - `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves. Default
   26214400 (25 MiB).
@@ -188,11 +191,15 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 The bridge looks for an OpenAPI document to give verb tools real schemas. In order, it uses
 `RESTACT_MCP_OPENAPI`, then the `service.openapi` the server advertises in discovery, then
 `<base>/openapi.json` or `<base>/openapi.yaml`. If none is found, the tools take any object. A
-server that is down when the bridge starts is tried again on the next `tools/list`.
+server that is down when the bridge starts is tried again on the next `tools/list`. When a request
+carries a token, the document the server advertises at its own address is fetched again with that
+token, so the schemas cover the verbs this caller can see; the token is never sent anywhere else.
 
 - `RESTACT_MCP_OPENAPI`: a file path or `http(s)://` URL to use instead. It only adds schemas to
-  tools discovery already lists; it never adds tools. A local file that cannot be read or parsed
-  exits 2, and a URL that fails to fetch prints a warning. The document is loaded once at startup.
+  tools discovery already lists; it never adds tools. When it is set, it is the only source: a local
+  file that cannot be read or parsed exits 2, and a URL that fails to fetch prints a warning and
+  leaves the tools without schemas, with no fallback to discovery or the probe. The document is
+  loaded once at startup.
   Single-server only.
 - `RESTACT_MCP_OPENAPI_<NAME>`: the same for one `RESTACT_MCP_HOSTS` entry. There is no shared
   fallback; an entry without one uses the discovery chain.
@@ -208,8 +215,8 @@ URL.
 
 ## Troubleshooting
 
-The bridge writes its log and warnings to stderr, each line starting with `restact mcp:`. stdout is
-the MCP connection.
+The bridge writes its log and warnings to stderr, each line starting with `restact mcp:` (the
+`--verbose` line `* target …` is the exception). stdout is the MCP connection.
 
 - **It exits 2 at startup.** A setting is invalid. The message names the variable.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
@@ -239,7 +246,7 @@ make mcp-black-box                                     # end-to-end suites, from
 ```
 
 The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m12-listen.sh`) start a real
-restactd and drive the bridge over MCP. They need `jq` and `shellcheck` on `PATH`, a built
+restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 
 ```sh

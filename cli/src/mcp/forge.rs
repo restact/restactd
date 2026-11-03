@@ -339,7 +339,7 @@ pub async fn deploy_impl(
                 .await
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (ruling Q1: the D12 criterion is structural, not a source scan).
+        // `llm` (the D12 criterion is structural, not a source scan).
         let llm = kind == "action" && args.llm.as_deref() != Some("deny");
         (invocation, true, owner, llm)
     } else if options_redeploy {
@@ -508,7 +508,7 @@ pub(crate) fn covered_by_listing(doc: &DiscoveryDoc, route: &str) -> bool {
 
 /// D12 (upstream ADR-0095 B4), echoed to the model when a verb runs as its owner AND is
 /// granted `llm` (structural, from the deploy's own declarations or the verb's descriptor,
-/// never from scanning its source; ruling Q1).
+/// never from scanning its source).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
     every connector it names, so keep its execute list narrower than the \

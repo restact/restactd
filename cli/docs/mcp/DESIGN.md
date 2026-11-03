@@ -577,7 +577,7 @@ treated as absent rather than forwarded, since REST:ACT's own auth story is Bear
 `docs/http-api.md`) and there is no sensible host-side meaning for another scheme's
 token. This falls through to step 2/3/4 exactly as if no header had been sent.
 
-**Security note, carried from the spike report:** the bridge never binds a bearer to a session —
+**Security note:** the bridge never binds a bearer to a session —
 `Mcp-Session-Id` is a routing handle, not a credential, so a stolen session id without its own
 `Authorization` header only ever gets the env-fallback identity (steps 2–4), never a previously
 seen caller's token. The real operational risk is the *opposite* direction: a non-loopback
@@ -675,8 +675,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
 - **A passed-through bearer is forwarded to whichever host the call routes to, with no per-host
   audience check.** In multi-host mode the bridge cannot verify which host a caller's token was
   actually minted for; forwarding the one token the caller presented to whichever host the tool
-  name resolves to is the direct reading of runs-as-caller, but it is a token-audience smell flagged
-  in the spike report. A future refinement is a per-host passthrough opt-out (e.g. "only forward
+  name resolves to is the direct reading of runs-as-caller, but it is a token-audience smell. A future refinement is a per-host passthrough opt-out (e.g. "only forward
   headers to host X"); not blocking for this milestone since every host still independently
   authorizes (or rejects) whatever bearer arrives, the same as it always has.
 - **No axum middleware / pre-validated auth state.** The bridge reads the raw `Authorization` header
@@ -1198,7 +1197,7 @@ conditional on `allow_deploy` — naming a tool that `tools/list` won't advertis
 misleading as naming a notification nothing can ever send, M5-R2's own established reasoning);
 (3) invoke domain logic through the discovered verb tools; (4) read the authoring guide before
 writing a verb; (5), only when `allow_deploy`, forge one with `deploy_verb`. Kept static (not
-host-derived) and concise, per the brief — a client reads this once at `initialize`, well before
+host-derived) and concise — a client reads this once at `initialize`, well before
 any discovery call has happened, so it can't depend on what a specific host's catalog turns out to
 contain.
 
@@ -1518,9 +1517,8 @@ that never names it and over-warns on strings: a create or options redeploy is g
 `llm` when it is an action and does not withhold it (an options redeploy counts a carried `llm=deny`); a
 source-only redeploy reads the grant off the verb's descriptor interfaces, and an unreadable capability
 list counts as granted (over-warning beats a silent miss). The runs-as comes from the argument (create)
-or discovery's `runsAs` (source-only redeploy). The bridge does not withhold `llm` from an elevated
-create unless the author says it calls an AI connector: that would change what a create grants, not
-what the echo says.
+or discovery's `runsAs` (source-only redeploy). The bridge never withholds `llm` from an elevated
+create on its own: that would change what a create grants, not what the echo says.
 
 **Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
 `{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
