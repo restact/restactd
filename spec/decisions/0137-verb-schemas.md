@@ -102,8 +102,7 @@ JSON Pointer of the node. The checks run in this order:
 
 **The keyword-shape check.** The host also checks the shape of every keyword of the 2020-12 core,
 applicator, unevaluated, validation, meta-data, format-annotation and content vocabularies, against
-the type the meta-schema gives it. The table is in `.superpowers/sdd/verb-schemas/design.md` D2.
-Examples:
+the type the meta-schema gives it. Examples:
 - `type` is a simple-type name or a non-empty array of unique ones;
 - `required` is an array of unique strings;
 - `allOf`, `anyOf`, `oneOf` and `prefixItems` are non-empty arrays of schemas;
@@ -386,4 +385,3 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
   [ADR-0136](0136-typed-property-values.md).
 - JSON Schema draft 2020-12 Core and Validation; RFC 6901; RFC 7493; MCP `Tool.inputSchema`/
   `outputSchema`.
-- Design and task briefs: `.superpowers/sdd/verb-schemas/`.

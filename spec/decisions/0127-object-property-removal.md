@@ -376,8 +376,7 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 ## Consequences
 
 - stackumi's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host advertises
-  the tokens, closing both #197 cases downstream (its `connectorRegistry.ts` tolerance and the
-  `ws_budgetCharge.js` dead-copy comment).
+  the tokens, closing both #197 cases downstream.
 - `final` gains a sharper meaning: a set `final` property cannot be blanked or removed.
 - A client that sent `null` and relied on the `400` now changes data on a host with the token.
   restactd has no deployments, so no compatibility mode is kept.

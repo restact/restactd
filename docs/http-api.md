@@ -75,7 +75,7 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
 
 ```sh
-PUT /v1/docs/architecture        # store a JSON object of string properties; a null member removes one
+PUT /v1/docs/architecture        # store a JSON object of properties; a null member removes one
 GET /v1/docs/architecture        # -> {"document": "# Architecture…", "title": "…"}
 ```
 
@@ -142,7 +142,7 @@ Boundaries:
 
 ### Binary object values
 
-An object's value can be **binary** — an avatar, post media — not just JSON string properties
+An object's value can be **binary** — an avatar, post media — not just JSON properties
 (features `binary-values` + `object-binary`). A bare-object
 `PUT` with a **non-JSON `Content-Type`** stores the body in the content-addressed blob store; the
 object's representation then *is* those bytes:

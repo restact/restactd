@@ -1,8 +1,8 @@
-# REST:ACT — visual identity (2026-10-15)
+# REST:ACT — visual identity
 
-**Status: adopted.** This is the identity for restact.org and the protocol's own surfaces (README,
-docs, the draft's site). Nothing in the code or the spec is renamed by this document. It lands the
-SVG assets under [`docs/images/`](../images/). This file is the record of _why_, and the numbers.
+This is the identity for restact.org and the protocol's own surfaces: the README, the docs and the
+draft's site. The SVG assets are in [`docs/images/`](../images/). This page records the rules, the
+reasons for them, and the numbers.
 
 ## 1. The name
 
@@ -16,33 +16,12 @@ SVG assets under [`docs/images/`](../images/). This file is the record of _why_,
   which `ACT` is not a legal verb (§5.1: a verb starts a–z). Without it the name makes no grammar
   claim, and it is spelled the same in the logo and in prose.
 - **One name.** Presentation verbs are an optional extension of REST:ACT and carry no name of
-  their own: they are "REST:ACT presentation verbs" (Chris, 2026-10-15). An earlier draft of this
-  record proposed `REST:VIEW`; it was dropped, and "REST/ACT/VIEW" is retired too.
-- **Machine names mostly do not change:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
-  Search engines and handles drop the punctuation either way. The one exception is the reference
-  host, which becomes `restactd` (crate, binary, image and repo; Chris, 2026-10-15, stackumi/restact#346).
-- Changing the prose from REST/ACT to REST:ACT across the README, spec, docs, plugins and
-  stackumi's docs is a separate change, tracked in
-  [stackumi/restact#346](https://github.com/stackumi/restact/issues/346). This document does not
-  start it.
+  their own: they are "REST:ACT presentation verbs", never `REST:VIEW`.
+- **Machine names carry no punctuation:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
+  Search engines and handles drop it either way. The reference host is `restactd` (crate, binary,
+  image and repository).
 
-## 2. Relationship to stackumi
-
-stackumi is built on REST:ACT, and the two identities are designed as one family with two lights.
-
-**Shared with stackumi:** slate grounds and a three-weight ink ramp (the light-scheme values are
-identical; the dark ones are a slightly cooler slate); rounded plates with corners about a quarter
-of the side; the one-light rule; sans for what people write and mono for what the wire says; the
-4 px left rule for tone; and stackumi's motion curve, 420 ms duration and 60 ms stagger.
-
-**Never shared:** topaz, the rising plate stack and Sora stay stackumi's. REST:ACT's light is
-signal cyan, its plates lie in a plane, and its display face is Space Grotesk.
-
-**Mirror images, by design.** stackumi lights its _first_ word, `stack`, the platform. REST:ACT
-lights its _last_, `ACT`, the verb. stackumi's plates climb to the upper right; REST:ACT's rise
-straight up out of a plane.
-
-## 3. The mark
+## 2. The mark
 
 **A plane of four tiles. The two on the vertical axis have risen into a colon, lit; their places
 stay on the plane as dashed outlines.**
@@ -55,7 +34,7 @@ stay on the plane as dashed outlines.**
 
 | Part | Spec |
 |---|---|
-| Tile | a 12u square, corner radius 3u (stackumi's ¼), drawn with the 2:1 isometric transform `matrix(1 .5 -1 .5 x y)`, where (x, y) is the tile's top vertex |
+| Tile | a 12u square, corner radius 3u (a quarter of the side), drawn with the 2:1 isometric transform `matrix(1 .5 -1 .5 x y)`, where (x, y) is the tile's top vertex |
 | Plane tiles | top vertices (18, 33) and (46, 33); fill `#1a242a`, hairline `#36444d` at 0.9u |
 | Places | top vertices (32, 26) and (32, 40); no fill, `#4a5963` at 0.9u, dashed 1.6/1.6 |
 | Risen tiles | back tile lifted 14u (top vertex 32, 12), front tile lifted 12u (32, 28); slabs 4u thick |
@@ -70,9 +49,9 @@ stay on the plane as dashed outlines.**
 colon opened to 15u/11u so the gap survives at 16 px.
 
 **Never:** a lit plane tile; more than two risen tiles; a second colour on the tiles; the colon
-moved off the vertical axis or tilted; sharp corners; dashed places on the favicon; topaz.
+moved off the vertical axis or tilted; sharp corners; dashed places on the favicon.
 
-## 4. The wordmark
+## 3. The wordmark
 
 - **Space Grotesk Bold**, tracking −0.035 em, shaped with HarfBuzz from the font's own kerning and
   converted to outlines. The assets never contain live text.
@@ -84,7 +63,7 @@ moved off the vertical axis or tilted; sharp corners; dashed places on the favic
   colon in the word as well would make two.
 - **In running text** the name is plain text in the surrounding face, with no colour.
 
-## 5. Colour
+## 4. Colour
 
 | Role | Dark | Light | Rule |
 |---|---|---|---|
@@ -94,7 +73,7 @@ moved off the vertical axis or tilted; sharp corners; dashed places on the favic
 | Ink | `#e7edf0` · `#a3b0b8` · `#8794a0` | `#14212a` · `#45525e` · `#57646f` | three weights, one hue |
 | Signal, the verb | `#56d5c9` | `#0d7a70` text/stroke · `#2fb3a6` mark top | the risen tiles, ACT, links, focus, the primary action, GET |
 | Action | `#f2906f` | `#b8461f` | POST method tags only |
-| Semantics | `#63cc9a` · `#eaa24e` · `#ec7373` | derived | good / warning / danger, stackumi's, as a 4 px left rule |
+| Semantics | `#63cc9a` · `#eaa24e` · `#ec7373` | derived | good / warning / danger, as a 4 px left rule |
 
 **The one-light rule.** Signal marks the verb and what is primary, focused or live, and nothing
 else. A screen has as many lit things as it has live or primary things, usually one. The lockup
@@ -112,19 +91,17 @@ Contrast (WCAG 2.x relative luminance, computed from the hex values):
 | action on ground | 7.96 | 4.93 |
 | text on the signal fill (buttons) | 9.26 (`#062320`) | 5.20 (white) |
 
-The light signal is `#0d7a70`, not the `#0f8076` the exploration boards used: `#0f8076` came in at
-4.44 : 1 on the light ground, under the 4.5 : 1 floor for body text.
+The light signal is `#0d7a70` rather than the slightly brighter `#0f8076`, which measures 4.44 : 1
+on the light ground, under the 4.5 : 1 floor for body text.
 
-## 6. Typography
+## 5. Typography
 
 1. **Space Grotesk** (brand voice): 700 for the wordmark and headlines, 400/500 for body copy on
    restact.org.
 2. **JetBrains Mono** (the wire): routes, verbs, methods, status codes, counts, code, and the
    spec's normative keywords (`MUST`).
 
-stackumi's product never loads either face, and REST:ACT never loads Sora.
-
-## 7. Motion
+## 6. Motion
 
 One movement, and no others.
 
@@ -133,7 +110,7 @@ One movement, and no others.
   It plays once per event. It never loops and never plays on hover.
 - Under `prefers-reduced-motion: reduce` nothing moves; the mark is complete at rest.
 
-## 8. Voice
+## 7. Voice
 
 Plain and exact. Use the protocol's own nouns (verb, function, action, object), say what the
 system does, and assume the reader is an engineer.
@@ -145,7 +122,7 @@ system does, and assume the reader is an engineer.
 | Assume every upload is hostile. It doesn't matter. | Military-grade security. |
 | A verb starts with no access and gets only what it declares. | Plugins that just work. |
 
-## 9. Assets
+## 8. Assets
 
 The SVGs are rects and paths only, with no fonts, filters, rasters or scripts; the mark uses one
 `clipPath` to split the slab walls. The one PNG is a 2× render of the README lockup, for places
@@ -155,29 +132,15 @@ that do not render SVG.
 |---|---|
 | `docs/images/restact-mark.svg` | the mark, for dark grounds |
 | `docs/images/restact-mark-light.svg` | the mark, for light grounds |
-| `docs/images/restact-wordmark.svg` | lockup on a slate plate with a hairline edge, 64 px tall (cap height 34) — the README form, as stackumi’s |
+| `docs/images/restact-wordmark.svg` | lockup on a slate plate with a hairline edge, 64 px tall (cap height 34) — the README form |
 | `docs/images/restact-wordmark.png` | the same at 2× (641 × 128), shown at the top of `README.md` at 320 × 64 |
 | `docs/images/restact-wordmark-light.svg` | lockup on a transparent ground, for light pages |
 | `docs/images/restact-favicon.svg` | the favicon cut on a slate tile |
 
-## 10. What changes, in this order
-
-1. **Assets**: this change.
-2. **restact.org / restact.dev placeholder**: done in
-   [`stackumi/restact-site`](https://github.com/stackumi/restact-site), built the same way as the
-   stackumi.com placeholder (one static Astro page with the mark and wordmark, `noindex`).
-3. **restact.org, the real site**: built with this mark and the ACT-lit wordmark, and without a
-   `REST:VIEW` navigation label (§1).
-4. **README**: done — the PNG lockup at the top of `README.md`.
-5. **The rename**: REST/ACT → REST:ACT in prose across the README, the spec and the draft's title,
-   the docs, `plugins/`, and stackumi's docs; `restact-host` → `restactd`; the spec documents move
-   to a private `restact-specs` repo. Tracked in
-   [stackumi/restact#346](https://github.com/stackumi/restact/issues/346).
-
-## 11. How the assets were produced
+## 9. How the assets were produced
 
 Space Grotesk Bold (Google Fonts, v22 static TTF) was shaped with HarfBuzz (uharfbuzz 0.56) using
 the font's kerning at −35/1000 em tracking, and each glyph was drawn to SVG path data with
 fontTools 4.67 at 64 px, with coordinates rounded to 0.001. The mark is the hand-specified geometry
-in §3, written as rects under the isometric matrix. The generator was a one-off and is not
+in §2, written as rects under the isometric matrix. The generator was a one-off and is not
 committed; the numbers above and in the files are the source of truth.
