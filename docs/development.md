@@ -276,12 +276,13 @@ warning, and cgroup throttling per wall-clock no worse than the serial run. Then
 
 ## Conventions & constraints
 
-- The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
-  release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
-  approval, and a breaking one lands as a single change set across every component built against
+- The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) is frozen: `wit/world.wit` is not
+  edited, and a breaking change needs a new package version. An addition stays in 0.1.0 as a new
+  function on an interface outside `world.wit`, a new interface or a new file, behind its own discovery feature token, needs a maintainer's
+  approval, and lands as a single change set across every component built against
   the package, including `host/wit/`, the packaged copy the host compiles against; `make
-  check-host-wit` fails when it differs from `wit/`. New
-  capabilities arrive as new, individually gated worlds and interfaces. See
+  check-host-wit` fails when it differs from `wit/`, and `make check-wit-contract` fails when a byte of
+  `world.wit` changes. See
   [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend
   it through new `$defs`, then run the validator.

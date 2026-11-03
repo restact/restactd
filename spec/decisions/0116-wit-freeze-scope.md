@@ -13,7 +13,7 @@ summary: >-
 Decided by Chris on 2026-10-17 (restactd #351).
 Revised by Chris on 2026-10-23 (restactd #621).
 
-Adoption: not yet. The date goes here when it happens.
+Adoption: <flip date>
 
 ## Context
 
@@ -170,8 +170,10 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
 
 1. The contract gate (D2) catches a declaration change, but a re-bless of `wit/.contract-baseline`
    is one command, and the gate cannot tell whether Chris approved it; review has to. The gate
-   ignores comments, so before adoption a comment edit under `wit/` is also caught only in review.
-   `world.wit` has no byte gate until #627 adds one at the freeze.
+   ignores comments. The byte gate locks the three `world.wit` copies against
+   `scripts/wit-freeze.lock`, written once at adoption, and `--freeze` refuses once the lock is
+   real. Resetting or hand-editing the lock is caught only in review. Other files under `wit/` are
+   covered only by the declaration gate and review.
 2. Until #625 and #626 land, a verb that no longer links is accepted, listed and answered with a
    misleading `500`, and each call repeats the load, which on the in-process backend stalls every
    other component and script verb call on the host.

@@ -25,7 +25,7 @@ findings go back to the orchestrator for re-dispatch.
 2. **Function purity and composition.** A `function` cannot mutate (`object.set`/`set-at`,
    `event.publish`, a function→action compose edge); shared budget is boundary-debited; limits
    (fuel/epoch/memory/wall) are clamped to the server ceilings, never self-granted.
-3. **WIT package and the standard.** any change under `wit/` (comments included) has a maintainer's approval (ADR-0116); a declaration change is a breaking change landed as one coordinated set with every consumer, or it is a finding; WIT additions additive;
+3. **WIT package and the standard.** any change under `wit/` (comments included) has a maintainer's approval (ADR-0116); `wit/world.wit` is frozen, so any edit to it is a finding, and a breaking change needs a new package version; WIT additions additive;
    `openapi/x-restact-extension.schema.json` extended via `$defs` and validated; no behaviour the
    draft doesn't specify, and any normative change flagged as needing a maintainer's approval.
 4. **Discovery-gated and fail-closed.** New optional behaviour advertises a feature token, returns

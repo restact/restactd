@@ -1,0 +1,4 @@
+# The three frozen world.wit copies are byte-hashed (scripts/wit-freeze.lock); never normalise line endings.
+wit/world.wit -text
+host/wit/world.wit -text
+sdk/rust/wit/world.wit -text
