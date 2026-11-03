@@ -464,7 +464,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 ## References
 
 - restactd #197, #612 (fixed by PR #615), #625; the restact-specs non-reader rule (§Refusing a
-  caller who may not read), §WIT contract and §Declared Data Properties
+  caller who may not read), §WIT contract and Objects draft §Declared Data Properties
 - ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0095, 0099,
   0111, 0112, 0116 and 0120, linked where the text cites them
 - RFC 7396, JSON Merge Patch

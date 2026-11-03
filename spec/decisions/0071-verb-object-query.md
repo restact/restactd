@@ -387,5 +387,5 @@ unchanged round trip. Python tier: no query bridge.
 ## References
 
 ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,
-ADR-0070, ADR-0077, ADR-0119; draft §Object Data Access, §Collections; restact#261, restact#291,
+ADR-0070, ADR-0077, ADR-0119; Objects draft §Object Data Access; draft §Collections; restact#261, restact#291,
 restact#380, stackumi#690; RFC 8439.
