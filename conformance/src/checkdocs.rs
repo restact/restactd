@@ -219,7 +219,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
-    "DISC/REFERENCE-DEPLOYMENT" Core "Discovery";
+    "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
     "DISCOVERY/EXEC-ONLY" Core "Discovery";
@@ -312,7 +312,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OPTS-02" Core "Discovery";
     "OPT/POL-01" Core "Verb properties (the program itself)";
     "OPT/POL-02" Core "Verb properties (the program itself)";
-    "OPT/PRODUCES-01" Objects "Object Data Access";
+    "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";
     "OPT/PUTNULL-01" Objects "Declared Data Properties";

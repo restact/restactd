@@ -81,7 +81,9 @@ the advertised feature set.
 `restact-conformance --profile core` runs only the checks whose document is `core` and lists the
 ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
-profile or flag exits 2 before any request. Without the flag every check runs.
+profile or flag exits 2 before any request. Without the flag every check runs. `CORE/LIM-02`
+expects `429 cpu-budget` because the core draft currently requires a compute limit; a pending ruling
+on a wall-clock bound (stackumi/restact#45) may relax it.
 
 ## Coverage (what it asserts)
 
@@ -110,7 +112,7 @@ profile or flag exits 2 before any request. Without the flag every check runs.
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
   `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
-  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, `conformance/src/checkdocs.rs` maps each to its document, and a run prints each check it
   runs or skips with its outcome.
 
 ## Interpreting a run

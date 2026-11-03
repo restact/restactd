@@ -137,6 +137,9 @@ assert_core_profile() {
   if grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -qE ' (objects|events|delegation|connectors|presentation) §'; then
     echo "FAIL ($1): --profile core listed a check labelled with an extension document"; RC=1
   fi
+  for ext in AUTHZ/DELEG- OPT/ADMIN-REOWN OPT/OBJLIST OPT/OBJBIND; do
+    if grep -qE "^ +(PASS|FAIL|SKIP|WARN) $ext" "$out"; then echo "FAIL ($1): --profile core listed an extension check ($ext*)"; RC=1; fi
+  done
   rm -f "$out"
 }
 
