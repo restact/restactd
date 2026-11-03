@@ -1,0 +1,19 @@
+---
+/* ThemeProvider -- picks the theme before first paint, as restact-site's Base.astro does: the
+   stored choice, else light. Dark is opt-in; the OS preference is not consulted. It also marks
+   <html> with `js`, so the theme toggle (ThemeSelect) shows only when it can work. Starlight's own
+   provider, replaced here, defaults to the OS preference. */
+import { THEME_KEY } from '../../site.config.mjs';
+---
+
+<script is:inline define:vars={{ key: THEME_KEY }}>
+  (function () {
+    var root = document.documentElement;
+    root.classList.add('js');
+    var t = null;
+    try {
+      t = localStorage.getItem(key);
+    } catch (e) {}
+    root.dataset.theme = t === 'dark' ? 'dark' : 'light';
+  })();
+</script>

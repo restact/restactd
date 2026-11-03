@@ -316,8 +316,11 @@ restactd treats every upload as hostile; the [security model](docs/architecture/
 explains the design and [Configuration](docs/configuration.md#security) lists the defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
-Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.
+Security tab), not in a public issue. If you cannot use GitHub, email security@restact.org.
+[SECURITY.md](SECURITY.md) has the details.
 
 ## License
 
-*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*
+restactd is licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted
+under the same licence, with a `Signed-off-by:` line on every commit; see
+[CONTRIBUTING.md](CONTRIBUTING.md).

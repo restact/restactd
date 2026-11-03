@@ -149,7 +149,7 @@ bash scripts/build-js-runner.sh   # needs cargo-component + wasm32-wasip2
 
 The js-runner build is the heavier, network-dependent step — it isn't part of `cargo build`/`cargo
 test` (see `.github/workflows/ci.yml`: the `suites` job builds it once via `make build-runners`
-before running `make mcp-black-box` alongside the rest of the black-box suites), so this is a
+before `scripts/ci/lanes.sh` runs the bridge suites (the `mcp` entry, `make mcp-black-box-run`) alongside the rest of the black-box suites), so this is a
 one-time local setup cost, not a per-push one.
 
 ## Configuration
@@ -300,4 +300,4 @@ behavior. Record non-obvious design decisions the way the parent repos do.
 
 ## License
 
-TODO(#471): the licence is undecided.
+Licensed under the [Apache License, Version 2.0](../../../LICENSE), like the rest of restactd.

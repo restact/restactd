@@ -15,7 +15,7 @@
 //!   `rejected` is an entry that failed any check (header, size, tag, deserialize) and was
 //!   recompiled and overwritten (D5).
 //! - `WasmtimeExecutor::new_with_compile_cache(store, Option<CompileCacheConfig>)`
-//!   (`#[cfg(test)]`, like `new`; `new` itself uses ONE shared test cache under the checkout's
+//!   (`#[cfg(test)]`, like `new`; `new` and `with_backends` use ONE shared test cache under the checkout's
 //!   `target/test-compile-cache`, so process-isolation tests do not cold-compile in every
 //!   worker; the cache tests here build their own roots) and `WasmtimeExecutor::compile_cache_stats() -> CompileCacheStats`
 //!   (this executor's own counters).

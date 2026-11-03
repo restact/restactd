@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check and the classify self-test. Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test and `make check-lanes` (the suite-lane manifest). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -32,9 +32,11 @@
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
-#                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
-#                              runner FAILS instead of skipping) on both executor backends, plus the
-#                              `restact mcp` bridge suites (`make mcp-black-box`, only when `mcp` is true).
+#                              --test-threads pins; `make host-tests` locally), then every black-box suite listed in
+#                              scripts/ci/lanes.txt, run by scripts/ci/lanes.sh (`make suites` locally) with RESTACT_REQUIRE_JS/PY=1
+#                              (a missing runner FAILS instead of skipping) on both executor backends, plus the
+#                              `restact mcp` bridge suites (only when `mcp` is true). RESTACT_LANES (repo variable
+#                              RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in three concurrent lanes.
 #   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
@@ -268,6 +270,8 @@ jobs:
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
+      - name: suite lanes manifest check
+        run: make check-lanes
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
@@ -402,7 +406,7 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # ~29 min of black-box suites + ~11 min of restactd tests, plus headroom.
+    # ~29 min of black-box suites (serial; ~13 at 3 lanes) + ~11 min of restactd tests, plus headroom.
     timeout-minutes: 75
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
@@ -466,177 +470,34 @@ jobs:
       # behind it. `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         run: scripts/ci/host-tests.sh
-      - name: spike-smoke
-        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/spike-smoke.sh
-      - name: conformance (in-process + process-isolation)
-        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/conformance-test.sh
-      # Auth & authz black-box suite (HS256 owner/public policy + the ADR-0026
-      # trusted forwarded-identity header chain). Builds its own host + demo guest
-      # and mints JWTs with openssl (present on ubuntu-latest). This is the ONLY
-      # black-box coverage of the trusted-header env-var plumbing + precedence.
-      - name: auth + authz (HS256 + ADR-0026 trusted header)
-        run: bash scripts/auth-test.sh
-      # Generic OIDC/JWKS verification (ADR-0026 Phase 2): a local node process
-      # serves a JWKS + mints RS256 tokens; the host verifies them over the live
-      # HTTPS-client fetch path (the in-process tests mock the JWKS source). node
-      # is preinstalled on ubuntu-latest. The ONLY black-box coverage of the live
-      # JWKS fetch + RESTACT_OIDC_* plumbing + fail-closed token rejection.
-      - name: OIDC/JWKS verification (ADR-0026 Phase 2)
-        run: bash scripts/oidc-test.sh
-      # Object-binding modes (ADR-0030): the implicit/auto-create/strict deploy gate,
-      # the fail-closed DELETE cascade, and the quota-bounded auto-create, across all
-      # three modes on BOTH executor backends (in-process + process-isolation). No
-      # scripting tier required.
-      - name: object-binding modes (ADR-0030)
-        run: bash scripts/object-binding-test.sh
-      # Object policy ($policy CRUD gate + the manage-gated ?meta=policy read-back),
-      # property inheritance, and accessor-verb dispatch (ADR-0031), on BOTH executor
-      # backends. The ONLY automated coverage of the policy-read DENY path under
-      # process isolation; builds its own host + obj-probe/word-count guests. The
-      # precondition legs (#576, #659) deploy JavaScript accessors, so they need the
-      # JS runner built above; RESTACT_REQUIRE_JS=1 fails the step instead of skipping
-      # them. Mirror of `make suites`.
-      - name: object policy + inheritance + accessors (ADR-0031)
-        run: RESTACT_REQUIRE_JS=1 bash scripts/accessor-test.sh
-      # Prefix-inherited object policy (ADR-0062): a marked (`inherit:true`) anchor
-      # governs policy-less descendants — read/create/manage/delete + revoke +
-      # un-marking + the `?meta=policy` source — under HS256 auth on BOTH backends,
-      # plus a flag-off leg proving byte-identical behavior + discovery when disabled.
-      # No scripting tier / example wasm required. Mirror of `make suites`.
-      - name: prefix-inherited object policy (ADR-0062)
-        run: bash scripts/policy-inheritance-test.sh
-      # Governed creation (ADR-0085): a first write at a path no marked anchor
-      # governs is refused unless the write itself establishes an explicit
-      # $policy (self-anchoring, marked or unmarked) — closing the ADR-0062
-      # retroactivity residual (an ungoverned create born world-readable and
-      # owned by whoever got there first). Both backends + a gate-off leg +
-      # the D2 boot interlock (the gate without RESTACT_POLICY_INHERITANCE=1
-      # refuses to start). No scripting tier / example wasm required. Mirror
-      # of `make suites`.
-      - name: governed creation gate (ADR-0085)
-        run: bash scripts/governed-creation-test.sh
-      # Deploy-time source validation budget (restact#491): ~250 KiB valid JS/Python
-      # deploys, a validation timeout is 503 + Retry-After (nothing stored), a bad
-      # RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot; both backends.
-      - name: source validation budget (restact#491)
-        run: bash scripts/source-validate-test.sh
-      # Native (host-implemented) verbs + register_route custom routes (ADR-0052):
-      # discovery, native dispatch + accessor dispatch, native object WRITES (incl.
-      # worker→shared-store persistence under isolation), the ordered sys:query verb,
-      # a custom WebFinger-style route (Executor access + wrong-method 405), and
-      # run-as-caller scoping under HS256 auth, on BOTH backends. Mirror of `make suites`.
-      - name: native verbs + custom routes (ADR-0052)
-        run: bash scripts/native-test.sh
-      # Binary/blob object values (ADR-0053): a non-JSON PUT stores a content-addressed
-      # blob, GET serves bytes + Content-Type + ETag (and the stored-XSS CSP hardening),
-      # conditional 304, overwrite, the RESTACT_MAX_BLOB_BYTES 413 cap, and the uploaded
-      # verb object.get-bytes/get-bytes-at path, on BOTH backends. Mirror of `make suites`.
-      - name: binary object values + get-bytes (ADR-0053)
-        run: bash scripts/binary-test.sh
-      # The `restact` client CLI (restact#486): context commands, target and token precedence,
-      # the credentials-file and plaintext refusals, discover, deploy/call/ls/get/put/rm, exit
-      # codes, and a hostile-server fixture (no redirect followed, terminal escapes sanitized,
-      # body capped), on BOTH backends. Builds its own restactd and restact; the JS and Python
-      # runners and the demo example are built by the steps above and required here.
-      # Mirror of `make suites`.
-      - name: restact CLI (restact#486)
-        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 bash scripts/cli-test.sh
-      # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
-      # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
-      # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete
-      # × coupled-cascade interaction, on BOTH executor backends. Builds its own host
-      # + demo/lifecycle-hook guests (no scripting tier required). Mirror of `make suites`.
-      - name: lifecycle hooks (ADR-0035)
-        run: bash scripts/lifecycle-test.sh
-      # Schedules + topic subscriptions as registered resources (ADR-0045):
-      # registration CRUD/validation, live timer firing, burst-free restart
-      # resume, subscription delivery off the event bus tap, kill switch, M3 +
-      # owner scoping, and worker-backend parity. Needs the JS runner (built by
-      # the suites job's build-runners step). Mirror of `make suites`.
-      - name: schedules + subscriptions (ADR-0045)
-        run: bash scripts/schedule-test.sh
-      # Atomic-invocation consistency (ADR-0046): under RESTACT_CONSISTENCY the
-      # whole per-invocation write set (bound + foreign set-at) commits on return
-      # and discards on trap, on BOTH backends; the default stays `conditional`.
-      - name: atomic-invocation consistency (ADR-0046)
-        run: bash scripts/atomic-test.sh
-      # Verb-tier object query (ADR-0071): the `object.query` capability method and
-      # its `obj.query` JS binding — ordering/equality pushdown, keyset pagination,
-      # the per-call limit cap that keeps the binding chunk-capable, and ACL parity
-      # with `get-at` under HS256 auth, on BOTH backends. Needs the JS runner (built
-      # by the suites job's build-runners step). Mirror of `make suites`.
-      - name: verb-tier object query (ADR-0071)
-        run: bash scripts/query-test.sh
-      # Verb self-path (ADR-0080): the `object.path` capability method and its
-      # `obj.path()` JS binding — the CONCRETE invoked object (never the deployed
-      # route pattern), `none` for an unbound verb / a withheld `object` grant, and
-      # the corner cases a consumer hits: per-frame under composition, unchanged by
-      # runs_as=owner, concrete under accessor dispatch and inside a lifecycle hook,
-      # on BOTH backends. Needs the JS runner (built by the suites job's
-      # build-runners step). Mirror of `make suites`.
-      - name: verb self-path (ADR-0080)
-        run: bash scripts/self-path-test.sh
-      # Removing an object property: a null PUT member and the verb tier's obj.remove /
-      # obj.removeAt (Wasm, JS and Python cells; authority, final, $policy, restart) on BOTH
-      # backends. Needs both runners (a missing one fails under RESTACT_REQUIRE_JS/PY=1).
-      # Mirror of `make suites`.
-      - name: object property removal
-        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/remove-test.sh
-      # Object-capability parity: the bound get/set see the same data and enforce the same
-      # rules as the data plane and as the verb's own commit, on BOTH backends and both
-      # consistency levels. Needs the JS runner. Mirror of `make suites`.
-      - name: object-capability parity
-        run: bash scripts/object-parity-test.sh
-      # Python-tier parity with the JS tier: obj.path/query/set_at_if and
-      # caller.invoker/actor from a Python verb, on BOTH backends. Needs the Python
-      # runner (built by the suites job's build-runners step).
-      - name: Python-tier parity
-        run: bash scripts/py-parity-test.sh
-      # Host allowlist and cross-origin checks (ADR-0117): a forged Host and a
-      # cross-site unsafe request are refused (403) on the data plane and /mcp, the
-      # trusted-identity-header CSRF exploit is pinned, and a non-loopback bind
-      # without RESTACT_ALLOWED_HOSTS refuses to start, on BOTH backends. Needs the
-      # JS runner. Mirror of `make suites`.
-      - name: host allowlist + cross-origin checks (ADR-0117)
-        run: bash scripts/transport-test.sh
-      # Request-body transfer deadline (restact#215 a): a trickled body is cut at
-      # RESTACT_REQUEST_TIMEOUT_MS on every route, including the SSE-subscribe shape.
-      - name: request-body deadline (restact#215)
-        run: bash scripts/body-deadline-test.sh
-      # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
-      # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
-      # verified across a restart. Needs the JS runner.
-      - name: operator clean-reset (ADR-0047)
-        run: bash scripts/reset-test.sh
-      # Store back-compat across a host restart: an uploaded verb + its object data
-      # survive a durable FsStore restart (the only coverage of the persistence path).
-      - name: durable persistence across restart
-        run: bash scripts/persistence-test.sh
-      # Per-tenant quota fail-closed gate (RESTACT_QUOTA_FUEL/_CALLS): the breaker
-      # trips at the cap on both planes (the only quota-enforcement coverage).
-      - name: per-tenant quota gate
-        run: bash scripts/quota-test.sh
-      - name: failed deploys are debited
-        run: bash scripts/quota-deploy-test.sh
-      # Process-isolation worker boundary: fuel consumed in a worker subprocess is
-      # debited to the parent's quota ledger (the only worker-boundary fuel coverage).
-      - name: process-isolation worker fuel debiting
-        run: bash scripts/isolation-test.sh
-      # Mediated outbound calls (ADR-0094): the D8 interlock's fatal cells, the
-      # creating-write rule, and a full credentialed round trip through the demo
-      # embedder route — with the D7 planes checked live (the origin stub proves
-      # it RECEIVED the spliced value while the caller's response, the host's
-      # stdout+stderr and every stored object never contain it). The only
-      # black-box coverage of the egress surface.
-      - name: mediated egress (ADR-0094) black-box suite
-        run: bash scripts/egress-test.sh
-      # `restact mcp` (the MCP bridge, cli/src/mcp/): fourteen milestone black-box suites (m0..m11)
-      # driving the bridge as an MCP client over stdio against a real host. Needs the
-      # JS runner (already built above) since every suite deploys JavaScript verbs;
-      # jq is preinstalled on ubuntu-latest.
-      - name: mcp bridge black-box suites (cli/scripts/mcp/m0..m11)
-        if: ${{ needs.classify.outputs.mcp != 'false' }}
-        run: make mcp-black-box
+      # Every black-box suite, from the one manifest scripts/ci/lanes.txt (`make suites` runs the same
+      # script). RESTACT_LANES=1 (the default) runs them serially in MANIFEST order (warmup, then lanes
+      # A, B, C: not the old per-suite step order), streaming each suite's output live; 3 runs three
+      # concurrent lanes after a serial warm-up, logs replayed at the end (restact#872). The repository
+      # variable RESTACT_CI_LANES is the switch and the kill switch (docs/development.md, CI). The
+      # step has its own timeout, shorter than the job's, so the log upload below still runs; the
+      # logs (not the data dirs) are uploaded on a failure, a cancel or that timeout.
+      # The mcp bridge suites are gated by classify's `mcp`; plugins-e2e keeps its own job for now.
+      - name: black-box suites (scripts/ci/lanes.sh)
+        timeout-minutes: 55
+        env:
+          RESTACT_LANES: ${{ vars.RESTACT_CI_LANES || '1' }}
+          RESTACT_REQUIRE_JS: '1'
+          RESTACT_REQUIRE_PY: '1'
+          RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
+          RESTACT_GATE_PLUGINS_E2E: 'false'
+        run: bash scripts/ci/lanes.sh
+      - name: upload suite lane logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite-lanes
+          path: |
+            ${{ runner.temp }}/lanes/*/*.log
+            ${{ runner.temp }}/lanes/*/*.rc
+            ${{ runner.temp }}/lanes/*/*.secs
+          retention-days: 7
+          if-no-files-found: ignore
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true
