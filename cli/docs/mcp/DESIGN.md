@@ -75,12 +75,13 @@ after a deploy. There is deliberately no periodic background refresh timer — t
 to the host in response to an MCP request, staying a faithful pass-through rather than an
 independent poller.
 
-Within a single `tools/call`, if the requested tool name isn't in the current catalog (built from
-the most recent `tools/list`, which may predate a deploy the agent just made through a different
-channel, or simply not have been called yet this session), the bridge refreshes the catalog once
-and retries the lookup before failing. After a successful `deploy_verb`/`delete_verb` (M2 — see
-below), the bridge refreshes proactively and fires `notifications/tools/list_changed`, so a forged
-verb is visible without the client needing to guess to re-list.
+The bridge keeps no catalog between requests. The host lists verbs per caller (a listing shows only
+what the caller may read or invoke), so every `tools/list`, `tools/call` and `invoke_verb` fetches
+discovery with that request's own bearer and builds its catalog from it; a catalog kept across
+requests would show one caller's private tools to another. A tool that is not in the caller's
+discovery is an unknown tool. After a successful `deploy_verb`/`delete_verb` (M2 — see below), the
+bridge fires `notifications/tools/list_changed`, so a forged verb is visible without the client
+needing to guess to re-list.
 
 ### Permissive input schemas
 
@@ -1262,13 +1263,12 @@ problem (`_` is ambiguous) this tool exists to route around. `input` is an optio
 sent as the request body — the same body shape the dynamic tool's own `arguments` become, so the
 verb cannot tell which surface called it.
 
-### D19 — kind resolution: catalog snapshot first, ONE re-discovery, then refuse — never guess
+### D19 — kind resolution: the caller's own discovery, then refuse — never guess
 
 The method is derived from the verb's kind, and the kind comes from discovery — the same
-authority everything else trusts. Resolution order (`bridge::call_invoke_verb_impl`): the current
-catalog snapshot (`Catalog::resolve_route_kind` — no per-call discovery tax on the common path), then
-one `refresh_catalog` and a retry (the just-deployed case: a route forged seconds ago, by this
-session or any other channel entirely, resolves without a session restart), then a clean
+authority everything else trusts. Resolution (`bridge::call_invoke_verb_impl`): one discovery fetch
+with the caller's bearer (a route forged seconds ago, by this session or any other channel entirely,
+resolves without a session restart), then `Catalog::resolve_route_kind`, then a clean
 `invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
 HTTP call with a guessed method: a route discovery doesn't list has no authoritative kind, and
 "try GET, then POST on 405" would both invent protocol behavior the bridge exists to relay and
