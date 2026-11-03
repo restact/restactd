@@ -8,7 +8,8 @@
 #   Deterministic like package.sh: sorted entries, one mtime (--mtime, else SOURCE_DATE_EPOCH), owner
 #   and group 0 with numeric ids, fixed modes, no pax time headers, a gzip header with no name or time.
 #   Refuses (exit 1, `docs-tarball: <reason>` on stderr, nothing left in OUT): DIR missing or empty,
-#   no index.html at DIR's top, any symlink anywhere under DIR, a malformed version.
+#   no index.html or non-empty 404.html at DIR's top, any symlink or other non-regular entry (FIFO) under DIR,
+#   an unreadable subdirectory, a malformed version.
 #   Usage errors (no args, a missing required option, an unknown option): exit 2.
 set -u
 export LC_ALL=C
@@ -34,6 +35,7 @@ mkdist() { # mkdist DIR : a small built site
   printf 'deep\n' > "$1/guide/deep/page.html"
   printf 'js\n' > "$1/_astro/a.1234.js"
   printf 'sitemap\n' > "$1/sitemap-index.xml"
+  printf 'not found\n' > "$1/404.html"
   chmod 0600 "$1/index.html" "$1/_astro/a.1234.js"; chmod 0700 "$1/guide"
 }
 run() { # run ARGS... -> OUT ERR RC
@@ -68,7 +70,7 @@ if [ -f "$TB" ]; then
   L="$(lst "$TB")"
   tops="$(printf '%s\n' "$L" | cut -d' ' -f1 | cut -d/ -f1 | sort -u)"
   [ "$tops" = "$NAME" ] && ok "one top directory, restactd-docs-<tag>/" || bad "one top directory, restactd-docs-<tag>/" "tops=[$tops]"
-  for f in index.html guide/index.html guide/deep/page.html _astro/a.1234.js sitemap-index.xml; do
+  for f in index.html 404.html guide/index.html guide/deep/page.html _astro/a.1234.js sitemap-index.xml; do
     printf '%s\n' "$L" | cut -d' ' -f1 | grep -qx "$NAME/$f" && ok "the archive holds $NAME/$f" || bad "the archive holds $NAME/$f"
   done
   python3 -I - "$TB" "$D" "$NAME" <<'PY' && ok "file contents match the dist tree byte for byte" || bad "file contents match the dist tree byte for byte"
@@ -82,7 +84,7 @@ for m in t:
         if t.extractfile(m).read() != open(os.path.join(d, rel), "rb").read():
             sys.exit(1)
         n += 1
-sys.exit(0 if n == 5 else 1)
+sys.exit(0 if n == 6 else 1)
 PY
   printf '%s\n' "$L" | cut -d' ' -f1 | sort -c 2>/dev/null && ok "entries are sorted" || bad "entries are not sorted"
   b="$(printf '%s\n' "$L" | awk -v mt="$MT" '$3!=0||$4!=0||($5!=""&&$5!="root")||($6!=""&&$6!="root")||$7!=mt{print $1}')"
@@ -148,6 +150,17 @@ mkdist "$TMP/noindex"; rm "$TMP/noindex/index.html"
 refused "a dist without a top-level index.html is refused" 'index\.html' --version "$V" --dist "$TMP/noindex" --out "$TMP/refout" --mtime "$MT"
 mkdist "$TMP/nestedindex"; rm "$TMP/nestedindex/index.html"; mkdir -p "$TMP/nestedindex/x"; echo i > "$TMP/nestedindex/x/index.html"
 refused "an index.html only in a subdirectory does not count" 'index\.html' --version "$V" --dist "$TMP/nestedindex" --out "$TMP/refout" --mtime "$MT"
+mkdist "$TMP/no404"; rm "$TMP/no404/404.html"
+refused "a dist without a top-level 404.html is refused" '404\.html' --version "$V" --dist "$TMP/no404" --out "$TMP/refout" --mtime "$MT"
+mkdist "$TMP/empty404"; : > "$TMP/empty404/404.html"
+refused "an empty 404.html is refused" '404\.html' --version "$V" --dist "$TMP/empty404" --out "$TMP/refout" --mtime "$MT"
+mkdist "$TMP/fifo"; mkfifo "$TMP/fifo/guide/pipe"
+refused "a FIFO in the tree is refused, naming it" 'pipe|neither' --version "$V" --dist "$TMP/fifo" --out "$TMP/refout" --mtime "$MT"
+if [ "$(id -u)" -ne 0 ]; then
+  mkdist "$TMP/unread"; chmod 000 "$TMP/unread/guide/deep"
+  refused "an unreadable subdirectory is refused, not skipped" '.' --version "$V" --dist "$TMP/unread" --out "$TMP/refout" --mtime "$MT"
+  chmod 755 "$TMP/unread/guide/deep"
+fi
 mkdist "$TMP/symfile"; ln -s index.html "$TMP/symfile/link.html"
 refused "a symlinked file is refused, naming it" 'symlink|link\.html' --version "$V" --dist "$TMP/symfile" --out "$TMP/refout" --mtime "$MT"
 mkdist "$TMP/symdeep"; ln -s /etc/passwd "$TMP/symdeep/guide/deep/passwd"

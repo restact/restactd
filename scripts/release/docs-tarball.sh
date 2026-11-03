@@ -10,7 +10,8 @@
 # with Python's tarfile (run as `python3 -I`), as package.sh does. --mtime defaults to
 # SOURCE_DATE_EPOCH, else the HEAD commit time.
 # Refused, exit 1 with `docs-tarball: <reason>` on stderr and nothing left in OUT: DIR missing or empty,
-# no index.html at its top, any symlink under it, a malformed version or mtime. Usage errors exit 2.
+# no index.html or non-empty 404.html at its top (restact-site refuses a dist without them), any symlink
+# or other non-regular entry (FIFO, socket, device) under it, an unreadable directory, a malformed version or mtime. Usage errors exit 2.
 set -u
 export LC_ALL=C
 
@@ -45,8 +46,11 @@ case "$mtime" in ''|*[!0-9]*) die "no usable --mtime (set --mtime or SOURCE_DATE
 [ -d "$dist" ] && [ ! -L "$dist" ] || die "the dist directory $dist does not exist"
 [ -n "$(ls -A "$dist")" ] || die "the dist directory $dist is empty"
 [ -f "$dist/index.html" ] || die "the dist directory has no index.html at its top"
+[ -s "$dist/404.html" ] && [ ! -L "$dist/404.html" ] || die "the dist directory has no non-empty 404.html at its top"
 link="$(find "$dist" -type l -print -quit)"
 [ -z "$link" ] || die "the dist directory holds a symlink: $link"
+odd="$(find "$dist" ! -type f ! -type d ! -type l -print -quit)"
+[ -z "$odd" ] || die "the dist directory holds an entry that is neither a regular file nor a directory: $odd"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/restact-docs-tarball.XXXXXX")" || die "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
@@ -56,7 +60,9 @@ import gzip, os, sys, tarfile
 name, dist, tmp, mtime = sys.argv[1:5]
 mtime = int(mtime)
 entries = [(name, None)]
-for root, dirs, files in os.walk(dist):
+def onerr(e):
+    raise e
+for root, dirs, files in os.walk(dist, onerror=onerr):
     rel = os.path.relpath(root, dist)
     for d in dirs:
         entries.append((name + "/" + (d if rel == "." else rel + "/" + d), None))

@@ -28,7 +28,7 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
 | `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components alone. The host archives already contain them. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
-| `checksums.txt` | SHA-256 of every archive above. |
+| `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
 

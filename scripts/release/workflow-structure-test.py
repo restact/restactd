@@ -446,11 +446,17 @@ def check_release_docs(t, d):
         out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, Playwright libraries and public registries), got {j.get("runs-on")!r}')
     if norm(j.get('if', '')) != '!github.event.repository.private':
         out.append(f'R50-DOCS-IF docs: if must be exactly [!github.event.repository.private] like build-hosted, got [{norm(j.get("if", ""))}]')
-    jt = yaml.safe_dump(j)
-    if re.search(r'(?i)\bcache\b', jt.replace('cache-dependency-path', '')):
-        out.append('R50-DOCS-NOCACHE docs: no cache of any kind (no cache: pnpm, no actions/cache)')
-    if 'cache-dependency-path' in jt:
-        out.append('R50-DOCS-NOCACHE docs: cache-dependency-path belongs to a cache; drop it')
+    # The only cache-named input allowed is setup-node's `package-manager-cache: false`, and it is required
+    # there: the release never caches, and the input says so instead of resting on an upstream default.
+    j2 = copy.deepcopy(j)
+    sn = [s for s in steps(j2) if str(s.get('uses', '')).startswith('actions/setup-node@')]
+    if not sn or any((s.get('with') or {}).get('package-manager-cache') is not False for s in sn):
+        out.append('R50-DOCS-NOCACHE docs: setup-node must set package-manager-cache: false explicitly')
+    for s in sn:
+        (s.get('with') or {}).pop('package-manager-cache', None)
+    jt = yaml.safe_dump(j2)
+    if re.search(r'(?i)\bcache\b', jt):
+        out.append('R50-DOCS-NOCACHE docs: no cache of any kind (no cache: pnpm, no actions/cache, no cache-dependency-path)')
     if 'install-deps chromium' not in '\n'.join(runs(j)):
         out.append('R50-DOCS-SETUP docs: must run `pnpm exec playwright install-deps chromium` (root), as docs-site.yml does')
     if 'make docs-site-install' not in '\n'.join(runs(j)):
@@ -483,6 +489,11 @@ def check_release_docs(t, d):
         out.append('R50-DOCS-UPLOAD docs: must upload an artifact named build-docs (verify downloads pattern build-*)')
     elif i_tar is not None and _find(j, lambda x: (x.get('with') or {}).get('name') == 'build-docs') < i_tar:
         out.append('R50-DOCS-UPLOAD docs: build-docs must be uploaded after the pack step')
+    vruns = '\n'.join(runs(jobs['verify']))
+    if not re.search(r'sha256sum\s+-c\s+--strict\s+"?restactd-docs-v"?\$\{?VERSION\}?"?\.tar\.gz\.sha256', vruns):
+        out.append('R50-DOCS-VERIFY-SHA verify: must check the docs tarball against its .sha256 (sha256sum -c --strict restactd-docs-v"$VERSION".tar.gz.sha256)')
+    elif 'cd assets' not in vruns:
+        out.append('R50-DOCS-VERIFY-SHA verify: the .sha256 check must run in assets')
     v = jobs['verify'].get('needs')
     v = [v] if isinstance(v, str) else list(v or [])
     if 'docs' not in v:
@@ -1086,7 +1097,24 @@ def _verify_drop_docs(d):
     n.remove('docs')
 
 
+def _docs_setup_node(d):
+    return _docs_step(d, lambda x: str(x.get('uses', '')).startswith('actions/setup-node@'))
+
+
+def _verify_drop_sha(d):
+    for s in d['jobs']['verify']['steps']:
+        r = s.get('run', '')
+        if '.tar.gz.sha256' in r:
+            s['run'] = '\n'.join(l for l in r.split('\n') if '.tar.gz.sha256' not in l)
+            return
+    return False
+
+
 DOCS_MUTANTS = [
+    ('docs setup-node with package-manager-cache true', lambda d: _docs_setup_node(d)['with'].__setitem__('package-manager-cache', True), 'R50-DOCS-NOCACHE'),
+    ('docs setup-node without package-manager-cache', lambda d: (_docs_setup_node(d)['with'].pop('package-manager-cache'), None)[1], 'R50-DOCS-NOCACHE'),
+    ('docs setup-node with cache: pnpm beside the false input', _docs_cache, 'R50-DOCS-NOCACHE'),
+    ('verify without the docs .sha256 check', _verify_drop_sha, 'R50-DOCS-VERIFY-SHA'),
     ('docs without the private skip', lambda d: d['jobs']['docs'].pop('if'), 'R50-DOCS-IF'),
     ('docs routed to arc-restact', lambda d: d['jobs']['docs'].__setitem__('runs-on', ROUTED % 'arc-restact'), 'R50-DOCS-HOSTED'),
     ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
