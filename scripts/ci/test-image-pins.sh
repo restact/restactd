@@ -15,7 +15,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 guard="$here/check-image-pins.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-image-pins.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
