@@ -302,8 +302,8 @@ Inside `totals` (a JSON object; each value a decimal-integer string unless noted
 An absent accrual sub-member reads as zero (or empty). A present one of the wrong shape (a decimal
 member that is not a decimal-integer string, a `bySubject`/`openReservations`/`foldedReservations` that
 is not an object, any entry in them that is not an object or whose decimal members are malformed, an
-`openReservations` entry whose `principal` is not a string, or a reservation key that is not a canonical
-decimal-integer string), or an unusable `periodStart` or `nextLedgerSeq`, makes the whole envelope
+`openReservations` entry whose `principal` is missing or not a string, or a reservation key that is not a canonical
+decimal-integer string), or a missing or unusable `periodStart` or `nextLedgerSeq`, makes the whole envelope
 `budget-unconfigured` for reserve, fold, reconcile and release alike; the host then
 writes nothing, so it never overwrites the embedder's figures with a value it could not read
 (restactd#886).
