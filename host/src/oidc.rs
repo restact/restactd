@@ -390,6 +390,11 @@ impl OidcVerifier {
         Self::new(cfg, provider)
     }
 
+    /// The lowercased request header this verifier reads its token from.
+    pub(crate) fn header_name(&self) -> &str {
+        &self.header
+    }
+
     /// Extract the bearer token from the configured header, stripping an optional
     /// `Bearer ` prefix. `None` if the header is absent/empty → the caller falls
     /// through to the HS256 path (so non-OIDC service tokens still authenticate).

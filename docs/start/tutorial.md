@@ -16,7 +16,7 @@ That secret is a placeholder. For anything beyond this walkthrough, generate one
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
-In a second terminal, work in a new directory for the rest of the steps:
+In a second terminal, also at the repository root, make a directory for the rest of the steps:
 
 ```sh
 mkdir link-shelf && cd link-shelf
@@ -24,15 +24,22 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. The `--manifest-path` points cargo back at the repository:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first:
 
 ```sh
 export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+ALICE=$(restactd token mint --sub alice --ttl 1h)
+BOB=$(restactd token mint --sub bob --ttl 1h)
+```
+
+From a checkout, replace `restactd` with `cargo run -q -p restactd --manifest-path ../Cargo.toml --`. The path points cargo back at the repository root, one level above `link-shelf`:
+
+```sh
 ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
 BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
 
-The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open, or run the last two lines again in a new one.
+The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf` and run all three lines again, because the new shell has no exported secret.
 
 ## 3. Store links as object data
 
