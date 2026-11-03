@@ -15,5 +15,7 @@ export const SPEC_URL = 'https://github.com/stackumi/restact';
 /* The project site; the header's REST:ACT wordmark and its "restact.org" link go to it. */
 export const SITE_HOME_URL = 'https://restact.org';
 
-/* localStorage key holding the chosen theme: "light" or "dark". Absent means light; dark is opt-in. */
-export const THEME_KEY = 'starlight-theme';
+/* localStorage key holding the chosen theme: "light" or "dark". Absent means light; dark is opt-in.
+   It is restact-site's key (THEME_KEY in its src/site.config.ts): under restact.org/docs the docs
+   and the site share an origin, so one choice holds on both. On another origin it is just local. */
+export const THEME_KEY = 'restact-theme';
