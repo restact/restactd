@@ -1,9 +1,10 @@
 //! `PgCoordinator`: the `Coordinator` trait over PostgreSQL (ADR-0050) — cross-node
 //! object-write locking + single-fire schedule claims.
 //!
-//! * `lock_for` — the snapshot-read lock. A snapshot SELECT is atomic, so a per-node
-//!   mutex is sufficient here (the cross-node guarantee is in `with_locks`); reusing
-//!   the in-process lock map keeps reads cheap.
+//! * `lock_for` / `lock_set_for` — the snapshot-read locks. A snapshot SELECT is atomic,
+//!   so a per-node mutex is sufficient here (the cross-node guarantee is in `with_locks`);
+//!   they are the same fixed stripe array as in-process (bounded memory, the trait's
+//!   default `lock_set_for`).
 //! * `with_locks` — holds a `pg_advisory_lock` per key on ONE connection across the
 //!   (synchronous) write body. The body's `PgStore` reads/writes go through the pool
 //!   on OTHER connections while the lock is held, so two nodes writing the same object
@@ -16,46 +17,30 @@
 //! worker while awaiting release), so many concurrent `with_locks` calls don't
 //! exhaust the runtime threads — they're bounded only by the connection pool.
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, LockStripes};
 use crate::store::RegistrationRecord;
-use crate::sync::LockExt;
 use crate::wasm_exec::InvokeError;
 
 use super::{to_io, PgBackend};
 
 pub struct PgCoordinator {
     backend: Arc<PgBackend>,
-    /// Per-node snapshot-read locks (the `lock_for` map), exactly as in-process —
-    /// the snapshot read needs no cross-node lock.
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-node snapshot-read locks: the fixed stripe array, as in-process.
+    locks: LockStripes,
 }
 
 impl PgCoordinator {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, locks: Mutex::new(HashMap::new()) }
+        Self { backend, locks: LockStripes::new() }
     }
 }
 
 impl Coordinator for PgCoordinator {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock_safe()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
-        // One mutex per distinct key (no stripes to collide on), taken in the sorted key
-        // order this coordinator's `with_locks` uses.
-        let mut sorted: Vec<&str> = keys.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        sorted.into_iter().map(|k| self.lock_for(k)).collect()
+        self.locks.lock_for(key)
     }
 
     fn with_locks(

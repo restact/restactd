@@ -1513,19 +1513,25 @@ mod snapshot_stripes_955 {
             .expect("a root with the wanted stripe relation exists")
     }
 
-    /// Records the stripe of every `lock_for` call, and the key set of every `with_locks` call.
+    /// Records every key passed to `lock_for`, in call order.
     struct Tap {
-        inner: InProcessCoordinator,
-        lock_for_stripes: Mutex<Vec<usize>>,
-        with_locks_calls: Mutex<usize>,
+        inner: Arc<dyn Coordinator>,
+        lock_for_keys: Mutex<Vec<String>>,
+    }
+    impl Tap {
+        fn over(inner: Arc<dyn Coordinator>) -> Arc<Tap> {
+            Arc::new(Tap { inner, lock_for_keys: Mutex::new(vec![]) })
+        }
+        fn keys(&self) -> Vec<String> {
+            self.lock_for_keys.lock().unwrap().clone()
+        }
     }
     impl Coordinator for Tap {
         fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-            self.lock_for_stripes.lock().unwrap().push(stripe(key));
+            self.lock_for_keys.lock().unwrap().push(key.to_string());
             self.inner.lock_for(key)
         }
         fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
-            *self.with_locks_calls.lock().unwrap() += 1;
             self.inner.with_locks(keys, body)
         }
         fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
@@ -1563,17 +1569,24 @@ mod snapshot_stripes_955 {
         });
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(r) => r,
-            Err(_) => panic!("invoking {object} did not return within 10s: the snapshot is blocked on a stripe lock it already holds"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("invoking {object} panicked on its thread"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("invoking {object} did not return within 10s: the snapshot is blocked on a stripe lock it already holds"),
         }
     }
 
     /// Two keys on one stripe: the snapshot must take that stripe once. Both invocations return.
     fn colliding_keys_do_not_wedge(coordinator: Arc<dyn Coordinator>, root: String) {
+        let tap = Tap::over(coordinator);
+        let coordinator: Arc<dyn Coordinator> = tap.clone();
         let object = format!("{root}/obj");
         assert_eq!(stripe(&object), stripe(&format!("@shared/{root}/{{id}}")), "fixture: the two snapshot keys share a stripe");
         let exec = exec_over(coordinator, &root);
         invoke_bounded(&exec, &object).expect("first invoke");
         invoke_bounded(&exec, &object).expect("second invoke: no stripe was left held");
+        let keys = tap.keys();
+        for want in [object.clone(), format!("@shared/{root}/{{id}}")] {
+            assert!(keys.contains(&want), "the snapshot never locked {want}; saw {keys:?}");
+        }
     }
 
     #[test]
@@ -1604,14 +1617,14 @@ mod snapshot_stripes_955 {
         let root = root_where(|inst, shared| shared > inst);
         let object = format!("{root}/obj");
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let tap = Arc::new(Tap { inner: InProcessCoordinator::new(store), lock_for_stripes: Mutex::new(vec![]), with_locks_calls: Mutex::new(0) });
+        let tap = Tap::over(Arc::new(InProcessCoordinator::new(store)));
         let exec = exec_over(tap.clone(), &root);
         invoke_bounded(&exec, &object).expect("invoke");
-        let taken = tap.lock_for_stripes.lock().unwrap().clone();
-        let via_with_locks = *tap.with_locks_calls.lock().unwrap();
-        assert!(!taken.is_empty() || via_with_locks > 0, "the snapshot took no coordinator lock at all: the intercept did not fire");
-        let mut sorted = taken.clone();
-        sorted.sort_unstable();
-        assert_eq!(taken, sorted, "stripes were taken as {taken:?}; with_locks order is ascending");
+        let taken: Vec<usize> = tap.keys().iter().map(|k| stripe(k)).collect();
+        assert_eq!(
+            taken,
+            vec![stripe(&object), stripe(&format!("@shared/{root}/{{id}}"))],
+            "the snapshot must take the instance stripe then the (higher) shared stripe, ascending as with_locks does"
+        );
     }
 }

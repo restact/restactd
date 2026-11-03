@@ -23,9 +23,12 @@
 //! the caller (see that function's docs) — never a silent downgrade.
 //!
 //! The operations:
-//! * [`Coordinator::lock_for`] — a single-key lock for the deadlock-safe SNAPSHOT
-//!   read (`wasm_exec`'s object-data load), where a per-node lock is sufficient (a
+//! * [`Coordinator::lock_for`] — a single-key lock for a SNAPSHOT read
+//!   (`wasm_exec`'s foreign-object load), where a per-node lock is sufficient (a
 //!   row read is atomic; the commit path below is what guarantees write correctness).
+//! * [`Coordinator::lock_set_for`] — the distinct `lock_for` locks for a SET of keys, in
+//!   `with_locks` stripe order, so the snapshot takes each stripe once and cannot deadlock
+//!   against a writer.
 //! * [`Coordinator::with_locks`] — hold exclusive locks on a SET of keys across a
 //!   write critical section (the `body` does the reload→validate→persist). This is
 //!   where cross-node mutual exclusion for object writes lives.
@@ -68,13 +71,15 @@ pub trait Coordinator: Send + Sync {
     /// itself when they collide, and takes the stripes in a different order than
     /// [`with_locks`](Self::with_locks) does, which can deadlock against a concurrent
     /// writer. A caller locks the returned mutexes front to back, once each, and holds
-    /// them across its reads. The default orders by the in-process stripe index (what
+    /// them across its reads. An implementation whose `lock_for` does not map keys through
+    /// `stripe_index` must override this. The default orders by the in-process stripe index (what
     /// `with_locks` sorts by) and dedupes by identity; like `lock_for` it takes no
     /// cross-process or cross-node lock.
     fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
         let mut by_stripe: Vec<(usize, &str)> =
             keys.iter().map(|k| (InProcessCoordinator::stripe_index(k), *k)).collect();
-        by_stripe.sort_unstable_by_key(|(i, _)| *i);
+        // (stripe, key) is a total order, so the result does not depend on input order.
+        by_stripe.sort_unstable();
         let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
         for (_, k) in by_stripe {
             let m = self.lock_for(k);
@@ -139,15 +144,47 @@ pub trait Coordinator: Send + Sync {
 /// reference impl while bounding memory.
 const LOCK_STRIPES: usize = 4096;
 
+/// The fixed striped lock array behind every snapshot-read lock (`lock_for`): a storage
+/// key hashes to one of [`LOCK_STRIPES`] mutexes, so memory stays bounded however many
+/// distinct keys are seen. Shared by [`InProcessCoordinator`] and the PostgreSQL
+/// coordinator, so no backend grows a per-key lock map.
+pub(crate) struct LockStripes {
+    stripes: Vec<Arc<Mutex<()>>>,
+}
+
+impl LockStripes {
+    pub(crate) fn new() -> Self {
+        Self { stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect() }
+    }
+
+    /// Map a storage key to its stripe. Uses a fixed-seed hasher so the assignment
+    /// is stable within and across processes (an isolation worker maps the same key
+    /// to the same stripe as the parent — though stripes are per-process locks, the
+    /// stability keeps `with_locks` ordering deterministic).
+    pub(crate) fn stripe_index(key: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        (h.finish() as usize) % LOCK_STRIPES
+    }
+
+    pub(crate) fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.stripes[Self::stripe_index(key)].clone()
+    }
+
+    fn at(&self, i: usize) -> &Arc<Mutex<()>> {
+        &self.stripes[i]
+    }
+}
+
 /// The default single-node coordinator: a fixed array of striped per-key locks
 /// plus the durable store (to persist a schedule claim). Selecting it keeps the
 /// host behaviorally identical to its pre-ADR-0050 self (two distinct keys may now
 /// share a stripe and serialize — acceptable; the deadlock-free ordering is
 /// preserved by acquiring stripes in sorted, deduped order).
 pub struct InProcessCoordinator {
-    /// Fixed striped lock array; `stripe_index(key)` selects a stripe. Bounded
-    /// memory (no unbounded growth per distinct key).
-    stripes: Vec<Arc<Mutex<()>>>,
+    /// Fixed striped lock array; bounded memory (no growth per distinct key).
+    stripes: LockStripes,
     /// The same durable store the executor uses, so `claim_schedule` persists the
     /// advanced `last_fired` to the one source of truth.
     store: Arc<dyn Store>,
@@ -155,27 +192,17 @@ pub struct InProcessCoordinator {
 
 impl InProcessCoordinator {
     pub fn new(store: Arc<dyn Store>) -> Self {
-        Self {
-            stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect(),
-            store,
-        }
+        Self { stripes: LockStripes::new(), store }
     }
 
-    /// Map a storage key to its stripe. Uses a fixed-seed hasher so the assignment
-    /// is stable within and across processes (an isolation worker maps the same key
-    /// to the same stripe as the parent — though stripes are per-process locks, the
-    /// stability keeps `with_locks` ordering deterministic).
     fn stripe_index(key: &str) -> usize {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
-        (h.finish() as usize) % LOCK_STRIPES
+        LockStripes::stripe_index(key)
     }
 }
 
 impl Coordinator for InProcessCoordinator {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.stripes[Self::stripe_index(key)].clone()
+        self.stripes.lock_for(key)
     }
 
     fn with_locks(
@@ -190,7 +217,7 @@ impl Coordinator for InProcessCoordinator {
         let mut stripes: Vec<usize> = keys.iter().map(|k| Self::stripe_index(k)).collect();
         stripes.sort_unstable();
         stripes.dedup();
-        let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes[i].lock_safe()).collect();
+        let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes.at(i).lock_safe()).collect();
         body()
     }
 
@@ -520,6 +547,19 @@ pub(crate) fn wants_cross_process_locks(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
+        let stripes = super::LockStripes::new();
+        let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
+        for n in 0..10_000 {
+            let m = stripes.lock_for(&format!("bound/{n}"));
+            if !distinct.iter().any(|d| Arc::ptr_eq(d, &m)) {
+                distinct.push(m);
+            }
+        }
+        assert!(distinct.len() <= super::LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+    }
+
     use super::*;
     use crate::store::MemStore;
     use std::path::{Path, PathBuf};
@@ -554,10 +594,10 @@ mod tests {
         let a1 = c.lock_for("counters/1");
         let a2 = c.lock_for("counters/1");
         assert!(Arc::ptr_eq(&a1, &a2), "same key yields the same stripe lock");
-        assert_eq!(c.stripes.len(), LOCK_STRIPES, "fixed, bounded stripe array");
+        assert_eq!(c.stripes.stripes.len(), LOCK_STRIPES, "fixed, bounded stripe array");
         // A different key resolves to some stripe in the same fixed array.
         let b = c.lock_for("counters/2");
-        assert!(c.stripes.iter().any(|s| Arc::ptr_eq(s, &b)));
+        assert!(c.stripes.stripes.iter().any(|s| Arc::ptr_eq(s, &b)));
     }
 
     #[test]

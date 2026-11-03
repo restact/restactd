@@ -287,7 +287,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
         r_pg_store = restactd.host.pg -> restactd.host.store "uses"
-        r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
         r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses" "" "Minor"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
@@ -620,7 +619,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_lib_shared_state
             exclude r_pg_quota
             exclude r_pg_shared_state
-            exclude r_pg_sync
             exclude r_pg_wasm_exec
             exclude r_reown_wasm_exec
             exclude r_telemetry_wasm_exec
