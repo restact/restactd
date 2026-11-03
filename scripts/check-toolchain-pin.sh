@@ -5,8 +5,8 @@
 # The Dockerfile's builder stage (`FROM rust:<X.Y.Z>-... AS builder`) must carry exactly the
 # same version; a floating tag such as `rust:1-bookworm` is drift too.
 # The cargo-component version the Dockerfile installs (`cargo install cargo-component --version X`)
-# must equal every `tool: cargo-component@X` install in .github/workflows/ci.yml; a floating
-# install there is drift too.
+# must equal every `tool: cargo-component@X` install in .github/workflows/*.y*ml and the
+# composite actions (any YAML spelling); a floating install there is drift too.
 # release/build.Dockerfile's literal Rust FROM must carry the same Rust version (and a digest); release/versions.env
 # must carry the same cargo-component version.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
@@ -59,13 +59,24 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
     fi
   fi
 fi
-if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; then
+if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
   cc_df="$(sed -nE 's/^[[:space:]]*RUN[[:space:]].*cargo install[[:space:]].*cargo-component.*--version[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile | head -1)"
   [ -n "$cc_df" ] || err "Dockerfile has no 'cargo install cargo-component --version X' line"
-  while IFS= read -r item; do
-    cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
-    [ "$cc_ci" = "$cc_df" ] || err "cargo-component in ci.yml '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
-  done < <(sed -nE 's/^[[:space:]]*tool:[[:space:]]*(.*)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -E '^cargo-component(@|$)' || true)
+  # Every `tool:` value in every workflow and composite action (block key, `- tool:` item, quoted, or inside a
+  # flow mapping `with: { tool: ... }`), split on commas.
+  cc_files=()
+  while IFS= read -r f; do cc_files+=("$f"); done < <(find .github/workflows .github/actions -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | LC_ALL=C sort)
+  for f in "${cc_files[@]}"; do
+    while IFS= read -r item; do
+      cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
+      [ "$cc_ci" = "$cc_df" ] || err "cargo-component in $f '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
+    done < <(sed -nE '
+        s/^[[:space:]]*(-[[:space:]]+)?["'"'"']?tool["'"'"']?:[[:space:]]*(.*)$/\2/p
+        t
+        s/.*[{,][[:space:]]*["'"'"']?tool["'"'"']?:[[:space:]]*("[^"]*"|'"'"'[^'"'"']*'"'"'|[^,}]*).*/\1/p' "$f" \
+      | sed -E 's/[[:space:]]+#.*//; s/^[[:space:]]*["'"'"']//; s/["'"'"'][[:space:]]*$//' | tr ',' '\n' \
+      | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/^["'"'"']//; s/["'"'"']$//' | grep -E '^cargo-component(@|$)' || true)
+  done
 fi
 if [ "$fail" -eq 0 ] && [ -f release/build.Dockerfile ]; then
   # release/build.Dockerfile (the release runner build): its Rust image is a literal
