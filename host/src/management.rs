@@ -1497,7 +1497,7 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
-        || (put_code && route_len(route) > state.max_route_bytes)
+        || (put_code && route_too_long(state, route).is_some())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
