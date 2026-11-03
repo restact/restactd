@@ -1050,6 +1050,33 @@ async fn undeclared_description_is_absent_not_null_or_empty() {
     );
 }
 
+/// #862: the deployed route is bounded at 1024 UTF-8 bytes after decoding,
+/// counted in bytes not characters, refused (never truncated) before any
+/// side effect.
+#[tokio::test]
+async fn route_bound_is_1024_bytes_after_decoding() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+
+    let at_bound = format!("{}:v", "é".repeat(511)); // 1022 + 2 bytes, 513 chars
+    assert_eq!(at_bound.len(), 1024);
+    let (s, body) =
+        upload(&st, &format!("verb={}", pct_encode_bytes(&at_bound)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    let over = format!("{}a:v", "é".repeat(511)); // 1025 bytes, 514 chars
+    assert_eq!(over.len(), 1025);
+    let (s, body) =
+        upload(&st, &format!("verb={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("route exceeds 1024 bytes (got 1025)"), "{body}");
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains(&over), "a refused deploy must not reach discovery");
+    assert!(disc.contains(&at_bound), "the at-bound deploy must reach discovery");
+}
+
 /// T3 — the bound is counted on the STRICTLY UTF-8-decoded byte length
 /// (fix-forward S1/S2). Three cases, all against the ADR's own 512×`é` +
 /// trailing-`"a"` construction: exactly 1024 bytes (512 × `é`, each 2 UTF-8

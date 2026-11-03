@@ -8,7 +8,7 @@ Content-Type: application/wasm | text/javascript | text/x-python
 
 | Param | Values | Effect |
 |---|---|---|
-| `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`) | where the verb binds: entity pattern / collection / unbound |
+| `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; at most 1024 bytes after decoding, else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
 | `kind` | `function` \| `action` (default `action`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
 | `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
 | `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`. `text/html` output is hardened (nosniff + CSP) but the verb must still escape HTML itself |
@@ -44,7 +44,7 @@ not accept deployment this way, and do not retry.
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |

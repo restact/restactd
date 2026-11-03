@@ -70,6 +70,11 @@ pub(crate) struct UploadParams {
 /// host's own deploy-time policy.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
+/// The bound on a deployed route (#862), in decoded UTF-8 bytes: every discovery
+/// surface repeats the route, so an unbounded one inflates them all. Checked at
+/// deploy only, so a verb stored before the bound still loads and can be removed.
+const MAX_ROUTE_BYTES: usize = 1024;
+
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
@@ -713,6 +718,14 @@ async fn upload_module_inner(
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
+    }
+    if p.verb.len() > MAX_ROUTE_BYTES {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("route exceeds {MAX_ROUTE_BYTES} bytes (got {})", p.verb.len()),
+            &p.verb,
+        );
     }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
