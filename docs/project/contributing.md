@@ -30,7 +30,7 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 
 ## Branch and pull request
 
-1. Fork the repository or create a branch from `main`. Do your work on that branch, not on `main`.
+1. Fork the repository and do your work on a branch of your fork, not on its `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
 4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory, `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
@@ -47,7 +47,7 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites, which `make suites` runs, and the otel, PostgreSQL and plugin end-to-end jobs.
 
 ## Rules that protect compatibility
 

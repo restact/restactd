@@ -28,6 +28,7 @@ node_modules/
 
 # Runtime data dir (RESTACT_DATA_DIR) and full-review scratch
 /.data/
+/shelf-data/
 /.full-review/
 /.full-review.archive-*/
 
