@@ -58,10 +58,6 @@ The `amends: [114]` frontmatter records that ADR-0114's references to `spec/pres
 now resolve through the stub to the extension draft, and its Decision 4 IANA placement is replaced
 as above.
 
-**Amendment, 2026-11-03.** [ADR-0142](0142-extension-rule-narrow-freely-relax-at-extension-points.md) replaces
-Decision 4's rule that an extension "must not change core behavior": an extension may narrow the core
-freely and relaxes it only at the extension points the core lists.
-
 ## Alternatives considered
 
 - **Rename the protocol identifiers with the server.** Rejected: it would break every deployed

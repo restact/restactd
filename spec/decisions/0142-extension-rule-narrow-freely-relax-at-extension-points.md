@@ -61,12 +61,13 @@ under the old rule would make the extensions non-conforming.
 4. **Two named rules bind a server that does not advertise.** A server that implements the feature but
    leaves out the token is still bound by:
    - the rules the Delegation draft sets for a server that implements delegated tokens without
-     advertising `delegated-tokens` (including the refusal of every bearer credential whose `aud` holds
-     `restact-delegated`);
+     advertising `delegated-tokens`;
    - the rule that a server implementing targeted invalidation without advertising
      `targeted-invalidation` emits neither `Restact-Read-Set` nor `Restact-Read-Set-Coarse`.
 
-   The clause names these two and no more.
+   The clause names these two and no more. The core makes a third, related rule itself: a server that
+   does not advertise `delegated-tokens` MUST refuse with `401` every bearer credential whose `aud`
+   holds `restact-delegated`, a name the core reserves.
 5. **Reserved names.** The core reserves names that extensions define (the `tokens/sub`, `tokens/grants`
    and `tokens/exchange` paths, `history` and `rollback`, the lifecycle-hook and event names). A server
    MUST NOT give a reserved name another meaning whether or not it advertises the extension. Whether a
@@ -90,10 +91,13 @@ under the old rule would make the extensions non-conforming.
 - Each extension point is new core text, and each extension use of one is a place a reviewer checks.
 - A server that offers an extension's feature but omits its token is non-conforming on the advertisement
   rule, not only on the extension's own requirements.
-- The two named rules cannot be checked from outside by a black-box suite. Review of the text checks each
-  use of an extension point; the conformance runner does not.
-- restactd changes nothing. Every behavior the extensions require is behavior it has, and its discovery
-  already advertises the tokens for what it serves.
+- Whether a server that implements delegated tokens or targeted invalidation leaves out the token cannot be seen from
+  outside by asking discovery. A black-box suite can still probe each rule's effect: send a bearer credential with the
+  reserved `aud`, and look for the two read-set header fields. Review of the text checks each use of an extension point.
+- restactd falls short of three of these rules today, tracked in stackumi/restactd#963: its OIDC path accepts a
+  bearer whose `aud` holds `restact-delegated` on a host that does not advertise `delegated-tokens`, and the
+  read-set headers and the hook names do not yet meet the reservations. The rest of what the extensions require is
+  behavior it already has.
 
 ## Channel reach
 
@@ -112,5 +116,5 @@ Per stackumi ADR-0052: no change to the wire, so none for the HTTP API, the host
 
 ## References
 
-stackumi/restact#40, #64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0109 (E3), ADR-0083
+stackumi/restact#40, stackumi/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0109 (E3), ADR-0083
 (`targeted-invalidation`), ADR-0087 (secrets mount). The core draft's "Extension specifications" section.

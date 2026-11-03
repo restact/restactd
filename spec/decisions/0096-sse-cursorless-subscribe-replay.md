@@ -39,7 +39,7 @@ plausible naive outcome is a visible repaint on every page open.
 
 ## Decision
 
-Add one sentence to the Events draft §{{event-sse}}, immediately after "…and the server resumes after that id.":
+Add one sentence to §{{event-sse}}, immediately after "…and the server resumes after that id.":
 
 > A subscriber that sends no cursor is making no claim about what it has already seen: a server MAY
 > begin the stream with the topic's retained events, and MAY instead begin at the live tail. A

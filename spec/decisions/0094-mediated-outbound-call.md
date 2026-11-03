@@ -438,7 +438,7 @@ The feature is **opt-in and absent by default**, and the interlock is deliberate
 - All present → the feature exists and the token is advertised.
 
 The registry row for `mediated-egress` in `spec/registries/feature-tokens.md` is normative and the
-draft carries §mediated-egress. The token is a **client-facing** promise even though the surface
+Connectors draft carries §mediated-egress. The token is a **client-facing** promise even though the surface
 is embedder-facing: an embedder's own route that exposes a mediated call gates *that* route on
 this token, and a client seeing it may rely on every bound above holding behind whatever embedder
 route it is offered. No token, no mediated call behind any embedder route.

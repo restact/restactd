@@ -49,7 +49,7 @@ same metadata class ADR-0110 closed for subscriptions, reached through a differe
 (restact#307). ADR-0118 (proposed) names lifecycle hooks as one of the consumers that make ancestor
 squatting worth doing.
 
-**Deny attenuation.** ADR-0110 D2 added a rule to the Events draft's §Verb subscriptions: on a server that
+**Deny attenuation.** ADR-0110 D2 added a rule to the draft's §Verb subscriptions: on a server that
 accepts `deny` rules, a `deny` keyed on a role, group, scope or claim must match the attenuated
 registrant, or stripping those attributes would widen access. The same stripping happens for
 runs-as-owner verbs, lifecycle hooks, schedules and path-scoped sub-tokens, and the draft states
@@ -79,7 +79,7 @@ sentence that quotes nothing the guest supplied. It applies to every verb tier, 
 native alike, because they all reach the one `publish` implementation.
 
 The first three names are the ruling. `gap` is added because it is the other name the host puts on
-the wire (the lagging-subscriber signal of §event-sse) and the presentation client treats it as an
+the wire (the lagging-subscriber signal of Events draft §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
 `gap`. Chris approved this extension of the ruling (Rulings, item 1).
@@ -593,7 +593,7 @@ The byte bounds on published events (restact#645) settled these points in D3's l
 restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221.
 ADR-0011, ADR-0039, ADR-0045, ADR-0066, ADR-0083, ADR-0100, ADR-0108, ADR-0109, ADR-0110, ADR-0111,
 ADR-0116, ADR-0118. Events draft §Events, Triggers, and Scheduling, §Publishing events, §Delivering events to clients (SSE), §Verb
-subscriptions; Delegation draft §Path-scoped sub-tokens; draft §Authorization, §Execution identity, §Security
+subscriptions; Delegation draft §Path-scoped sub-tokens; draft §Authorization, §Execution identity; Events draft §Security
 Considerations; the presentation draft §Relationship to other REST:ACT features;
 `registries/feature-tokens.md`; `registries/ui-catalog-nodes.md` (`page`). WHATWG HTML
 §Server-sent events (the `EventSource` field rules).

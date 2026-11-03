@@ -39,7 +39,7 @@ leaves storage implementation-defined (draft §Consistency), and this host alrea
 idiom: `trait Store` (`host/src/store.rs`), `trait EventTransport` (`host/src/events.rs`),
 env-selected with a fail-fast boot check (ADR-0050). The protocol-visible surface reduces
 entirely to founding mechanisms: standard HTTP methods on object paths (draft §"Object data (the
-noun)"), accessor mediation (same section; Objects draft §Active Properties), `$policy` evaluation by the
+noun)"), accessor mediation (Objects draft §Active Properties), `$policy` evaluation by the
 one authorization engine (draft §Authorization and Identity, Objects draft §Prefix-inherited object policy),
 collection listing, lifecycle events, Problem Details, and one new feature token.
 
@@ -142,7 +142,7 @@ PUT    /v1/<mount-path>     ← {"value":"…"}   create or rotate; value → ba
                                               persists, version bumps
 GET    /v1/<mount-path>     → metadata representation (the value was never stored, so there is
                                               nothing to strip; ordinary stored-representation GET)
-GET    /v1                  → the root object-collection listing (draft §Object collection
+GET    /v1                  → the root object-collection listing (Objects draft §Object collection
                                               listing, token `object-listing`) — ACL-filtered as
                                               always, so a reference the caller cannot read is
                                               omitted entirely (no existence oracle); paginated;
@@ -364,7 +364,7 @@ a stated capability difference between backends (the one D2b exception).
 
 - Founding: draft §Consistency, §"Object data (the noun)" + §Active Properties (the mediation
   provision, Objects draft), §Representations, §Authorization and Identity + Objects draft §Prefix-inherited object policy,
-  Objects draft §Object collection listing, Events draft §Publishing events, §Errors, §Conformance / §Discovery / §IANA;
+  Objects draft §Object collection listing, Events draft §Publishing events; draft §Errors, §Conformance / §Discovery / §IANA;
   `spec/registries/feature-tokens.md`.
 - Shipped structure mirrored: `trait Store` (`host/src/store.rs`), `trait EventTransport`
   (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/lib.rs`; ADR-0050), the

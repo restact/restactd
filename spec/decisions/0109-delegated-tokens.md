@@ -9,8 +9,9 @@ summary: >-
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
-This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, §Client
-actors, §The provenance facet, §Errors, §Security Considerations), plus the core draft (§Caller Identity); this record carries
+This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
+holds the `delegation-bound` error and the delegation actor; §Client actors; §The provenance facet; §Security
+Considerations) and this record carries
 the decisions and their reasons. Where a section below says "the draft specifies", the draft is normative.
 
 ## Context
@@ -575,16 +576,18 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
 
 ## Normative text
 
-The rules above live in the Delegation draft: §Delegated tokens (D1 to D7, D9, D12, D13), §Client actors (D8), §The
-provenance facet (D10), §Execution identity (a delegated request runs as its subject, and the bounds follow
-every frame it causes), §Path-scoped sub-tokens rule 2 (D7's converse), §Caller Identity (`actor()`, ambient,
-discloses the actor id only), Objects draft §Deployment history and rollback (a history entry made under delegation SHOULD record the
-actor), §Verb properties (`boundVia`), §Verb declaration (hook code replacement and rollback are owner-only),
-Events draft §Events, Triggers, and Scheduling (the auto-published payload MAY carry `actor`, and MUST for a mutation made under delegation on a
-server advertising `delegated-tokens` and `targeted-invalidation`), §Errors and §IANA (`delegation-bound`,
-`403`; the two `urn:restact:` token-type URIs; the reserved paths) and §Security considerations (a Delegation
-bullet stating the honest limits, chiefly what survives revocation, and that a server accepting cookie-borne
-sessions on the grants API MUST apply its cross-site request forgery defense there). The registry rows are
+The rules above live in the Delegation draft: §Delegated tokens (D1 to D7, D9, D12, D13, with `delegation-bound`,
+`boundVia`, `deployedVia` and the delegation actor of the `identity` interface, the reserved paths and the two
+`urn:restact:` token-type URIs), §Client actors (D8), §The provenance facet (D10), §Path-scoped sub-tokens rule 2
+(D7's converse) and §Security Considerations (a Delegation bullet stating the honest limits, chiefly what survives
+revocation, and that a server accepting cookie-borne sessions on the grants API MUST apply its cross-site request
+forgery defense there). Three more sit elsewhere. The core draft keeps §Execution identity (a delegated request runs
+as its subject, and the bounds follow every frame it causes), §Caller Identity (the `identity` interface, which now
+names the delegation actor only as extension point E9) and §Verb declaration. The Events draft carries the hook
+code-replacement rule in §Events, Triggers, and Scheduling (owner-only, including rollback) and the `actor` member of
+the auto-published payload in §Publishing events (MAY carry `actor`, and MUST for a mutation made under delegation on a
+server advertising `delegated-tokens` and `targeted-invalidation`). The Objects draft's §Deployment history and
+rollback holds the history entry. The registry rows are
 `provisional`; `wit/identity.wit` carries `actor()`.
 
 **The exposure of the actor, stated per audience.** Provenance (D10) shows it to the object's readers; verb

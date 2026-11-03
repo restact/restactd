@@ -10,7 +10,7 @@ summary: >-
 # ADR-0141 — The core admits query input, mandatory upload and a wall-clock bound (amends ADR-0015)
 
 **Status.** Proposed 2026-11-03. **Origin.** stackumi/restact#45 (the spec decisions of the split,
-stackumi/restact#40) and #39 (the npm second implementation). The spec text is on the split branch
+stackumi/restact#40) and stackumi/restact#39 (the npm second implementation). The spec text is on the split branch
 (stackumi/restact#64). Parts 2 and 4 below are drafted but not applied there: each changes a
 security-relevant rule and waits for a maintainer's ruling.
 
@@ -34,7 +34,7 @@ have moved since. Every server we know of reads a function's input from `?input=
 browser cannot send a `GET` with a body, yet the core treated that form as optional. Verb upload
 through `POST /v1/modules` is how every client deploys, and restactd advertises `code-management`
 and `verb-reference-deployment` unconditionally, yet both were optional. And the core required a
-compute limit that only a fuel-metering engine can meet exactly: a Node host (#39, restactd#818)
+compute limit that only a fuel-metering engine can meet exactly: a Node host (stackumi/restact#39, restactd#818)
 can bound a request by wall clock, adding interpreter steps once its runner counts them, but has
 no fuel.
 
@@ -68,7 +68,7 @@ The mandatory core of ADR-0015 changes in four ways.
    (fuel, instructions or interpreter steps). One request tree shares one deadline and, where
    compute is metered, one compute budget; it ends with `408` or `429`.
 
-`data-plane` and `composition` stay optional. #45 suggests promoting them as well; that needs its
+`data-plane` and `composition` stay optional. stackumi/restact#45 suggests promoting them as well; that needs its
 own ruling.
 
 ## Rationale

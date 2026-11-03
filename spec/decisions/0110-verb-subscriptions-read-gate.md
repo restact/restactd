@@ -11,7 +11,7 @@ summary: >-
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft
 requires every server that advertises `verb-subscriptions` to advertise it (D6). No env flag: the gate cannot
 be turned off; `RESTACT_DISABLE_EVENTS` withdraws both tokens together. `RegistrationRecord` gains no field, so
-no migration. Amends ADR-0045 (registration validation and delivery) and replaces the Events draft §Events "future
+no migration. Amends ADR-0045 (registration validation and delivery) and replaces the draft §Events "future
 profile" deferral of the subscription section.
 
 ## Context
@@ -466,7 +466,7 @@ no longer exists, and residual 6's unclaimed skip is closed by the next decided 
 ## References
 
 - Events draft §Events, Triggers, and Scheduling, §Publishing events (reserved host topics), §Delivering events to clients (SSE),
-  §Verb subscriptions (new); draft §Execution identity, §Verb Resolution, §Security Considerations.
+  §Verb subscriptions (new); draft §Execution identity, §Verb Resolution; Events draft §Security Considerations.
 - [ADR-0014](0014-events-triggers-scheduling.md), [ADR-0039](0039-lifecycle-hooks-and-events.md),
   [ADR-0044](0044-runs-as-owner.md), [ADR-0045](0045-schedules-and-subscriptions.md),
   [ADR-0050](0050-postgres-active-active-backend.md), [ADR-0062](0062-prefix-inherited-object-policy.md),
