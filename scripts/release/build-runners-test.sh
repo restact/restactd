@@ -44,7 +44,7 @@ import sys, yaml
 d=yaml.safe_load(open('$R/.github/dependabot.yml'))
 dk=[u for u in d['updates'] if u['package-ecosystem']=='docker']
 sep=[u for u in dk if u.get('directory')=='/release']
-both=[u for u in dk if {'/','/release'} <= set(u.get('directories',[])) and u.get('groups')]
+both=[u for u in dk if {'/','/release'} <= set(u.get('directories',[])) and (u.get('groups') or u.get('multi-ecosystem-group'))]
 sys.exit(0 if both and not sep else 1)"
 
 # Guards that must bite (mutants of the real Dockerfile): the SDK checksum must not be soft, and both

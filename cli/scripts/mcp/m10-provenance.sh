@@ -115,7 +115,7 @@ run_listing_gate_round() {
 
 # start_stub <feature-token-list-as-json-array-items>: sets STUB_PID; logs "METHOD path" to $STUB_LOG.
 start_stub() {
-  python3 - "$M10_STUB_PORT" "$STUB_LOG" "[$1]" <<'PY' &
+  python3 - "$M10_STUB_PORT" "$STUB_LOG" "[$1]" <<'PY' >/dev/null 2>&1 &
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 DOC = json.dumps({"service": {"features": json.loads(sys.argv[3])}, "verbs": []}).encode()
@@ -142,9 +142,14 @@ PY
   for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$M10_STUB_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 }
 stop_stub() {
+  [ -n "${STUB_PID:-}" ] || return 0
   kill "$STUB_PID" 2>/dev/null
   wait "$STUB_PID" 2>/dev/null
+  STUB_PID=
 }
+# lib.sh's EXIT trap does not know the stub: a failed round must not leave serve_forever behind
+# (it would hold the suite's stdout open, and its port).
+trap 'mcp_stop; stop_host; stop_stub' EXIT
 
 run_provenance_round() {
   say "M10 — a provenance read, a stranger's refusal"
