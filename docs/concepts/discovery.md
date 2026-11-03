@@ -53,6 +53,6 @@ The conformance suite relies on the same mechanism. It reads the discovery docum
 
 ## OpenAPI
 
-`GET /openapi.json` returns an OpenAPI 3.1 document of the live surface: every discovered verb route as a path, with the REST:ACT descriptor attached under `x-restact`. It is built from the same source as discovery, so it reveals nothing the unauthenticated discovery document does not. It carries a strong `ETag` and honours `If-None-Match`. The server always serves it, and `service.openapi` points to it.
+`GET /openapi.json` returns an OpenAPI 3.1 document of the live surface: every verb route the caller may read or invoke as a path, with the REST:ACT descriptor attached under `x-restact`. It is built from the same source and filtered the same way as discovery, so it reveals nothing the discovery document does not show that caller. Its strong `ETag` is a hash of the filtered body, so a tag from one caller's view never matches another's. It honours `If-None-Match`. The server always serves it, and `service.openapi` points to it.
 
 An operator can set `RESTACT_OPENAPI_SPEC` to a hand-written OpenAPI 3.1 file. The server then merges that document with the live parts on each request: verb descriptors always stay current, and the operator's own operation objects and data-plane documentation pass through. See [Configuration](../configuration.md).

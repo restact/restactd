@@ -179,7 +179,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
-  readable property names, the readable direct child paths and the invokable verb names. `shape()`
+  readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as

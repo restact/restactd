@@ -33,8 +33,9 @@ pub fn call_method(kind: Option<VerbKind>, get: bool, post: bool) -> Result<&'st
         (false, false, Some(VerbKind::Function)) => Ok("GET"),
         (false, false, Some(VerbKind::Action)) => Ok("POST"),
         (false, false, None) => Err(
-            "discovery does not give this route one kind, so the method is unknown; pass --get \
-             for a function or --post for an action"
+            "the route is not listed for this caller and the host does not say whether it is a \
+             function or an action, so the method is unknown; pass --get for a function or --post \
+             for an action"
                 .to_string(),
         ),
     }

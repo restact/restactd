@@ -166,7 +166,7 @@ below are the ones a session can break by not knowing them:
 
 The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
 document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
-source discovery redacts from, so it never reveals more than unauthenticated discovery does;
+source discovery redacts from, and filtered to the caller's verbs like discovery (ADR-0139), so it never reveals more than discovery shows that caller;
 advertised as `service.openapi` + feature `openapi-document` (ADR-0054; `openapi_doc.rs`) — the one
 surface with no on/off env var. `RESTACT_OPENAPI_SPEC` (path to an operator-authored OpenAPI 3.1
 base document, ADR-0055) has that endpoint MERGE the base with the same live generated parts instead
