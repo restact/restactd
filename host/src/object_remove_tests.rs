@@ -1484,3 +1484,134 @@ async fn vr784_data_plane_policy_null_still_removes_the_policy() {
         assert!(!fx.stored(&o2).expect("stored").contains_key("$policy"), "[{n}] PUT null removes the policy");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// #955: the object-data snapshot takes the bound instance key and the `@shared/<def>` key.
+// The coordinator maps keys onto a fixed array of non-reentrant stripe locks, so two keys on one
+// stripe must be taken once, and two stripes must be taken in the order `with_locks` uses.
+// ---------------------------------------------------------------------------------------------
+
+mod snapshot_stripes_955 {
+    use super::*;
+    use crate::coordinator::{Coordinator, FileLockCoordinator, InProcessCoordinator};
+    use crate::quota::Quotas;
+    use crate::wasm_exec::StoreRole;
+    use crate::store::{MemStore, RegistrationRecord, Store as VerbStore};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    fn stripe(key: &str) -> usize {
+        FileLockCoordinator::stripe_index(key)
+    }
+
+    /// A root whose object `{root}/obj` and shared-definition key `@shared/{root}/{id}` satisfy `want`
+    /// on their stripe indexes (`(instance_stripe, shared_stripe)`).
+    fn root_where(want: impl Fn(usize, usize) -> bool) -> String {
+        (0..200_000u32)
+            .map(|n| format!("sn955x{n}"))
+            .find(|r| want(stripe(&format!("{r}/obj")), stripe(&format!("@shared/{r}/{{id}}"))))
+            .expect("a root with the wanted stripe relation exists")
+    }
+
+    /// Records the stripe of every `lock_for` call, and the key set of every `with_locks` call.
+    struct Tap {
+        inner: InProcessCoordinator,
+        lock_for_stripes: Mutex<Vec<usize>>,
+        with_locks_calls: Mutex<usize>,
+    }
+    impl Coordinator for Tap {
+        fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+            self.lock_for_stripes.lock().unwrap().push(stripe(key));
+            self.inner.lock_for(key)
+        }
+        fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+            *self.with_locks_calls.lock().unwrap() += 1;
+            self.inner.with_locks(keys, body)
+        }
+        fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+            self.inner.claim_schedule(rec, prev)
+        }
+        fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+            self.inner.claim_subscription_fire(sub_id, ev_seq)
+        }
+        fn notify_registry_change(&self, route: &str) {
+            self.inner.notify_registry_change(route)
+        }
+        fn notify_registration_change(&self) {
+            self.inner.notify_registration_change()
+        }
+    }
+
+    /// An executor over `coordinator` with one native action verb that is granted `object` and
+    /// declares a `shared` property, so its invocation loads the two-key snapshot.
+    fn exec_over(coordinator: Arc<dyn Coordinator>, root: &str) -> Arc<WasmtimeExecutor> {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::with_backends(store, coordinator, Arc::new(Quotas::from_env()), StoreRole::Worker).expect("executor");
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+        spec.granted_data = true;
+        spec.data_properties = declared(false);
+        exec.register_native_verb(&format!("{root}/{{id}}:run"), spec, interpreter());
+        Arc::new(exec)
+    }
+
+    /// Invoke on a spawned thread; a wedged invocation is leaked and reported, never joined.
+    fn invoke_bounded(exec: &Arc<WasmtimeExecutor>, object: &str) -> Result<Vec<u8>, InvokeError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (exec, route) = (exec.clone(), format!("{object}:run"));
+        std::thread::spawn(move || {
+            let _ = tx.send(exec.invoke(&route, Some(VerbKind::Action), &principal("bob"), b"get a".to_vec()));
+        });
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(r) => r,
+            Err(_) => panic!("invoking {object} did not return within 10s: the snapshot is blocked on a stripe lock it already holds"),
+        }
+    }
+
+    /// Two keys on one stripe: the snapshot must take that stripe once. Both invocations return.
+    fn colliding_keys_do_not_wedge(coordinator: Arc<dyn Coordinator>, root: String) {
+        let object = format!("{root}/obj");
+        assert_eq!(stripe(&object), stripe(&format!("@shared/{root}/{{id}}")), "fixture: the two snapshot keys share a stripe");
+        let exec = exec_over(coordinator, &root);
+        invoke_bounded(&exec, &object).expect("first invoke");
+        invoke_bounded(&exec, &object).expect("second invoke: no stripe was left held");
+    }
+
+    #[test]
+    fn snapshot_with_two_keys_on_one_stripe_returns_in_process() {
+        let root = root_where(|a, b| a == b);
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        colliding_keys_do_not_wedge(Arc::new(InProcessCoordinator::new(store)), root);
+    }
+
+    /// The coordinator an isolation worker runs under delegates `lock_for` to the same in-process
+    /// stripes, so the same collision applies. Covered at the executor seam, not by spawning a
+    /// worker subprocess (the worker runs this same function over this same coordinator type).
+    #[test]
+    fn snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator() {
+        let root = root_where(|a, b| a == b);
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let c = FileLockCoordinator::open(dir.path(), store).expect("file lock coordinator");
+        colliding_keys_do_not_wedge(Arc::new(c), root);
+    }
+
+    /// `with_locks` takes stripes in ascending index order. Two stripes taken by the snapshot must
+    /// follow the same order, whatever the keys' string order is, or two requests can each hold the
+    /// stripe the other wants. Here the shared key sorts first as a string (`@` precedes letters) but
+    /// has the higher stripe index.
+    #[test]
+    fn snapshot_takes_stripes_in_the_order_with_locks_does() {
+        let root = root_where(|inst, shared| shared > inst);
+        let object = format!("{root}/obj");
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let tap = Arc::new(Tap { inner: InProcessCoordinator::new(store), lock_for_stripes: Mutex::new(vec![]), with_locks_calls: Mutex::new(0) });
+        let exec = exec_over(tap.clone(), &root);
+        invoke_bounded(&exec, &object).expect("invoke");
+        let taken = tap.lock_for_stripes.lock().unwrap().clone();
+        let via_with_locks = *tap.with_locks_calls.lock().unwrap();
+        assert!(!taken.is_empty() || via_with_locks > 0, "the snapshot took no coordinator lock at all: the intercept did not fire");
+        let mut sorted = taken.clone();
+        sorted.sort_unstable();
+        assert_eq!(taken, sorted, "stripes were taken as {taken:?}; with_locks order is ascending");
+    }
+}
