@@ -164,11 +164,13 @@ struct Cfg {
     base: Option<Value>,
     /// The anonymous-open host: fixtures are owned by `anonymous` and no auth is configured.
     open: bool,
+    /// `RESTACT_ADMIN_REOWN=sub:op`: an operator principal that does not own the fixtures.
+    operator: bool,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { jwt: true, mcp: false, trusted: Default::default(), base: None, open: false }
+        Cfg { jwt: true, mcp: false, trusted: Default::default(), base: None, open: false, operator: false }
     }
 }
 
@@ -186,6 +188,9 @@ fn world(process: bool, cfg: Cfg) -> World {
     let mut st = Arc::try_unwrap(crate::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = cfg.mcp;
     st.openapi_base = cfg.base;
+    if cfg.operator {
+        st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
+    }
     World { backend: if process { "process-isolation" } else { "in-process" }, st: Arc::new(st), _keep: keep }
 }
 
@@ -634,4 +639,56 @@ async fn the_process_executor_descriptors_carry_the_parents_policy() {
         assert_eq!(a.all_routes(t).await, b.all_routes(t).await, "the two backends list the same verbs");
     }
     assert!(!b.core(Some(&tok("bob"))).await.contains("vis:private"), "process-isolation hides alice's private verb from bob");
+}
+
+// ---- delegated tokens and operators ------------------------------------------------------
+
+/// A delegated token lists exactly what its grant's subject lists (ADR-0139 D1), read-only or
+/// write: listing is a `GET` that performs no act, so neither the grant's bound nor its surface
+/// narrows it, and the actor sees no more than the subject can reach.
+#[tokio::test]
+async fn a_delegated_token_lists_what_its_subject_lists() {
+    use crate::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+    use crate::grants_tests::create;
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let router = crate::grants::test_router(&w.st);
+        for (subject, expected) in [("alice", set(&CORE)), ("bob", set(&["vis:public", "vis:edge"]))] {
+            for read_only in [true, false] {
+                let g = create(&w.st, &tok(subject), "gina", json!({"read_only": read_only})).await;
+                let id = g["id"].as_str().expect("grant id").to_string();
+                let x = ok(xchg(&w.st, &id, &tok("gina"), ACCESS_TYPE).await);
+                let at = x.json["access_token"].as_str().expect("access_token").to_string();
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/restact")
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {at}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{b}: delegated discovery for {subject}");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                let got: BTreeSet<String> = v["verbs"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect();
+                assert_eq!(got, expected, "{b}: a read_only={read_only} delegated token on {subject}'s grant lists {subject}'s set");
+            }
+        }
+    }
+}
+
+/// An operator who does not own a verb gets no bypass: it is not listed, as `meta` is not readable.
+#[tokio::test]
+async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
+    for process in backends() {
+        let w = world(process, Cfg { operator: true, ..Default::default() });
+        let b = w.backend;
+        let op = tok("op");
+        let (s, _, _) = w.call("GET", "/v1/vis:private/meta", Some(&op), &[], b"").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}: precondition: the operator cannot read the verb's meta");
+        let listed = w.core(Some(&op)).await;
+        assert!(!listed.contains("vis:private"), "{b}: the operator must not list alice's owner-only verb; got {listed:?}");
+        assert_eq!(listed, set(&["vis:public", "vis:edge"]), "{b}: the operator lists what policy admits");
+    }
 }
