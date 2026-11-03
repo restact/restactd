@@ -608,7 +608,15 @@ fn select_fs_coordinator(
 ) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
-            match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
+            let path = std::path::Path::new(dir);
+            // The worker only loads the server's stripe seed; the server creates it, at boot,
+            // before any worker can be spawned.
+            let opened = if std::env::var("RESTACT_WORKER").is_ok_and(|v| !v.is_empty()) {
+                FileLockCoordinator::open_worker(path, store.clone())
+            } else {
+                FileLockCoordinator::open_server(path, store.clone())
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,

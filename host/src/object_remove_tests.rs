@@ -1500,16 +1500,13 @@ mod snapshot_stripes_955 {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    fn stripe(key: &str) -> usize {
-        FileLockCoordinator::stripe_index(key)
-    }
-
     /// A root whose object `{root}/obj` and shared-definition key `@shared/{root}/{id}` satisfy `want`
     /// on their stripe indexes (`(instance_stripe, shared_stripe)`).
-    fn root_where(want: impl Fn(usize, usize) -> bool) -> String {
+    /// Stripes are keyed per coordinator, so the relation is read off the coordinator under test.
+    fn root_where(c: &dyn Coordinator, want: impl Fn(usize, usize) -> bool) -> String {
         (0..200_000u32)
             .map(|n| format!("sn955x{n}"))
-            .find(|r| want(stripe(&format!("{r}/obj")), stripe(&format!("@shared/{r}/{{id}}"))))
+            .find(|r| want(c.stripe_of(&format!("{r}/obj")), c.stripe_of(&format!("@shared/{r}/{{id}}"))))
             .expect("a root with the wanted stripe relation exists")
     }
 
@@ -1532,6 +1529,9 @@ mod snapshot_stripes_955 {
         fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
             self.lock_for_keys.lock().unwrap().push(key.to_string());
             self.inner.lock_for(key)
+        }
+        fn stripe_of(&self, key: &str) -> usize {
+            self.inner.stripe_of(key)
         }
         fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
             self.inner.with_locks(keys, body)
@@ -1579,6 +1579,7 @@ mod snapshot_stripes_955 {
     /// Two keys on one stripe: the snapshot must take that stripe once. Both invocations return.
     fn colliding_keys_do_not_wedge(coordinator: Arc<dyn Coordinator>, root: String) {
         let tap = Tap::over(coordinator);
+        let stripe = |k: &str| tap.stripe_of(k);
         let coordinator: Arc<dyn Coordinator> = tap.clone();
         let object = format!("{root}/obj");
         assert_eq!(stripe(&object), stripe(&format!("@shared/{root}/{{id}}")), "fixture: the two snapshot keys share a stripe");
@@ -1593,9 +1594,10 @@ mod snapshot_stripes_955 {
 
     #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_in_process() {
-        let root = root_where(|a, b| a == b);
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        colliding_keys_do_not_wedge(Arc::new(InProcessCoordinator::new(store)), root);
+        let c = Arc::new(InProcessCoordinator::new(store));
+        let root = root_where(&*c, |a, b| a == b);
+        colliding_keys_do_not_wedge(c, root);
     }
 
     /// The coordinator an isolation worker runs under delegates `lock_for` to the same in-process
@@ -1603,10 +1605,10 @@ mod snapshot_stripes_955 {
     /// worker subprocess (the worker runs this same function over this same coordinator type).
     #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator() {
-        let root = root_where(|a, b| a == b);
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let c = FileLockCoordinator::open(dir.path(), store).expect("file lock coordinator");
+        let c = FileLockCoordinator::open_server(dir.path(), store).expect("file lock coordinator");
+        let root = root_where(&c, |a, b| a == b);
         colliding_keys_do_not_wedge(Arc::new(c), root);
     }
 
@@ -1616,10 +1618,11 @@ mod snapshot_stripes_955 {
     /// has the higher stripe index.
     #[test]
     fn snapshot_takes_stripes_in_the_order_with_locks_does() {
-        let root = root_where(|inst, shared| shared > inst);
-        let object = format!("{root}/obj");
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let tap = Tap::over(Arc::new(InProcessCoordinator::new(store)));
+        let root = root_where(&*tap, |inst, shared| shared > inst);
+        let object = format!("{root}/obj");
+        let stripe = |k: &str| tap.stripe_of(k);
         let exec = exec_over(tap.clone(), &root);
         invoke_bounded(&exec, &object).expect("invoke");
         let taken: Vec<usize> = tap.keys().iter().map(|k| stripe(k)).collect();

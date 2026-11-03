@@ -270,6 +270,11 @@ impl ProcessExecutor {
             .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
+        // A worker only loads the data directory's lock-stripe seed, so the parent makes sure it
+        // exists before any worker can be spawned (a no-op for a server that already created it).
+        if let Some(dir) = &data_dir {
+            crate::coordinator::FileLockCoordinator::ensure_stripe_seed(std::path::Path::new(dir))?;
+        }
         Ok(Self {
             inner,
             data_dir,

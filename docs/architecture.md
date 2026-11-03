@@ -145,6 +145,9 @@ without it the host uses the ephemeral `MemStore`.
 - **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
   cursors. The server creates it at first boot; checkpoints do not copy it. On
   PostgreSQL it is the `host_keys` row `page-token`.
+- **`locks/stripe.key`** — the 32-byte seed (mode 0600) that keys the hash mapping a storage key to
+  its write-lock stripe. The server creates it at first boot and isolation workers load it, so
+  every process on the directory maps a key to the same stripe.
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
   `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.json` path index backs
   the ordered listing.

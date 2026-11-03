@@ -43,6 +43,10 @@ impl Coordinator for PgCoordinator {
         self.locks.lock_for(key)
     }
 
+    fn stripe_of(&self, key: &str) -> usize {
+        self.locks.stripe_index(key)
+    }
+
     fn with_locks(
         &self,
         keys: &[&str],
