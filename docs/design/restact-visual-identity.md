@@ -17,9 +17,9 @@ reasons for them, and the numbers.
   claim, and it is spelled the same in the logo and in prose.
 - **One name.** Presentation verbs are an optional extension of REST:ACT and carry no name of
   their own: they are "REST:ACT presentation verbs", never `REST:VIEW`.
-- **Machine names mostly do not change:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
-  Search engines and handles drop the punctuation either way. The one exception is the reference
-  host, `restactd` (crate, binary, image and repository).
+- **Machine names carry no punctuation:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
+  Search engines and handles drop it either way. The reference host is `restactd` (crate, binary,
+  image and repository).
 
 ## 2. The mark
 
