@@ -5,28 +5,35 @@
 # Scans, under ROOT:
 #   Dockerfile*, *.Dockerfile: a `# syntax=` frontend line; FROM; the image of `COPY|ADD --from=` and
 #     `RUN --mount ...from=` (also behind ONBUILD) unless it names a stage or index. ARG expansion follows
-#     BuildKit: an ARG a FROM uses is the LAST global declaration's default (quotes removed); an undeclared
-#     ARG, or one with no default, is empty (so `rust:${B}` is checked as `rust:`).
+#     BuildKit: an ARG a FROM uses is the LAST global declaration's default (quotes removed; a default may use
+#     earlier ARGs; a valueless re-declaration keeps the value); an undeclared ARG, or one with no default, is
+#     empty (so `rust:${B}` is checked as `rust:`). `${X:-w}`, `${X-w}`, `${X:=w}`, `${X=w}`, `${X:+w}` and
+#     `${X+w}` resolve as the shell does: a set (and, with the colon, non-empty) X wins over the default.
+#     In a Dockerfile a ref that is empty or still holds `$` after expansion (`${X#p}`) is a finding.
 #   docker-compose*.yml, compose*.yml, .github/workflows/*.y(a)ml, .github/actions/*/action.y(a)ml: the
 #     PARSED YAML (not lines), so a value on the next line, an anchor and a quoted key are read correctly:
 #     `image:`, a scalar `container:`, and `uses: docker://`. A file that does not parse is an error.
-#   workflows, composite actions, scripts/**/*.sh, plugins/**/*.sh and the Makefile: the image argument of
-#     `docker [container|image] run|create|pull` (value-taking options skipped), `*_IMAGE ?=`/`:=`/`=`
-#     assignments, and the BuildKit image of a `--driver-opt image=` / `driver-opts: image=`.
-# A `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default. One name:tag must carry
-# one digest everywhere; `docker.io/library/x:t` is `x:t`.
+#   workflows, composite actions (any depth, and every local `uses: ./x` target), scripts/**/*.sh,
+#     plugins/**/*.sh and the Makefile: the image argument of `docker [global options] [container|image]
+#     run|create|pull` (value-taking options skipped), `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit
+#     image of a `--driver-opt image=` / `driver-opts: image=`. An `image:`/`container:` line that no parsed
+#     key accounts for (a compose file written by a `run:` heredoc) is checked by its text.
+# Outside a Dockerfile a `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default.
+# One name:tag must carry one digest everywhere; `docker.io/library/x:t` and `library/x:t` are `x:t`.
+# Needs PyYAML (`python3 -m pip install --require-hashes -r scripts/ci/requirements.txt`), found in the user
+# site too (`python3 -E -P`, Python 3.11+).
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` outside a Dockerfile, a line
 # carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
 # and scripts/ci/test-image-pins.sh (the self-test's own probes). Anything else it cannot resolve is a finding.
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
-exec python3 -I - "$root" <<'PY'
+exec python3 -E -P - "$root" <<'PY'
 import os, re, sys
 try:
     import yaml
 except ImportError:
-    print("check-image-pins: PyYAML is required (pip install -r scripts/ci/requirements.txt)", file=sys.stderr)
+    print("check-image-pins: PyYAML is required (python3 -m pip install --require-hashes -r scripts/ci/requirements.txt)", file=sys.stderr)
     sys.exit(2)
 
 root = sys.argv[1]
@@ -49,10 +56,11 @@ ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "-c", "--name"
             "--network-alias", "--net-alias", "--oom-score-adj", "--pids-limit", "--runtime", "--stop-timeout",
             "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from",
             "--kernel-memory", "--cpu-count", "--cpu-percent", "--io-maxbandwidth", "--io-maxiops"}
+GLOBAL_OPTS = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
 bad = []
 digests = {}  # name:tag -> {digest: first "file:line"}
 DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^{}]*)\}")
-DOCKER_HUB = re.compile(r"^(?:(?:index\.|registry-1\.)?docker\.io/)(?:library/)?")
+DOCKER_HUB = re.compile(r"^(?:(?:index\.|registry-1\.)?docker\.io/)?(?:library/)?")
 
 def check(rel, n, ref, strict=False):
     """strict (a Dockerfile ref, fully expanded): an empty ref or a leftover `$` is a finding, not an exemption."""
@@ -67,7 +75,7 @@ def check(rel, n, ref, strict=False):
     if ref == "scratch":
         return
     if strict and (not ref or "$" in ref):
-        bad.append(f"{rel}:{n}: {ref or '<empty image reference>'}")
+        bad.append(f"{rel}:{n}: {ref + ' (unresolved variable)' if ref else '<empty image reference>'}")
         return
     if not ref or "$" in ref:
         return
@@ -93,6 +101,8 @@ def logical_lines(text):
     return out
 
 ARG_TOK = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)(?:=(\"[^\"]*\"|'[^']*'|\S*))?(?=\s|$)")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+BRACED = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=+])(.*))?$", re.S)
 
 def unquote(v):
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
@@ -100,17 +110,51 @@ def unquote(v):
     return v
 
 def expand(ref, args, n):
-    """Substitute plain $NAME / ${NAME} from args (undeclared or no default: empty); returns (ref, line)."""
-    def sub(m):
-        nonlocal n
-        name = m.group(1) or m.group(2)
-        if name in args:
-            an, val = args[name]
-            if an:
-                n = an
-            return val
-        return ""
-    return re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", sub, ref), n
+    """Expand $NAME, ${NAME} and ${NAME[:]-w} / ${NAME[:]=w} / ${NAME[:]+w} from args like BuildKit.
+    args: name -> (line, value or None); None is a declaration with no default (unset). An unset name is empty.
+    Any other `$` form is left in place. Returns (ref, line of the last substituted declaration)."""
+    out, i = [], 0
+    while i < len(ref):
+        c = ref[i]
+        if c != "$" or i + 1 >= len(ref):
+            out.append(c); i += 1; continue
+        if ref[i + 1] == "{":
+            depth, j = 1, i + 2
+            while j < len(ref) and depth:
+                depth += (ref[j] == "{") - (ref[j] == "}")
+                j += 1
+            if depth:  # unbalanced: leave it, strict reports the `$`
+                out.append(ref[i:]); break
+            m = BRACED.match(ref[i + 2:j - 1])
+            if not m:
+                out.append(ref[i:j]); i = j; continue
+            name, op, word = m.groups()
+            decl = args.get(name)
+            val = decl[1] if decl else None
+            if decl and decl[0]:
+                n = decl[0]
+            colon = bool(op) and op.startswith(":")
+            have = val is not None and (val != "" or not colon)
+            if op is None:
+                out.append(val or "")
+            elif op[-1] == "+":
+                if have:
+                    w, n = expand(word, args, n); out.append(w)
+            elif have:
+                out.append(val)
+            else:
+                w, n = expand(word, args, n); out.append(w)
+            i = j
+            continue
+        m = NAME.match(ref, i + 1)
+        if not m:
+            out.append(c); i += 1; continue
+        decl = args.get(m.group(0))
+        if decl and decl[0]:
+            n = decl[0]
+        out.append((decl[1] if decl else None) or "")
+        i = m.end()
+    return "".join(out), n
 
 def dockerfile(rel, text):
     stages, gargs, sargs, seen_from = set(), {}, {}, False
@@ -124,20 +168,27 @@ def dockerfile(rel, text):
         a = re.match(r"\s*ARG\s+(.*)$", line, re.I)
         if a:
             rest, pos = a.group(1), 0
+            scope = sargs if seen_from else gargs
             while True:
                 t = ARG_TOK.match(rest, pos)
                 if not t:
                     break
-                val = (n, unquote(t.group(2))) if t.group(2) is not None else (0, "")
-                sargs[t.group(1)] = val
-                if not seen_from:
-                    gargs[t.group(1)] = val
+                name = t.group(1)
+                if t.group(2) is not None:
+                    val = (n, expand(unquote(t.group(2)), scope, n)[0])
+                elif name in scope:
+                    val = scope[name]  # a valueless re-declaration keeps the value
+                elif seen_from and name in gargs:
+                    val = gargs[name]  # a stage re-declaration inherits the global default
+                else:
+                    val = (0, None)
+                scope[name] = val
                 pos = t.end()
             continue
         om = re.match(r"\s*(?:ONBUILD\s+)?(?:COPY|ADD|RUN)\b", line, re.I)
         if om:
             for fm in re.finditer(r"(?:--from=|\bfrom=)([^\s,]+)", line):
-                src, sn = expand(fm.group(1), sargs, n)
+                src, sn = expand(fm.group(1), {**gargs, **sargs}, n)
                 if src.lower() not in stages and not src.isdigit():
                     check(rel, sn, src, True)
             continue
@@ -145,6 +196,7 @@ def dockerfile(rel, text):
         if not m:
             continue
         seen_from = True
+        sargs = {}  # stage ARGs are per stage
         toks = [t for t in m.group(1).split() if not t.startswith("--")]
         if not toks:
             continue
@@ -154,6 +206,10 @@ def dockerfile(rel, text):
         if len(toks) >= 3 and toks[1].upper() == "AS":
             stages.add(toks[2].lower())
 
+IMG_LINE = re.compile(r"\s*(?:-\s*)?(?:image|container):\s*[\"']?(\$\{[^}]*\}|[^\s{#\"'][^\s,}#\"']*)")
+IMG_FLOW = re.compile(r"[{,]\s*image:\s*([^\s,}]+)")
+local_uses = []  # `uses: ./path` values seen in the YAML files, followed after the walk
+
 def compose(rel, text):
     lines = text.splitlines()
     try:
@@ -162,20 +218,39 @@ def compose(rel, text):
         mk = getattr(e, "problem_mark", None)
         bad.append(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
         return
+    accounted, seen = set(), set()
     def marked(*nodes):
         return any(MARK in lines[x.start_mark.line] for x in nodes if x.start_mark.line < len(lines))
     def walk(node):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
         if isinstance(node, yaml.MappingNode):
             for k, v in node.value:
-                if isinstance(k, yaml.ScalarNode) and isinstance(v, yaml.ScalarNode) and not marked(k, v):
-                    if k.value in ("image", "container") or (k.value == "uses" and v.value.startswith("docker://")):
-                        check(rel, v.start_mark.line + 1, v.value)
+                if isinstance(k, yaml.ScalarNode):
+                    if k.value in ("image", "container"):
+                        accounted.update((k.start_mark.line + 1, v.start_mark.line + 1))
+                    if k.value == "uses" and isinstance(v, yaml.ScalarNode) and v.value.startswith("./"):
+                        local_uses.append(v.value)
+                    if isinstance(v, yaml.ScalarNode) and not marked(k, v):
+                        if k.value in ("image", "container") or (k.value == "uses" and v.value.startswith("docker://")):
+                            check(rel, v.start_mark.line + 1, v.value)
                 walk(v)
         elif isinstance(node, yaml.SequenceNode):
             for v in node.value:
                 walk(v)
     for d in docs:
         walk(d)
+    # Reverse pass: an `image:` / `container:` line no parsed key accounts for (a compose file a `run:` block
+    # writes) is checked by its text.
+    for n, line in enumerate(lines, 1):
+        if n in accounted or MARK in line or line.lstrip().startswith("#"):
+            continue
+        m = IMG_LINE.match(line)
+        if m:
+            check(rel, n, m.group(1))
+        for m in IMG_FLOW.finditer(line):
+            check(rel, n, m.group(1))
 
 def shellish(rel, text):
     for n, line in logical_lines(text):
@@ -189,20 +264,50 @@ def shellish(rel, text):
         # block-scalar line `image=REF` under driver-opts.
         for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
             check(rel, n, m.group(1))
-        for m in re.finditer(r"docker\s+(?:(?:container|image)\s+)?(run|create|pull)\b(.*)", line):
-            verb, rest = m.group(1), m.group(2)
-            toks = rest.replace("$(", " $(").split()
+        for m in re.finditer(r"(?<![\w-])docker\s+(.*)", line):
+            toks = m.group(1).replace("$(", " $(").split()
             i = 0
+            while i < len(toks) and toks[i].startswith("-"):  # docker's global options
+                i += 2 if toks[i] in GLOBAL_OPTS else 1
+            if i < len(toks) and toks[i] in ("container", "image"):
+                i += 1
+            if i >= len(toks) or toks[i] not in ("run", "create", "pull"):
+                continue
+            verb, opts = toks[i], ARG_OPTS - {"-a"} if toks[i] == "pull" else ARG_OPTS
+            i += 1
             while i < len(toks):
                 t = toks[i]
-                if verb == "pull" and t.startswith("-"):
-                    i += 1; continue
                 if t.startswith("-"):
-                    i += 2 if (t in ARG_OPTS) else 1; continue
+                    i += 2 if (t in opts) else 1; continue
                 check(rel, n, t.rstrip(")"))
                 break
 
 SELFTEST = os.path.join("scripts", "ci", "test-image-pins.sh")
+scanned = set()
+ACTION_RE = re.compile(r"\.github/actions/(?:[^/]+/)+action\.ya?ml$")
+
+def scan(rel, text):
+    f = os.path.basename(rel)
+    if f.startswith("Dockerfile") or f.endswith(".Dockerfile"):
+        dockerfile(rel, text)
+    elif re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f):
+        compose(rel, text)
+    elif (rel.startswith(os.path.join(".github", "workflows") + os.sep) or ACTION_RE.match(rel)) \
+            and f.endswith((".yml", ".yaml")):
+        scanned.add(os.path.realpath(os.path.join(root, rel)))
+        compose(rel, text)
+        shellish(rel, text)
+    elif f == "Makefile":
+        shellish(rel, text)
+    elif f.endswith(".sh") and (rel.startswith("scripts" + os.sep) or rel.startswith("plugins" + os.sep)):
+        shellish(rel, text)
+
+def guarded(rel, text):
+    try:
+        scan(rel, text)
+    except (RecursionError, MemoryError):
+        bad.append(f"{rel}: refused (nesting or size beyond what the guard will parse)")
+
 for d, dirs, files in os.walk(root):
     dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
     relroot = os.path.relpath(d, root)
@@ -215,18 +320,33 @@ for d, dirs, files in os.walk(root):
             continue
         if rel == SELFTEST:
             continue
-        if f.startswith("Dockerfile") or f.endswith(".Dockerfile"):
-            dockerfile(rel, text)
-        elif re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f):
-            compose(rel, text)
-        elif (rel.startswith(os.path.join(".github", "workflows") + os.sep)
-              or re.match(r"\.github/actions/[^/]+/action\.ya?ml$", rel)) and f.endswith((".yml", ".yaml")):
-            compose(rel, text)
-            shellish(rel, text)
-        elif f == "Makefile":
-            shellish(rel, text)
-        elif f.endswith(".sh") and (rel.startswith("scripts" + os.sep) or rel.startswith("plugins" + os.sep)):
-            shellish(rel, text)
+        guarded(rel, text)
+
+# A local `uses: ./path` names an action outside the walked folders: scan its action file too (the actions
+# pin guard refuses a target it cannot read; this one only needs the files that exist).
+realroot = os.path.realpath(root)
+queue = list(local_uses)
+while queue:
+    v = queue.pop(0)
+    base = os.path.realpath(os.path.join(root, v))
+    if base != realroot and not base.startswith(realroot + os.sep):
+        continue
+    for name in ("action.yml", "action.yaml"):
+        cand = os.path.join(base, name)
+        real = os.path.realpath(cand)
+        if os.path.isfile(cand) and real not in scanned and real.startswith(realroot + os.sep):
+            scanned.add(real)
+            rel = os.path.relpath(cand, root)
+            try:
+                text = open(cand, encoding="utf-8").read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            before = len(local_uses)
+            try:
+                compose(rel, text); shellish(rel, text)
+            except (RecursionError, MemoryError):
+                bad.append(f"{rel}: refused (nesting or size beyond what the guard will parse)")
+            queue.extend(local_uses[before:])
 
 for nametag, ds in sorted(digests.items()):
     if len(ds) > 1:

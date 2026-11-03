@@ -2,13 +2,15 @@
 # Self-test for scripts/ci/check-image-pins.sh.
 #
 # Contract of the guard under test:
-#   check-image-pins.sh [ROOT]     ROOT defaults to the repo root.
-#   Scans, under ROOT: Dockerfile* (FROM), docker-compose*.yml / compose*.yml (image:),
-#   .github/workflows/*.yml (image:), scripts/**/*.sh and Makefile (the image argument of `docker run`,
-#   `docker pull`, and `*_IMAGE ?=`/`:=` assignments).
+#   check-image-pins.sh [ROOT]     ROOT defaults to the repo root. Needs PyYAML (found in the user site too).
+#   Scans, under ROOT: Dockerfile* and *.Dockerfile (syntax=, FROM, COPY|ADD --from=, RUN --mount from=, with
+#   BuildKit ARG expansion), docker-compose*.yml / compose*.yml and the workflows and composite actions (parsed
+#   YAML: image:, container:, uses: docker://), scripts/**/*.sh and Makefile (the image argument of `docker
+#   run|create|pull`, `*_IMAGE ?=` assignments, a BuildKit `image=` driver option).
 #   Every external image ref must be `name:tag@sha256:<64 hex>` (tag AND digest). Exempt: `scratch`, a
-#   FROM naming an earlier stage, a ref containing `$` (a variable), and a line carrying the marker
-#   `# image-pin: local` (an image built earlier in the same job).
+#   FROM naming an earlier stage, a ref containing `$` outside a Dockerfile, and a line carrying the marker
+#   `# image-pin: local` (an image built earlier in the same job). In a Dockerfile an empty or still-variable
+#   ref is a finding.
 #   Exit 0 when clean; exit 1 otherwise, printing `file:line: <ref>` per violation.
 # The last row runs the guard on the real tree: it fails until Dockerfile, compose files and scripts pin.
 set -u
@@ -138,7 +140,7 @@ verdict fail "same name:tag, two digests in two files" "postgres:16"
 mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
 verdict pass "same name:tag, same digest in two files" ""
 
-# ---- #711 hardening: cases the guard currently gets wrong. ----
+# ---- restactd#711 hardening. ----
 # ARG defaults in FROM. An ARG that is undeclared, or declared with no default, is empty (BuildKit), so the ref
 # is checked as written with that part removed; the LAST global declaration wins; a quoted default is the
 # unquoted value.
@@ -183,8 +185,8 @@ wf_ fail "workflow run: | continuation WITHOUT the marker"              "restact
 script_ fail "a marker on one docker run does not cover the next"       "postgres:16" "$(printf 'docker run --rm restactd:ci true # image-pin: local\ndocker run --rm postgres:16 true')"
 
 # docker run options that take a value: the word after one is NOT the image. Every option below is in
-# `docker run --help` (docker 29) and missing from the guard's list; the value is a plain word, so the guard
-# currently reports `v1` as the image instead of reading the real image after it.
+# `docker run --help` (docker 29) and missing from the guard's list; the value is a plain word that must not be
+# read as the image.
 for opt in -c --annotation --blkio-weight-device --cgroup-parent --cgroupns --cpu-period --cpu-quota --cpu-rt-period \
            --cpu-rt-runtime --cpu-shares --cpuset-cpus --cpuset-mems --detach-keys --device-cgroup-rule \
            --device-read-bps --device-read-iops --device-write-bps --device-write-iops --dns-option --dns-search \
@@ -227,6 +229,83 @@ mk; printf 'services:\n  s:\n    "image": postgres:16\n' > "$D/docker-compose.ym
 verdict fail "compose quoted key \"image\", tag only" "postgres:16"
 wf_ fail "workflow container: block with a quoted image key, tag only" "node:20" "$(printf 'jobs:\n  j:\n    container:\n      "image": node:20\n    steps: []')"
 wf_ fail "workflow container: image on the next line, tag only"       "node:20" "$(printf 'jobs:\n  j:\n    container:\n      image:\n        node:20\n    steps: []')"
+
+# ---- restactd#711 review fixes. ----
+# C1: PyYAML from the user site (bootstrap's `pip install --user`) must be found, like the actions guard: the
+# guard runs `python3 -E -P`, not `-I` (which disables the user site). The shadow yaml records that IT was
+# imported by the guard's own interpreter, then hands over to the real PyYAML.
+mk; mkdir -p "$tmp/home$n"; printf 'FROM rust:1.99.1-bookworm@%s AS b\n' "$DG" > "$D/Dockerfile"
+us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
+mkdir -p "$us/yaml"
+cat > "$us/yaml/__init__.py" <<'PYEOF'
+import os, sys
+open(os.environ["YAMLMARK"], "a").close()
+_d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
+del sys.modules[__name__]
+import yaml as _real
+sys.modules[__name__] = _real
+PYEOF
+OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" "$guard" "$D" 2>&1)"; RC=$?
+if [ "$RC" -eq 0 ] && [ -e "$tmp/mark$n" ]; then ok "PyYAML from the user site is found (python3 -E -P, not -I)"
+else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+
+# I1: ${NAME:-w} / ${NAME:=w} / ${NAME-w} use NAME's declared value (BuildKit); w only when NAME is unset (or
+# empty, for the colon forms). ${NAME:+w} / ${NAME+w} are w when NAME is set.
+docker_ fail "FROM \${IMG:-pinned} with a declared floating IMG is the floating value"   "rust:1-bookworm" "$(printf 'ARG IMG=rust:1-bookworm\nFROM ${IMG:-rust:1.99.1-bookworm@%s} AS builder' "$DG")"
+docker_ pass "FROM \${IMG:-floating} with a declared pinned IMG is the pinned value"     ""                "$(printf 'ARG IMG=rust:1.99.1-bookworm@%s\nFROM ${IMG:-rust:1-bookworm} AS builder' "$DG")"
+docker_ fail "FROM \${IMG:-floating} with IMG unset uses the floating default"           "rust:1-bookworm" "FROM \${IMG:-rust:1-bookworm} AS builder"
+docker_ pass "FROM \${IMG:-pinned} with IMG unset uses the pinned default"               ""                "FROM \${IMG:-rust:1.99.1-bookworm@$DG} AS builder"
+docker_ fail "FROM \${IMG:-floating} with IMG declared empty uses the default"           "rust:1-bookworm" "$(printf 'ARG IMG=\nFROM ${IMG:-rust:1-bookworm} AS builder')"
+docker_ fail "FROM \${IMG-pinned}: declared (even empty) IMG wins, here empty"            "<empty image reference>" "$(printf 'ARG IMG=\nFROM ${IMG-rust:1.99.1-bookworm@%s} AS builder' "$DG")"
+docker_ fail "FROM \${IMG:=pinned} with a declared floating IMG"                          "rust:1-bookworm" "$(printf 'ARG IMG=rust:1-bookworm\nFROM ${IMG:=rust:1.99.1-bookworm@%s} AS builder' "$DG")"
+docker_ pass "FROM rust:1.99.1-bookworm\${V:+x}@digest: \${V:+w} is empty when V is unset" "" "FROM rust:1.99.1-bookworm\${V:+x}@$DG AS builder"
+docker_ fail "FROM \${IMG:+floating}: IMG set, so the word is the image"                 "rust:1-bookworm" "$(printf 'ARG IMG=a\nFROM ${IMG:+rust:1-bookworm} AS builder')"
+
+# I5: the strict branch (an empty or still-variable ref is a finding) and global versus stage ARG scope.
+docker_ fail "FROM \${IMG#x}: an unsupported expansion is unresolved, not exempt"       "unresolved variable" "$(printf 'ARG IMG=rust:1-bookworm\nFROM ${IMG#x} AS builder')"
+docker_ fail "FROM \${IMG:?err}: an unsupported expansion is unresolved"                 "unresolved variable" "$(printf 'ARG IMG=rust:1-bookworm\nFROM ${IMG:?err} AS builder')"
+docker_ fail "FROM with only an undeclared ARG is an empty reference"                    "<empty image reference>" "$(printf 'FROM ${NOPE} AS builder')"
+docker_ fail "global ARG IMG floating, a stage re-declares it pinned: FROM uses the global" "rust:1-bookworm" "$(printf 'ARG IMG=rust:1-bookworm\nFROM scratch AS a\nARG IMG=rust:1.99.1-bookworm@%s\nFROM ${IMG}' "$DG")"
+docker_ pass "global ARG IMG pinned, a stage re-declares it floating: FROM uses the global" "" "$(printf 'ARG IMG=rust:1.99.1-bookworm@%s\nFROM scratch AS a\nARG IMG=rust:1-bookworm\nFROM ${IMG}' "$DG")"
+docker_ fail "stage ARG does not leak into the next stage's COPY --from"               "alpine:3" "$(printf 'ARG IMG=alpine:3\nFROM scratch AS a\nARG IMG=alpine:3.20@%s\nFROM scratch AS b\nCOPY --from=${IMG} /x /x' "$DG")"
+
+# M1: valid ARG shapes the model must accept.
+docker_ pass "valueless global re-declaration keeps the value"                           "" "$(printf 'ARG IMG=rust:1.99.1-bookworm@%s\nARG IMG\nFROM ${IMG} AS builder' "$DG")"
+docker_ pass "valueless stage ARG inherits the global default (COPY --from)"             "" "$(printf 'ARG IMG=alpine:3.20@%s\nFROM scratch AS a\nARG IMG\nCOPY --from=${IMG} /x /x' "$DG")"
+docker_ pass "ARG default built from an earlier ARG"                                     "" "$(printf 'ARG V=1.99.1-bookworm\nARG B=rust:${V}@%s\nFROM ${B} AS builder' "$DG")"
+docker_ fail "ARG default built from an earlier ARG, floating"                           "rust:1-bookworm" "$(printf 'ARG V=1-bookworm\nARG B=rust:${V}\nFROM ${B} AS builder')"
+
+# I2: image: / container: written inside a workflow `run:` block (a compose file via heredoc) is still checked.
+wf_ fail "workflow run: heredoc compose file, image tag only"   "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          cat > c.yml <<EOF\n          services:\n            s:\n              image: postgres:16\n          EOF\n          docker compose -f c.yml up')"
+wf_ pass "workflow run: heredoc compose file, image pinned"     ""            "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          cat > c.yml <<EOF\n          services:\n            s:\n              image: postgres:16@%s\n          EOF' "$DG")"
+wf_ pass "workflow run: heredoc compose file, local marker"     ""            "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          cat > c.yml <<EOF\n          services:\n            s:\n              image: restactd:ci # image-pin: local\n          EOF')"
+
+# M3: library/x:t is x:t.
+mk; printf 'services:\n  s:\n    image: library/postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"
+verdict fail "library/postgres:16 and postgres:16 with two digests" "postgres:16"
+# M5: docker pull options with values, and docker's global options before the subcommand.
+script_ fail "docker pull --platform linux/amd64 busybox:1: the image is not the platform" "busybox:1" "docker pull --platform linux/amd64 busybox:1"
+script_ pass "docker pull --platform linux/amd64, pinned"                                  ""          "docker pull --platform linux/amd64 busybox:1@$DG"
+script_ pass "docker pull -a (all tags, boolean) then a pinned image"                      ""          "docker pull -a busybox:1@$DG"
+script_ fail "docker --context x run, tag only"                                            "postgres:16" "docker --context x run --rm postgres:16 true"
+script_ fail "docker -H tcp://h container run, tag only"                                   "postgres:16" "docker -H tcp://h container run --rm postgres:16 true"
+script_ pass "docker --context x run, pinned"                                              ""          "docker --context x run --rm postgres:16@$DG true"
+script_ pass "docker-compose is not docker run"                                            ""          "docker-compose run --rm web true"
+# M6: a recursive YAML alias is handled without a traceback.
+mk; printf 'services:\n  s: &s\n    image: postgres:16@%s\n    again: *s\n' "$DG" > "$D/docker-compose.yml"; run "$D"
+if [ "$RC" -eq 0 ] && ! printf '%s' "$OUT" | grep -q Traceback; then ok "recursive alias in compose: no traceback, accepted"
+else bad "recursive alias: wanted exit 0 without a traceback; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+mk; { printf 'services:\n  s:\n    image: postgres:16@%s\n    x: ' "$DG"; for _ in $(seq 1 3000); do printf '['; done; for _ in $(seq 1 3000); do printf ']'; done; printf '\n'; } > "$D/docker-compose.yml"; run "$D"
+if ! printf '%s' "$OUT" | grep -q Traceback; then ok "deeply nested YAML: no traceback"
+else bad "deeply nested YAML: traceback; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+# M4: composite actions at any depth, and a local `uses: ./x` target, are scanned.
+mk; mkdir -p "$D/.github/actions/a/b"; printf 'name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: docker run --rm postgres:16 true\n' > "$D/.github/actions/a/b/action.yml"; run "$D"
+verdict fail "a composite action two levels under .github/actions is scanned" "postgres:16"
+mk; mkdir -p "$D/.github/workflows" "$D/tools/act"; printf 'name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: docker run --rm postgres:16 true\n' > "$D/tools/act/action.yml"
+printf 'jobs:\n  j:\n    steps:\n      - uses: ./tools/act\n' > "$D/.github/workflows/ci.yml"; run "$D"
+verdict fail "a local action outside .github/actions, reached by uses: ./tools/act, is scanned" "postgres:16"
+
 
 # The real tree.
 run "$root"
