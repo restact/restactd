@@ -3049,7 +3049,12 @@ impl rest_act::plugin::event::Host for HostState {
         if !is_addressable_object_path(&topic) {
             return Err(ie(
                 "invalid-input",
-                "the topic is not an addressable topic path (empty, '.'/'..'/'@' segment, or U+0000)".to_string(),
+                // ADR-0140: never echo a topic holding U+0000; any other topic is named.
+                if topic.contains('\0') {
+                    "the topic contains U+0000, which is not allowed".to_string()
+                } else {
+                    format!("'{topic}' is not an addressable topic path")
+                },
             ));
         }
         if !crate::events::event_name_is_valid(&name) {

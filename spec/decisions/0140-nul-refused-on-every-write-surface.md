@@ -50,9 +50,13 @@ operation that never settled.
   renew refuse a credential snapshot holding U+0000 with `400` (ruling Q6).
 - **D6 — Stored data.** No boot or read check; a field a write carries over is not re-validated.
   Objects or verbs a pre-ADR file-store host stored at a U+0000 path become unaddressable.
+  A property it stored under a U+0000 name stays readable but cannot be removed on its own (the
+  removal is a write naming it); deleting the whole object is the clean-up.
 - **D7 — No token, no standard change.** A restriction, not a capability; an off-switch would
   restore the divergence. No draft or spec sentence (ruling Q4). Precedent: ADR-0136 D6, #808,
   ADR-0102's bound.
+  No conformance check: a server that accepts U+0000 is still conformant, and with no feature token
+  a check could not be discovery-gated. The host's own tests carry the rule.
 
 ## Implementation note
 
