@@ -101,6 +101,7 @@ install_re='cargo[[:space:]]+b?install[[:space:]].*cargo-component|cargo-binstal
 if [ -n "${RESTACT_TEST_DOCS_ROOT:-}" ]; then
   doc_hits=$(grep -rnE --include='*.md' "$install_re" "$RESTACT_TEST_DOCS_ROOT" || true)
 else
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || bad "the docs scan needs a git checkout (or RESTACT_TEST_DOCS_ROOT)"
   doc_hits=$(git ls-files -z -- '*.md' | xargs -0 grep -nE "$install_re" || true)
 fi
 doc_bad=$(printf '%s\n' "$doc_hits" | grep -v '^$' \
