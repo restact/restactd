@@ -169,6 +169,41 @@ mod tests {
         assert!(!looks_like_component(&[]));
     }
 
+    /// The JS runner's interrupt-tick cap must not fire before the host's default per-verb fuel
+    /// ceiling would, so at that ceiling restactd's fuel and wall limits fire first. The runner declares
+    /// `MAX_INTERRUPT_TICKS` and `MIN_FUEL_PER_TICK` (the least fuel one tick is measured to cost);
+    /// their product must reach `DEFAULT_MAX_VERB_FUEL`. Read as text, like the heap pin below.
+    #[test]
+    fn js_runner_interrupt_cap_never_preempts_the_fuel_ceiling() {
+        use super::super::types::DEFAULT_MAX_VERB_FUEL;
+        const JS: &str = include_str!("../../../examples/js-runner/src/lib.rs");
+
+        fn const_of(src: &str, name: &str) -> u64 {
+            let line = src
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with(&format!("const {name}")) || l.starts_with(&format!("pub const {name}")))
+                .unwrap_or_else(|| panic!("the js-runner must define `const {name}`"));
+            let rhs = line.split_once('=').expect("const has a value").1.trim().trim_end_matches(';');
+            rhs.split('*')
+                .map(|t| t.trim().replace('_', "").parse::<u64>().unwrap_or_else(|_| panic!("{name}: `{rhs}`")))
+                .product()
+        }
+
+        let ticks = const_of(JS, "MAX_INTERRUPT_TICKS");
+        let fuel = const_of(JS, "MIN_FUEL_PER_TICK");
+        assert!(ticks > 0 && fuel > 0, "both constants must be nonzero");
+        assert!(
+            ticks.saturating_mul(fuel) >= DEFAULT_MAX_VERB_FUEL,
+            "{ticks} ticks x {fuel} fuel/tick is below DEFAULT_MAX_VERB_FUEL ({DEFAULT_MAX_VERB_FUEL}): \
+             the runner's cap would preempt the host fuel ceiling"
+        );
+        assert!(
+            JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
+            "js-runner `run` must pass MAX_INTERRUPT_TICKS, the constant the host pins"
+        );
+    }
+
     /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must
     /// size their heap to it, or the quarter-of-the-heap read cap no longer protects what it
     /// says it protects. Runner sources are read as text (test code only): each must name a
