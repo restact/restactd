@@ -75,12 +75,13 @@ after a deploy. There is deliberately no periodic background refresh timer — t
 to the host in response to an MCP request, staying a faithful pass-through rather than an
 independent poller.
 
-Within a single `tools/call`, if the requested tool name isn't in the current catalog (built from
-the most recent `tools/list`, which may predate a deploy the agent just made through a different
-channel, or simply not have been called yet this session), the bridge refreshes the catalog once
-and retries the lookup before failing. After a successful `deploy_verb`/`delete_verb` (M2 — see
-below), the bridge refreshes proactively and fires `notifications/tools/list_changed`, so a forged
-verb is visible without the client needing to guess to re-list.
+The bridge keeps no catalog between requests. The host lists verbs per caller (a listing shows only
+what the caller may read or invoke), so every `tools/list`, `tools/call` and `invoke_verb` fetches
+discovery with that request's own bearer and builds its catalog from it; a catalog kept across
+requests would show one caller's private tools to another. A tool that is not in the caller's
+discovery is an unknown tool. After a successful `deploy_verb`/`delete_verb` (M2 — see below), the
+bridge fires `notifications/tools/list_changed`, so a forged verb is visible without the client
+needing to guess to re-list.
 
 ### Permissive input schemas
 
@@ -1096,6 +1097,21 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   failure both warn to stderr and fall through to conventional probing — the two cases aren't
   distinguished in the log line, since both leave the bridge in the identical "try the next step"
   state and a human reading stderr doesn't need finer detail to act on it.
+- **The host's document is per caller.** The host lists a verb only to a caller who may read or
+  invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
+  document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
+  missing every verb a caller alone can see. When a request has a bearer, the host has no operator
+  override, and the advertised URL has the host's own origin (scheme, host and port),
+  `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
+  The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
+  of the target host for `tools/list` and for a dynamic tool call, so a call sees the same
+  `outputSchema` `tools/list` advertised; `invoke_verb` shapes its result without a schema and
+  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin advertised URL, the conventional probe and any
+  `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
+  belongs to. A failed per-caller fetch logs one stderr line per host (not per call) and falls back
+  to the shared document; it never fails the call. There is no per-bearer cache: the fetch costs one request
+  per catalog build, and a cache keyed by a bearer hash with `If-None-Match` revalidation is a
+  later optimization.
 
 ## M7 — data-plane built-in tools + spec-first server instructions (landed, 2026-07-06)
 
@@ -1262,17 +1278,39 @@ problem (`_` is ambiguous) this tool exists to route around. `input` is an optio
 sent as the request body — the same body shape the dynamic tool's own `arguments` become, so the
 verb cannot tell which surface called it.
 
-### D19 — kind resolution: catalog snapshot first, ONE re-discovery, then refuse — never guess
+### D19 — kind resolution: the caller's own discovery, then the host's word — never guess
 
-The method is derived from the verb's kind, and the kind comes from discovery — the same
-authority everything else trusts. Resolution order (`bridge::call_invoke_verb_impl`): the current
-catalog snapshot (`Catalog::resolve_route_kind` — no per-call discovery tax on the common path), then
-one `refresh_catalog` and a retry (the just-deployed case: a route forged seconds ago, by this
-session or any other channel entirely, resolves without a session restart), then a clean
-`invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
-HTTP call with a guessed method: a route discovery doesn't list has no authoritative kind, and
-"try GET, then POST on 405" would both invent protocol behavior the bridge exists to relay and
-turn a typo into a potentially side-effecting POST.
+The method is derived from the verb's kind. Resolution (`bridge::call_invoke_verb_impl`): one
+discovery fetch of the target host with the caller's bearer (a route forged seconds ago, by this
+session or any other channel entirely, resolves without a session restart), then
+`Catalog::resolve_route_kind`. A route the listing carries has its kind there.
+
+A route the listing omits says nothing about whether the verb is deployed: the host lists a verb
+only to a caller who may read or invoke it (ADR-0139), and a client must not infer from absence
+that none is deployed. The bridge then sends `OPTIONS /v1/<route>` WITHOUT a credential. An
+`Allow` with `GET` is a function and with `POST` an action, and the call goes out with the
+caller's bearer, so a caller who may not invoke the verb gets the host's own 401 or 403 as a tool
+error. Only an `OPTIONS` 404 is reported as not deployed. Any other answer (405, 501, or no usable
+`Allow`, as from a host that does not offer the probe) is a neutral refusal: the route is not
+listed for this caller, it may not exist, or the caller may not be allowed to read or invoke it,
+and nothing was sent. Deliberately NEVER a blind HTTP call with a guessed method: "try GET, then
+POST on 405" would both invent protocol behavior the bridge exists to relay and turn a typo into a
+potentially side-effecting POST. `deploy_verb` and the verb admin tools use the same probe to
+treat an unlisted route as existing when `OPTIONS` says so, so a write grantee who cannot see a
+verb still redeploys it and reads its facets under the host's own checks.
+
+Whether a route "exists" for a deploy is decided exactly, because `OPTIONS` answers for any route
+that resolves (an ancestor or a wildcard definition answers for a child route), not only for one
+registered there. A route listed exactly is existing; one a listed definition covers (a template,
+or an ancestor, as the host's resolution walks) is a create, as before; only an uncovered, unlisted
+route is probed. The residual: an ancestor the caller cannot see still sends a child deploy to
+`PUT :code`, and the host decides. The host's exact 412 on a create-only `POST` stays the backstop.
+
+The second residual: an exact verb the caller cannot see, under a covering definition the caller
+can (say a hidden `ws/m1:rowCreate` override beside a visible `ws/{id}:rowCreate`), is still treated
+as a create, because the probe cannot tell the two cases apart. On a host with
+`verb-conditional-requests` the create-only `POST` gets a 412 and nothing is overwritten. On a
+filtering host without it, a writer's plain `POST` could replace that verb.
 
 ### D20 — ungated by design: invocation is not a write knob
 
@@ -1329,10 +1367,10 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   unknown-route refusal (with one wasted re-discovery), not a correction. Deliberate: the
   catalog, built from discovery, is the only source of truth for the reverse mapping (M0), and
   guessing is exactly what D19 rules out.
-- **The unknown-route path costs one full multi-host refresh.** `refresh_catalog` re-discovers
-  EVERY configured host (it is the same call `tools/list` makes), not just the one the route
-  targets — acceptable because the miss path is rare and the code reuse keeps one refresh
-  semantics, but a many-host deployment with a chatty mistyping agent would feel it.
+- **The unknown-route path costs one `OPTIONS`.** A call fetches only the target host's
+  discovery (the host named by `invoke_verb`'s `host`, or a dynamic tool's `<host>--` prefix), so
+  another host being down or slow cannot fail it; a route the listing omits adds the one
+  unauthenticated probe. `tools/list` still fetches every host and fails if one is unreachable.
 - **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
   can sit under the same route, and two equally specific wildcard templates can match one concrete
   route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns

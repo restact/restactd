@@ -46,7 +46,7 @@ The server offers four tools:
 
 | Tool | What it does |
 |---|---|
-| `list_verbs` | Returns every deployed verb's route, kind and descriptor, the same inventory as `GET /.well-known/restact`. |
+| `list_verbs` | Returns the route, kind and descriptor of each verb you may read or invoke, the same listing `GET /.well-known/restact` gives you. |
 | `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. |
 | `list_objects` | Lists readable objects, like `GET /v1`. Takes a `prefix`; end it with `/`. A page can come back short or empty while it still carries a `nextPageToken`, so keep paging until there is none. |
 | `get_object` | Reads one object by `path`. |

@@ -5,7 +5,7 @@
 //! unauthenticated discovery document uses ([`crate::discovery::service_config_json`]
 //! and [`crate::discovery::verb_descriptor_redacted`]). Sharing those single
 //! sources guarantees the OpenAPI document cannot drift from discovery and never
-//! reveals more than unauthenticated discovery does.
+//! reveals more than the same caller's discovery document does.
 //!
 //! Per-verb request/response body schemas are PERMISSIVE unless the verb declared
 //! `inputSchema`/`outputSchema` (ADR-0137 D7): each is emitted ONCE under
@@ -218,10 +218,10 @@ fn disambiguate_path_params(object_path: &str) -> (String, Vec<String>) {
 /// `disambiguate_path_params`), with a single method chosen by the verb's
 /// kind. Iterates the SAME descriptor source as the discovery handler and
 /// applies the same redaction.
-fn openapi_paths(state: &AppState) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
+fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
     let mut paths = serde_json::Map::new();
     let mut comps = Vec::new();
-    for vi in state.exec.descriptors() {
+    for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
         let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
@@ -239,9 +239,9 @@ fn openapi_paths(state: &AppState) -> (serde_json::Map<String, serde_json::Value
 /// the MERGE of that base with the live generated parts (ADR-0055,
 /// [`merge_openapi_base`]) when `RESTACT_OPENAPI_SPEC` loaded one onto
 /// [`AppState::openapi_base`].
-pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
+pub(crate) fn openapi_document(state: &AppState, principal: &Principal) -> serde_json::Value {
     let live_x_restact = crate::discovery::service_config_json(state);
-    let (generated_paths, comps) = openapi_paths(state);
+    let (generated_paths, comps) = openapi_paths(state, principal);
     let mut doc = match &state.openapi_base {
         Some(base) => merge_openapi_base(base, live_x_restact, &generated_paths),
         None => serde_json::json!({
@@ -397,23 +397,31 @@ fn body_etag(body: &[u8]) -> String {
 }
 
 /// `GET /openapi.json` — the discovery-advertised OpenAPI document (ADR-0054).
-/// Unauthenticated, like discovery. Serialized once; a strong content-hash ETag
+/// Computed for the caller (ADR-0139): only the verbs discovery lists to them. Serialized once; a strong content-hash ETag
 /// supports `If-None-Match` conditional GETs (304 Not Modified).
 pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let doc = openapi_document(&state);
+    use crate::discovery::with_identity_headers;
+    // ADR-0139 D2: authenticated like any other request; a failed credential is the helper's `401`.
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
+        Ok((p, _delegation)) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let authenticated = principal.subject.is_some();
+    let doc = openapi_document(&state, &principal);
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     let etag = body_etag(&body);
-    // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304.
+    // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304. The tag is a hash of
+    // THIS caller's filtered body, so one view's tag never matches another's.
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if inm == etag {
             let mut r = empty_response(StatusCode::NOT_MODIFIED);
             if let Ok(hv) = HeaderValue::from_str(&etag) {
                 r.headers_mut().insert(ETAG, hv);
             }
-            return r;
+            return with_identity_headers(&state, r, authenticated);
         }
     }
-    etag_response(StatusCode::OK, &etag, "application/json", body)
+    with_identity_headers(&state, etag_response(StatusCode::OK, &etag, "application/json", body), authenticated)
 }
 
 #[cfg(test)]
@@ -430,7 +438,7 @@ mod tests {
     #[test]
     fn document_has_openapi_shape_and_shared_service_config() {
         let state = fresh_state();
-        let doc = openapi_document(&state);
+        let doc = openapi_document(&state, &Principal::anonymous());
         assert_eq!(doc["openapi"], "3.1.0");
         assert!(doc["info"]["title"].is_string());
         assert!(doc["info"]["version"].is_string());
