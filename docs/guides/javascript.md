@@ -240,7 +240,7 @@ function hostCode(e) {
 }
 ```
 
-If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place turns it into a generic `script-error`.
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
 

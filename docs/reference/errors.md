@@ -14,7 +14,7 @@ curl -si localhost:8080/v1/nope:verb
 HTTP/1.1 404 Not Found
 content-type: application/problem+json
 
-{"detail":"no verb deployed","restact_code":"not-found","restact_verb":":verb","status":404,"title":"Not Found","type":"about:blank"}
+{"detail":"no verb deployed","restact_code":"verb-not-deployed","restact_verb":":verb","status":404,"title":"Not Found","type":"about:blank"}
 ```
 
 | Member | Meaning |
@@ -37,7 +37,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export), a body that is not a JSON object, a bad parameter, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
-| `404` | No verb, object, property, operation or route matches. | `not-found` |
+| `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
 | `405` | The method does not fit the verb: `POST` to a function, `GET` to an action, or any other method on a verb route. | `method-not-allowed` |
 | `408` | The call ran past its wall-clock limit, or the request timed out. | `timeout` |
 | `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, or a clash with the verb already deployed. | `conflict`, `property-final`, `object-binding` |

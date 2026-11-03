@@ -77,7 +77,12 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   so a function's advertised call graph stays function-only. The declared call list may include
   **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
   verb of that name; actions only — a function with a wildcard is a deploy `400`; `call_allowed` in
-  `types.rs`). A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
+  `types.rs`). **Absent routes (ADR-0138, feature `verb-not-deployed`):** `resolve_route_def` is the one
+  resolution step (`NotFound` for an unaddressable object part, `VerbNotDeployed` when no definition
+  resolves); `invoke_core` mints the variant for its own route only and rewrites a `verb-not-deployed`
+  from the verb that ran to `not-found`, at every frame, so no verb can tell its caller the route it was
+  invoked on is empty; the isolation parent accepts a worker's code only when its own registry also
+  resolves nothing. A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
   `runsAs`) executes with its OWNER's subject-only authority (setuid-style; the switch is in
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
   the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the

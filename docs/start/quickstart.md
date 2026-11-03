@@ -226,7 +226,7 @@ restact call notes/todo:save --post --input '{"text":"x"}'
 ```
 
 ```text
-restact: not-found (HTTP 404): no verb deployed
+restact: verb-not-deployed (HTTP 404): no verb deployed
 ```
 
 Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. Set `RESTACT_DATA_DIR` to a directory to keep verbs and data across restarts.

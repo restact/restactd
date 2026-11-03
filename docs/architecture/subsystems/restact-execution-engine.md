@@ -30,8 +30,11 @@ for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wi
 (`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need a maintainer's approval; ADR-0116), and new capabilities are added additively in
 sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
 
-The engine's entry points are `invoke_core` (execute-policy check against the real caller, the
-`runs_as=owner` switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
+The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
+which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
+then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
+`not-found`), `invoke_core_resolved` (execute-policy check against the real caller, the `runs_as=owner`
+switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
 (one composition tree under one shared fuel budget). `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
 shared pool at each compose call (C3, ADR-0022). `HostState` is the per-store state carrying the
