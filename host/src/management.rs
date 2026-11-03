@@ -1279,6 +1279,21 @@ async fn upload_module_inner(
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
         Ok(info) => {
+            // A source-language verb shares the runner, whose imports are the world
+            // superset: report only the gated interfaces this verb effectively holds.
+            let imports: Vec<String> = match state.exec.verb_info(&p.verb).filter(|vi| vi.source_media_type != "application/wasm") {
+                Some(vi) => info
+                    .imports
+                    .iter()
+                    .filter(|i| {
+                        let base = i.split('@').next().unwrap_or(i);
+                        base.strip_prefix("rest-act:plugin/")
+                            .is_none_or(|g| crate::discovery::source_verb_holds(&state, &vi, g))
+                    })
+                    .cloned()
+                    .collect(),
+                None => info.imports.clone(),
+            };
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
             // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
             let mut resp = json_response(
@@ -1287,7 +1302,7 @@ async fn upload_module_inner(
                     "verb": p.verb,
                     "kind": kind.as_str(),
                     "sha256": info.sha256,
-                    "imports": info.imports,
+                    "imports": imports,
                 }),
             );
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {

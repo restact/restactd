@@ -82,6 +82,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A JavaScript or Python verb lists `rest-act:plugin/llm` in its descriptor, and reports `networkAccess: "outbound"`, only when it was granted `llm` and the host has an LLM connector. The deploy `201` `imports` for a script verb leaves out the `compose`, `object`, `event` and `llm` interfaces the verb does not hold, instead of echoing the shared runner's full list (#932).
 - A query orders by a property only when the caller could read it on every object: a property declared `shared`, or whose read ACL does not admit the caller on every object, is ignored as an ordering (path order, and each row's order value is its path).
 - The `restact mcp` bridge returned `structuredContent` for any JSON body; it now does so only when the body is a JSON object, as MCP types it, and a string, array or number body keeps only the text block (#808).
 - A secrets-mount slot never serves binary content, and a mediated write drops it.

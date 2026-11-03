@@ -531,10 +531,22 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // meaning). Derived from the SAME `interfaces` list the caller already
 // assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
-// says was granted (this narrowing is unconditional on the
-// `llm-connector` discovery token itself, which gates only whether a verb
-// could ever be GRANTED `llm` in the first place, per `wasm_exec::deploy`'s
-// upload gate).
+// says was granted. A script verb granted `llm` on a host with no connector
+// can't reach a model, so it lists no `llm` (see `source_verb_holds`).
+/// Whether a source-language verb effectively holds the gated interface `gate`
+/// (`compose`, `object`, `event`, `llm`): granted, and for `llm` the host has a
+/// connector now. Shared by the descriptor and the deploy `201` imports. Any
+/// other name is ungated and held.
+pub(crate) fn source_verb_holds(state: &AppState, vi: &VerbInfo, gate: &str) -> bool {
+    match gate {
+        "compose" => vi.granted_compose,
+        "object" => vi.granted_data,
+        "event" => vi.granted_event,
+        "llm" => vi.granted_llm && crate::egress::llm_connector_available(state.egress.as_ref()),
+        _ => true,
+    }
+}
+
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
     let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
         "outbound"
@@ -572,24 +584,14 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // otherwise every JS verb would over-report plugin-object-compose (ADR-0024).
     let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
         let mut ifaces = vec!["rest-act:plugin/host".to_string()];
-        if vi.granted_compose {
-            ifaces.push("rest-act:plugin/compose".to_string());
-        }
-        if vi.granted_data {
-            ifaces.push("rest-act:plugin/object".to_string());
-        }
-        // Event publish (ADR-0039), gated like object/compose — shown when granted.
-        if vi.granted_event {
-            ifaces.push("rest-act:plugin/event".to_string());
-        }
-        // `llm` typed connector (ADR-0095), gated like compose/object/event —
-        // shown when granted. (The `llm-connector` discovery TOKEN
-        // is `service_config_json`'s job, above; the `networkAccess:
-        // "outbound"` narrowing this capability drives is `capabilities_json`'s,
-        // just below `verb_descriptor_json_inner` — both now implemented.)
-        if vi.granted_llm {
-            ifaces.push("rest-act:plugin/llm".to_string());
-        }
+        // Event publish (ADR-0039) and the `llm` typed connector (ADR-0095) are
+        // gated like compose/object: listed only when the verb can reach them.
+        ifaces.extend(
+            ["compose", "object", "event", "llm"]
+                .into_iter()
+                .filter(|g| source_verb_holds(state, vi, g))
+                .map(|g| format!("rest-act:plugin/{g}")),
+        );
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.
         ifaces.push("rest-act:plugin/identity".to_string());
