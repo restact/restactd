@@ -9499,6 +9499,93 @@ async fn deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host() {
     assert!(has_iface(&imports, "llm"), "granted llm on a connector host must stay listed: {imports:?}");
 }
 
+/// restactd#932 (rule B): a source-language verb deployed while the host has no
+/// LLM connector is stored with `granted_llm = false` (the same predicate as the
+/// wasm upload gate), so its descriptor shows no llm and `none`; with a connector
+/// it is stored granted and shows llm and `outbound`. The descriptor reflects the
+/// stored grant, so `:meta` round-trips truthfully.
+#[tokio::test]
+async fn deploy_js_llm_grant_follows_connector_availability() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let none = fresh_state();
+    let egress = fresh_state_egress_configured();
+    for st in [&none, &egress] {
+        crate::bootstrap::bootstrap_js_runner(st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    for (label, st, want) in [("no egress", &none, false), ("egress configured", &egress, true)] {
+        let imports = js_deploy_imports(st, "verb=g932:act&kind=action").await;
+        assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
+        let vi = st.exec.verb_info("g932:act").expect("deployed");
+        assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
+        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(ifaces.contains(&"rest-act:plugin/llm"), want, "{label}: {ifaces:?}");
+        assert_eq!(
+            d["capabilities"]["networkAccess"],
+            if want { "outbound" } else { "none" },
+            "{label}"
+        );
+    }
+}
+
+/// A script calling `llm.complete` on a connector-less host is refused as NOT
+/// GRANTED (`forbidden`), the existing ungranted path, not `mediated-egress-unavailable`.
+#[tokio::test]
+async fn js_llm_complete_on_a_connector_less_host_is_refused_forbidden() {
+    let Some(st) = js_state() else { return };
+    let src = r#"function invoke(i){ return JSON.stringify(llm.complete({connector:"ws/1/connectors/anthropic",messages:[{role:"user",content:"hi"}]})); }"#;
+    let (s, b) = upload_src(&st, "verb=g932:call&kind=action&lang=text/javascript&wall_ms=30000", "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder().method("POST").uri("/v1/g932:call").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let b = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_python_action_on_a_no_egress_host() {
+    if !artifact(PY_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
+        return;
+    }
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    let (s, b) = upload_src(
+        &st,
+        "verb=imp932:py&kind=action&lang=text/x-python&wall_ms=30000",
+        "text/x-python",
+        "def invoke(i):\n    return 1\n",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+/// A wasm component's 201 `imports` are its manifest, unchanged by the source rule:
+/// a component importing compose and deployed `compose=deny` still lists compose.
+#[tokio::test]
+async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
+    let st = fresh_state();
+    let wasm = component_importing("rest-act:plugin/compose@0.1.0");
+    let (s, b) = upload(&st, "verb=imp932:wasm&kind=action&compose=deny&wall_ms=30000", Some("application/wasm"), &wasm).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(has_iface(&imports, "compose"), "a component's own import stays listed: {imports:?}");
+}
+
 /// Like [`js_state`] but with HS256 bearer auth enabled, so a real principal can
 /// be threaded into a JS verb's `caller.*` (ADR-0027).
 fn js_auth_state() -> Option<Arc<AppState>> {

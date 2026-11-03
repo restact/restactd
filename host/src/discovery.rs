@@ -1097,41 +1097,35 @@ mod tests {
         (ifaces, d["capabilities"]["networkAccess"].as_str().expect("networkAccess").to_string())
     }
 
-    /// restactd#932 item 2: a SOURCE-language verb lists `rest-act:plugin/llm`
-    /// (and so reports `networkAccess: outbound`) only when it was granted `llm`
-    /// AND the host has a connector to reach (`egress::llm_connector_available`),
-    /// evaluated when the descriptor is rendered. Both renderings agree.
+    /// The descriptor reflects the STORED grant alone, on any host (restactd#932,
+    /// rule B): a source verb granted `llm` lists it and reports `outbound`, an
+    /// ungranted one does not. Withholding the grant on a connector-less host
+    /// happens at deploy (`http_tests::deploy_js_llm_grant_follows_connector_availability`),
+    /// never at render, so the bridge's `:meta`-rebuilt grants stay truthful.
     #[test]
-    fn descriptor_lists_llm_only_when_granted_and_the_host_has_a_connector() {
-        let no_egress = fresh_state();
-        let egress = crate::http_tests::fresh_state_egress_configured();
+    fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
         let llm = "rest-act:plugin/llm".to_string();
-        for (host, state) in [("no egress", &no_egress), ("egress configured", &egress)] {
+        for (host, state) in [
+            ("no egress", fresh_state()),
+            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
+        ] {
             for (rendering, granted_d, ungranted_d) in [
                 (
                     "verb_descriptor_json",
-                    super::verb_descriptor_json(state, &source_verb_info(true)),
-                    super::verb_descriptor_json(state, &source_verb_info(false)),
+                    super::verb_descriptor_json(&state, &source_verb_info(true)),
+                    super::verb_descriptor_json(&state, &source_verb_info(false)),
                 ),
                 (
                     "verb_descriptor_redacted",
-                    super::verb_descriptor_redacted(state, &source_verb_info(true)),
-                    super::verb_descriptor_redacted(state, &source_verb_info(false)),
+                    super::verb_descriptor_redacted(&state, &source_verb_info(true)),
+                    super::verb_descriptor_redacted(&state, &source_verb_info(false)),
                 ),
             ] {
                 let (ifaces, net) = descriptor_facts(&granted_d);
-                if host == "egress configured" {
-                    assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb must list llm, got {ifaces:?}");
-                    assert_eq!(net, "outbound", "{rendering}/{host}");
-                } else {
-                    assert!(
-                        !ifaces.contains(&llm),
-                        "{rendering}/{host}: a granted script verb must NOT list llm on a connector-less host, got {ifaces:?}"
-                    );
-                    assert_eq!(net, "none", "{rendering}/{host}: no llm, so no outbound");
-                }
+                assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb lists llm, got {ifaces:?}");
+                assert_eq!(net, "outbound", "{rendering}/{host}");
                 let (ifaces, net) = descriptor_facts(&ungranted_d);
-                assert!(!ifaces.contains(&llm), "{rendering}/{host}: an ungranted verb must not list llm, got {ifaces:?}");
+                assert!(!ifaces.contains(&llm), "{rendering}/{host}: an ungranted verb lists no llm, got {ifaces:?}");
                 assert_eq!(net, "none", "{rendering}/{host}: ungranted");
             }
         }

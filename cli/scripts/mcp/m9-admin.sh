@@ -452,6 +452,32 @@ run_deploy_round() {
   stop_host
 }
 
+run_noconnector_round() {
+  say "restactd#932 — on a connector-less host a script action holds no llm; a bridge options redeploy leaves that unchanged"
+  start_host "$HOSTENV" || exit 1
+  if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector") | not' >/dev/null 2>&1; then
+    ok "default host does not advertise llm-connector"
+  else
+    bad "default host unexpectedly advertises llm-connector; this round is vacuous"
+  fi
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/v1/modules?verb=demo:nc&kind=action&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:nc failed (RC=$RC)"
+  nc_ok() { meta_of demo:nc | jq -e '([.capabilities.interfaces[]] | index("rest-act:plugin/llm")) == null and .capabilities.networkAccess == "none"' >/dev/null 2>&1; }
+  if nc_ok; then ok "a default script action shows no llm and networkAccess none"; else bad "demo:nc should show no llm: $(meta_of demo:nc | jq -c '.capabilities')"; fi
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nc","kind":"action","source":"function invoke(i){ return 2; }","wall_ms":1500}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 && nc_ok \
+     && meta_of demo:nc | jq -e '.capabilities.maxDurationSeconds == 1.5' >/dev/null 2>&1; then
+    ok "an options redeploy (wall_ms only) leaves llm absent and networkAccess none, and applies the option"
+  else
+    bad "options redeploy on a connector-less host changed the llm picture: $BODY / $(meta_of demo:nc | jq -c '.capabilities')"
+  fi
+  mcp_stop
+  stop_host
+}
+
 run_withhold_round() {
   say "ADR-0108 task 8b — a withhold carries across an options redeploy; a function turned action gains llm only"
   # restactd#932: a script verb lists llm only when granted AND the host has a connector, so this
@@ -461,7 +487,7 @@ run_withhold_round() {
   EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
   printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
   start_host "$HOSTENV" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
-    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || exit 1
+    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR"; exit 1; }
   if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector")' >/dev/null 2>&1; then
     ok "withhold round host advertises llm-connector (the cells below can tell held from withheld)"
   else
@@ -970,6 +996,7 @@ run_ifmatch_scope_round
 run_options_round
 run_timeout_round
 run_deploy_round
+run_noconnector_round
 run_withhold_round
 run_etag_round
 run_deploy_auth_round
