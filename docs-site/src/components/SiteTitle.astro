@@ -56,4 +56,10 @@ const home = sameOrigin ? '/' : `${SITE_HOME_URL}/`;
   .site-title :focus-visible {
     outline-color: var(--on-brand);
   }
+  /* Below this the label would be clipped by the search and menu buttons; the wordmark stays. */
+  @media (max-width: 23.75rem) {
+    .product {
+      display: none;
+    }
+  }
 </style>
