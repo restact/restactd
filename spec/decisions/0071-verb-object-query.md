@@ -227,6 +227,10 @@ for none or `0x01` then the `lp` value.
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
 - `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
   minted under property order is never resumed under path order. The listing's is always none.
+  A column orders a page only if the row filter could show it to this caller on every declaration
+  of that name: instance scope and a read ACL that statically admits the caller. Otherwise (a
+  `shared`-scope declaration, or a read ACL that needs the row or does not admit the caller) the
+  column is ignored: path order, and each row's order value is its path.
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
