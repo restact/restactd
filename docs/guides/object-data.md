@@ -238,7 +238,7 @@ The options, all optional:
 | Option | Meaning |
 |---|---|
 | `prefix` | Only objects whose path starts with this string. Default: the whole store. |
-| `orderBy` | A property name to sort by. Default: path order. |
+| `orderBy` | A property name to sort by. Default: path order. A property declared `shared`, or whose read ACL does not admit the caller on every object (an `owner` or `prop:` ACL, or one that excludes them), is ignored, as if no `orderBy` were given: the page is in path order and each row's `orderValue` is its path. A `shared` declaration by any verb counts. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
 | `limit` | Page size. The host clamps it to its per-call maximum. |
