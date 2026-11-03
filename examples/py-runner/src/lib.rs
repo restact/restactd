@@ -1554,9 +1554,9 @@ mod tests {
         assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
     }
 
-    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input`, as in the
-    /// SDK and the JS runner, never a plain `str` (which a read-modify-write would store back as
-    /// a string). The host never emits one today, so the double supplies it verbatim.
+    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
+    /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
+    /// (which a read-modify-write would store back as a string). The host never emits one today, so the double supplies it verbatim.
     #[test]
     fn an_unparsable_json_property_value_raises_invalid_input() {
         use super::test_host::set_json;
@@ -1591,6 +1591,30 @@ mod tests {
         let calls = take_calls();
         assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
         set_json(None);
+    }
+
+    /// restact#859: `query_page_to_monty` converts both row property-values and the row's
+    /// order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
+    /// `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
+    #[test]
+    fn a_query_page_with_an_unparsable_json_value_raises_invalid_input() {
+        use super::{object, query_page_to_monty};
+        let page = |props: &str, order: &str| object::QueryPage {
+            objects: vec![crate::bindings::rest_act::plugin::object::QueryObject {
+                path: "p/1".into(),
+                properties: vec![("k".into(), object::PropertyValue::Json(props.into()))],
+                order_value: object::PropertyValue::Json(order.into()),
+            }],
+            cursor: None,
+        };
+        for bad in ["{\"a\":", "not json", ""] {
+            let e = query_page_to_monty(page(bad, "1")).expect_err(&format!("property {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "property {bad:?}: {e:?}");
+            let e = query_page_to_monty(page("1", bad)).expect_err(&format!("order-value {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "order-value {bad:?}: {e:?}");
+        }
+        // Control: valid json in both converts.
+        assert!(query_page_to_monty(page("{\"a\":1}", "2")).is_ok());
     }
 
     /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
