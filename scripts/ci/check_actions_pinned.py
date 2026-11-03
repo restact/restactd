@@ -3,7 +3,9 @@
 Each value must be a `./` local path, `owner/repo[/path]@<40 lowercase hex>`, or
 `docker://...@sha256:<64 hex>`, AND must sit on a block-form `uses: <value> # vX.Y.Z` line
 (docker refs need no version comment) at the line PyYAML read it from. Anything else (flow
-mappings, quoted keys, multi-line strings, unparseable files) is refused.
+mappings, quoted keys, multi-line strings, unparseable files) is refused. A `./` or `../` path is followed to its
+action.yml/action.yaml and scanned; one that resolves outside ROOT, or has no action file and is not an existing
+workflow file, is refused (the guard cannot verify it).
 Also refused: any YAML tag, a U+FEFF after the first character and U+0085/U+2028/U+2029 anywhere (parsers
 disagree on whether they end a line), a `uses:` line no parsed value accounts for (e.g. text in a
 block scalar), and any file that cannot be decoded or parsed (reported, then the scan goes on).
@@ -93,7 +95,7 @@ def check(f, rel, locals_out):
             continue
         val = v.value
         if val.startswith(("./", "../")):
-            locals_out.append(val)
+            locals_out.append((val, n))
             continue
         m = BLOCK.match(lines[n - 1]) if 0 < n <= len(lines) else None
         if SHA.match(val):
@@ -142,16 +144,32 @@ def main():
         except Exception as e:  # any other per-file failure: refuse this file, keep scanning
             print(f"{rel}: refused ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else e})")
             bad = True
-        # A local `uses: ./path` resolves against the repo root: scan the action file it points at.
-        for v in locs:
+        # A local `uses: ./path` resolves against the repo root: scan the action file it points at. A path the
+        # guard cannot verify (outside the root, no action file, no such workflow) is refused, not skipped.
+        for v, n in locs:
             d = os.path.realpath(os.path.join(root, v))
             if d != realroot and not d.startswith(realroot + os.sep):
+                print(f"{rel}:{n}: {v} (resolves outside the repository, so its uses cannot be verified)")
+                bad = True
                 continue
+            if os.path.isfile(d) and d.endswith((".yml", ".yaml")):
+                continue  # a reusable workflow: scanned with the workflows
+            found = False
             for name in ("action.yml", "action.yaml"):
                 cand = os.path.join(d, name)
-                if os.path.isfile(cand) and os.path.realpath(cand) not in seen:
-                    seen.add(os.path.realpath(cand))
+                if not os.path.isfile(cand):
+                    continue
+                found = True
+                real = os.path.realpath(cand)
+                if real != realroot and not real.startswith(realroot + os.sep):
+                    print(f"{rel}:{n}: {v} ({name} resolves outside the repository, so its uses cannot be verified)")
+                    bad = True
+                elif real not in seen:
+                    seen.add(real)
                     queue.append(cand)
+            if not found:
+                print(f"{rel}:{n}: {v} (no action.yml or action.yaml there, so its uses cannot be verified)")
+                bad = True
     sys.exit(1 if bad else 0)
 
 

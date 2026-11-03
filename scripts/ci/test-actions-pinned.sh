@@ -3,9 +3,11 @@
 #
 # Contract of the guard under test:
 #   check-actions-pinned.sh [ROOT]      ROOT defaults to the repo root.
-#   Scans ROOT/.github/workflows/*.yml|yaml and ROOT/.github/actions/*/action.yml|yaml.
+#   Scans ROOT/.github/workflows/*.yml|yaml, every action.yml|yaml under ROOT/.github/actions, and every
+#   action file a local `uses: ./path` points at (recursively).
 #   Every third-party `uses:` must be `owner/repo[/path]@<40 lowercase hex> # <version comment>`.
-#   Local `./...` paths are exempt. `docker://` refs must carry an `@sha256:<64 hex>` digest.
+#   Local `./...` paths need no pin themselves; one that escapes ROOT or has no action file is refused.
+#   `docker://` refs must carry an `@sha256:<64 hex>` digest.
 #   Exit 0 when clean; exit 1 otherwise, printing one `file:line: <ref>` per violation. A commented-out
 #   `uses:` is not a use.
 # The last row runs the guard on the real tree: it fails until every third-party use is SHA-pinned.
@@ -42,7 +44,9 @@ fails() { # label, needle-in-output, uses-lines...
 
 passes "full SHA with version comment"   "- uses: taiki-e/install-action@$SHA # v2.87.31"
 passes "SHA, subpath action"             "- uses: github/codeql-action/init@$SHA # v3.28.0"
-passes "local composite path"            "- uses: ./.github/actions/rust-toolchain"
+wf "- uses: ./.github/actions/rust-toolchain"; mkdir -p "$D/.github/actions/rust-toolchain"
+printf 'name: r\nruns:\n  using: composite\n  steps: []\n' > "$D/.github/actions/rust-toolchain/action.yml"; run "$D"
+[ "$RC" -eq 0 ] && ok "local composite path: accepted" || bad "local composite path: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
 passes "docker ref with digest"          "- uses: docker://alpine:3.20@sha256:$(printf 'a%.0s' $(seq 64))"
 passes "commented-out tag use ignored"   "# - uses: actions/checkout@v4" "- run: echo hi"
 fails  "tag only"                        "actions/checkout@v4"        "- uses: actions/checkout@v4"
@@ -150,13 +154,13 @@ else bad "composite action.yml tag use: wanted non-zero naming the file; rc=$RC"
 wf "- run: echo a" "- uses: actions/checkout@v4"
 run "$D"; printf '%s' "$OUT" | grep -qE 't\.yml:8' && ok "violation reports file:line (t.yml:8)" || bad "no file:line in output: $OUT"
 
-# ---- #711 hardening ----
+# ---- restactd#711 hardening ----
 # Local actions are scanned wherever they live, not only as .github/actions/<name>/action.yml: a nested one, and
 # any directory a `uses: ./path` points at (and the local actions THAT one uses in turn).
 lact() { # label, want(pass|fail), needle, action-path (under D), action-body-uses-line, [workflow uses line]
   n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$D/$(dirname "$4")"
   printf 'name: x\nruns:\n  using: composite\n  steps:\n    %s\n' "$5" > "$D/$4"
-  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: %s\n' "${6:-./.github/actions/none}" > "$D/.github/workflows/t.yml"
+  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: %s\n' "${6:-./$(dirname "$4")}" > "$D/.github/workflows/t.yml"
   run "$D"
   if [ "$2" = pass ]; then
     [ "$RC" -eq 0 ] && ok "$1: accepted" || bad "$1: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
@@ -180,7 +184,23 @@ if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF 'tools/inner/action.yml'; th
 else bad "transitive local action: wanted non-zero naming tools/inner/action.yml; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 # Must-pass: a `uses: ./x` that points at a directory with no action file (e.g. a reusable workflow path or a
 # missing dir) is not a crash and not a violation by itself.
-passes "uses: ./.github/workflows/reuse.yml (a reusable workflow) is local"  "- uses: ./.github/workflows/reuse.yml"
+wf "- uses: ./.github/workflows/reuse.yml"; printf 'on: workflow_call\njobs: {}\n' > "$D/.github/workflows/reuse.yml"; run "$D"
+[ "$RC" -eq 0 ] && ok "uses: ./.github/workflows/reuse.yml (an existing reusable workflow) is local: accepted" || bad "reusable workflow: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+
+# A local `uses:` the guard cannot verify is refused, not skipped: a path escaping the repo root (lexically or by
+# a symlink), a directory with no action.yml/action.yaml, and a workflow path that does not exist.
+wf "- uses: ../outside"; mkdir -p "$D/../outside"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' > "$D/../outside/action.yml"; run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "../outside"; then ok "uses: ../outside escapes the repo root: refused, names ../outside"
+else bad "uses: ../outside: wanted non-zero naming ../outside; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+wf "- uses: ./tools/act"; mkdir -p "$D/tools" "$tmp/elsewhere$n"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' > "$tmp/elsewhere$n/action.yml"; ln -s "$tmp/elsewhere$n" "$D/tools/act"; run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "./tools/act"; then ok "uses: ./tools/act symlinked outside the repo: refused, names ./tools/act"
+else bad "symlink out of the repo: wanted non-zero naming ./tools/act; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+wf "- uses: ./tools/nothing-here"; run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "./tools/nothing-here"; then ok "uses: ./tools/nothing-here (no action file): refused, names the path"
+else bad "missing action file: wanted non-zero naming ./tools/nothing-here; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+wf "- uses: ./.github/workflows/gone.yml"; run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "gone.yml"; then ok "uses: ./.github/workflows/gone.yml (no such file): refused"
+else bad "missing reusable workflow: wanted non-zero naming gone.yml; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 
 # PyYAML: the helper runs `python3 -E`, which ignores PYTHON* variables but NOT the user site. A PyYAML installed
 # with `pip install --user` must keep being found (so a guard change to -I or -s would break dev boxes and
@@ -192,7 +212,7 @@ us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepacka
 mkdir -p "$us/yaml"
 cat > "$us/yaml/__init__.py" <<'PYEOF'
 import os, sys
-open(os.environ["YAMLMARK"], "a").close()
+open(os.environ["YAMLMARK"], "a").write(" ".join(sys.argv) + "\n")
 _d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
 sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
 del sys.modules[__name__]
@@ -200,7 +220,7 @@ import yaml as _real
 sys.modules[__name__] = _real
 PYEOF
 OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" "$guard" "$D" 2>&1)"; RC=$?
-if [ "$RC" -eq 0 ] && [ -e "$tmp/mark$n" ]; then ok "PyYAML from the user site is found under python3 -E"
+if [ "$RC" -eq 0 ] && grep -qF check_actions_pinned.py "$tmp/mark$n" 2>/dev/null; then ok "PyYAML from the user site is found by the helper under python3 -E -P"
 else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 
 # The helper is started with -E and -P (3.11+: no script-dir or cwd on sys.path). The floor is already 3.11:
