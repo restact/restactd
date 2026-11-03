@@ -78,6 +78,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
+| `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |

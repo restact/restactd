@@ -32,6 +32,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 2. Implement the `Verb` trait and export it with one macro.
 
+   <!-- verb-crate:  -->
    ```rust
    // src/lib.rs
    use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
@@ -124,7 +125,9 @@ Enable the `object` feature and bind the verb to an object route:
 restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
 ```
 
+<!-- verb-crate: object -->
 ```rust
+use restact_sdk::object::PropertyValue;
 use restact_sdk::{caller, export_verb, object, Error, ErrorExt, Payload, Verb};
 
 struct Hits;
@@ -132,9 +135,12 @@ struct Hits;
 impl Verb for Hits {
     fn invoke(_input: Payload) -> Result<Payload, Error> {
         let who = caller::subject().unwrap_or_else(|| "anonymous".to_string());
-        let hits: u64 = object::get("hits").and_then(|h| h.parse().ok()).unwrap_or(0) + 1;
-        object::set("hits", &hits.to_string())?;
-        object::set("last", &who)?;
+        let hits: u64 = match object::get("hits") {
+            Some(PropertyValue::Text(n) | PropertyValue::Json(n)) => n.parse().unwrap_or(0),
+            _ => 0,
+        } + 1;
+        object::set("hits", PropertyValue::Json(hits.to_string()))?;
+        object::set("last", PropertyValue::Text(who.clone()))?;
         let path = object::path()
             .ok_or_else(|| Error::not_found("verb is not bound to an object"))?;
         Ok(format!("{path}: {hits} hits, last by {who}").into_bytes())
@@ -156,7 +162,7 @@ curl localhost:8080/v1/pages/about
 ```text
 pages/about: 1 hits, last by anonymous
 pages/about: 2 hits, last by anonymous
-{"hits":"2","last":"anonymous"}
+{"hits":2,"last":"anonymous"}
 ```
 
 With authentication configured, `last` holds the caller's subject. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `query` and `path`, and `get_bytes` for binary values; see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
@@ -165,6 +171,7 @@ With authentication configured, `last` holds the caller's subject. The `object` 
 
 With the `compose` feature, `restact_sdk::compose(route, input)` runs another verb. The repository ships a pair you can deploy as-is: `examples/word-count-sdk` (a function) and `examples/summarize-sdk` (an action that calls it).
 
+<!-- verb-crate: compose -->
 ```rust
 use restact_sdk::{compose, export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
 
