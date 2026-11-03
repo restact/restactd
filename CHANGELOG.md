@@ -5,6 +5,10 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- U+0000 is refused on every write, on every store (#863, ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. PostgreSQL could not store it; the file and in-memory stores now match. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
+
 ### Added
 
 - Every release attaches the restactd documentation as `restactd-docs-vX.Y.Z.tar.gz` with a `.sha256` beside it: the site built by the full `make docs-site-check` gate for restact.org/docs, unpacking to one `restactd-docs-vX.Y.Z/` directory. `scripts/release/docs-tarball.sh` packs it deterministically, and the release workflow's new `docs` job builds it (#901).
