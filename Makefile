@@ -123,8 +123,8 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1
-	RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh, restact#873)
+	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
@@ -227,6 +227,10 @@ check-wit-contract: ## Fail on any wit/ declaration change (the gate checks decl
 check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift from the canonical wit/ (regenerates into a throwaway tree; needs cargo-component)
 	./scripts/check-bindings.sh
 
+.PHONY: otel-tests-test
+otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary selection (restact#873)
+	./scripts/ci/test-otel-tests.sh
+
 .PHONY: check-lanes
 check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint (restact#872, #881)
 	./scripts/ci/test-lanes.sh
@@ -260,7 +264,7 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on an ARC runner for a fork or public-repo PR (restact#470)
