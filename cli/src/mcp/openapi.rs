@@ -201,8 +201,8 @@ fn route_key(path: &str) -> String {
 /// D4 input extraction: `requestBody.content`, preferring `application/json`, then
 /// `application/restact+json`, then the first entry present (arbitrary but
 /// deterministic — `serde_json::Map`'s default backing is a `BTreeMap`, so "first" is
-/// alphabetical-by-media-type, not document order; the brief only requires SOME
-/// schema, not a document-order-preserving one). Absent `requestBody` => `None`, no
+/// alphabetical-by-media-type, not document order; any schema will do, so document
+/// order does not matter). Absent `requestBody` => `None`, no
 /// warning (that's just a verb with no input, not a malformed document). A resolved
 /// schema whose `type` isn't `"object"` becomes `None` + a warning (MCP tool arguments
 /// are an object by construction — an array/scalar input schema can't be represented

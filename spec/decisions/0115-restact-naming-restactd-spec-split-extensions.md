@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0115 — REST:ACT naming, restactd, the spec repo split, and the extension-specification model
 
-Decided by Chris on 2026-10-15 and 2026-10-16.
+Decided 2026-10-15 and 2026-10-16.
 
 ## Context
 
@@ -40,7 +40,7 @@ the protocol rather than the protocol itself.
    advertised. Gating covers only the extension's server requirements. Its client rendering rules
    apply to every UI document, advertised or not: gating them would let a client drop escaping or
    inert-unknown handling, and the `produces` fallback of [ADR-0056](0056-presentation-verbs.md)
-   relies on them (Chris, 2026-10-16).
+   relies on them.
    Presentation verbs are the first extension ("REST:ACT Presentation Verbs",
    `draft-byrd-restact-presentation-00`, gated on the `presentation-verbs` token) and have no
    separate name. The extension's own IANA section requests its registrations: the media type
