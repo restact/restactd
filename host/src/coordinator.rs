@@ -77,7 +77,7 @@ pub trait Coordinator: Send + Sync {
     /// it. Like `lock_for` it takes no cross-process or cross-node lock.
     fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
         let mut by_stripe: Vec<(usize, &str)> =
-            keys.iter().map(|k| (LockStripes::stripe_index(k), *k)).collect();
+            keys.iter().map(|k| (LockStripes::unkeyed_index(k), *k)).collect();
         // (stripe, key) is a total order, so the result does not depend on input order.
         by_stripe.sort_unstable();
         let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
@@ -161,15 +161,20 @@ impl LockStripes {
     /// is stable within and across processes (an isolation worker maps the same key
     /// to the same stripe as the parent — though stripes are per-process locks, the
     /// stability keeps `with_locks` ordering deterministic).
-    pub(crate) fn stripe_index(key: &str) -> usize {
+    pub(crate) fn unkeyed_index(key: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut h);
         (h.finish() as usize) % LOCK_STRIPES
     }
 
+    // #956 stub: test-first, implementer replaces (a seeded method; today delegates to the fixed hash)
+    pub(crate) fn stripe_index(&self, key: &str) -> usize {
+        Self::unkeyed_index(key)
+    }
+
     pub(crate) fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.stripes[Self::stripe_index(key)].clone()
+        self.stripes[self.stripe_index(key)].clone()
     }
 
     fn at(&self, i: usize) -> &Arc<Mutex<()>> {
@@ -196,7 +201,7 @@ impl InProcessCoordinator {
     }
 
     fn stripe_index(key: &str) -> usize {
-        LockStripes::stripe_index(key)
+        LockStripes::unkeyed_index(key)
     }
 }
 
@@ -409,6 +414,24 @@ impl FileLockCoordinator {
         }
     }
 
+    // #956 stub: test-first, implementer replaces (server open: load-or-create the seed file)
+    #[allow(dead_code)] // #956 stub, used by tests until wired
+    pub fn open_server(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
+        Self::open(data_dir, store)
+    }
+
+    // #956 stub: test-first, implementer replaces (worker open: load the seed, never create)
+    #[allow(dead_code)] // #956 stub, used by tests until wired
+    pub fn open_worker(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
+        Self::open(data_dir, store)
+    }
+
+    // #956 stub: test-first, implementer replaces (the seed file's path)
+    #[allow(dead_code)] // #956 stub, used by tests until wired
+    pub(crate) fn stripe_seed_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(LOCK_SUBDIR).join("stripe.key")
+    }
+
     /// Map a storage key to its stripe — the SAME mapping [`InProcessCoordinator`] uses,
     /// so the parent and an isolation worker hash a key to the same lock FILE (and so a
     /// write set's stripes can be sorted + deduped before acquisition).
@@ -564,6 +587,92 @@ mod tests {
             }
         }
         assert!(distinct.len() <= LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+    }
+
+    // ---- #956: the stripe hash is keyed by a per-data-dir secret seed ----
+
+    fn sample_keys() -> Vec<String> {
+        (0..1000).map(|n| format!("seed956/obj-{n}")).collect()
+    }
+
+    fn file_map(c: &FileLockCoordinator, keys: &[String]) -> Vec<usize> {
+        keys.iter().map(|k| c.inner.stripes.stripe_index(k)).collect()
+    }
+
+    #[test]
+    fn the_seed_file_is_persisted_and_server_worker_and_restart_agree_on_every_stripe() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = sample_keys();
+        let server = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert!(
+            FileLockCoordinator::stripe_seed_path(dir.path()).is_file(),
+            "the server must persist its stripe seed so the worker and a restart share it"
+        );
+        let worker = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert_eq!(file_map(&server, &keys), file_map(&worker, &keys), "worker disagrees with server");
+        drop(server);
+        let restarted = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert_eq!(file_map(&worker, &keys), file_map(&restarted, &keys), "restart changed the mapping");
+    }
+
+    #[test]
+    fn different_data_dirs_map_the_same_keys_to_different_stripes() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let keys = sample_keys();
+        let a = FileLockCoordinator::open_server(d1.path(), Arc::new(MemStore::new())).unwrap();
+        let b = FileLockCoordinator::open_server(d2.path(), Arc::new(MemStore::new())).unwrap();
+        let (ma, mb) = (file_map(&a, &keys), file_map(&b, &keys));
+        let same = ma.iter().zip(&mb).filter(|(x, y)| x == y).count();
+        // Independent seeds agree on ~1/4096 of keys; a shared fixed hash agrees on all.
+        assert!(same < 50, "{same}/1000 keys share a stripe across two data dirs: the hash is not seeded");
+    }
+
+    #[test]
+    fn the_mapping_is_not_the_unkeyed_default_hasher_one() {
+        use std::hash::{Hash, Hasher};
+        let dir = tempfile::tempdir().unwrap();
+        let c = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let keys = sample_keys();
+        let same = keys
+            .iter()
+            .filter(|k| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut h);
+                (h.finish() as usize) % LOCK_STRIPES == c.inner.stripes.stripe_index(k)
+            })
+            .count();
+        assert!(same < 50, "{same}/1000 keys map as the predictable unkeyed hash does");
+    }
+
+    #[test]
+    fn a_worker_open_without_a_seed_file_fails_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new()));
+        assert!(r.is_err(), "a worker must never mint its own seed");
+        assert!(
+            !FileLockCoordinator::stripe_seed_path(dir.path()).exists(),
+            "the failed worker open created a seed file"
+        );
+    }
+
+    #[test]
+    fn the_seed_file_is_created_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _c = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let md = std::fs::metadata(FileLockCoordinator::stripe_seed_path(dir.path()))
+            .expect("the server creates the seed file");
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn two_in_process_coordinators_without_a_data_dir_draw_different_seeds() {
+        let (a, b) = (coord(), coord());
+        let same = sample_keys()
+            .iter()
+            .filter(|k| a.stripes.stripe_index(k) == b.stripes.stripe_index(k))
+            .count();
+        assert!(same < 50, "{same}/1000 keys share a stripe across two processes' seeds");
     }
 
     fn coord() -> InProcessCoordinator {
