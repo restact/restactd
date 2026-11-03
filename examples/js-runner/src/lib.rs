@@ -668,8 +668,8 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // string or null (absent/anonymous); roles()/scopes() return string arrays
     // (`Vec<String>` reaches JS via the `&[T]` IntoJs impl).
     let caller = Object::new(ctx.clone())?;
-    caller.set("subject", Function::new(ctx.clone(), || identity::subject())?)?;
-    caller.set("isAnonymous", Function::new(ctx.clone(), || identity::is_anonymous())?)?;
+    caller.set("subject", Function::new(ctx.clone(), identity::subject)?)?;
+    caller.set("isAnonymous", Function::new(ctx.clone(), identity::is_anonymous)?)?;
     caller.set(
         "roles",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
@@ -693,10 +693,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // one is NOT ambient — the host returns null unless THIS verb was deployed
     // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
     // deny-by-default, so the binding is a plain passthrough like `subject()`.
-    caller.set("invoker", Function::new(ctx.clone(), || identity::invoker())?)?;
+    caller.set("invoker", Function::new(ctx.clone(), identity::invoker)?)?;
     // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
     // record; a string, or null when no delegation bounds the frame.
-    caller.set("actor", Function::new(ctx.clone(), || identity::actor())?)?;
+    caller.set("actor", Function::new(ctx.clone(), identity::actor)?)?;
     g.set("caller", caller)?;
     Ok(())
 }
