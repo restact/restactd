@@ -1,5 +1,5 @@
 //! restactd#863: U+0000 is refused on every write surface, on every store, before any side effect
-//! (design: `.superpowers/sdd/nul-refusal/design.md`, with the maintainer rulings of 2026-11-03).
+//! (ADR-0140, with the maintainer rulings of 2026-11-03).
 //! PostgreSQL cannot hold U+0000; Mem and Fs could, so the host refuses it everywhere.
 //!
 //! Every name starts `nul_863_` (the CI postgres step filters on it). The HTTP and verb-tier tests
