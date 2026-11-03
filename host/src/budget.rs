@@ -212,10 +212,43 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
         .map_err(|()| bad_dec(path, "subCeilings entry `ceilingUsdMicros`"))
 }
 
-fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
+/// `totals` as a JSON object, no shape check (what [`resolve_budget`] needs: the shape
+/// refusal belongs to the accrual readers, [`parse_totals`]).
+fn totals_object(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
     let raw = attrs.str_of("totals").ok_or_else(|| unconfigured("`totals` is absent"))?;
     let v: Value = serde_json::from_str(raw).map_err(|_| unconfigured("`totals` is not valid JSON"))?;
     v.as_object().cloned().ok_or_else(|| unconfigured("`totals` is not a JSON object"))
+}
+
+/// Parses `totals` and validates its SHAPE once for every reader (#886): absent / non-JSON /
+/// non-object refuse; the root accrual members and each entry's host-read decimal members may
+/// be absent (zero on first touch) but, when present, must be decimal-integer strings;
+/// `bySubject`/`openReservations`/`foldedReservations` may be absent but, when present, must be
+/// objects of objects. Every entry is checked (one corrupt entry is a corrupt envelope).
+/// Unknown members are left untouched. Refusal is `budget-unconfigured`.
+fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
+    let env = totals_object(attrs)?;
+    let bad = |what: String| unconfigured(format!("`totals` is malformed: {what}"));
+    let check = |m: &Map<String, Value>, keys: &[&str], at: &str| -> Result<(), InvokeError> {
+        for k in keys {
+            dec_member(m.get(*k)).map_err(|()| bad(format!("{at}`{k}` is not a decimal-integer string")))?;
+        }
+        Ok(())
+    };
+    check(&env, &["calls", "reservedUsdMicros", "spentUsdMicros", "lastPeriodSpentUsdMicros"], "")?;
+    for (group, keys) in [
+        ("bySubject", &["calls", "reservedUsdMicros", "spentUsdMicros"][..]),
+        ("openReservations", &["usdMicros", "reservedAt"][..]),
+        ("foldedReservations", &["banked", "foldedAt"][..]),
+    ] {
+        let Some(g) = env.get(group) else { continue };
+        let g = g.as_object().ok_or_else(|| bad(format!("`{group}` is not a JSON object")))?;
+        for (name, e) in g {
+            let e = e.as_object().ok_or_else(|| bad(format!("`{group}` entry {name:?} is not a JSON object")))?;
+            check(e, keys, &format!("`{group}` entry {name:?} "))?;
+        }
+    }
+    Ok(env)
 }
 
 /// A `Map<String, Value>` built entirely from this module's own
@@ -312,7 +345,7 @@ pub(crate) fn resolve_budget(
         }
     }
 
-    let totals = parse_totals(&attrs).map_err(|_| {
+    let totals = totals_object(&attrs).map_err(|_| {
         unconfigured(format!("the budget at {state_path:?}'s `totals` is absent, not JSON, or not an object"))
     })?;
     if json_dec(&totals, "periodStart").is_none() {
