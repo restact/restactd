@@ -1,0 +1,74 @@
+---
+/* ThemeSelect -- restact-site's two-state light/dark toggle in place of Starlight's
+   dark/light/auto select. Starlight renders it twice: in the header band and in the mobile menu
+   footer. The label always names the theme a press switches to. Without JavaScript (no `js` on
+   <html>, set by ThemeProvider) it could do nothing, so it is hidden. */
+---
+
+<button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch to the dark theme">
+  <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true" focusable="false">
+    <circle cx="12" cy="12" r="8.5"></circle>
+    <path d="M12 3.5v17"></path>
+    <path d="M12 7h3.5M12 11h6M12 15h5.5"></path>
+  </svg>
+</button>
+
+<script>
+  import { THEME_KEY } from '../../site.config.mjs';
+
+  const root = document.documentElement;
+  const current = () => (root.dataset.theme === 'dark' ? 'dark' : 'light');
+
+  function sync() {
+    const next = current() === 'dark' ? 'light' : 'dark';
+    document.querySelectorAll('[data-theme-toggle]').forEach((b) => b.setAttribute('aria-label', `Switch to the ${next} theme`));
+  }
+
+  document.querySelectorAll('[data-theme-toggle]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const next = current() === 'dark' ? 'light' : 'dark';
+      root.dataset.theme = next;
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch {
+        /* storage blocked: the choice lasts for this page view only */
+      }
+      sync();
+    });
+  });
+  sync();
+</script>
+
+<style>
+  .theme-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--sl-color-gray-2);
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+  :global(html:not(.js)) .theme-toggle {
+    display: none;
+  }
+  .theme-toggle:hover {
+    background: var(--surface-2);
+    color: var(--ink);
+  }
+  /* On the header band. */
+  :global(header.header) .theme-toggle {
+    color: var(--on-brand);
+  }
+  :global(header.header) .theme-toggle:hover {
+    background: rgb(255 255 255 / 0.1);
+    color: var(--on-brand);
+  }
+  :global(header.header) .theme-toggle:focus-visible {
+    outline-color: var(--on-brand);
+  }
+</style>
