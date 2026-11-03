@@ -2,47 +2,80 @@
 # Guard: every external container image reference is `name:tag@sha256:<64 hex>` (tag for the
 # reader, digest for immutability; Dependabot's docker ecosystem bumps both).
 #
-# Scans, under ROOT: Dockerfile* and *.Dockerfile (a `# syntax=` frontend line, FROM, with the default of any ARG a FROM uses, and the image of
-# `COPY|ADD --from=` or `--mount ...from=` unless it names a stage), docker-compose*.yml /
-# compose*.yml (image:), .github/workflows/*.yml and .github/actions/*/action.yml (image:,
-# container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
-# image argument of `docker run`/`docker pull`, `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit image of a
-# `--driver-opt image=` / `driver-opts: image=`). A
-# `${VAR:-default}` ref is checked by its default. One name:tag must carry one digest everywhere.
-# Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
-# resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
-# scripts/ci/test-image-pins.sh (the self-test's own probes).
+# Scans, under ROOT:
+#   Dockerfile*, *.Dockerfile: a `# syntax=` frontend line; FROM; the image of `COPY|ADD --from=` and
+#     `RUN --mount ...from=` (also behind ONBUILD) unless it names a stage or index. ARG expansion follows
+#     BuildKit: an ARG a FROM uses is the LAST global declaration's default (quotes removed); an undeclared
+#     ARG, or one with no default, is empty (so `rust:${B}` is checked as `rust:`).
+#   docker-compose*.yml, compose*.yml, .github/workflows/*.y(a)ml, .github/actions/*/action.y(a)ml: the
+#     PARSED YAML (not lines), so a value on the next line, an anchor and a quoted key are read correctly:
+#     `image:`, a scalar `container:`, and `uses: docker://`. A file that does not parse is an error.
+#   workflows, composite actions, scripts/**/*.sh, plugins/**/*.sh and the Makefile: the image argument of
+#     `docker [container|image] run|create|pull` (value-taking options skipped), `*_IMAGE ?=`/`:=`/`=`
+#     assignments, and the BuildKit image of a `--driver-opt image=` / `driver-opts: image=`.
+# A `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default. One name:tag must carry
+# one digest everywhere; `docker.io/library/x:t` is `x:t`.
+# Exempt: `scratch`, a stage name or index, a ref still containing `$` outside a Dockerfile, a line
+# carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
+# and scripts/ci/test-image-pins.sh (the self-test's own probes). Anything else it cannot resolve is a finding.
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 exec python3 -I - "$root" <<'PY'
 import os, re, sys
+try:
+    import yaml
+except ImportError:
+    print("check-image-pins: PyYAML is required (pip install -r scripts/ci/requirements.txt)", file=sys.stderr)
+    sys.exit(2)
 
 root = sys.argv[1]
 SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", ".venv"}
 PIN = re.compile(r"^[^@\s]+:[A-Za-z0-9_][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}$")
 MARK = "image-pin: local"
 # docker run/create options that consume the following word.
-ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "--name", "--network", "--net", "--user",
+ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "-c", "--name", "--network", "--net", "--user",
             "--entrypoint", "--workdir", "--mount", "--env", "--env-file", "--label", "--add-host", "--platform",
             "--cap-add", "--cap-drop", "--memory", "--cpus", "--restart", "--hostname", "--log-driver", "--tmpfs",
             "--pull", "--publish", "--volume", "--device", "--dns", "--group-add", "--ulimit", "--shm-size",
-            "--security-opt", "--pid", "--ipc", "--cidfile", "--health-cmd", "--stop-signal"}
+            "--security-opt", "--pid", "--ipc", "--cidfile", "--health-cmd", "--stop-signal",
+            "--annotation", "--attach", "--blkio-weight", "--blkio-weight-device", "--cgroup-parent", "--cgroupns",
+            "--cpu-period", "--cpu-quota", "--cpu-rt-period", "--cpu-rt-runtime", "--cpu-shares", "--cpuset-cpus",
+            "--cpuset-mems", "--detach-keys", "--device-cgroup-rule", "--device-read-bps", "--device-read-iops",
+            "--device-write-bps", "--device-write-iops", "--dns-option", "--dns-search", "--domainname", "--expose",
+            "--gpus", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period",
+            "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip",
+            "--log-opt", "--mac-address", "--memory-reservation", "--memory-swap", "--memory-swappiness",
+            "--network-alias", "--net-alias", "--oom-score-adj", "--pids-limit", "--runtime", "--stop-timeout",
+            "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from",
+            "--kernel-memory", "--cpu-count", "--cpu-percent", "--io-maxbandwidth", "--io-maxiops"}
 bad = []
 digests = {}  # name:tag -> {digest: first "file:line"}
-DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}")
+DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^{}]*)\}")
+DOCKER_HUB = re.compile(r"^(?:(?:index\.|registry-1\.)?docker\.io/)(?:library/)?")
 
-def check(rel, n, ref):
+def check(rel, n, ref, strict=False):
+    """strict (a Dockerfile ref, fully expanded): an empty ref or a leftover `$` is a finding, not an exemption."""
     ref = ref.strip().strip("\"'")
     if ref.startswith("docker://"):
         ref = ref[len("docker://"):]
-    ref = DEFAULT.sub(lambda m: m.group(1), ref)
-    if not ref or "$" in ref or ref == "scratch":
+    while True:  # innermost ${X:-d} / ${X:=d} first, so nested defaults resolve
+        new = DEFAULT.sub(lambda m: m.group(1), ref)
+        if new == ref:
+            break
+        ref = new
+    if ref == "scratch":
+        return
+    if strict and (not ref or "$" in ref):
+        bad.append(f"{rel}:{n}: {ref or '<empty image reference>'}")
+        return
+    if not ref or "$" in ref:
         return
     if not PIN.match(ref):
         bad.append(f"{rel}:{n}: {ref}")
         return
     nametag, dg = ref.split("@", 1)
+    nametag = DOCKER_HUB.sub("", nametag)
     digests.setdefault(nametag, {}).setdefault(dg, f"{rel}:{n}")
 
 def logical_lines(text):
@@ -59,54 +92,90 @@ def logical_lines(text):
         out.append((start, buf))
     return out
 
+ARG_TOK = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)(?:=(\"[^\"]*\"|'[^']*'|\S*))?(?=\s|$)")
+
+def unquote(v):
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+def expand(ref, args, n):
+    """Substitute plain $NAME / ${NAME} from args (undeclared or no default: empty); returns (ref, line)."""
+    def sub(m):
+        nonlocal n
+        name = m.group(1) or m.group(2)
+        if name in args:
+            an, val = args[name]
+            if an:
+                n = an
+            return val
+        return ""
+    return re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", sub, ref), n
+
 def dockerfile(rel, text):
-    stages, args = set(), {}
+    stages, gargs, sargs, seen_from = set(), {}, {}, False
     for n, line in logical_lines(text):
         if MARK in line:
             continue
         sx = re.match(r"\s*#\s*syntax\s*=\s*(\S+)", line, re.I)
         if sx:
-            check(rel, n, sx.group(1))
+            check(rel, n, sx.group(1), True)
             continue
         a = re.match(r"\s*ARG\s+(.*)$", line, re.I)
         if a:
-            for pair in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)=(\S*)", a.group(1)):
-                args.setdefault(pair.group(1), (n, pair.group(2)))
+            rest, pos = a.group(1), 0
+            while True:
+                t = ARG_TOK.match(rest, pos)
+                if not t:
+                    break
+                val = (n, unquote(t.group(2))) if t.group(2) is not None else (0, "")
+                sargs[t.group(1)] = val
+                if not seen_from:
+                    gargs[t.group(1)] = val
+                pos = t.end()
             continue
-        for fm in re.finditer(r"(?:--from=|\bfrom=)([^\s,]+)", line):
-            src = fm.group(1)
-            if re.match(r"\s*(?:COPY|ADD|RUN)\b", line, re.I) and src.lower() not in stages and not src.isdigit():
-                check(rel, n, src)
+        om = re.match(r"\s*(?:ONBUILD\s+)?(?:COPY|ADD|RUN)\b", line, re.I)
+        if om:
+            for fm in re.finditer(r"(?:--from=|\bfrom=)([^\s,]+)", line):
+                src, sn = expand(fm.group(1), sargs, n)
+                if src.lower() not in stages and not src.isdigit():
+                    check(rel, sn, src, True)
+            continue
         m = re.match(r"\s*FROM\s+(.*)$", line, re.I)
         if not m:
             continue
+        seen_from = True
         toks = [t for t in m.group(1).split() if not t.startswith("--")]
         if not toks:
             continue
-        ref = toks[0]
-        # substitute every known ARG default, whole or partial; the finding is reported at the ARG line
-        def sub(m):
-            nonlocal n
-            name = m.group(1) or m.group(2)
-            if name in args:
-                n, val = args[name]
-                return val
-            return m.group(0)
-        ref = re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", sub, ref)
+        ref, rn = expand(toks[0], gargs, n)
         if ref.lower() not in stages:
-            check(rel, n, ref)
+            check(rel, rn, ref, True)
         if len(toks) >= 3 and toks[1].upper() == "AS":
             stages.add(toks[2].lower())
 
 def compose(rel, text):
-    for n, line in enumerate(text.splitlines(), 1):
-        if MARK in line:
-            continue
-        m = re.match(r"\s*(?:-\s*)?(?:image|container):\s*[\"']?(\$\{[^}]*\}|[^\s{#\"'][^\s,}#\"']*)", line)
-        if m:
-            check(rel, n, m.group(1))
-        for m in re.finditer(r"[{,]\s*image:\s*([^\s,}]+)", line):
-            check(rel, n, m.group(1))
+    lines = text.splitlines()
+    try:
+        docs = list(yaml.compose_all(text))
+    except yaml.YAMLError as e:
+        mk = getattr(e, "problem_mark", None)
+        bad.append(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
+        return
+    def marked(*nodes):
+        return any(MARK in lines[x.start_mark.line] for x in nodes if x.start_mark.line < len(lines))
+    def walk(node):
+        if isinstance(node, yaml.MappingNode):
+            for k, v in node.value:
+                if isinstance(k, yaml.ScalarNode) and isinstance(v, yaml.ScalarNode) and not marked(k, v):
+                    if k.value in ("image", "container") or (k.value == "uses" and v.value.startswith("docker://")):
+                        check(rel, v.start_mark.line + 1, v.value)
+                walk(v)
+        elif isinstance(node, yaml.SequenceNode):
+            for v in node.value:
+                walk(v)
+    for d in docs:
+        walk(d)
 
 def shellish(rel, text):
     for n, line in logical_lines(text):
@@ -120,7 +189,7 @@ def shellish(rel, text):
         # block-scalar line `image=REF` under driver-opts.
         for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
             check(rel, n, m.group(1))
-        for m in re.finditer(r"docker\s+(run|create|pull)\b(.*)", line):
+        for m in re.finditer(r"docker\s+(?:(?:container|image)\s+)?(run|create|pull)\b(.*)", line):
             verb, rest = m.group(1), m.group(2)
             toks = rest.replace("$(", " $(").split()
             i = 0
