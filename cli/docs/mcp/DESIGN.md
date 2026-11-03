@@ -8,10 +8,11 @@ discovery/invocation surface onto the standard's own discovery/invocation surfac
 nothing and granting nothing. Its whole authority is the bearer token it forwards — runs-as-caller
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
-This file records the decisions behind that translation. Sections are dated to the milestone that
-landed them — M0 through M8, all landed (see the README milestone table).
+This file records the decisions behind that translation, grouped by the milestone that added them.
+The milestone numbers match the black-box suites in `cli/scripts/mcp/` (`m0-bridge.sh`,
+`m1-resources.sh` and so on), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
 
-## M0 — bridge core (landed)
+## M0 — bridge core
 
 ### The mapping
 
@@ -25,8 +26,8 @@ landed them — M0 through M8, all landed (see the README milestone table).
 
 `tools/list` is the whole bridge in miniature: one GET against a document the host already
 publishes for humans and other clients, reshaped into MCP's tool array. Nothing about restact-mcp is
-REST:ACT-host-specific beyond the URL it's pointed at — the same binary bridges the reference host,
-sigilverse, or any other conformant server, because discovery is uniform across implementations.
+REST:ACT-host-specific beyond the URL it's pointed at — the same binary bridges the reference host
+or any other conformant server, because discovery is uniform across implementations.
 
 ### Tool-name encoding
 
@@ -97,7 +98,7 @@ without schema-level validation at least has prose to work from.
 restact-mcp mirrors `conformance`'s small-core-plus-advertised-features model: an
 optional feature the host doesn't advertise in discovery is treated as **absent**, not as an error.
 Concretely, this means the bridge never assumes a capability token, a consistency level, or a verb
-property is present just because a sibling demo (sigilverse, moo-code) happens to rely on it — it
+property is present just because one application built on REST:ACT happens to rely on it — it
 reads the discovery document's own feature list and degrades the corresponding MCP-facing behavior
 silently when a token is missing, the same posture the conformance runner enforces on hosts.
 
@@ -167,7 +168,7 @@ special-case failure, it forwards it.
   Recorded here rather than fixed, since fixing it (per-verb try-parse-and-skip, logging the skipped
   route) is a real parser change, not a one-line adjustment.
 
-## M1 — objects as resources (landed)
+## M1 — objects as resources
 
 ### The mapping
 
@@ -291,7 +292,7 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
   `resources/list` has no room for arbitrary query parameters either, so there's no obvious MCP
   surface to put them on yet; every listed resource is the bare `{uri, name, mimeType}` shape today.
 
-## M2 — the forge (landed)
+## M2 — the forge
 
 ### The mapping
 
@@ -419,19 +420,20 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
   but was previously repointed (e.g. a custom policy) keeps that state until a fresh `deploy_verb`
   overwrites it or the object is removed outright some other way.
 
-## M3 — the demo (landed)
+## M3 — the demo
 
 M3 adds no new bridge behavior — no `cli/src/mcp/` change lands with it. It is the README's motivating
 scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
-forge) rather than introducing a third mapping. (A human-runnable walkthrough of the same scenario, adapted for a real book-library corpus
-rather than the 8-book toy seed below, is the workspace root's [`DEMO.md`](../DEMO.md), M7.)
+forge) rather than introducing a third mapping. (A walkthrough of the same scenario that a person can
+run, against a real book library rather than the 8-book seed below, is the repository root's
+[`DEMO.md`](../../../DEMO.md).)
 
 ### The seed data and the gap
 
 `scripts/m3-demo.sh`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
-string — draft's data-plane properties are always strings). Before any deploy, `tools/list` has no
+string). Before any deploy, `tools/list` has no
 tool for "how many pages total" — the host only has per-book data, no aggregate verb — and
 `resources/list` shows exactly those 8 objects as MCP resources (M1). That gap is the demo's setup:
 an agent facing this catalog has the raw data (resources) but no tool for the question.
@@ -507,7 +509,7 @@ agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- clean
   entirely. M3 demonstrates one instance of the forge loop's generality, not a constrained "this is
   the only kind of verb the demo supports" boundary.
 
-## M4 — transport, auth passthrough, multi-host (landed)
+## M4 — transport, auth passthrough, multi-host
 
 ### The mapping
 
@@ -534,8 +536,8 @@ bridge does with it.
 
 The hard question this milestone had to answer empirically, not just design on paper: can a
 Streamable HTTP handler see the `Authorization` header of the *specific* HTTP request that
-delivered a given MCP call, when many calls share one long-lived `Mcp-Session-Id`? Answered by a
-throwaway spike (branch `m4-spike`, not merged) before any production code landed.
+delivered a given MCP call, when many calls share one long-lived `Mcp-Session-Id`? A throwaway
+spike answered it before any production code was written.
 The mechanism, confirmed against rmcp 2.1.0's actual
 source and a live PoC transcript:
 
@@ -688,7 +690,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
   once on stderr with it), and the security note above applies — no additional bridge-side hardening (e.g. an explicit
   `allowed_hosts` override surfaced through config) shipped with this milestone.
 
-## M5 — cold-start agent affordances (landed)
+## M5 — cold-start agent affordances
 
 ### Why: two clean-room demos, ~6 exploratory round-trips each
 
@@ -934,11 +936,10 @@ bridge: Tool { name: "demo__greet", inputSchema: {"type":"object","additionalPro
   the bridge only relays — so the fix is documentation (the guide's new "Finding your data"
   section) and workflow ordering (`initialize`'s numbered instructions), not code.
 
-### M5-R2 field-run addendum (2026-07-05/06)
+### M5-R2 field-run addendum
 
 A second clean-room field run (Claude Code, cold, against nothing but the restact-mcp MCP server)
-surfaced three confirmed problems M5 itself didn't catch, triaged by the controller and fixed here
-in one follow-up track:
+surfaced three confirmed problems M5 itself didn't catch, all fixed in one follow-up:
 
 1. **The authoring guide's own aggregate example was wrong**, and cost the field agent a real
    deploy-call-redeploy round trip. `cli/src/mcp/guide/authoring-js.md`'s `shapeAt` aggregate example
@@ -981,7 +982,7 @@ annotations/template/guide surfaces are untouched beyond the two fixes above) �
 track: expose config that already existed, correct a documentation bug, and add workflow ordering
 to instructions the bridge was already emitting.
 
-## M6 — discovery-advertised OpenAPI resolution (landed, 2026-07-06)
+## M6 — discovery-advertised OpenAPI resolution
 
 ### Why: SPEC-GAPS (c), resolved upstream
 
@@ -1097,7 +1098,7 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   distinguished in the log line, since both leave the bridge in the identical "try the next step"
   state and a human reading stderr doesn't need finer detail to act on it.
 
-## M7 — data-plane built-in tools + spec-first server instructions (landed, 2026-07-06)
+## M7 — data-plane built-in tools + spec-first server instructions
 
 ### Why: demo feedback — agents curl the data plane and never read the spec
 
@@ -1214,12 +1215,12 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
   `delete_verb`'s own existing posture (neither checks for a "management" feature either) rather
   than introducing a new, asymmetric gating rule just for these four.
 
-## M8 — static generic invocation: `invoke_verb` (landed, 2026-07-14)
+## M8 — static generic invocation: `invoke_verb`
 
 ### Why: a live field failure the bridge could not see
 
-A downstream field run (an M4 live build: a Claude Agent SDK session connected to
-restact-mcp against a blank host) deployed seven verbs through `deploy_verb`, then needed to invoke
+A field run (a Claude Agent SDK session connected to restact-mcp against a blank
+host) deployed seven verbs through `deploy_verb`, then needed to invoke
 its own freshly deployed verbs for self-verification — and could not find any way to do so through
 its MCP tools. It flailed (scratch "test" deploys, `ListMcpResources`) and fell back to code
 review.
@@ -1335,18 +1336,17 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   semantics, but a many-host deployment with a chatty mistyping agent would feel it.
 - **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
   can sit under the same route, and two equally specific wildcard templates can match one concrete
-  route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns
+  route, each with a different kind. `restact::route::resolve_route_kind` returns
   `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses the `invoke_verb`
   call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
   than guess a method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
 
-## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
+## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output
 
-M9 gives the Claude Code plugin and the in-app agent admin actions as tools, so neither reaches for
-a bearer in Bash. Task 1 lands the plumbing every later M9 tool hangs on; D23-D27 add the tools'
-bodies. Until then every declared tool except `host_features` answers a call with a "declared but
-not implemented" tool error, never a silent no-op, and `deploy_verb`'s options were refused the same
-way until D23 gave them a body.
+M9 gives agents admin actions as tools, so an agent in Claude Code or inside an application never
+reaches for a bearer token in a shell. D22 is the plumbing every M9 tool hangs on; D23-D28 are the
+tools themselves. A tool that is declared but has no body in a build answers a call with a "declared
+but not implemented" tool error, never a silent no-op.
 
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
@@ -1438,7 +1438,7 @@ both. The bridge maps `object_data` to the host's `object`.
    schema carries no `language` default, so an explicit choice is detectable.
 
 **An options redeploy of an existing route: refused without `verb-private-default`, one request with
-it (Task 8b).** Naming any of `calls`, `produces`, `runs_as`, `invoker`, `exec`, a limit, `description` or
+it.** Naming any of `calls`, `produces`, `runs_as`, `invoker`, `exec`, a limit, `description` or
 a withhold on a verb that already exists replaces it through `POST /v1/modules`.
 *Without the token* it is a tool error that names them and sends nothing: that host builds a fresh default policy
 (read and execute public) and applies it before any caller could put the prior policy back, and the bridge
@@ -1475,14 +1475,14 @@ profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 **D12 echo.** When the resulting verb runs as its owner AND is granted `llm`, the result carries
 `warnings: ["..."]` (also a model-visible text block): an elevated verb that can use `llm` makes its
 `execute` policy the spend policy of every connector it names (upstream ADR-0095 B4). Non-blocking. The
-criterion is structural (ruling Q1; PR A scanned the source for the identifier `llm`, which missed an
-owner action that never names it and over-warned on strings): a create or options redeploy is granted
+criterion is structural, because scanning the source for the identifier `llm` misses an owner action
+that never names it and over-warns on strings: a create or options redeploy is granted
 `llm` when it is an action and does not withhold it (an options redeploy counts a carried `llm=deny`); a
 source-only redeploy reads the grant off the verb's descriptor interfaces, and an unreadable capability
 list counts as granted (over-warning beats a silent miss). The runs-as comes from the argument (create)
-or discovery's `runsAs` (source-only redeploy). The ruling's further clause, that an elevated create
-should withhold `llm` unless the author says it calls an AI connector, is NOT implemented here: it
-changes what a create grants rather than what the echo says, and goes to the orchestrator.
+or discovery's `runsAs` (source-only redeploy). The bridge does not withhold `llm` from an elevated
+create unless the author says it calls an AI connector: that would change what a create grants, not
+what the echo says.
 
 **Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
 `{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
@@ -1491,12 +1491,12 @@ changes what a create grants rather than what the echo says, and goes to the orc
 and addresses the verb by the route discovery names. A raw string compare let an alias reach the
 create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
 
-**Known residual: the check and the POST are not atomic.** The bridge reads discovery, then POSTs a
-create. `POST /v1/modules` has no create-only precondition, so a verb created by another caller in
-between is replaced (policy reset, declarations lost). No bridge-side fix exists. PR B adds
-`If-None-Match: *` on `POST /v1/modules` (a create-only precondition) and the bridge will send it
-on a create when the host advertises the token (an unadvertised optional feature is never sent);
-the born-private upload path alone closes the exposure but not the overwrite.
+**Known residual: without `verb-conditional-requests`, the check and the POST are not atomic.** The
+bridge reads discovery, then POSTs a create. On such a host `POST /v1/modules` has no create-only
+precondition, so a verb created by another caller in between is replaced (policy reset, declarations
+lost), and no bridge-side fix exists. A host that advertises the token closes the race, because the
+bridge then sends `If-None-Match: *` on the create (above); an unadvertised optional feature is never
+sent. The born-private upload path alone closes the exposure but not the overwrite.
 
 ### D24 — one safe route/URL builder, and the facet refusal
 
@@ -1507,11 +1507,11 @@ percent-encoded; `?` and `#` end the path). Live runs through the bridge overwro
 wrong verb. A verb name carrying `/`, `?` or `#` (`pol/policy`) addresses a facet, not a verb.
 
 **Rule: refuse, never encode.** The host's canonical form has none of these characters, so there
-is nothing a consumer needs to encode. (Corrected in fix round 1: the host does store and address
+is nothing a consumer needs to encode. (The host does store and address
 verbs whose segments hold a space, `@`, `+`, `'`, `!`, `$`, `&`, non-ASCII or a literal `%`, each
 reachable by a per-segment percent-encoded URL. The refusal is a recorded NARROWING, kept because no
-consumer needs those characters and it is the smaller trusted surface; stackumi's own routes and the
-web UI's `ROUTE_RE` are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
+consumer needs those characters and it is the smaller trusted surface; the routes known applications
+use, and the web UI's `ROUTE_RE`, are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
 must stay refused whatever is widened: no encoding reaches them.) `cli/src/route.rs` is the one builder (`cli/src/mcp/route.rs` wraps it in MCP errors):
 
 - `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
@@ -1563,14 +1563,14 @@ bridge-side, so one rule holds on every path-shaped argument.
   refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
 - **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
-- **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
-  ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from
-  every schema.
+- **`if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb` and `delete_verb` needs
+  `verb-conditional-requests`. A host without it ignores `If-Match` on those routes, so there the
+  option is refused at call time (D22) and left out of the schema.
 - `rollback_verb` notifies `tools/list_changed` and refreshes the catalog: a rollback keeps the
   verb's route and kind but swaps its version, and with it the tool's schema. The other admin
   tools do not notify.
 
-**`set_verb_policy` keys are closed (fix round 1).** The host reads exactly `read`, `execute`,
+**`set_verb_policy` keys are closed.** The host reads exactly `read`, `execute`,
 `write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
 `Execute` or `"execute "` would have reported success while the verb stayed as it was. The bridge
 refuses (`invalid_params`, nothing sent) any key but exactly those three, hints `execute` for
@@ -1703,12 +1703,12 @@ place every tool's host refusal passes, so the object and verb writes all get it
 another code, keeps the generic rendering. The wording is deliberately not "you may not": the
 refusal is the delegated session's ceiling, not a verdict on the user.
 The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
-invocation tree, and then in its own words (restact#266), so a verb that merely throws the code in
+invocation tree, and then in its own words, so a verb that merely throws the code in
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
 receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
 (never the verb's text, and no route).
 
-### D29 — verb-declared schemas: descriptor first, a wrapper for non-object input (ADR-0137 D8, restactd#808)
+### D29 — verb-declared schemas: descriptor first, a wrapper for non-object input (ADR-0137 D8)
 
 A verb's own `inputSchema`/`outputSchema` (feature `verb-schemas`) is read from the discovery
 descriptor, which `tools/list` re-fetches every time, so it covers a verb deployed after the bridge
@@ -1737,7 +1737,7 @@ MCP schema.
 Schemas are advisory (the host does not enforce them) and the bridge does not validate bodies. A
 non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
 object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
-(`CatalogEntry.declared_output_schema`) is checked at call time (maintainer ruling, 2026-11-02): a body
+(`CatalogEntry.declared_output_schema`) is checked at call time: a body
 that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
 error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
 debugging, because strict clients reject such a result. An object body passes through unvalidated.
@@ -1748,7 +1748,7 @@ input schema (2020-12 allows it only at a resource root).
 Known limit: merging `__path` into an object-rooted recursive schema (`$ref: "#"`) on a templated
 route makes the nested nodes require `__path` too.
 
-## `subscriptions/listen` (2026-07-28, restact#268)
+## `subscriptions/listen` (MCP 2026-07-28)
 
 A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
 opens with `subscriptions/listen`. The bridge accepts it with the requested filter intersected with

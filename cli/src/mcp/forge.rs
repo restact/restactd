@@ -1369,7 +1369,7 @@ mod tests {
 
     /// The success text must name `invoke_verb` as the immediate-call path: a client
     /// that caches `tools/list` at connect time never surfaces the just-deployed
-    /// dynamic tool (a downstream M4 field failure — see DESIGN.md's M8 section), so
+    /// dynamic tool (a failure seen in a field run; see DESIGN.md's M8 section), so
     /// the deploy result itself has to hand the agent a way to call the verb that
     /// doesn't depend on a re-list.
     #[tokio::test]

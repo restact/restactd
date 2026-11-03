@@ -52,8 +52,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 
 `EventSource` cannot send an `Authorization` header cross-origin. Browser apps
 against a REST:ACT API on another origin either (a) reverse-proxy `/v1`,
-`/operations`, and `/.well-known` through the app's own origin — the pattern
-proven by the moo-code demo — or (b) rely on the server's CORS config
+`/operations`, and `/.well-known` through the app's own origin, or (b) rely on the server's CORS config
 (`RESTACT_CORS_ALLOW_ORIGIN` on the reference host) for non-SSE calls and keep
 SSE same-origin. curl/server-side clients are unaffected.
 
