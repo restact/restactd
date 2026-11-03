@@ -141,6 +141,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `*:<verbName>` compose patterns in the declared call graph (ADR-0043):
         // an action may declare a dynamic edge to any object's verb of that name.
         "compose-patterns",
+        // A route that resolves to no verb answers `404 verb-not-deployed`, and a verb that ran never
+        // passes that code up (ADR-0138). Unconditional, with no off-switch.
+        "verb-not-deployed",
         // `?runs_as=owner` deploy opt-in (ADR-0044): the verb executes with its
         // owner's authority (execute policy still gates the real caller).
         "runs-as-owner",

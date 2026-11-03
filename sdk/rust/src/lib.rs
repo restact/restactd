@@ -147,7 +147,8 @@ pub trait ErrorExt {
     fn invalid_input(message: impl Into<String>) -> Self;
     /// Code `not-found` → `404 Not Found`.
     fn not_found(message: impl Into<String>) -> Self;
-    /// An arbitrary `(code, message)` pair (unrecognized codes surface as `422`).
+    /// A `(code, message)` pair. The code is a lower-kebab-case token of at most 64 bytes; any other
+    /// code is reported as `invalid-input`. Unrecognized codes surface as `422`.
     fn new(code: impl Into<String>, message: impl Into<String>) -> Self;
 }
 

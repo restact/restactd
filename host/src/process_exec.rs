@@ -1227,20 +1227,12 @@ impl Executor for ProcessExecutor {
         // request), so it gets its own span rather than sharing the
         // in-process backend's. `None` (an undeployed route) leaves this
         // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `NotFound`-equivalent
-        // `Remote{status:404,..}` needs no route/kind/tier fields to report.
-        // A code fix that short-circuits here
-        // (mirroring `WasmtimeExecutor::invoke`'s `resolve_def_route(...)
-        // .ok_or(..)?`) was considered and REJECTED — it would change this
-        // call's returned error from `Remote{status:404,..}` (today's real,
-        // load-bearing shape, pinned by `worker_invocation_round_trips_
-        // through_real_host_binary`'s "An unknown route → Remote 404"
-        // assertion below, which this task is not authorised to touch) to a
-        // bare `InvokeError::NotFound`. See the ADR's corrected sentence
-        // (D4, near "Executor::invoke seam") for the documented mechanism
-        // this leaves in place: the worker DOES still spawn for an
-        // undeployed route today, and its own `restact.worker{exit=ok}`
-        // span sits under `restact.auth` with no `restact.invoke` sibling.
+        // `restact.worker` span; the eventual `Remote{status:404,"verb-not-deployed"}` (ADR-0138
+        // D7) needs no route/kind/tier fields to report. Short-circuiting here, as
+        // `WasmtimeExecutor::invoke` does, was rejected: the worker's answer is the contract
+        // `worker_invocation_round_trips_through_real_host_binary` pins, and the worker still
+        // spawns for an undeployed route, its own `restact.worker{exit=ok}` span sitting under
+        // `restact.auth` with no `restact.invoke` sibling.
         let info = self.inner.verb_info(route);
         // ADR-0100 D4: mirror
         // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
@@ -1318,6 +1310,15 @@ impl Executor for ProcessExecutor {
         let (result, consumed_fuel, wire_outcome) = match known {
             Some(e) => (Err(e), 0, None),
             None => self.run_in_worker(route, required, principal, input),
+        };
+        // ADR-0138 D7: the parent never takes a worker's word over its own registry. A worker's
+        // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
+        // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
+        let result = match result {
+            Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() => {
+                Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail })
+            }
+            other => other,
         };
         // A worker the parent had to kill reports nothing, so the caller is charged the root
         // verb's whole fuel limit: a run cut off outside wasm is never free.
@@ -2076,7 +2077,51 @@ mod tests {
         let err = pe
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
-        assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+            "got {err:?}"
+        );
+    }
+
+    /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
+    /// taken only when the parent's own registry also resolves nothing for the route. A route the
+    /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
+    /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
+    #[test]
+    fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        let anon = Principal::anonymous();
+
+        // The intercept fired: the worker speaks the code when neither side resolves the route.
+        let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+            "both agree the route is absent: {err:?}"
+        );
+
+        // Deployed through the parent, then removed from the store behind its back: the worker finds
+        // nothing, the parent's registry still resolves the route.
+        pe.deploy("pw:gone", &demo, opts()).expect("deploy");
+        let out = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("control: it runs");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
+        store.delete_deployment("pw:gone").expect("delete behind the parent");
+        let err = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect_err("the worker cannot find it");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "not-found"),
+            "the parent still resolves the route, so the worker's verb-not-deployed becomes not-found: {err:?}"
+        );
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
