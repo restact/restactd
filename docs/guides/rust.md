@@ -136,7 +136,7 @@ impl Verb for Hits {
     fn invoke(_input: Payload) -> Result<Payload, Error> {
         let who = caller::subject().unwrap_or_else(|| "anonymous".to_string());
         let hits: u64 = match object::get("hits") {
-            Some(PropertyValue::Json(n)) => n.parse().unwrap_or(0),
+            Some(PropertyValue::Text(n) | PropertyValue::Json(n)) => n.parse().unwrap_or(0),
             _ => 0,
         } + 1;
         object::set("hits", PropertyValue::Json(hits.to_string()))?;

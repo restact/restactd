@@ -378,6 +378,8 @@ jobs:
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
         run: make sdk-package-check
+      - name: Rust guide snippets and verb templates compile
+        run: make check-rust-snippets
       # The four publishable crates packaged for real on a scratch copy of the checkout (publish = false stripped
       # there): file lists, .crate sizes and the wit/migrations/README rules of scripts/release/package-check.sh. Uploads nothing.
       - name: crates package cleanly (restact#485)
