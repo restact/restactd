@@ -8,7 +8,7 @@ Content-Type: application/wasm | text/javascript | text/x-python
 
 | Param | Values | Effect |
 |---|---|---|
-| `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; at most 1024 bytes after decoding, else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
+| `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; default at most 1024 bytes after decoding (`RESTACT_MAX_ROUTE_BYTES`; also applies to `PUT :verb/code` and `PUT :verb/policy`), else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
 | `kind` | `function` \| `action` (default `action`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
 | `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
 | `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`. `text/html` output is hardened (nosniff + CSP) but the verb must still escape HTML itself |

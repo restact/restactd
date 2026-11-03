@@ -107,3 +107,7 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 - A deployer that omits the parameter sees byte-identical discovery.
 
 **Tests.** (Test labels T6 = persistence of a record written before the field existed, T7 = the facet's `list_verbs` carrying the description.) The lifecycle, persistence, bound, absence and facet cases are in `host/src/http_tests.rs`; a `discovery.rs` test asserts every conditional descriptor key is declared in `$defs.verb.properties`.
+
+## Amendment 2026-11-02: route length (restactd#862)
+
+A route over `RESTACT_MAX_ROUTE_BYTES` (default 1024) decoded UTF-8 bytes is `400 invalid-input`, detail `route exceeds N bytes (got M)`, never truncated: every discovery surface repeats the route, so an unbounded one inflates them all. It is checked where a route can be created: `POST /v1/modules` (fresh or replacement) and `PUT :verb/code` / `PUT :verb/policy`, which shadow-create a registration at the request's concrete route when it resolves through a `{id}` wildcard. The variable is parsed once at boot; an empty, zero or non-integer value is a fatal refusal. Stored verbs at boot, reads, `DELETE :code`, `PUT :props`, rollback and reown are not checked, so a verb stored before the bound still loads and can be removed.

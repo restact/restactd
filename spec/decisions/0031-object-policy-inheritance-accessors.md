@@ -159,10 +159,6 @@ root and capture every bare data-plane request, running as the caller.
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for
   every caller: the registry drops empty segments, so `/:get`, `//:get`, `/{id}:get` would otherwise
   alias root scope past the gate.
-- **Route length** (restactd#862, 2026-11-02). A deploy whose route is over 1024 bytes after
-  decoding is `400 invalid-input`, detail `route exceeds 1024 bytes (got N)`, never truncated: every
-  discovery surface repeats the route. It is checked at deploy only, so a verb stored before the bound
-  still loads and can be removed.
 - **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
   (find one with `GET /v1/:onCreate/meta` or discovery).
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared
