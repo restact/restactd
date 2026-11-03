@@ -169,8 +169,8 @@ mod tests {
         assert!(!looks_like_component(&[]));
     }
 
-    /// The JS runner's interrupt-tick cap must never fire before the host's per-verb fuel
-    /// ceiling would, so installing it leaves restactd's behaviour unchanged. The runner declares
+    /// The JS runner's interrupt-tick cap must not fire before the host's default per-verb fuel
+    /// ceiling would, so at that ceiling restactd's fuel and wall limits fire first. The runner declares
     /// `MAX_INTERRUPT_TICKS` and `MIN_FUEL_PER_TICK` (the least fuel one tick is measured to cost);
     /// their product must reach `DEFAULT_MAX_VERB_FUEL`. Read as text, like the heap pin below.
     #[test]
@@ -197,6 +197,10 @@ mod tests {
             ticks.saturating_mul(fuel) >= DEFAULT_MAX_VERB_FUEL,
             "{ticks} ticks x {fuel} fuel/tick is below DEFAULT_MAX_VERB_FUEL ({DEFAULT_MAX_VERB_FUEL}): \
              the runner's cap would preempt the host fuel ceiling"
+        );
+        assert!(
+            JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
+            "js-runner `run` must pass MAX_INTERRUPT_TICKS, the constant the host pins"
         );
     }
 
@@ -237,10 +241,6 @@ mod tests {
         assert!(
             JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
             "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
-        );
-        assert!(
-            JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
-            "js-runner `run` must pass MAX_INTERRUPT_TICKS, the constant the host pins"
         );
         assert!(
             PY.contains("ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES)"),

@@ -91,7 +91,7 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 
 /// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
-/// ticks is the runner's own bound on a runaway script, for hosts that meter no fuel. It sits above
+/// ticks is the runner's bound on a runaway script loop, for hosts that meter no fuel. It sits above
 /// the host's per-verb fuel ceiling (`DEFAULT_MAX_VERB_FUEL`, 100G), so under restactd's default
 /// ceiling the fuel and wall limits fire first; a host test pins
 /// `MAX_INTERRUPT_TICKS * MIN_FUEL_PER_TICK >= DEFAULT_MAX_VERB_FUEL`. `MIN_FUEL_PER_TICK` is the
@@ -118,8 +118,10 @@ const BACKSTOP_EXIT: i32 = 97;
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
 /// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
 /// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
-/// the handler then stops the whole instance (a wasm trap) once it is called `BACKSTOP_CALLS` more
-/// times after the trip.
+/// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
+/// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
+/// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
+/// a host with no fuel still needs its own wall-clock bound.
 fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
     rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
@@ -1185,8 +1187,8 @@ mod interrupt_tests {
 
     #[test]
     fn trip_beats_the_host_error_tag_mapping() {
-        // A host-error-tagged exception is in flight while the finally loops forever: the trip must
-        // win, not the original `forbidden` code.
+        // The uncatchable abort replaces a host-error-tagged exception that was in flight when the
+        // finally started looping, so the result is `cpu-budget`, not the original `forbidden`.
         assert_eq!(
             code(
                 "function invoke(i){ try { throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); } \
@@ -1266,6 +1268,7 @@ mod interrupt_tests {
             ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }"),
             ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }"),
             ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }"),
+            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }"),
             ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }"),
             ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }"),
         ] {
@@ -1273,9 +1276,12 @@ mod interrupt_tests {
         }
     }
 
+    /// Async functions honour the uncatchable flag, so the run ends with `cpu-budget` and the child
+    /// exits 0. Run in a child so that a regression shows as this test failing, not as the whole
+    /// test binary exiting.
     #[test]
     fn async_functions_do_not_need_the_backstop() {
-        assert_eq!(code("function invoke(i){ while(true){ (async () => { while(true){} })(); } }"), "cpu-budget");
+        assert_eq!(child_exit("function invoke(i){ while(true){ (async () => { while(true){} })(); } }"), Some(0));
     }
 
     #[test]
