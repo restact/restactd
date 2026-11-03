@@ -318,6 +318,7 @@ say "#862: the deployed route is at most 1024 bytes"
 LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
 check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}:v&$WALL"
 check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}x:v&$WALL"
+check_code "DELETE :code on the 1024-byte verb -> 204 (the bound is creation-only)" 204 -X DELETE "$B/v1/${LONG_OBJ}:v/code"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"

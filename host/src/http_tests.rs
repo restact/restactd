@@ -1077,6 +1077,124 @@ async fn route_bound_is_1024_bytes_after_decoding() {
     assert!(disc.contains(&at_bound), "the at-bound deploy must reach discovery");
 }
 
+/// #862 test seam: the same state with the configured route bound
+/// (`AppState.max_route_bytes: usize`, from `RESTACT_MAX_ROUTE_BYTES`). Call
+/// BEFORE any router/request holds a second `Arc` reference.
+fn with_max_route_bytes(state: Arc<AppState>, n: usize) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.max_route_bytes = n;
+    Arc::new(st)
+}
+
+async fn put_raw(st: &Arc<AppState>, uri: &str, ct: &str, body: &[u8]) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, ct)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// #862 ruling 2: the bound is the configured `max_route_bytes`, not the constant.
+#[tokio::test]
+async fn route_bound_honours_configured_max_route_bytes() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 16);
+    let at = format!("{}:v", "a".repeat(14)); // 16 bytes
+    let (s, body) = upload(&st, &format!("verb={at}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let over = format!("{}:v", "a".repeat(15)); // 17 bytes
+    let (s, body) = upload(&st, &format!("verb={over}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("route exceeds 16 bytes (got 17)"), "{body}");
+}
+
+/// #862 ruling 3: PUT :code / PUT :policy at an over-long CONCRETE instance path
+/// resolving via a `{id}` wildcard would shadow-create a registration there, so
+/// they are refused 400 before any side effect; discovery gains no route.
+#[tokio::test]
+async fn put_code_and_policy_refuse_over_long_concrete_route() {
+    let component = component_with_no_imports();
+    let other = desc_component_b();
+    let st = fresh_state();
+    deploy_demo(&st, "verb=w/{id}:p&kind=action", &component).await;
+    let (_, before) = get(&st, "/.well-known/restact").await;
+
+    let id_over = "i".repeat(1021); // "w/" + 1021 + ":p" = 1025 bytes
+    let id_at = "i".repeat(1020); // 1024 bytes
+    for (prop, ct, body) in [
+        ("code", "application/wasm", other.as_slice()),
+        ("policy", "application/json", br#"{"execute":"public"}"#.as_slice()),
+    ] {
+        let (s, b) = put_raw(&st, &format!("/v1/w/{id_over}:p/{prop}"), ct, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{prop}: {b}");
+        assert!(b.contains("invalid-input"), "{prop}: {b}");
+        assert!(b.contains("route exceeds 1024 bytes (got 1025)"), "{prop}: {b}");
+        // Negative control: the same write at exactly 1024 bytes is not refused for length.
+        let (s, b) = put_raw(&st, &format!("/v1/w/{id_at}:p/{prop}"), ct, body).await;
+        assert!(!b.contains("route exceeds"), "{prop} at bound: {s} {b}");
+    }
+    let (_, after) = get(&st, "/.well-known/restact").await;
+    assert!(!after.contains(&id_over), "a refused write must not reach discovery");
+    // Only the at-bound shadow-created routes (if any) may differ; the over-long one is absent.
+    let _ = before;
+}
+
+/// #862 ruling 4: a verb whose stored route is over the bound (seeded past the
+/// HTTP check) still reads and deletes: the bound is on creation paths only.
+#[tokio::test]
+async fn over_long_stored_route_still_reads_and_deletes() {
+    use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
+    let store = Arc::new(MemStore::new());
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let route = format!("{}:v", "x".repeat(1100));
+    exec.deploy(
+        &route,
+        &component_with_no_imports(),
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: Default::default(),
+            source_media_type: "application/wasm".into(),
+            policy: crate::policy::Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            schemas: Default::default(),
+            runs_as_owner: false,
+            invoker_grant: false,
+            paused: false,
+            deployed_by: None,
+            stamp: Default::default(),
+        },
+    )
+    .expect("seed over-long route");
+    let st = mk_state(exec, None, Default::default());
+    let (s, b) = get(&st, &format!("/v1/{route}/meta")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(delete(&st, &format!("/v1/{route}/code")).await, StatusCode::NO_CONTENT);
+}
+
+/// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
+#[test]
+fn parse_max_route_bytes_default_and_refusals() {
+    use crate::management::parse_max_route_bytes;
+    use std::ffi::OsStr;
+    assert_eq!(parse_max_route_bytes(None), Ok(1024));
+    assert_eq!(parse_max_route_bytes(Some(OsStr::new("2048"))), Ok(2048));
+    for bad in ["", "0", "abc", "-1", " 5", "1.5"] {
+        let e = parse_max_route_bytes(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_ROUTE_BYTES"), "{bad:?}: {e}");
+    }
+}
+
 /// T3 — the bound is counted on the STRICTLY UTF-8-decoded byte length
 /// (fix-forward S1/S2). Three cases, all against the ADR's own 512×`é` +
 /// trailing-`"a"` construction: exactly 1024 bytes (512 × `é`, each 2 UTF-8
@@ -28013,7 +28131,9 @@ async fn openapi_size_does_not_scale_with_route_length_times_ref_count() {
     let props: Vec<String> = (0..380).map(|i| format!("\"p{i}\":{{\"$ref\":\"#\"}}")).collect();
     let schema = format!("{{\"type\":\"object\",\"properties\":{{{}}}}}", props.join(","));
     assert!(schema.len() < 8192, "fixture must fit the 8 KiB cap: {}", schema.len());
-    let route = format!("{}:run", "r".repeat(4000));
+    // The largest legal route (#862: 1024 bytes).
+    let route = format!("{}:run", "r".repeat(1020));
+    assert_eq!(route.len(), 1024);
     let q = oa_q(&route, "action", &oa_schema_q("input_schema", &schema));
     deploy_demo(&st, &q, &component_with_no_imports()).await;
     let doc_len = oa_raw(&st).await.len();
