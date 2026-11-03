@@ -1553,14 +1553,6 @@ fn property_op_locked(
             return resp;
         }
     }
-    // #863: a JSON body holding U+0000 is refused before the existence lookup (it is the caller's own input).
-    if matches!((prop, method), ("policy", &Method::PUT) | ("props", &Method::PUT) | ("rollback", &Method::POST)) {
-        if let Err(e) = crate::strict_json::from_slice(&body) {
-            if crate::strict_json::is_nul_refusal(&e) {
-                return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), route);
-            }
-        }
-    }
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
     // root deploy: operator-only on an auth host. Decided before the existence
     // lookup so a not-yet-deployed root verb is refused, not 404. DELETE and

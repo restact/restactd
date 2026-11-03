@@ -4793,6 +4793,10 @@ async fn handle_v1_inner(
         if let Some(resp) = strict_json::repeat_refusal(&body, &route) {
             return resp;
         }
+        // #863: U+0000 in a string or member name, likewise refused before any lookup.
+        if let Some(resp) = strict_json::nul_refusal(&body, &route) {
+            return resp;
+        }
     }
     // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via

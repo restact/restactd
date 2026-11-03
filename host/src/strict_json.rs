@@ -92,11 +92,6 @@ impl<'de> Deserialize<'de> for Strict {
     }
 }
 
-/// Was `e` (from [`from_slice`]) the U+0000 refusal? Lets a handler refuse it before an existence check.
-pub(crate) fn is_nul_refusal(e: &serde_json::Error) -> bool {
-    e.to_string().starts_with(NUL)
-}
-
 /// Parse a request body to a `Value`, refusing a repeated member name at any depth.
 pub(crate) fn from_slice(body: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<Strict>(body).map(|s| s.0)
@@ -192,6 +187,13 @@ fn duplicate<E: de::Error>(k: &str) -> E {
 pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
     let detail = repeat_detail(body)?;
     Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {detail}"), instance))
+}
+
+/// The U+0000 refusal (400) when `body` holds U+0000 in a string or member name; any other parse
+/// error is left to the site's own parse. Lets a handler refuse before an existence check.
+pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
+    let e = from_slice(body).err().filter(|e| e.to_string().starts_with(NUL))?;
+    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
 }
 
 /// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.
