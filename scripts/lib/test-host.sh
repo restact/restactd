@@ -29,6 +29,12 @@ export RESTACT_DOCS_DIR
 RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
 export RESTACT_EXAMPLES
 
+# file_size PATH -> size in bytes; file_mode PATH -> permission bits in octal (e.g. 600).
+# GNU stat first: on Linux `stat -f` means file-system status and would print the wrong thing, while
+# macOS's BSD stat rejects -c with no output and falls through to -f.
+file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
 # test_host_listeners PORT -> PIDs listening on PORT (may be empty even if the port is held, when
 # the holder belongs to another user, e.g. a docker-proxy).
 test_host_listeners() { lsof -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }

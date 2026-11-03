@@ -23,7 +23,7 @@ handoff_for_session() {
 
 # handoff_age FILE -> seconds since last write (huge if missing)
 handoff_age() {
-  if [ -f "$1" ]; then echo $(($(date +%s) - $(stat -c %Y "$1"))); else echo 999999999; fi
+  if [ -f "$1" ]; then echo $(($(date +%s) - $(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"))); else echo 999999999; fi
 }
 
 # rel ROOT PATH -> PATH relative to ROOT, for messages
