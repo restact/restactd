@@ -241,6 +241,8 @@ jobs:
         run: make check-old-name-selftest
       - name: the host binary is named restactd
         run: make check-bin-name
+      - name: make help names no issues or CI runners
+        run: make check-make-help
       - name: the restact CLI's build info matches the host's (restact#486)
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)

@@ -123,7 +123,7 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh, restact#873)
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
@@ -153,7 +153,7 @@ check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Ca
 	./scripts/check-toolchain-pin.sh
 
 .PHONY: check-version
-check-version: ## Guard: the lockstep version is consistent across manifests, locks and changelogs (restact#523); bump-version.sh's own tests run in release-static
+check-version: ## Guard: the lockstep version is consistent across manifests, locks and changelogs; bump-version.sh's own tests run in release-static
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
@@ -162,12 +162,12 @@ check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm;
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 
 .PHONY: check-verb-types
-check-verb-types: ## Guard: sdk/bindings.json == wit/ == the JS/Python runners == sdk/js/restact.d.ts + sdk/python/*.pyi (restactd#483)
+check-verb-types: ## Guard: sdk/bindings.json == wit/ == the JS/Python runners == sdk/js/restact.d.ts + sdk/python/*.pyi
 	./scripts/check-verb-types-test.sh
 	python3 -I scripts/check-verb-types.py
 
 .PHONY: check-cargo-manifests
-check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git, restactd#520)
+check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git)
 	./scripts/check-cargo-manifests-selftest.sh
 	python3 scripts/check-cargo-manifests.py
 
@@ -188,11 +188,15 @@ check-old-name: ## Fail if a retired name (slash-form protocol name, old host cr
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
 
 .PHONY: check-old-name-selftest
-check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not (restact#486)
+check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not
 	./scripts/check-old-name-selftest.sh
 
+.PHONY: check-make-help
+check-make-help: ## Guard: `make help` says what each target does, with no issue references or CI runner names (self-tests first)
+	./scripts/check-make-help.sh
+
 .PHONY: check-internal-refs check-internal-refs-selftest
-check-internal-refs: ## Fail if code under host/ cli/ conformance/ scripts/ sdk/ examples/ references .superpowers/, review-*.md, downstream task ids or private downstream files (restact#472)
+check-internal-refs: ## Fail if code under host/ cli/ conformance/ scripts/ sdk/ examples/ references .superpowers/, review-*.md, downstream task ids or private downstream files
 	./scripts/check-internal-refs.sh
 
 check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fires on a planted fixture, the ADR-0022 name is exempt, a clean fixture passes
@@ -207,23 +211,23 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
 .PHONY: sdk-abi-check
-sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI; restact#233)
+sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI)
 	./scripts/sdk-abi-check.sh
 
 .PHONY: sdk-package-check
-sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package (restact#497)
+sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package
 	./scripts/sdk-package-check.sh
 
 .PHONY: check-rust-snippets
-check-rust-snippets: ## Compile the verb-templates and the whole-crate blocks in docs/guides/rust.md against the in-tree SDK (wasm32-wasip2; restactd#925)
+check-rust-snippets: ## Compile the verb-templates and the whole-crate blocks in docs/guides/rust.md against the in-tree SDK (wasm32-wasip2)
 	./scripts/check-rust-snippets.sh
 
 .PHONY: sdk-doc
-sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds; restact#497)
+sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds)
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
 
 .PHONY: check-wit-contract
-check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update (restact#374)
+check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update
 	./scripts/check-wit-contract-selftest.sh
 	./scripts/check-wit-contract.sh
 
@@ -232,26 +236,26 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: otel-tests-test
-otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary selection (restact#873)
+otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary selection
 	./scripts/ci/test-otel-tests.sh
 
 .PHONY: check-lanes
-check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint (restact#872, #881)
+check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint
 	./scripts/ci/test-lanes.sh
 
 .PHONY: ci-classify-test
-ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip, restact#365) and classify-jobs.sh + the draft flag (restact#439) and pr-draft.sh (restact#445)
+ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip) and classify-jobs.sh + the draft flag and pr-draft.sh
 	./scripts/ci/test-classify-changes.sh
 	./scripts/ci/test-classify-jobs.sh
 	./scripts/ci/test-pr-draft.sh
 	./scripts/ci/test-last-green-main.sh
 
 .PHONY: ci-workdir-test
-ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
+ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard
 	./scripts/ci/test-workdir.sh
 
 .PHONY: bootstrap-test
-bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
+bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI
 	bash scripts/ci/test-bootstrap.sh
 
 .PHONY: image-check-test
@@ -259,19 +263,19 @@ image-check-test: ## Static check of the image scripts' contract and that docker
 	bash scripts/ci/test-image-check.sh
 
 .PHONY: release-static
-release-static: ## The release tooling's static tests (restact#485): every scripts/release/*-test.sh except package-check-test.sh (it needs the heavy job's warm CARGO_HOME; `make package-check-test`); no Docker, no network
+release-static: ## The release tooling's static tests: every scripts/release/*-test.sh except package-check-test.sh (it needs the heavy job's warm CARGO_HOME; `make package-check-test`); no Docker, no network
 	@rc=0; for t in scripts/release/*-test.sh; do case "$$t" in */package-check*) continue ;; esac; echo "== $$t"; bash "$$t" || rc=1; done; exit $$rc
 
 .PHONY: image-release-mode-test
-image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)
+image-release-mode-test: ## Release mode of the image scripts: scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)
 	bash scripts/ci/test-image-release-mode.sh
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
-check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on an ARC runner for a fork or public-repo PR (restact#470)
+check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
 	bash scripts/ci/test-runner-routing.sh
 	python3 -I scripts/ci/check-runner-routing.py
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
@@ -336,14 +340,14 @@ update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against 
 	bash scripts/ci/test-update-pins-issue.sh
 
 .PHONY: quickjs-watch quickjs-watch-selftest
-quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
+quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network)
 	./scripts/quickjs-watch.sh
 
-quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories (restact#207)
+quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
 .PHONY: ci-static
-ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
+ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
 ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
@@ -358,15 +362,15 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 	./scripts/conformance-test.sh
 
 .PHONY: cli-test
-cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
+cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends
 	./scripts/cli-test.sh
 
 .PHONY: check-env-namespaces
-check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_* (restact#589)
+check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_*
 	python3 scripts/check-env-namespaces.py
 
 .PHONY: check-env-namespaces-selftest
-check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
+check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not
 	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-seeded-docs
@@ -378,7 +382,7 @@ check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing pa
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
-check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
+check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs
 	./scripts/check-cli-buildinfo.sh
 
 .PHONY: auth-test
@@ -398,7 +402,7 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 	./scripts/quota-test.sh
 
 .PHONY: quota-deploy-test
-quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one (restact#541)
+quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one
 	./scripts/quota-deploy-test.sh
 
 .PHONY: isolation-test
@@ -422,7 +426,7 @@ governed-creation-test: build ## Governed creation gate (an ungoverned create ne
 	./scripts/governed-creation-test.sh
 
 .PHONY: source-validate-test
-source-validate-test: build ## Deploy-time source validation budget: a ~250 KiB valid JS/Python source deploys, a timeout is 503 + Retry-After, a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot, both backends (restact#491)
+source-validate-test: build ## Deploy-time source validation budget: a ~250 KiB valid JS/Python source deploys, a timeout is 503 + Retry-After, a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot, both backends
 	./scripts/source-validate-test.sh
 
 .PHONY: lifecycle-test
@@ -461,11 +465,11 @@ remove-test: build ## Removing an object property: a null PUT member and the ver
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh
 .PHONY: py-parity-test
-py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends (restact#321, #264)
+py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends
 	./scripts/py-parity-test.sh
 
 .PHONY: body-deadline-test
-body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
+body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends
 	./scripts/body-deadline-test.sh
 
 .PHONY: reset-test
