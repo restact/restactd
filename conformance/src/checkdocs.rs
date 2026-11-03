@@ -16,6 +16,8 @@ pub enum Doc {
     Delegation,
     Connectors,
     Presentation,
+    /// Behavior of the reference host that no draft defines yet; the section is the feature token.
+    Restactd,
 }
 
 impl Doc {
@@ -27,6 +29,7 @@ impl Doc {
             Doc::Delegation => "delegation",
             Doc::Connectors => "connectors",
             Doc::Presentation => "presentation",
+            Doc::Restactd => "restactd",
         }
     }
 }
@@ -241,7 +244,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/ADMIN-CKPT-01" Events "Publishing events";
     "OPT/ADMIN-REOWN-01" Delegation "Operator ownership recovery";
     "OPT/ADMIN-REOWN-02" Delegation "Operator ownership recovery";
-    "OPT/ADMIN-RESET-01" Core "Discovery";
+    "OPT/ADMIN-RESET-01" Restactd "admin-reset";
     "OPT/ASYNC-01" Core "Asynchronous Operations";
     "OPT/ASYNC-02" Core "Asynchronous Operations";
     "OPT/ASYNC-03" Core "Asynchronous Operations";
@@ -307,7 +310,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
-    "OPT/OPS-LIST-01" Core "Asynchronous Operations";
+    "OPT/OPS-LIST-01" Restactd "operations-listing";
     "OPT/OPTS-01" Core "Discovery";
     "OPT/OPTS-02" Core "Discovery";
     "OPT/POL-01" Core "Verb properties (the program itself)";

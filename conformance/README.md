@@ -37,6 +37,7 @@ is the definition of passing the core. The profile differs from a full run in th
   advertised. A server that omits one fails the run, and a check gated on a core token runs even
   when the token is missing, so it fails instead of skipping.
 - Every other token still gates its checks as before.
+- A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 - `CORE/LIM-02` expects `429 cpu-budget`, because the core draft currently requires a compute limit.
   A pending ruling on accepting a wall-clock bound (stackumi/restact#45) may relax it.
 

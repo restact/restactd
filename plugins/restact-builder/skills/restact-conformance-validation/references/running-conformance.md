@@ -81,7 +81,7 @@ the advertised feature set.
 `restact-conformance --profile core` runs only the checks whose document is `core` and lists the
 ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
-profile or flag exits 2 before any request. Without the flag every check runs. `CORE/LIM-02`
+profile or flag exits 2 before any request. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it. `CORE/LIM-02`
 expects `429 cpu-budget` because the core draft currently requires a compute limit; a pending ruling
 on a wall-clock bound (stackumi/restact#45) may relax it.
 
