@@ -352,6 +352,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli.core.commands -> cli.core.cmdargs "uses"
         cli.core.commands -> cli.core.discovery "uses"
         cli.core.commands -> cli.core.exit "uses"
+        cli.core.commands -> cli.core.host "uses"
         cli.core.commands -> cli.core.output "uses"
         cli.core.commands -> cli.core.route "uses"
         cli.core.context -> cli.core.client "uses"
