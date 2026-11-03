@@ -326,5 +326,5 @@ To try lanes on CI without changing the variable, run `ci.yml` by hand with its 
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
-- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) and its extension drafts (Objects, Events, Delegation, Connectors, Presentation), listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
+- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)
