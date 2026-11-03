@@ -235,8 +235,9 @@ pub mod rest_act {
             /// connector is never a grant band or a provider namespace. `model`, when
             /// present, must be in the connector's `models.allowed` if that member
             /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
-            /// past it. The draft's §Model Completion includes these bounds: at most 64
-            /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
+            /// past it. The Connectors draft's §Model Completion includes these bounds:
+            /// at most 64 messages and 64 KiB per request, and at most 4 calls per
+            /// invocation tree.
             #[derive(Clone)]
             pub struct CompletionRequest {
                 pub connector: _rt::String,
@@ -326,9 +327,9 @@ pub mod rest_act {
             /// attenuated down a composition tree like `compose`/`object`/`event`,
             /// and additionally refused for a `function` frame and under
             /// process isolation. Every refusal is a structured `invocation-error`
-            /// carrying a stable code from the draft's §Model Completion (e.g.
-            /// `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a verb
-            /// can degrade.
+            /// carrying a stable code from the Connectors draft's §Model Completion
+            /// (e.g. `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a
+            /// verb can degrade.
             pub fn complete(
                 req: &CompletionRequest,
             ) -> Result<Completion, InvocationError> {
@@ -3036,7 +3037,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the draft §Composition.
+        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the core draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
