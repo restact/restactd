@@ -41,7 +41,7 @@ if [ ! -r "$1" ]; then echo "check-make-help: cannot read $1" >&2; exit 2; fi
 if [ -z "$(help_text "$1")" ]; then echo "check-make-help: $1 has no help lines" >&2; exit 2; fi
 found=$(bad_lines "$1")
 if [ -n "$found" ]; then
-  echo "check-make-help: help text in $1 names an issue or an internal runner; say what the target does instead:" >&2
+  echo "check-make-help: help text in $1 names an issue, a plan task id or an internal runner; say what the target does instead:" >&2
   printf '%s\n' "$found" | sed 's/^/  /' >&2
   exit 1
 fi

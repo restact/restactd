@@ -193,7 +193,7 @@ check-old-name-selftest: ## Contract test for check-old-name: the retired restac
 	./scripts/check-old-name-selftest.sh
 
 .PHONY: check-make-help
-check-make-help: ## Guard: `make help` says what each target does, with no issue references or CI runner names (self-tests first)
+check-make-help: ## Guard: `make help` says what each target does, with no issue references, plan task ids or CI runner names (self-tests first)
 	./scripts/check-make-help.sh
 
 .PHONY: check-internal-refs check-internal-refs-selftest

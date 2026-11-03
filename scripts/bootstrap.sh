@@ -21,7 +21,7 @@ mise_wasm_tools_pin() {
   sed -n 's/^wasm-tools = "\([0-9]*\.[0-9]*\.[0-9]*\)"[[:space:]]*$/\1/p' "${RESTACT_BOOTSTRAP_MISE:-mise.toml}" | head -n 1
 }
 if [ "${1:-}" = "--print-ci-pins" ]; then
-  cc=$(ci_cargo_component_pin); wt=$(mise_wasm_tools_pin)
+  cc=$(ci_cargo_component_pin || true); wt=$(mise_wasm_tools_pin || true)
   echo "cargo-component=$cc"
   echo "wasm-tools=$wt"
   [ -n "$cc" ] && [ -n "$wt" ]
