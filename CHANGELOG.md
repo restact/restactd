@@ -40,6 +40,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- A JavaScript or Python verb is granted `llm` only when it is deployed with `POST /v1/modules` on a host that offers `llm-connector`, as an uploaded component already must be. Without the connector its descriptor lists no `llm` and reports `networkAccess: "none"`, and `llm.complete` is refused as not granted; to grant it after enabling the connector, deploy it again with `POST /v1/modules` (code and policy writes keep the stored grant). The deploy `201` `imports` of a script verb leave out the `compose`, `object`, `event` and `llm` interfaces that deploy did not grant, instead of echoing the shared runner's list (#932).
 - A verb route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 decoded bytes) is refused `400 invalid-input` on `POST /v1/modules` and on `PUT :verb/code` / `PUT :verb/policy`, never truncated; stored verbs still load, read and delete. A bad value is a fatal boot refusal (#862).
 - The `restact` and `restactd` libraries no longer install a process-wide rustls crypto provider. Each HTTP client they build, including the OTLP exporters, carries its own `ring` configuration and still verifies `https` against the system trust store, so an embedding application may install any provider of its own. `restact::host::ensure_tls_provider` is removed (#799).
 - A property or declaration name beginning `@` is reserved, as one beginning `$` is. A data-plane `PUT` with an `@` member (a `null` one included) answers `400` `invalid-input` and stores nothing, a secrets-mount `PUT` refuses an `@` member beside `value`, a declaration named `@x` is refused on `PUT …/props` and ignored when a stored one is loaded, and reads, listings, `get`, `get-at` and `query` never return one. Verb refusals of a reserved name say it is in a reserved namespace.
@@ -82,7 +83,6 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- A JavaScript or Python verb is granted `llm` only when it is deployed on a host that offers `llm-connector`, as an uploaded component already must be. Without the connector its descriptor lists no `llm` and reports `networkAccess: "none"`, and `llm.complete` is refused as not granted; deploy it again after enabling the connector. The deploy `201` `imports` of a script verb leave out the `compose`, `object`, `event` and `llm` interfaces that deploy did not grant, instead of echoing the shared runner's list (#932).
 - A query orders by a property only when the caller could read it on every object: a property declared `shared`, or whose read ACL does not admit the caller on every object, is ignored as an ordering (path order, and each row's order value is its path).
 - The `restact mcp` bridge returned `structuredContent` for any JSON body; it now does so only when the body is a JSON object, as MCP types it, and a string, array or number body keeps only the text block (#808).
 - A secrets-mount slot never serves binary content, and a mediated write drops it.

@@ -807,7 +807,12 @@ async fn upload_module_inner(
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
-    let grant_llm = p.llm.as_deref() != Some("deny");
+    // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
+    // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
+    // a later policy or code write keeps whatever was stored.
+    let grant_llm = p.llm.as_deref() != Some("deny")
+        && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
+            || crate::egress::llm_connector_available(state.egress.as_ref()));
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {

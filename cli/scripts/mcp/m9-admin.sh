@@ -464,6 +464,10 @@ run_noconnector_round() {
     --data-binary 'function invoke(i){ return 1; }' \
     "$BASE/v1/modules?verb=demo:nc&kind=action&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:nc failed (RC=$RC)"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/v1/modules?verb=demo:nc2&kind=action&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of the control demo:nc2 failed (RC=$RC)"
   nc_ok() { meta_of demo:nc | jq -e '([.capabilities.interfaces[]] | index("rest-act:plugin/llm")) == null and .capabilities.networkAccess == "none"' >/dev/null 2>&1; }
   if nc_ok; then ok "a default script action shows no llm and networkAccess none"; else bad "demo:nc should show no llm: $(meta_of demo:nc | jq -c '.capabilities')"; fi
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
@@ -475,7 +479,25 @@ run_noconnector_round() {
     bad "options redeploy on a connector-less host changed the llm picture: $BODY / $(meta_of demo:nc | jq -c '.capabilities')"
   fi
   mcp_stop
+  # Restart on the SAME data dir with the connector: the bridge-redeployed verb and the control
+  # (never redeployed) must agree, and neither is granted llm retroactively.
+  KEEP_DIR=$DATA_DIR
+  kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null
+  for _ in $(seq 1 50); do curl -fsS "$BASE/healthz" >/dev/null 2>&1 || break; sleep 0.1; done
+  HOST_PID=""; DATA_DIR=""
+  EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
+  printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
+  start_host "$HOSTENV" RESTACT_DATA_DIR="$KEEP_DIR" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR" "$KEEP_DIR"; exit 1; }
+  A=$(meta_of demo:nc | jq -c '.capabilities | [.interfaces, .networkAccess]')
+  B=$(meta_of demo:nc2 | jq -c '.capabilities | [.interfaces, .networkAccess]')
+  if [ -n "$A" ] && [ "$A" = "$B" ] && printf '%s' "$A" | jq -e '(.[0] | index("rest-act:plugin/llm")) == null and .[1] == "none"' >/dev/null 2>&1; then
+    ok "after a restart with the connector, the bridge-redeployed verb and the untouched control agree (no llm, none)"
+  else
+    bad "redeployed vs control diverge after the connector returns: $A vs $B"
+  fi
   stop_host
+  rm -rf "$EG_DIR" "$KEEP_DIR"
 }
 
 run_withhold_round() {

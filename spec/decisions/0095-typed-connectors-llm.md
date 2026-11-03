@@ -217,15 +217,6 @@ produce. What a caller observes does not differ by verb origin; only whether it 
 caught at deploy. The upload-time `disallowed-import` gate (D8) is the other deploy-time check and
 likewise covers wasm components only.
 
-**Amendment (2026-11-03, pending maintainer approval): script verbs on a host without `llm-connector`.**
-A source-language verb deployed while the host does not offer `llm-connector` is not granted `llm`. This
-is the script counterpart of the upload gate, since the shared runner gives no per-verb import signal.
-Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and its `llm.complete` is
-refused `forbidden` (not granted) rather than `mediated-egress-unavailable`. A connector configured later
-grants `llm` only on the next deploy, never silently. A wasm verb deployed with `llm` keeps reporting it
-after a restart without the connector, and so does a script verb deployed while the connector was
-present; both are refused at call time.
-
 ### D5 — The metering ladder (ADR-0051 salvage 3), normatively
 
 | Tier | Source | What it bounds |
@@ -549,6 +540,16 @@ excerpt), `forbidden-side-effect` (403, the existing code). Every refusal is a s
 tier, token counts, the reconciled usd figure and its estimate flag. Never the prompt, never the
 completion: the audit plane records that a call happened and what it cost, not what was said; the
 ledger row is the durable accounting record and likewise carries no content.
+
+**Amendment (2026-11-03, pending maintainer approval): script verbs on a host without `llm-connector`.**
+A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
+not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
+per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
+its `llm.complete` is refused `forbidden` (not granted) rather than `mediated-egress-unavailable`. A
+connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
+`llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
+keeps reporting it after a restart without the connector, and so does a script verb deployed while the
+connector was present; both are refused at call time.
 
 ## What is NOT asked
 
