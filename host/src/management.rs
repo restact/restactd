@@ -1280,15 +1280,14 @@ async fn upload_module_inner(
     match result {
         Ok(info) => {
             // A source-language verb shares the runner, whose imports are the world
-            // superset: report only the gated interfaces this verb effectively holds.
-            let imports: Vec<String> = match state.exec.verb_info(&p.verb).filter(|vi| vi.source_media_type != "application/wasm") {
-                Some(vi) => info
+            // superset: report only the gated interfaces THIS deploy effectively granted.
+            let imports: Vec<String> = match info.script_grants {
+                Some(g) => info
                     .imports
                     .iter()
                     .filter(|i| {
                         let base = i.split('@').next().unwrap_or(i);
-                        base.strip_prefix("rest-act:plugin/")
-                            .is_none_or(|g| crate::discovery::source_verb_holds(&state, &vi, g))
+                        base.strip_prefix("rest-act:plugin/").is_none_or(|n| g.holds(n))
                     })
                     .cloned()
                     .collect(),

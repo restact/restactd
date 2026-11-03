@@ -162,8 +162,12 @@ fn validate_function_llm_purity(
 /// granted, full stop" framing) so a `function` is never granted the
 /// capability even in principle, not merely refused at the last moment it
 /// would be spent.
-fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool) -> bool {
-    declares_llm(runner_imports) && grant_llm && kind != VerbKind::Function
+///
+/// It also needs `connector` (the host offers `llm-connector`, as the wasm upload
+/// gate requires): the runner gives no per-verb import signal, so a script verb
+/// deployed on a host without one is not granted `llm`.
+fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool, connector: bool) -> bool {
+    declares_llm(runner_imports) && grant_llm && connector && kind != VerbKind::Function
 }
 
 /// Validate any `*:<verbName>` compose patterns in the declared call list
@@ -611,7 +615,7 @@ impl WasmtimeExecutor {
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
-        Ok(DeployInfo { sha256, imports })
+        Ok(DeployInfo { sha256, imports, script_grants: None })
     }
 
     /// Run the shared runner component (by content hash) with a framed payload
@@ -718,7 +722,8 @@ impl WasmtimeExecutor {
         // enforced here, instead of a deploy-time refusal, is the EFFECTIVE
         // grant itself (below): a `function` never receives
         // `granted_llm = true`, full stop, regardless of what the runner
-        // declares. The genuine D4.1 producer for a source `function`/`view`
+        // declares, and no script verb is granted `llm` on a host without the
+        // `llm-connector` (the script analogue of the wasm upload gate). The genuine D4.1 producer for a source `function`/`view`
         // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
         // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
         // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
@@ -813,8 +818,15 @@ impl WasmtimeExecutor {
         // an EFFECTIVE-GRANT gate rather than a deploy-time refusal (see the
         // scope note above) — extracted to `source_granted_llm` (pure) so the
         // "a function is NEVER granted llm" conjunct is unit-tested directly,
-        // without needing a runner component that actually instantiates.
-        let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        // without needing a runner component that actually instantiates. On a host
+        // without the connector the grant is withheld here, the script analogue of
+        // the wasm upload gate; a connector configured later grants on the next deploy.
+        let granted_llm = source_granted_llm(
+            kind,
+            &runtime.imports,
+            grant_llm,
+            crate::egress::llm_connector_available(self.ctx.egress_config()),
+        );
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -910,7 +922,16 @@ impl WasmtimeExecutor {
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
-        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
+        Ok(DeployInfo {
+            sha256: source_sha,
+            imports: runtime.imports,
+            script_grants: Some(ScriptGrants {
+                compose: granted_compose,
+                object: granted_data,
+                event: granted_event,
+                llm: granted_llm,
+            }),
+        })
     }
 
     /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
@@ -1429,21 +1450,21 @@ mod tests {
     fn deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it() {
         let imports_with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
         assert!(
-            source_granted_llm(VerbKind::Action, &imports_with_llm, true),
+            source_granted_llm(VerbKind::Action, &imports_with_llm, true, true),
             "an action-kind script verb, granted, with a runner that declares llm, must be \
              granted"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &imports_with_llm, true),
+            !source_granted_llm(VerbKind::Function, &imports_with_llm, true, true),
             "a function-kind script verb must NEVER be granted llm, even with grant_llm=true \
              and a runner that declares it"
         );
         assert!(
-            !source_granted_llm(VerbKind::Action, &imports_with_llm, false),
+            !source_granted_llm(VerbKind::Action, &imports_with_llm, false, true),
             "grant_llm=false must still withhold regardless of kind"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &[], true),
+            !source_granted_llm(VerbKind::Function, &[], true, true),
             "no llm import at all must never grant, regardless of kind"
         );
     }

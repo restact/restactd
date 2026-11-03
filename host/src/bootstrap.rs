@@ -174,7 +174,7 @@ impl BootVerb {
             && *granted_compose == (declares_compose(imports) && o.grant_compose)
             && *granted_data == (declares_data(imports) && o.grant_data)
             && *granted_event == (declares_event(imports) && o.grant_event)
-            && *granted_llm == llm
+            && (*granted_llm == llm || (source && !*granted_llm)) // a script verb's llm is withheld on a host without the connector
             && *produces == o.produces
             && *description == o.description
             && input_schema.as_ref() == o.schemas.input.as_deref()

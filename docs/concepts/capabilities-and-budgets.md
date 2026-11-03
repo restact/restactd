@@ -19,7 +19,7 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 
 Outbound HTTP follows the same rule. A verb has no network access of its own. The only outbound paths are host-mediated calls, such as the `llm` interface, where the host holds the credential, checks the destination against an operator allowlist and sends the request itself. See [Outbound calls and secrets](../guides/egress.md).
 
-A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It lists `llm`, and reports `networkAccess: "outbound"`, only when it was granted `llm` and the server offers `llm-connector`.
+A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It is granted `llm`, and so reports `networkAccess: "outbound"`, only when the server offers `llm-connector` at deploy time; deploy it again after enabling the connector.
 
 Which worlds exist, and which Cargo feature or language global exposes each interface, is in [Authoring reference](../authoring-verbs.md#the-worlds). Whether a given server offers an interface is advertised in discovery; see [Discovery and optional features](discovery.md).
 

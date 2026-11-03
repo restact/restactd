@@ -217,6 +217,15 @@ produce. What a caller observes does not differ by verb origin; only whether it 
 caught at deploy. The upload-time `disallowed-import` gate (D8) is the other deploy-time check and
 likewise covers wasm components only.
 
+**Amendment (2026-11-03, pending maintainer approval): script verbs on a host without `llm-connector`.**
+A source-language verb deployed while the host does not offer `llm-connector` is not granted `llm`. This
+is the script counterpart of the upload gate, since the shared runner gives no per-verb import signal.
+Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and its `llm.complete` is
+refused `forbidden` (not granted) rather than `mediated-egress-unavailable`. A connector configured later
+grants `llm` only on the next deploy, never silently. A wasm verb deployed with `llm` keeps reporting it
+after a restart without the connector, and so does a script verb deployed while the connector was
+present; both are refused at call time.
+
 ### D5 — The metering ladder (ADR-0051 salvage 3), normatively
 
 | Tier | Source | What it bounds |
