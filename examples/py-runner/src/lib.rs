@@ -1556,7 +1556,8 @@ mod tests {
 
     /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
     /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
-    /// (which a read-modify-write would store back as a string). The host never emits one today, so the double supplies it verbatim.
+    /// (which a read-modify-write would store back as a string). The host never emits one today,
+    /// so the double supplies it verbatim.
     #[test]
     fn an_unparsable_json_property_value_raises_invalid_input() {
         use super::test_host::set_json;
