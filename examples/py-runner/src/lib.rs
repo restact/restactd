@@ -1543,6 +1543,65 @@ mod tests {
         assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
     }
 
+    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input`, as in the
+    /// SDK and the JS runner, never a plain `str` (which a read-modify-write would store back as
+    /// a string). The host never emits one today, so the double supplies it verbatim.
+    #[test]
+    fn an_unparsable_json_property_value_raises_invalid_input() {
+        use super::test_host::set_json;
+        for (label, bad) in [("truncated", "{\"a\":"), ("garbage", "not json"), ("empty", "")] {
+            for read in ["obj.get('k')", "obj.get_at('p', 'k')"] {
+                set_json(Some(bad));
+                take_calls();
+                // Uncaught: the invocation fails with the code.
+                let src = format!("def invoke(i):\n    return {read}\n");
+                let e = run(src.as_bytes(), b"").expect_err(&format!("{label} {read}: returned a value instead of failing"));
+                assert_eq!(e.code, "invalid-input", "{label} {read}: {e:?}");
+                // Caught: the script sees an exception naming the code, not a str.
+                let src = format!(
+                    "def invoke(i):\n    try:\n        v = {read}\n        return 'no-error:' + str(v)\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+                );
+                let out = String::from_utf8(run(src.as_bytes(), b"").unwrap()).unwrap();
+                assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label} {read}: {out}");
+            }
+        }
+        set_json(None);
+    }
+
+    /// restact#859: reading an unparsable `json` value and writing it back must fail before any
+    /// `set`, so the JSON text is never stored back as a string.
+    #[test]
+    fn a_read_modify_write_of_an_unparsable_json_value_never_writes() {
+        use super::test_host::set_json;
+        set_json(Some("{\"a\":"));
+        take_calls();
+        let e = run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        let calls = take_calls();
+        assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
+        set_json(None);
+    }
+
+    /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
+    /// `text` value stays a `str`.
+    #[test]
+    fn a_valid_json_property_value_still_round_trips() {
+        use super::test_host::{set_json, set_text};
+        set_json(Some("{\"b\":true,\"l\":[1,2],\"n\":5}"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "[true,true,2]");
+        take_calls();
+        run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").unwrap();
+        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("object::set", &["k", "json:{\"b\":true,\"l\":[1,2],\"n\":5}"])]);
+        set_json(None);
+        set_text(Some("plain"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    return obj.get('k')\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "plain");
+        set_text(None);
+    }
+
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
     /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (the
     /// double's call log stays empty), while the same method on its own receiver does. The
