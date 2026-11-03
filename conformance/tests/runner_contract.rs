@@ -542,7 +542,8 @@ fn the_default_run_labels_checks_with_their_defining_document() {
 fn profile_core_fails_a_server_that_omits_a_core_token() {
     let dir = tempfile::tempdir().unwrap();
     let srv = bare_server(discovery_doc(json!([])));
-    let env = as_env(&with_all_fixtures(dir.path()));
+    let fixtures = with_all_fixtures(dir.path());
+    let env = as_env(&fixtures);
     let default = run_conformance(&srv.base, &env);
     assert_eq!(default.tag("OPT/QINPUT-01"), "SKIP", "the default run gates on the token: {}", default.dump());
     assert!(
