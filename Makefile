@@ -34,8 +34,9 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 
 ##@ Build
 .PHONY: build
-build: ## Build the host binary and the restact client (debug)
-	cargo build -p restactd -p restact
+build: ## Build the host binary and the restact client (debug), one package at a time so `make run` reuses the host build
+	cargo build -p restactd
+	cargo build -p restact
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
