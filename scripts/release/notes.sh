@@ -103,6 +103,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
     printf '| `restact-conformance-%s-%s.tar.gz` | the conformance runner |\n' "$TAG" "$t"
   done
   printf '| `restactd-runners-%s.tar.gz` | the JavaScript and Python runner components |\n' "$TAG"
+  printf '| `restactd-docs-%s.tar.gz` | the documentation site as static files, for restact.org/docs |\n' "$TAG"
   printf '| `checksums.txt` | SHA-256 of every archive above |\n\n'
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
