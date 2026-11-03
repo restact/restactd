@@ -45,9 +45,9 @@ and the images.
 
 ### Build from source
 
-restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with
-`restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs
-included, build from source untested. Windows is not supported.
+The full test suite runs on x86-64 Linux. Each release builds `restactd`, `restact` and the other
+archives for x86-64 and arm64 Linux and for Apple-silicon macOS, and smoke-tests the host archives on their
+own platform. Other platforms, Intel Macs included, build from source untested. Windows is not supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
 first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,

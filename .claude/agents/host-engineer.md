@@ -53,7 +53,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
 ## Definition of done
 
 - `make clippy` clean (plus `make clippy-otel` and the `--features postgres`/`openbao` clippy legs
-  if you touched code they compile).
+  if you touched code they compile); `make clippy-guests` if you touched `sdk/rust` or a runner.
 - `cargo test -p restactd` (or the narrower package/filter you changed) green.
 - The black-box suite(s) covering the change green on both backends (`make <suite>`).
 - Any pre-written failing tests from test-engineer now pass, unweakened.

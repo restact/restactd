@@ -31,7 +31,7 @@ cd "$ROOT/examples/js-runner"
 # so it is at least VISIBLE in every build log, not silently unpinned.
 cargo component --version
 rustc --version
-cargo component build --release --target wasm32-wasip2
+cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"
 echo "built: examples/js-runner/$WASM"
 # Printed so two CI runs (cache hit vs cold) can be compared; a missing file fails the build.

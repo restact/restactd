@@ -2,8 +2,7 @@
 # preflight.sh — verify a live REST:ACT host advertises the features and source languages an
 # application needs, BEFORE seeding it. Fetches /.well-known/restact, parses
 # .service.features[] and .service.acceptedSourceLanguages[], prints an OK/MISSING table, and
-# exits non-zero listing every missing requirement. Model: moo-code seed.sh's fail-fast
-# feature loop, generalized.
+# exits non-zero listing every missing requirement.
 #
 # Usage:
 #   preflight.sh <base-url> [--require <feature>]... [--require-lang <mime>]...

@@ -1,6 +1,6 @@
 ---
 name: restact-embed-host
-description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
 ---
 
 # Embedding restactd as a Rust library
