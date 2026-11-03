@@ -2798,7 +2798,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE", "DISCOVERY/FILTERED", "DISCOVERY/EXEC-ONLY", "DISCOVERY/BADTOKEN-401", "DISCOVERY/VARY", "DISCOVERY/HIDDEN-INVOKE-403", "OPENAPI/FILTERED", "DISCOVERY/READERS", "DISCOVERY/SUBTOKEN-EMPTY"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -3305,9 +3305,25 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.anonymous().send("POST", "/v1/conf:born", &[], Some(b"echo ok"))?, 401)?;
         status(&c.send("GET", "/v1/conf:born/meta", &b, None)?, 403)?;
         status(&c.send("GET", "/v1/conf:born/code", &b, None)?, 403)?;
-        // Discovery still lists it.
-        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
-        contains(&d.body, "conf:born")
+        // ADR-0139: discovery lists a verb only to a caller who may read or invoke it, or owns it.
+        let disc = |who: Option<&str>| -> Result<Vec<String>, String> {
+            let d = match who {
+                Some(h) => c.send("GET", "/.well-known/restact", &[("authorization", h)], None)?,
+                None => c.anonymous().send("GET", "/.well-known/restact", &[], None)?,
+            };
+            status(&d, 200)?;
+            Ok(listed_routes(&d))
+        };
+        if !disc(Some(ah.as_str()))?.iter().any(|r| r == "conf:born") {
+            return Err("the owner must see a born-private verb in discovery".into());
+        }
+        if disc(Some(bh.as_str()))?.iter().any(|r| r == "conf:born") {
+            return Err("another user must not see a born-private verb in discovery".into());
+        }
+        if disc(None)?.iter().any(|r| r == "conf:born") {
+            return Err("the anonymous caller must not see a born-private verb in discovery".into());
+        }
+        Ok(())
     });
     r.run("AUTHZ/EXEC-STRICT", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -3337,6 +3353,176 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
+    });
+    // ADR-0139: discovery, `/openapi.json` and the Vary/401 rules. Must checks: the rule is not optional.
+    let dv_deploy = |c: &Client, verb: &str, policy: &str| -> Result<(), String> {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", &format!("/v1/modules?verb={verb}"), &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", &format!("/v1/{verb}/policy"), &hj, Some(policy.as_bytes()))?, 204)
+    };
+    let dv_list = |c: &Client, who: Option<&str>| -> Result<Vec<String>, String> {
+        let d = match who {
+            Some(h) => c.send("GET", "/.well-known/restact", &[("authorization", h)], None)?,
+            None => c.anonymous().send("GET", "/.well-known/restact", &[], None)?,
+        };
+        status(&d, 200)?;
+        Ok(listed_routes(&d))
+    };
+    r.run("DISCOVERY/FILTERED", "§Discovery", Must, |c| {
+        dv_deploy(c, "confdv:private", r#"{"read":["owner"],"execute":["owner"],"write":["owner"]}"#)?;
+        dv_deploy(c, "confdv:open", r#"{"read":["public"],"execute":["public"],"write":["owner"]}"#)?;
+        dv_deploy(c, "confdv:readonly", r#"{"read":["sub:bob"],"execute":["owner"],"write":["owner"]}"#)?;
+        // The owner lists her own verbs, however restrictive their policy.
+        let a = dv_list(c, Some(ah.as_str()))?;
+        for v in ["confdv:private", "confdv:open", "confdv:readonly"] {
+            if !a.iter().any(|r| r == v) {
+                return Err(format!("the owner must list {v}; got {a:?}"));
+            }
+        }
+        for (who, label) in [(Some(bh.as_str()), "another user"), (None, "the anonymous caller")] {
+            let l = dv_list(c, who)?;
+            if l.iter().any(|r| r == "confdv:private") {
+                return Err(format!("{label} must not list an owner-only verb; got {l:?}"));
+            }
+            if !l.iter().any(|r| r == "confdv:open") {
+                return Err(format!("{label} must list a verb it may read and execute; got {l:?}"));
+            }
+        }
+        // A read-only grant is enough to see a verb.
+        let b = dv_list(c, Some(bh.as_str()))?;
+        if !b.iter().any(|r| r == "confdv:readonly") {
+            return Err(format!("a caller the policy admits for read lists the verb; got {b:?}"));
+        }
+        if dv_list(c, None)?.iter().any(|r| r == "confdv:readonly") {
+            return Err("the anonymous caller is not admitted by sub:bob".into());
+        }
+        Ok(())
+    });
+    r.run("DISCOVERY/EXEC-ONLY", "§Discovery", Must, |c| {
+        dv_deploy(c, "confdv:execonly", r#"{"read":["owner"],"execute":["sub:bob"],"write":["owner"]}"#)?;
+        let b = dv_list(c, Some(bh.as_str()))?;
+        if !b.iter().any(|r| r == "confdv:execonly") {
+            return Err(format!("a caller the policy admits for execute lists the verb; got {b:?}"));
+        }
+        if dv_list(c, None)?.iter().any(|r| r == "confdv:execonly") {
+            return Err("a caller the policy does not admit must not list it".into());
+        }
+        Ok(())
+    });
+    r.run("DISCOVERY/BADTOKEN-401", "§Discovery", Must, |c| {
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", "Bearer not.a.jwt")], None)?;
+        // A bad credential is refused, never read as the anonymous caller.
+        status(&d, 401)
+    });
+    r.run("DISCOVERY/VARY", "§Discovery", Must, |c| {
+        let varies = |resp: &Resp, what: &str| -> Result<(), String> {
+            match resp.vary.as_deref() {
+                Some(v) if v.to_ascii_lowercase().contains("authorization") => Ok(()),
+                other => Err(format!("{what}: Vary must name Authorization, got {other:?}")),
+            }
+        };
+        let anon = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        status(&anon, 200)?;
+        varies(&anon, "anonymous 200")?;
+        let own = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
+        status(&own, 200)?;
+        varies(&own, "authenticated 200")?;
+        // A caller's response is private to it; the anonymous response is the same for everyone.
+        if !own.cache_control.as_deref().unwrap_or("").contains("private") {
+            return Err(format!("a response computed for a caller is Cache-Control: private, got {:?}", own.cache_control));
+        }
+        if anon.cache_control.as_deref().unwrap_or("").contains("private") {
+            return Err("the anonymous response stays cacheable".into());
+        }
+        let bad = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", "Bearer not.a.jwt")], None)?;
+        status(&bad, 401)?;
+        varies(&bad, "401")
+    });
+    r.run("DISCOVERY/HIDDEN-INVOKE-403", "§Discovery", Must, |c| {
+        dv_deploy(c, "confdv:hidden", r#"{"read":["owner"],"execute":["owner"],"write":["owner"]}"#)?;
+        // The verb is not listed to bob ...
+        if dv_list(c, Some(bh.as_str()))?.iter().any(|r| r == "confdv:hidden") {
+            return Err("precondition: bob must not list confdv:hidden".into());
+        }
+        // ... and still a refusal when invoked, never answered as absent.
+        let b = c.send("POST", "/v1/confdv:hidden", &[("authorization", bh.as_str())], Some(b"echo ok"))?;
+        status(&b, 403)?;
+        if b.body.contains("verb-not-deployed") {
+            return Err(format!("a refusal must not read as an absent verb: {}", truncate(&b.body)));
+        }
+        let a = c.anonymous().send("POST", "/v1/confdv:hidden", &[], Some(b"echo ok"))?;
+        status(&a, 401)?;
+        if a.body.contains("verb-not-deployed") {
+            return Err(format!("a refusal must not read as an absent verb: {}", truncate(&a.body)));
+        }
+        Ok(())
+    });
+    r.run("OPENAPI/FILTERED", "§Discovery", Level::Optional("openapi-document"), |c| {
+        dv_deploy(c, "confdv:oapipriv", r#"{"read":["owner"],"execute":["owner"],"write":["owner"]}"#)?;
+        let doc = |who: Option<&str>| -> Result<Resp, String> {
+            let d = match who {
+                Some(h) => c.send("GET", "/openapi.json", &[("authorization", h)], None)?,
+                None => c.anonymous().send("GET", "/openapi.json", &[], None)?,
+            };
+            status(&d, 200)?;
+            Ok(d)
+        };
+        let has = |d: &Resp| json_of(d)["paths"].as_object().map(|m| m.contains_key("/v1/confdv:oapipriv")).unwrap_or(false);
+        let own = doc(Some(ah.as_str()))?;
+        if !has(&own) {
+            return Err("the owner's /openapi.json documents her verb".into());
+        }
+        for (who, label) in [(Some(bh.as_str()), "another user"), (None, "the anonymous caller")] {
+            if has(&doc(who)?) {
+                return Err(format!("{label} must not see an owner-only verb in /openapi.json"));
+            }
+        }
+        let anon = doc(None)?;
+        if anon.etag == own.etag {
+            return Err("the owner's and the anonymous caller's documents differ, so their ETags must".into());
+        }
+        let bad = c.anonymous().send("GET", "/openapi.json", &[("authorization", "Bearer not.a.jwt")], None)?;
+        status(&bad, 401)
+    });
+    r.run("DISCOVERY/READERS", "§Discovery", Level::Optional("readers-matchers"), |c| {
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let put = |read: &str| -> Result<(), String> {
+            let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
+            status(&c.send("PUT", "/v1/confdvr/ws", &hj, Some(body.as_bytes()))?, 204)
+        };
+        put(r#"["owner"]"#)?;
+        dv_deploy(c, "confdv:readers", r#"{"read":["owner"],"execute":["owner","readers:confdvr/ws"],"write":["owner"]}"#)?;
+        let listed = |c: &Client| -> Result<bool, String> { Ok(dv_list(c, Some(bh.as_str()))?.iter().any(|r| r == "confdv:readers")) };
+        if listed(c)? {
+            return Err("bob is not yet a reader of confdvr/ws".into());
+        }
+        put(r#"["owner","sub:bob"]"#)?;
+        if !listed(c)? {
+            return Err("bob reads confdvr/ws, so he lists the verb on the next request".into());
+        }
+        put(r#"["owner"]"#)?;
+        if listed(c)? {
+            return Err("a revoked read takes effect on the next request".into());
+        }
+        Ok(())
+    });
+    r.run("DISCOVERY/SUBTOKEN-EMPTY", "§Discovery", Level::Optional("path-scoped-tokens"), |c| {
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confdvs/1", &hj, Some(br#"{"n":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?, 204)?;
+        let m = c.send("POST", "/v1/tokens/sub", &hj, Some(br#"{"prefix":"confdvs/1"}"#))?;
+        status(&m, 200)?;
+        let sub = json_of(&m)["token"].as_str().ok_or("sub-token response has no token")?.to_string();
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", format!("Bearer {sub}").as_str())], None)?;
+        status(&d, 200)?;
+        if !listed_routes(&d).is_empty() {
+            return Err(format!("a path-scoped token reaches no verb route, so it lists none; got {:?}", listed_routes(&d)));
+        }
+        if json_of(&d)["service"].is_null() {
+            return Err("the service object is still served".into());
+        }
+        Ok(())
     });
     // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12); reported SKIP
     // on a host that does not advertise it.
@@ -4901,6 +5087,11 @@ fn exchange_raw(
     }
     c.anonymous()
         .send("POST", EXCHANGE, &h, Some(body.as_bytes()))
+}
+
+/// The `route` of every entry in a discovery document's `verbs[]`.
+fn listed_routes(r: &Resp) -> Vec<String> {
+    json_of(r)["verbs"].as_array().map(|a| a.iter().filter_map(|e| e["route"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 fn json_of(r: &Resp) -> serde_json::Value {

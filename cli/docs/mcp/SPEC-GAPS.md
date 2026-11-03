@@ -55,7 +55,7 @@ token. `describe()` (`src/tools.rs`) already put a descriptor's `description` fi
 generated tool description; it now has something to read. **`inputSchema` stays OPEN** — ADR-0102
 deliberately did not propose it (D6): it is a real schema change (`$defs.verb` is
 `additionalProperties: false`), the bridge's OpenAPI-document chain already meets the need, and a
-per-verb schema would inflate the unauthenticated discovery document. The `deploy_verb` tool still
+per-verb schema would inflate the discovery document. The `deploy_verb` tool still
 has no way to declare either field itself (its input schema forbids extra arguments) — a bridge
 follow-up, sequenced after ADR-0102.
 
