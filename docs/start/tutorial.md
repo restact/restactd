@@ -2,7 +2,7 @@
 
 You will build a link shelf: a shared collection of bookmarks that two users add to, click through and search. Along the way you store object data, write verbs that act on it, query a collection, turn on authentication so callers cannot overwrite each other, and react to new links with a lifecycle hook. Plan on about 30 minutes.
 
-You need a running restactd with the JavaScript runner (see [Install](install.md)), `curl` and `openssl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
+You need a running restactd with the JavaScript runner (see [Install](install.md)) and `curl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
 
 ## 1. Start a host with authentication
 
@@ -16,7 +16,7 @@ That secret is a placeholder. For anything beyond this walkthrough, generate one
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
-In a second terminal, work in a new directory for the rest of the steps:
+In a second terminal, also at the repository root, make a directory for the rest of the steps:
 
 ```sh
 mkdir link-shelf && cd link-shelf
@@ -24,26 +24,22 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. For development, a short script mints tokens with the same secret:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
 
 ```sh
-cat > token.sh <<'EOF'
-#!/usr/bin/env bash
-# usage: ./token.sh <subject>   prints an HS256 bearer token valid for one hour
-set -euo pipefail
-SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)
-s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
-printf '%s.%s.%s\n' "$h" "$p" "$s"
-EOF
-chmod +x token.sh
-ALICE=$(./token.sh alice)
-BOB=$(./token.sh bob)
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
+BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
 
-The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open, or run the last two lines again in a new one.
+With an installed `restactd`, the last two lines are shorter:
+
+```sh
+ALICE=$(restactd token mint --sub alice --ttl 1h)
+BOB=$(restactd token mint --sub bob --ttl 1h)
+```
+
+The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf` and run all three lines again, because the new shell has no exported secret.
 
 ## 3. Store links as object data
 
@@ -90,7 +86,7 @@ www-authenticate: Bearer
 {"detail":"authentication required to mutate on this server","restact_code":"unauthorized","restact_verb":"","status":401,"title":"Unauthorized","type":"about:blank"}
 ```
 
-Object properties are always strings. You will store counts as strings and convert them in the verbs.
+A property can hold any JSON value, so the click count in the next step is stored as a number.
 
 ## 4. Count clicks with an action
 
@@ -102,8 +98,8 @@ cat > visit.js <<'EOF'
 function invoke(input) {
   const url = obj.get("url");
   if (!url) throw new Error("this link has no url");
-  const clicks = Number(obj.get("clicks") ?? "0") + 1;
-  obj.set("clicks", String(clicks));
+  const clicks = (obj.get("clicks") ?? 0) + 1;
+  obj.set("clicks", clicks);
   return { url, clicks };
 }
 EOF
@@ -139,7 +135,7 @@ curl localhost:8080/v1/links/rust-book
 ```
 
 ```json
-{"clicks":"2","tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
+{"clicks":2,"tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
 ```
 
 ## 5. Search the collection
@@ -159,7 +155,7 @@ function invoke(input) {
     title: o.properties.title,
     url: o.properties.url,
     tag: o.properties.tag,
-    clicks: Number(o.properties.clicks ?? "0"),
+    clicks: o.properties.clicks ?? 0,
   }));
 }
 EOF

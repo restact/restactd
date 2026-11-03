@@ -42,7 +42,7 @@ were going to write anyway.
   the server expects, and send it as `Authorization: Bearer <jwt>`.
 - **Trusted-header server**: authentication happens at the proxy — log in
   through the proxy's flow; direct requests to the origin either fail or are
-  anonymous. Application layers on top (e.g. sigilverse) often expose their own
+  anonymous. Application layers on top often expose their own
   `/auth/login` returning a ready-to-use HS256 token — check the app's docs.
 
 ## Operational gotchas
