@@ -2221,6 +2221,8 @@ async fn serve(
                     "warning: {flipped} same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them"
                 );
             }
+            // Last, so a reader that sees it has seen the warning (the tests wait on it).
+            tracing::debug!(target: telemetry::facade::TARGET_BOOT, "precedence count finished: {flipped}");
         }
     });
     println!("REST:ACT host on http://{bound_addr}");

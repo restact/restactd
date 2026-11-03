@@ -10,7 +10,7 @@
 #
 # Skip-list. Evidence, from an rg sweep of host/, conformance/, cli/, scripts/, plugins/tools,
 # sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
-#   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds a fixed list of
+#   docs/<subdir>/**    skippable, except docs/guides/rust.md, whose code blocks make check-rust-snippets compiles. Nothing opens a docs subdirectory: bootstrap.rs seeds a fixed list of
 #                       top-level pages (SEEDED_DOCS), and no test or script names docs/design, images,
 #                       notes or architecture/subsystems (the only hits are comments and the rebrand excludes).
 #   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
@@ -58,6 +58,7 @@ skippable() {
     \"*) return 1 ;;                                       # a git-quoted path: unusual, so heavy
     spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
     spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
+    docs/guides/rust.md) return 1 ;;                          # compiled by make check-rust-snippets (lint-test)
     docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/...
     scripts/release/package-check*) return 1 ;;               # run by the heavy lint-test job (make package-check, package-check-test)
     scripts/release/?*|release/?*|scripts/install.sh|scripts/install-test.sh|.github/workflows/release.yml) return 0 ;;   # restact#485
