@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [33, 54, 55, 93, 102, 108, 137, 138]
 summary: >-
   Discovery, /openapi.json, the /mcp list_verbs tool and shape's verbs list a verb only to a caller
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-**Status.** Proposed 2026-11-02. **Origin.** restactd#834; the spec side is stackumi/restact#47.
+**Status.** Proposed 2026-11-02; accepted 2026-11-03. Chris approved the ADR, the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment on 2026-11-03. **Origin.** restactd#834; the spec side is stackumi/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
 
@@ -346,9 +346,9 @@ Where:
   `#[cfg(test)] #[path = "discovery_visibility_tests.rs"] mod visibility_tests;`, covers 1–6 and 8–9,
   plus a `ProcessExecutor` cell that `descriptors()` carries the parent's policy. Flip the last block
   of `http_tests.rs::born_private_fresh_upload_is_owner_only`.
-- **black box**: a new `scripts/discovery-filter-test.sh` runs both backends, with HS256,
-  trusted-header and base-merge legs and 7 through the runners. It is wired in
-  `scripts/ci/lanes.txt` and the `Makefile`.
+- **black box**: new cells in the existing `scripts/auth-test.sh`, which already runs an HS256 host
+  and a trusted-header restart. They cover 1–3, 7 through the runners, and a base-merge leg, on both
+  backends (`RESTACT_ISOLATION=process` for the second pass). No new suite, lane or `Makefile` target.
 - **conformance** (`authz_checks`): `Must` checks `DISCOVERY/FILTERED`, `DISCOVERY/EXEC-ONLY`,
   `DISCOVERY/BADTOKEN-401`, `DISCOVERY/VARY` and `DISCOVERY/HIDDEN-INVOKE-403`; `Optional` checks
   `OPENAPI/FILTERED` (`openapi-document`), `DISCOVERY/READERS` (`readers-matchers`) and
@@ -365,15 +365,14 @@ Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run
    #47), the registry rows and the WIT comment.
 2. **Host and conformance tests** (test-engineer): the cargo cells, the `http_tests.rs` flip and the
    conformance checks. Done when each fails for the right reason on today's host.
-3. **Black-box tests** (test-engineer): `discovery-filter-test.sh` with its lane and Makefile entry,
-   and the `m4-transport.sh` cell. Done when they fail on today's host and `SKIP` without a runner.
+3. **Black-box tests** (test-engineer): the `auth-test.sh` cells and the `m4-transport.sh` cell. Done when they fail on today's host and `SKIP` without a runner.
 4. **Host** (host-engineer), in `host/src/`: `policy.rs` (`visible_to`); `registry.rs`
    (`VerbInfo.policy` in both constructors, `visible_resolvable_verbs`); `discovery.rs` (auth, the
    filter, the header helper, its two `VerbInfo` test literals, the `mod` line); `openapi_doc.rs`
    (auth, filtered paths and merge, headers on `200` and `304`); `mcp_facet.rs`
    (`list_verbs(&principal)`, the description). Done when 2 and 3's host cells pass unweakened under
    `cargo clippy -p restactd --lib --bins --tests -- -D warnings`, `cargo test -p restactd`,
-   `./scripts/conformance-test.sh`, `./scripts/discovery-filter-test.sh`,
+   `./scripts/conformance-test.sh`, `./scripts/auth-test.sh`,
    `./scripts/spike-smoke.sh`, `./scripts/native-test.sh` and `make check-c4`.
 5. **Shape** (host-engineer): the one call in `wasm_exec/data.rs`, the WIT comment in three copies
    and the regenerated runner bindings, then `make check-host-wit`.
@@ -383,7 +382,7 @@ Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run
 8. **Docs** (docs-keeper, same PR): every page that says discovery lists every verb, among them
    `docs/concepts/discovery.md`, `docs/http-api.md`, `docs/guides/ai-agents.md`,
    `docs/architecture/subsystems/{discovery-gated-features,mcp-bridge}.md`, `CLAUDE.md` and the
-   `restact-http-basics` skill; the `lib.rs` route comment "Unauthenticated, like discovery."; then
+   `restact-http-basics` skill; then
    `make plugins-sync`, the re-bless, `make plugins-check` and `make adr-check`.
 
 An existing test that breaks under step 4 is changed only where its premise was "listed to every
