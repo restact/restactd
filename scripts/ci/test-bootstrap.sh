@@ -22,10 +22,14 @@ code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space
 want="actionlint cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
+# The exact mise.toml key of a tool (a backend key like "aqua:o/r/name" stays whole), as `mise install` must be given it.
+mise_key() { sed -n "s/^\(\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\}\) = .*/\1/p" "$M" | head -n 1; }
+want_install=""
+for t in $want; do want_install="$want_install $(mise_key "$t")"; done
 # `mise install …` line: the real one, not an echo hint.
-installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sed 's#"aqua:[^"]*/\([a-z-]*\)"#\1#' | sorted)
-[ "$installed" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh runs mise install for: $installed" \
-  || bad "bootstrap.sh 'mise install' installs '$installed', want '$(echo "$want" | sorted)'"
+installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sorted)
+[ "$installed" = "$(echo "$want_install" | sorted)" ] && ok "bootstrap.sh runs mise install for mise.toml's keys: $installed" \
+  || bad "bootstrap.sh 'mise install' installs '$installed', want mise.toml's keys '$(echo "$want_install" | sorted)'"
 # `for t in …; do` check loop.
 checked=$(code "$B" | sed -n 's/^[[:space:]]*for t in \(.*\); do[[:space:]]*$/\1/p' | head -n 1 | sorted)
 [ "$checked" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh checks: $checked" \
@@ -91,6 +95,16 @@ else
   grep -qF 'CARGO_COMPONENT_VERSION="$(ci_cargo_component_pin)"' "$B" \
     && ok "bootstrap.sh installs the cargo-component version it reads from ci.yml" \
     || bad "bootstrap.sh does not set CARGO_COMPONENT_VERSION from ci_cargo_component_pin"
+fi
+
+# Mutation: the bare `cargo-nextest` install word (not in mise's registry) must fail the install-keys check.
+if [ -z "${RESTACT_TEST_BOOTSTRAP_MUTANT:-}" ]; then
+  mut=$(mktemp -d "${TMPDIR:-/tmp}/test-bootstrap.XXXXXX")
+  sed 's#"aqua:nextest-rs/nextest/cargo-nextest"#cargo-nextest#' "$B" > "$mut/bootstrap.sh"
+  if RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/bootstrap.sh" bash "$0" >"$mut/out" 2>&1; then
+    bad "a bootstrap.sh installing the bare cargo-nextest name passed this test"
+  else ok "a bootstrap.sh installing the bare cargo-nextest name fails this test"; fi
+  rm -rf "$mut"
 fi
 
 exit $fail

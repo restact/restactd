@@ -47,7 +47,8 @@ except ImportError:
 want = {"serial": sys.argv[1].split(), "four": sys.argv[2].split(), "fixed-port": sys.argv[3].split()}
 got = {g: [] for g in want}
 one = r"binary\(=[^)]+\)"
-for o in tomllib.load(open(".config/nextest.toml", "rb"))["profile"]["default"]["overrides"]:
+overrides = [o for prof in tomllib.load(open(".config/nextest.toml", "rb"))["profile"].values() for o in prof.get("overrides", [])]
+for o in overrides:
     if "test-group" not in o:
         continue  # e.g. a slow-timeout override: not a group
     if not re.fullmatch(one + r"( \| " + one + ")*", o["filter"]):
