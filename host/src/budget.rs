@@ -212,10 +212,59 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
         .map_err(|()| bad_dec(path, "subCeilings entry `ceilingUsdMicros`"))
 }
 
-fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
+/// `totals` as a JSON object, no shape check (what [`resolve_budget`] needs: the shape
+/// refusal belongs to the accrual readers, [`parse_totals`]).
+fn totals_object(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
     let raw = attrs.str_of("totals").ok_or_else(|| unconfigured("`totals` is absent"))?;
     let v: Value = serde_json::from_str(raw).map_err(|_| unconfigured("`totals` is not valid JSON"))?;
     v.as_object().cloned().ok_or_else(|| unconfigured("`totals` is not a JSON object"))
+}
+
+/// Parses `totals` and validates its SHAPE once for every accrual reader (#886): absent /
+/// non-JSON / non-object refuse; `periodStart`/`nextLedgerSeq` must be usable decimal strings;
+/// the other root accrual members and each entry's host-read decimal members may be absent
+/// (zero on first touch) but, when present, must be decimal-integer strings;
+/// `bySubject`/`openReservations`/`foldedReservations` may be absent but, when present, must be
+/// objects of objects (reservation groups keyed by canonical decimal seq; an open entry's
+/// `principal` must be a string). Every entry is checked (one corrupt entry is a corrupt
+/// envelope). Unknown members are left untouched. Refusal is `budget-unconfigured`; a
+/// `bySubject` key (another principal's subject) is never printed.
+fn parse_totals(attrs: &crate::store::Attrs, path: &str) -> Result<Map<String, Value>, InvokeError> {
+    let env = totals_object(attrs)?;
+    let bad = |what: &dyn std::fmt::Display| unconfigured(format!("the budget at {path:?}: `totals` is malformed: {what}"));
+    let check = |m: &Map<String, Value>, keys: &[&str], at: &dyn Fn() -> String| -> Result<(), InvokeError> {
+        for k in keys {
+            dec_member(m.get(*k)).map_err(|()| bad(&format_args!("{}`{k}` is not a decimal-integer string", at())))?;
+        }
+        Ok(())
+    };
+    for k in ["periodStart", "nextLedgerSeq"] {
+        if json_dec(&env, k).is_none() {
+            return Err(bad(&format_args!("`{k}` is missing or not a usable decimal-integer string")));
+        }
+    }
+    check(&env, &["calls", "reservedUsdMicros", "spentUsdMicros", "lastPeriodSpentUsdMicros"], &String::new)?;
+    for (group, keys) in [
+        ("bySubject", &["calls", "reservedUsdMicros", "spentUsdMicros"][..]),
+        ("openReservations", &["usdMicros", "reservedAt"][..]),
+        ("foldedReservations", &["banked", "foldedAt"][..]),
+    ] {
+        let Some(g) = env.get(group) else { continue };
+        let g = g.as_object().ok_or_else(|| bad(&format_args!("`{group}` is not a JSON object")))?;
+        let keyed = group != "bySubject";
+        for (name, e) in g {
+            let label = || if keyed { format!("`{group}` entry {name:?} ") } else { format!("a `{group}` entry ") };
+            if keyed && parse_dec(name).is_none_or(|n| n.to_string() != *name) {
+                return Err(bad(&format_args!("`{group}` key {name:?} is not a canonical decimal seq")));
+            }
+            let e = e.as_object().ok_or_else(|| bad(&format_args!("{}is not a JSON object", label())))?;
+            check(e, keys, &label)?;
+            if group == "openReservations" && !e.get("principal").is_some_and(Value::is_string) {
+                return Err(bad(&format_args!("{}`principal` is not a string", label())));
+            }
+        }
+    }
+    Ok(env)
 }
 
 /// A `Map<String, Value>` built entirely from this module's own
@@ -312,7 +361,7 @@ pub(crate) fn resolve_budget(
         }
     }
 
-    let totals = parse_totals(&attrs).map_err(|_| {
+    let totals = totals_object(&attrs).map_err(|_| {
         unconfigured(format!("the budget at {state_path:?}'s `totals` is absent, not JSON, or not an object"))
     })?;
     if json_dec(&totals, "periodStart").is_none() {
@@ -419,7 +468,7 @@ pub(crate) fn reserve(
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
         let ceiling_calls = attr_dec(&attrs, &budget.state_path, "ceilingCalls")?;
@@ -673,7 +722,7 @@ fn reconcile_totals(
             .read_object(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
 
         let seq_key = reservation.seq.to_string();
@@ -1021,7 +1070,7 @@ fn release_reservation(
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
 
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
         let seq_key = seq.to_string();
         let still_open = env
@@ -1341,7 +1390,7 @@ mod tests {
 
     fn read_totals(exec: &WasmtimeExecutor, root: &str, owner: &str) -> Map<String, Value> {
         let attrs = exec.object_get(&format!("{root}/state"), &owner_p(owner)).expect("state readable");
-        parse_totals(&attrs).expect("totals parses")
+        parse_totals(&attrs, "t").expect("totals parses")
     }
 
     fn refused_code(e: &InvokeError) -> &str {
@@ -2016,6 +2065,247 @@ mod tests {
         assert_eq!(refused_code(&r.unwrap_err()), BUDGET_EXHAUSTED);
     }
 
+    // ---- #886: `totals` sub-members stored with the wrong shape fail closed ----
+
+    /// `reserve_with`, but with the whole `totals` envelope supplied (stored as a JSON
+    /// string whose members are real JSON values, as an embedder might write them).
+    fn reserve_totals(t: Value) -> (Result<Reservation, InvokeError>, String, String) {
+        let e = exec();
+        let t = t.to_string();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), Value::from(t.clone()))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER);
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        (r, t, after)
+    }
+
+    /// `base_totals` with `members` merged in.
+    fn totals_with(members: Vec<(&str, Value)>) -> Value {
+        let mut t = base_totals(0);
+        for (k, v) in members {
+            t[k] = v;
+        }
+        t
+    }
+
+    /// Values that are not a decimal-integer string.
+    fn not_decimal_strings() -> Vec<(&'static str, Value)> {
+        vec![
+            ("number", json!(5)),
+            ("unparseable", json!("5e6")),
+            ("signed", json!("-1")),
+            ("empty", json!("")),
+            ("bool", json!(true)),
+            ("null", Value::Null),
+            ("object", json!({"a": "1"})),
+            ("array", json!(["1"])),
+        ]
+    }
+
+    #[test]
+    fn reserve_refuses_a_malformed_root_accrual_member() {
+        for member in ["spentUsdMicros", "reservedUsdMicros", "calls", "lastPeriodSpentUsdMicros"] {
+            for (label, v) in not_decimal_strings() {
+                let case = format!("{member} as {label}");
+                assert_unconfigured_naming(&case, member, reserve_totals(totals_with(vec![(member, v)])));
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_refuses_a_malformed_container_member() {
+        for member in ["bySubject", "openReservations", "foldedReservations"] {
+            for (label, v) in [("string", json!("x")), ("number", json!(5)), ("array", json!([])), ("null", Value::Null)] {
+                let case = format!("{member} as {label}");
+                assert_unconfigured_naming(&case, member, reserve_totals(totals_with(vec![(member, v)])));
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_refuses_a_malformed_by_subject_entry_for_the_caller_or_another_principal() {
+        // "bob" is the caller; "carol" is another principal whose entry reserve never touches.
+        for principal in ["bob", "carol"] {
+            for (label, v) in [("string", json!("x")), ("number", json!(5)), ("array", json!([])), ("null", Value::Null)] {
+                let case = format!("bySubject.{principal} as {label}");
+                let t = totals_with(vec![("bySubject", json!({ principal: v }))]);
+                assert_unconfigured_naming(&case, "bySubject", reserve_totals(t));
+            }
+            for member in ["spentUsdMicros", "reservedUsdMicros", "calls"] {
+                for (label, v) in not_decimal_strings() {
+                    let case = format!("bySubject.{principal}.{member} as {label}");
+                    let t = totals_with(vec![("bySubject", json!({ principal: { member: v } }))]);
+                    assert_unconfigured_naming(&case, "bySubject", reserve_totals(t));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_refuses_a_malformed_open_or_folded_reservation_entry() {
+        let open_ok = || json!({"principal": "carol", "usdMicros": "4", "reservedAt": "999"});
+        let folded_ok = || json!({"estimate": "4", "banked": "4", "foldedAt": "999"});
+        for (label, v) in [("string", json!("x")), ("number", json!(5)), ("array", json!([])), ("null", Value::Null)] {
+            let t = totals_with(vec![("openReservations", json!({"7": v.clone()}))]);
+            assert_unconfigured_naming(&format!("open entry as {label}"), "openReservations", reserve_totals(t));
+            let t = totals_with(vec![("foldedReservations", json!({"7": v}))]);
+            assert_unconfigured_naming(&format!("folded entry as {label}"), "foldedReservations", reserve_totals(t));
+        }
+        for member in ["usdMicros", "reservedAt"] {
+            for (label, v) in not_decimal_strings() {
+                let mut entry = open_ok();
+                entry[member] = v;
+                let t = totals_with(vec![("openReservations", json!({"7": entry}))]);
+                assert_unconfigured_naming(&format!("open.{member} as {label}"), "openReservations", reserve_totals(t));
+            }
+        }
+        for member in ["banked", "foldedAt"] {
+            for (label, v) in not_decimal_strings() {
+                let mut entry = folded_ok();
+                entry[member] = v;
+                let t = totals_with(vec![("foldedReservations", json!({"7": entry}))]);
+                assert_unconfigured_naming(&format!("folded.{member} as {label}"), "foldedReservations", reserve_totals(t));
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_still_admits_absent_accrual_members_and_reads_them_as_zero() {
+        let (r, _, after) = reserve_totals(base_totals(0));
+        r.expect("a first touch with no accrual members is legitimate");
+        let v: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(v["calls"], json!("1"));
+        assert_eq!(v["spentUsdMicros"].as_str().unwrap_or("0"), "0");
+        // Present containers with no entries, and entries with absent members, are fine too.
+        let t = totals_with(vec![
+            ("bySubject", json!({"bob": {}, "carol": {}})),
+            ("openReservations", json!({})),
+            ("foldedReservations", json!({})),
+        ]);
+        reserve_totals(t).0.expect("empty containers / entries read as zero");
+    }
+
+    #[test]
+    fn a_well_formed_envelope_reserves_and_carries_unknown_members_through() {
+        let t = totals_with(vec![
+            ("x", json!("1")),
+            ("calls", json!("2")),
+            ("spentUsdMicros", json!("5")),
+            ("reservedUsdMicros", json!("4")),
+            ("nextLedgerSeq", json!("8")),
+            ("bySubject", json!({
+                "bob": {"spentUsdMicros": "3", "calls": "1", "reservedUsdMicros": "0", "zzz": "kept"},
+                "carol": {"spentUsdMicros": "2", "extra": {"n": 1}},
+            })),
+            ("openReservations", json!({"7": {"principal": "carol", "usdMicros": "4", "reservedAt": "999", "note": "kept"}})),
+            ("foldedReservations", json!({"3": {"estimate": "4", "banked": "4", "foldedAt": "999", "note": "kept"}})),
+        ]);
+        let (r, _, after) = reserve_totals(t);
+        r.expect("a well-formed envelope is admitted");
+        let v: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(v["calls"], json!("3"));
+        assert_eq!(v["spentUsdMicros"], json!("5"));
+        assert_eq!(v["reservedUsdMicros"], json!("14"));
+        assert_eq!(v["x"], json!("1"));
+        assert_eq!(v["bySubject"]["bob"]["zzz"], json!("kept"));
+        assert_eq!(v["bySubject"]["bob"]["spentUsdMicros"], json!("3"));
+        assert_eq!(v["bySubject"]["carol"]["extra"], json!({"n": 1}));
+        assert_eq!(v["openReservations"]["7"]["note"], json!("kept"));
+        assert_eq!(v["foldedReservations"]["3"]["note"], json!("kept"));
+    }
+
+    /// Reserve once against good totals, replace the stored `totals` with `corrupt`
+    /// (the embedder's own write), then reconcile. Returns (result, corrupt string, after).
+    fn reconcile_over(corrupt: Value) -> (Result<(), InvokeError>, String, String) {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let corrupt = corrupt.to_string();
+        let mut attrs = e.object_get("ws/b/state", &owner_p("alice")).expect("state");
+        attrs.insert("totals".to_string(), Value::from(corrupt.clone()));
+        e.object_put("ws/b/state", &owner_p("alice"), attrs, None).expect("embedder write");
+        let res = reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500, FOLD_AFTER);
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        (res, corrupt, after)
+    }
+
+    #[test]
+    fn reconcile_over_a_malformed_envelope_writes_nothing_and_refuses() {
+        let open = json!({"1": {"principal": "bob", "usdMicros": "10", "reservedAt": "1000"}});
+        let cases: Vec<(&str, Value)> = vec![
+            ("root spent as number", json!({"periodStart": "0", "nextLedgerSeq": "2", "spentUsdMicros": 5, "openReservations": open})),
+            ("root reserved as bad string", json!({"periodStart": "0", "nextLedgerSeq": "2", "reservedUsdMicros": "-1", "openReservations": open})),
+            ("bySubject not an object", json!({"periodStart": "0", "nextLedgerSeq": "2", "bySubject": "x", "openReservations": open})),
+            ("other principal's entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "bySubject": {"carol": {"spentUsdMicros": 5}}, "openReservations": open})),
+            ("open entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"principal": "bob", "usdMicros": 10, "reservedAt": "1000"}}})),
+            ("folded entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": open, "foldedReservations": {"9": {"banked": 4, "foldedAt": "999"}}})),
+            ("open entry without principal", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"usdMicros": "10", "reservedAt": "1000"}}})),
+            ("open entry principal not a string", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"principal": 5, "usdMicros": "10", "reservedAt": "1000"}}})),
+            ("periodStart corrupted after resolve", json!({"periodStart": 0, "nextLedgerSeq": "2", "openReservations": open})),
+            ("nextLedgerSeq missing after resolve", json!({"periodStart": "0", "openReservations": open})),
+            ("open seq key non-canonical", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"007": {"principal": "bob", "usdMicros": "10", "reservedAt": "1000"}}})),
+            ("folded seq key not a number", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": open, "foldedReservations": {"x": {"banked": "4", "foldedAt": "999"}}})),
+        ];
+        for (label, corrupt) in cases {
+            let (res, before, after) = reconcile_over(corrupt);
+            match res {
+                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, BUDGET_UNCONFIGURED, "{label}"),
+                other => panic!("{label}: expected budget-unconfigured, got {other:?}"),
+            }
+            assert_eq!(before, after, "{label}: reconcile must not rewrite a malformed totals (the embedder's value survives)");
+        }
+    }
+
+    #[test]
+    fn release_over_a_malformed_envelope_writes_no_totals_but_marks_the_row_first() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let corrupt = json!({"periodStart": "0", "nextLedgerSeq": "2", "spentUsdMicros": 5}).to_string();
+        let mut attrs = e.object_get("ws/b/state", &owner_p("alice")).expect("state");
+        attrs.insert("totals".to_string(), Value::from(corrupt.clone()));
+        e.object_put("ws/b/state", &owner_p("alice"), attrs, None).expect("embedder write");
+        match release(e.ctx(), &b, &r, WALL, 1_500, FOLD_AFTER) {
+            Err(InvokeError::Refused { code, .. }) => assert_eq!(code, BUDGET_UNCONFIGURED),
+            other => panic!("expected budget-unconfigured, got {other:?}"),
+        }
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        assert_eq!(after, corrupt, "release must not rewrite a malformed totals");
+        let row = e.object_get(&format!("ws/b/ledger/{}", r.seq), &owner_p("alice")).expect("row");
+        assert!(row.contains_key("releasedAt"), "row-first order: the row is marked released");
+    }
+
+    #[test]
+    fn a_malformed_bysubject_detail_never_names_a_principal() {
+        let t = json!({"periodStart": "0", "nextLedgerSeq": "1", "bySubject": {"carol-secret": {"spentUsdMicros": 5}}});
+        let (r, _, _) = reserve_totals(t);
+        match r {
+            Err(InvokeError::Refused { detail, .. }) => {
+                assert!(!detail.contains("carol-secret"), "{detail}");
+                assert!(detail.contains("ws/b/state"), "{detail}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reconcile_over_a_well_formed_envelope_carries_unknown_members_through() {
+        let corrupt = json!({
+            "periodStart": "0", "nextLedgerSeq": "2", "spentUsdMicros": "5", "reservedUsdMicros": "10", "x": "kept",
+            "bySubject": {"bob": {"reservedUsdMicros": "10", "zzz": "kept"}},
+            "openReservations": {"1": {"principal": "bob", "usdMicros": "10", "reservedAt": "1000"}},
+        });
+        let (res, _, after) = reconcile_over(corrupt);
+        res.expect("a well-formed envelope reconciles");
+        let v: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(v["spentUsdMicros"], json!("15"));
+        assert_eq!(v["reservedUsdMicros"], json!("0"));
+        assert_eq!(v["x"], json!("kept"));
+        assert_eq!(v["bySubject"]["bob"]["zzz"], json!("kept"));
+    }
+
     // ---- rollover ------------------------------------------------------------
 
     #[test]
@@ -2246,7 +2536,7 @@ mod tests {
                 while !stop2.load(Ordering::Relaxed) {
                     if let Some(attrs) = e2.object_get("ws/b/state", &p) {
                         let etag = object_etag(&attrs);
-                        let mut env = parse_totals(&attrs).expect("totals parses");
+                        let mut env = parse_totals(&attrs, "t").expect("totals parses");
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
                         let mut incoming = BTreeMap::new();
@@ -2762,7 +3052,7 @@ mod tests {
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         let attrs = exec.object_get("ws/b/state", p).expect("state readable");
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs).expect("totals parses");
+        let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let mut incoming = BTreeMap::new();
@@ -2787,7 +3077,7 @@ mod tests {
     fn set_at_if_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         let attrs = exec.object_get("ws/b/state", p).expect("state readable");
         let prev_raw = attrs.str_of("totals").map(String::from).expect("totals present");
-        let mut env = parse_totals(&attrs).expect("totals parses");
+        let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let next_raw = serialize_totals(&env)?;

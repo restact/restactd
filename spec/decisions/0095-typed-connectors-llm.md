@@ -299,6 +299,15 @@ Inside `totals` (a JSON object; each value a decimal-integer string unless noted
 | `openReservations` | host only | `{"<seq>": {"principal", "usdMicros", "reservedAt"}}`: the host's own in-flight reservations, keyed by their row's sequence. It makes the expiry fold implementable without a ledger scan (O(rows) at the moment a runaway caller produces them fastest) and survives the crash the fold exists for. |
 | `foldedReservations` | host only | `{"<seq>": {"estimate", "banked", "foldedAt"}}`: a reservation the fold has moved out of `openReservations`. `estimate` is the originally held figure (audit only); `banked` is what the fold actually moved into `spentUsdMicros` (the row's own settled figure when the row was already terminal, else the estimate). Reconcile and release correct against `banked`, never `estimate`, since the fold already resolved `reservedUsdMicros`. Entries are pruned once older than the fold horizon past `foldedAt`, inside the next totals write of any kind. |
 
+An absent accrual sub-member reads as zero (or empty). A present one of the wrong shape (a decimal
+member that is not a decimal-integer string, a `bySubject`/`openReservations`/`foldedReservations` that
+is not an object, any entry in them that is not an object or whose decimal members are malformed, an
+`openReservations` entry whose `principal` is missing or not a string, or a reservation key that is not a canonical
+decimal-integer string), or a missing or unusable `periodStart` or `nextLedgerSeq`, makes the whole envelope
+`budget-unconfigured` for reserve, fold, reconcile and release alike; the host then
+writes nothing, so it never overwrites the embedder's figures with a value it could not read
+(restactd#886).
+
 **Every writer carries through what it does not own.** A writer that rewrites `totals` reads the
 envelope, changes only the sub-members it is entitled to, and writes back **every other sub-member,
 and every other key inside a `bySubject` entry, verbatim.** A writer that rebuilds the envelope from
