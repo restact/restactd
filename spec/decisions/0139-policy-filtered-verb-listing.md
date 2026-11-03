@@ -342,8 +342,8 @@ Checks:
    decided on their own policy; a paused verb lists like an unpaused one.
 
 Where:
-- **cargo**: a new `host/src/discovery_visibility_tests.rs`, wired from `discovery.rs` by
-  `#[cfg(test)] #[path = "discovery_visibility_tests.rs"] mod visibility_tests;`, covers 1–6 and 8–9,
+- **cargo**: a new `host/src/discovery/visibility_tests.rs`, declared from `discovery.rs` by a
+  plain `#[cfg(test)] mod visibility_tests;`, covers 1–6 and 8–9,
   plus a `ProcessExecutor` cell that `descriptors()` carries the parent's policy. Flip the last block
   of `http_tests.rs::born_private_fresh_upload_is_owner_only`.
 - **black box**: new cells in the existing `scripts/auth-test.sh`, which already runs an HS256 host

@@ -27,7 +27,9 @@ advertises.
 }
 ```
 
-Unauthenticated requests get a redacted view (per-property `default`/`acl`
+Discovery lists only the verbs the caller may read or invoke (or owns), so two
+callers can see different lists; a bad credential gets `401`. Responses vary on
+the identity headers. Descriptors are redacted (per-property `default`/`acl`
 stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
 policy admits serves the full descriptor (a born-private verb's `meta` is
 owner-only, `403` for others).

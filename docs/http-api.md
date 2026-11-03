@@ -476,7 +476,10 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph.
+declared capabilities, and call graph. It lists only the verbs the caller may read, invoke or
+manage, so two callers can see different lists; a credential that fails is refused `401`, and no
+credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
+reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
 
 `service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
 `["application/wasm"]`, plus each source language with a registered runtime (e.g.
@@ -485,7 +488,7 @@ declared capabilities, and call graph.
 upload with `?lang=text/javascript` returns `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
-discovered verb route as a path, `x-restact` carried through. `GET /openapi.json` serves it
+verb route the caller may read or invoke as a path (the same filter as discovery), `x-restact` carried through. `GET /openapi.json` serves it
 unconditionally. A verb that declares `inputSchema`/`outputSchema` has each emitted once under
 `components.schemas` (named from a hash of the route, so bounded by the schema size, not the
 route length) and referenced as `{"$ref": "#/components/schemas/<name>"}` from the request body,
