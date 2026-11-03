@@ -101,6 +101,23 @@ script** — never compiling user source on the host.
    so validation never rejects a verb that would run — at worst it tolerates `import`/`export` (which
    then fail at invoke, as before).
 
+4. **The runner bounds its own loops.** The runner installs a QuickJS interrupt handler that counts
+   its calls (one tick is about 10,000 poll points) and, past `MAX_INTERRUPT_TICKS`, aborts the
+   script and keeps aborting. Script code cannot catch the abort. A tripped bound surfaces as
+   `cpu-budget` (`429`), the code the host already uses for fuel exhaustion; the runner checks a
+   flag the handler sets, once after the run, rather than matching error text. A few QuickJS
+   builtins (the Promise constructor, thenable lookup, `using` disposal) catch the abort without
+   honouring its uncatchable flag and let the script resume. The handler therefore carries a
+   backstop: once it has been called a handful of times after the trip, it traps the instance, and
+   restactd answers that trap with `500`. The bound covers script loops, not every builtin: one
+   that loops natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like)
+   never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
+   its own wall-clock bound; this one stops ordinary runaway loops cleanly before that. The
+   cap sits above the host's per-verb fuel ceiling: `MIN_FUEL_PER_TICK`, the fuel one tick costs on
+   the cheapest measured workload halved, times the cap is at least `DEFAULT_MAX_VERB_FUEL`, and a
+   host unit test pins that product. At the default ceiling the fuel and wall limits therefore
+   fire first.
+
 ## Rationale
 
 - **Interpret > compile, for untrusted source.** Compiling arbitrary uploaded source on the server

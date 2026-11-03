@@ -36,6 +36,9 @@ use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object};
 use bindings::{Guest, InvocationError, Payload};
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use rquickjs::function::Opt;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
@@ -87,11 +90,39 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 
+/// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
+/// ticks is the runner's bound on a runaway script loop, for hosts that meter no fuel. It sits above
+/// the host's per-verb fuel ceiling (`DEFAULT_MAX_VERB_FUEL`, 100G), so under restactd's default
+/// ceiling the fuel and wall limits fire first; a host test pins
+/// `MAX_INTERRUPT_TICKS * MIN_FUEL_PER_TICK >= DEFAULT_MAX_VERB_FUEL`. `MIN_FUEL_PER_TICK` is the
+/// fuel one tick costs on the cheapest workload measured, an empty `while(true){}` (about 504,000
+/// fuel per tick, where a call loop costs several million), halved for margin. As a floor from first
+/// principles, an inline poll costs at least about 8 fuel, so a tick costs at least about 80,000,
+/// and 4e6 * 8e4 = 3.2e11 still reaches the ceiling.
+const MAX_INTERRUPT_TICKS: u32 = 4_000_000;
+const MIN_FUEL_PER_TICK: u64 = 250_000;
+const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_000_000);
+
+/// Handler calls allowed after a trip before the instance is stopped. After a trip each further
+/// call means the script ran about 10,000 more poll points, so a legitimate unwind never gets here.
+const BACKSTOP_CALLS: u32 = 8;
+/// Exit code of the native backstop (tests only; on wasm the instance traps).
+#[cfg(not(target_arch = "wasm32"))]
+const BACKSTOP_EXIT: i32 = 97;
+
 /// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
 /// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
 /// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
 /// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
-fn new_runtime() -> Result<Runtime, InvocationError> {
+/// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
+/// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
+/// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
+/// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
+/// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
+/// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
+/// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
+/// a host with no fuel still needs its own wall-clock bound.
+fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
     rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
@@ -102,7 +133,38 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
     // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
     // only the error shape is coarser (`memory-limit`/507, not `script-error`).
     rt.set_max_stack_size(512 * 1024);
-    Ok(rt)
+    let tripped = Rc::new(Cell::new(false));
+    let flag = tripped.clone();
+    let mut ticks: u32 = 0;
+    let mut after_trip: u32 = 0;
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        ticks = ticks.saturating_add(1);
+        if ticks > max_ticks {
+            flag.set(true);
+        }
+        if flag.get() {
+            after_trip += 1;
+            if after_trip > BACKSTOP_CALLS {
+                backstop();
+            }
+        }
+        flag.get()
+    })));
+    Ok((rt, tripped))
+}
+
+/// Stop the instance: a wasm trap in the component, a distinct process exit natively (the unit
+/// tests run the case in a child process). Never returns.
+fn backstop() -> ! {
+    #[cfg(target_arch = "wasm32")]
+    core::arch::wasm32::unreachable();
+    #[cfg(not(target_arch = "wasm32"))]
+    std::process::exit(BACKSTOP_EXIT);
+}
+
+/// The error a tripped interrupt bound reports; the code the host already maps to 429.
+fn cpu_budget() -> InvocationError {
+    err("cpu-budget", "script CPU budget exhausted")
 }
 
 /// Raise a (catchable) JS exception tagging a host-capability error with its code.
@@ -685,12 +747,17 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
 
 /// Interpret `script` and call its `invoke(input)` with the request input.
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let rt = new_runtime()?;
+    run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)
+}
+
+/// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
+fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
+    let (rt, tripped) = new_runtime(max_ticks)?;
     let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
 
-    ctx.with(|ctx| {
+    let result = ctx.with(|ctx| {
         install_globals(&ctx).map_err(|e| err("script-runtime", e.to_string()))?;
         // Defining `invoke` does not execute it; only the script's top level runs.
         ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
@@ -708,7 +775,12 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 None => Err(err("script-error", caught.to_string())),
             },
         }
-    })
+    });
+    // One check for every path above: a trip wins over whatever the aborted script produced.
+    if tripped.get() {
+        return Err(cpu_budget());
+    }
+    result
 }
 
 /// Compile-only syntax check (ADR-0024): `Module::declare` parses + bytecode-
@@ -718,7 +790,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let rt = new_runtime()?;
+    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS)?;
     let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
@@ -1049,4 +1121,190 @@ mod tests {
         "undefined",
         "unescape",
     ];
+}
+
+/// The interrupt handler's tick cap. The production cap is far too large to hit in a unit
+/// test, so these drive the crate-private seam `run_with_tick_cap(script, input, max_ticks)`, which
+/// `run` and `new_runtime` share (one source for the cap). A tick is one handler call, about
+/// every 10,000 QuickJS poll points.
+#[cfg(test)]
+mod interrupt_tests {
+    use super::{run, run_with_tick_cap, validate, BACKSTOP_EXIT};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CAP: u32 = 20;
+
+    /// Run on a thread with a watchdog, so a broken handler fails fast instead of hanging CI.
+    fn run_capped(script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        let (tx, rx) = mpsc::channel();
+        let script = script.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_with_tick_cap(script.as_bytes(), b"", CAP));
+        });
+        rx.recv_timeout(Duration::from_secs(30)).expect("the script must be cut off, not run forever")
+    }
+
+    fn code(script: &str) -> String {
+        match run_capped(script) {
+            Ok(out) => panic!("expected cpu-budget, script returned {:?}", String::from_utf8_lossy(&out)),
+            Err(e) => e.code,
+        }
+    }
+    #[test]
+    fn infinite_loop_trips_cpu_budget() {
+        assert_eq!(code("function invoke(i){ while(true){} }"), "cpu-budget");
+    }
+
+    #[test]
+    fn trip_is_uncatchable() {
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } catch(e) { return 'swallowed'; } }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn loop_in_finally_trips_cpu_budget() {
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } finally { while(true){} } }"),
+            "cpu-budget"
+        );
+        // The handler stays tripped, so a finally block cannot keep computing and return a value.
+        assert_eq!(
+            code("function invoke(i){ try { while(true){} } finally { var n = 0; for (var k = 0; k < 5000000; k++) n += k; return 'ran'; } }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn loop_after_a_caught_exception_trips_cpu_budget() {
+        assert_eq!(
+            code("function invoke(i){ try { throw new Error('x'); } catch(e) {} while(true){} }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn trip_beats_the_host_error_tag_mapping() {
+        // The uncatchable abort replaces a host-error-tagged exception that was in flight when the
+        // finally started looping, so the result is `cpu-budget`, not the original `forbidden`.
+        assert_eq!(
+            code(
+                "function invoke(i){ try { throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); } \
+                 finally { while(true){} } }"
+            ),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn trip_beats_a_host_error_tag_thrown_after_a_swallowed_trip() {
+        // The Promise constructor swallows the abort (one trip, a short unwind), then the script
+        // throws a host-error-tagged error. Without the final check this surfaces as `forbidden`.
+        assert_eq!(
+            code(
+                "function invoke(i){ new Promise(()=>{ while(true){} }); \
+                 throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }"
+            ),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn a_spinning_arraybuffer_getter_cannot_turn_a_trip_into_ok() {
+        assert_eq!(
+            code("function invoke(i){ Object.defineProperty(globalThis,'ArrayBuffer',{get(){ while(true){} }, configurable:true}); return {a:1}; }"),
+            "cpu-budget"
+        );
+    }
+
+    #[test]
+    fn a_spinning_invoke_getter_is_cpu_budget_not_invalid_input() {
+        assert_eq!(code("Object.defineProperty(globalThis,'invoke',{get(){ while(true){} }});"), "cpu-budget");
+        assert_eq!(code("new Promise(()=>{ while(true){} });"), "cpu-budget");
+    }
+
+    /// Child half of the backstop tests: runs the script in `BACKSTOP_SCRIPT` and, if it ever
+    /// returns, exits 0 (the parent expects `BACKSTOP_EXIT`).
+    #[test]
+    #[ignore]
+    fn backstop_child() {
+        if let Ok(script) = std::env::var("BACKSTOP_SCRIPT") {
+            let _ = run_with_tick_cap(script.as_bytes(), b"", CAP);
+            std::process::exit(0);
+        }
+    }
+
+    /// Run `script` in a child process and return its exit code, killing it after 30 s.
+    fn child_exit(script: &str) -> Option<i32> {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupt_tests::backstop_child", "--ignored", "--nocapture"])
+            .env("BACKSTOP_SCRIPT", script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Builtins that catch the abort without honouring its uncatchable flag let the script resume;
+    /// the handler's backstop must stop the instance.
+    #[test]
+    fn swallowing_builtins_hit_the_backstop() {
+        for (name, script) in [
+            ("Promise constructor", "function invoke(i){ while(true){ new Promise(()=>{ while(true){} }); } }"),
+            ("Promise.try", "function invoke(i){ while(true){ Promise.try(()=>{ while(true){} }); } }"),
+            ("thenable getter", "function invoke(i){ while(true){ Promise.resolve({ get then(){ while(true){} } }); } }"),
+            ("Promise.all iterator", "function invoke(i){ while(true){ Promise.all({ [Symbol.iterator](){ while(true){} } }); } }"),
+            ("Promise.race iterator", "function invoke(i){ while(true){ Promise.race({ [Symbol.iterator](){ while(true){} } }); } }"),
+            ("using", "function invoke(i){ while(true){ try { using x = { [Symbol.dispose](){ while(true){} } }; throw 1; } catch(e){} } }"),
+            ("DisposableStack", "function invoke(i){ while(true){ try { const s = new DisposableStack(); s.defer(()=>{ while(true){} }); s.defer(()=>{ throw 1; }); s.dispose(); } catch(e){} } }"),
+        ] {
+            assert_eq!(child_exit(script), Some(BACKSTOP_EXIT), "{name}: the instance must be stopped");
+        }
+    }
+
+    /// Async functions honour the uncatchable flag, so the run ends with `cpu-budget` and the child
+    /// exits 0. Run in a child so that a regression shows as this test failing, not as the whole
+    /// test binary exiting.
+    #[test]
+    fn async_functions_do_not_need_the_backstop() {
+        assert_eq!(child_exit("function invoke(i){ while(true){ (async () => { while(true){} })(); } }"), Some(0));
+    }
+
+    #[test]
+    fn top_level_loop_trips_cpu_budget() {
+        // The script's top level runs at load, before `invoke` is looked up.
+        assert_eq!(code("while(true){} function invoke(i){ return 'x'; }"), "cpu-budget");
+    }
+
+    #[test]
+    fn finite_work_under_the_cap_is_unaffected() {
+        let out = run_capped("function invoke(i){ var s = 0; for (var k = 0; k < 1000; k++) s += k; return s; }")
+        .expect("a short loop finishes under the cap");
+        assert_eq!(out, b"499500");
+    }
+
+    #[test]
+    fn production_run_still_works() {
+        assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
+    }
+
+    #[test]
+    fn validate_of_a_valid_script_is_unaffected() {
+        assert_eq!(validate(b"function invoke(i){ return 1; }").unwrap(), b"");
+        assert_eq!(validate(b"while(true){}").unwrap(), b"", "validate compiles, never runs");
+    }
 }
