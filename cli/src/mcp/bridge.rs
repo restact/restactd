@@ -106,7 +106,6 @@ pub struct BridgeServer {
     // counts) — an explicit flag rather than `hosts.len() > 1`, since that boolean
     // can't tell "one named host" from "the single default host" apart.
     multi_host: bool,
-    catalog: tokio::sync::RwLock<Option<Catalog>>,
     allow_deploy: bool,
     // `RESTACT_MCP_ALLOW_DATA_WRITES` (M7): gates `put_object`/`delete_object` out of the
     // catalog (layer one — `tools::build_catalog`) and, independently, out of
@@ -173,7 +172,6 @@ impl BridgeServer {
             hosts,
             host_names,
             multi_host,
-            catalog: tokio::sync::RwLock::new(None),
             allow_deploy,
             allow_data_writes,
             page_size,
@@ -440,7 +438,11 @@ impl BridgeServer {
     /// itself rather than fetching discovery twice. This runs BEFORE `docs` is read for
     /// `host_discoveries` below, so a document that resolves on this very call already
     /// enriches the catalog `refresh_catalog` is about to build.
-    async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<(), McpError> {
+    ///
+    /// The catalog is returned, never stored: discovery is per caller (a listing shows
+    /// only what the caller may read or invoke), so a catalog shared across requests
+    /// would hand one caller's private tools to another.
+    async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<Catalog, McpError> {
         let mut fetched = Vec::with_capacity(self.hosts.len());
         for (idx, host) in self.hosts.iter().enumerate() {
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
@@ -478,10 +480,7 @@ impl BridgeServer {
                 schemas: docs[*idx].as_ref().map(|d| &d.schemas),
             })
             .collect();
-        let catalog =
-            tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
-        *self.catalog.write().await = Some(catalog);
-        Ok(())
+        Ok(tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates()))
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
@@ -1008,18 +1007,6 @@ impl BridgeServer {
         crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options).await
     }
 
-    /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
-    /// at all — `call_invoke_verb_impl`'s cheap first look before it pays for a fresh
-    /// discovery fetch.
-    async fn route_kind(&self, host_idx: usize, route: &str) -> restact::route::RouteKind {
-        let guard = self.catalog.read().await;
-        guard
-            .as_ref()
-            .map_or(restact::route::RouteKind::NoMatch, |catalog| {
-                catalog.resolve_route_kind(host_idx, route)
-            })
-    }
-
     /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
     /// `call_tool` BEFORE it ever consults the discovered-verb catalog — same reserved-
     /// name posture as every other built-in (see `tools::RESERVED_NAMES`). Ungated by
@@ -1061,11 +1048,9 @@ impl BridgeServer {
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
         use restact::route::RouteKind;
-        let mut found = self.route_kind(host_idx, &args.route).await;
-        if found == RouteKind::NoMatch {
-            self.refresh_catalog(bearer).await?;
-            found = self.route_kind(host_idx, &args.route).await;
-        }
+        // Kind resolution reads this caller's own discovery, fetched for this call.
+        let catalog = self.refresh_catalog(bearer).await?;
+        let found = catalog.resolve_route_kind(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
             let mut result = CallToolResult::structured_error(
@@ -1326,13 +1311,8 @@ impl ServerHandler for BridgeServer {
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        self.refresh_catalog(bearer.as_deref()).await?;
-        let guard = self.catalog.read().await;
-        let tools = guard
-            .as_ref()
-            .map(|catalog| catalog.tools.clone())
-            .unwrap_or_default();
-        Ok(ListToolsResult::with_all_items(tools)
+        let catalog = self.refresh_catalog(bearer.as_deref()).await?;
+        Ok(ListToolsResult::with_all_items(catalog.tools)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
     }
@@ -1364,15 +1344,8 @@ impl ServerHandler for BridgeServer {
                 .call_builtin_tool_impl(name, params.arguments, bearer)
                 .await?;
             if catalog_changed {
-                // The deploy/delete already happened on the host by this point — a
-                // refresh or notify failure here must NOT fail the tool call itself;
-                // returning an error would just desync the client further (it would
-                // retry or report failure for something that actually succeeded)
-                // without undoing anything on the host. Log to stderr and still return
-                // the success result.
-                if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
-                }
+                // The deploy/delete already happened on the host by this point; the
+                // notification only tells the client to list again.
                 self.announce_tools_changed(&context, name).await;
             }
             return Ok(result.into());
@@ -1384,9 +1357,6 @@ impl ServerHandler for BridgeServer {
                 .await?;
             // A rollback swaps the verb's version, and with it the tool's schema.
             if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
-                if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
-                }
                 self.announce_tools_changed(&context, name).await;
             }
             return Ok(result.into());
@@ -1418,28 +1388,14 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        let entry = {
-            let guard = self.catalog.read().await;
-            guard.as_ref().and_then(|c| c.by_name.get(name).cloned())
-        };
-        let entry = match entry {
-            Some(entry) => entry,
-            None => {
-                // Catalog might just be stale relative to a very recent deploy on the
-                // host (or this is the first call and nothing has populated it yet) —
-                // refresh once and retry before giving up.
-                self.refresh_catalog(bearer).await?;
-                let guard = self.catalog.read().await;
-                match guard.as_ref().and_then(|c| c.by_name.get(name).cloned()) {
-                    Some(entry) => entry,
-                    None => {
-                        return Err(McpError::invalid_params(
-                            format!("unknown tool: {name}"),
-                            None,
-                        ));
-                    }
-                }
-            }
+        // The caller's own discovery, fetched for this call: the host decides per
+        // caller which verbs exist, so nothing is carried between requests.
+        let catalog = self.refresh_catalog(bearer).await?;
+        let Some(entry) = catalog.by_name.get(name).cloned() else {
+            return Err(McpError::invalid_params(
+                format!("unknown tool: {name}"),
+                None,
+            ));
         };
 
         self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
@@ -1518,14 +1474,6 @@ fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
     )
 }
 
-/// The stderr line for a catalog refresh that failed after a deploy or delete.
-fn catalog_refresh_failure_message(tool: &str, err_text: &str) -> String {
-    format!(
-        "restact mcp: catalog refresh after '{tool}' failed: {}",
-        restact::output::sanitize_line(err_text)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1544,14 +1492,6 @@ mod tests {
     fn the_template_discovery_failure_line_cleans_a_hostile_error() {
         assert_one_clean_line(&template_discovery_failure_message(
             "h",
-            "\x1b[31m\nrestact mcp: FORGED",
-        ));
-    }
-
-    #[test]
-    fn the_catalog_refresh_failure_line_cleans_a_hostile_error() {
-        assert_one_clean_line(&catalog_refresh_failure_message(
-            "deploy",
             "\x1b[31m\nrestact mcp: FORGED",
         ));
     }
@@ -3112,7 +3052,6 @@ mod tests {
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
-        server.refresh_catalog(None).await.unwrap();
 
         let result = server
             .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
@@ -3123,6 +3062,41 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[1].path, "/v1/demo:shout");
+    }
+
+    /// Discovery is per caller: the catalog one caller's `tools/list` builds is never
+    /// consulted for another caller's call. Alice's discovery lists `demo:shout`; bob's
+    /// lists nothing, so bob invoking it is an unknown route, not alice's tool run
+    /// under bob's token.
+    #[tokio::test]
+    async fn the_catalog_is_not_shared_across_callers() {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "HI!"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let _alice = server.refresh_catalog(Some("alice")).await.unwrap();
+
+        let err = server
+            .call_invoke_verb_impl(invoke_args("demo:shout", None), Some("bob"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown route"), "{}", err.message);
     }
 
     /// A route the host's discovery doesn't list even after re-discovery is a clean
