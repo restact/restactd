@@ -36,6 +36,9 @@ use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object};
 use bindings::{Guest, InvocationError, Payload};
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use rquickjs::function::Opt;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
@@ -87,11 +90,26 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 
+/// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
+/// ticks is the runner's own bound on a runaway script, for hosts that meter no fuel. It sits above
+/// the host's per-verb fuel ceiling (`DEFAULT_MAX_VERB_FUEL`, 100G), so under restactd the fuel and
+/// wall limits always fire first and this never preempts them; a host test pins
+/// `MAX_INTERRUPT_TICKS * MIN_FUEL_PER_TICK >= DEFAULT_MAX_VERB_FUEL`. `MIN_FUEL_PER_TICK` is a
+/// lower bound on the wasm fuel one tick costs, measured on the cheapest loop, an empty
+/// `while(true){}` (about 504,000 fuel per tick, where a call loop costs several million), then
+/// halved for margin.
+const MAX_INTERRUPT_TICKS: u32 = 4_000_000;
+const MIN_FUEL_PER_TICK: u64 = 250_000;
+const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_000_000);
+
 /// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
 /// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
 /// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
 /// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
-fn new_runtime() -> Result<Runtime, InvocationError> {
+/// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
+/// script uncatchably and keeps doing so, and sets the returned flag so the caller reports
+/// `cpu-budget` rather than whatever error the abort surfaced as.
+fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
     rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
@@ -102,7 +120,22 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
     // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
     // only the error shape is coarser (`memory-limit`/507, not `script-error`).
     rt.set_max_stack_size(512 * 1024);
-    Ok(rt)
+    let tripped = Rc::new(Cell::new(false));
+    let flag = tripped.clone();
+    let mut ticks: u32 = 0;
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        ticks = ticks.saturating_add(1);
+        if ticks > max_ticks {
+            flag.set(true);
+        }
+        flag.get()
+    })));
+    Ok((rt, tripped))
+}
+
+/// The error a tripped interrupt bound reports; the code the host already maps to 429.
+fn cpu_budget() -> InvocationError {
+    err("cpu-budget", "script CPU budget exhausted")
 }
 
 /// Raise a (catchable) JS exception tagging a host-capability error with its code.
@@ -685,7 +718,12 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
 
 /// Interpret `script` and call its `invoke(input)` with the request input.
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let rt = new_runtime()?;
+    run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)
+}
+
+/// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
+fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
+    let (rt, tripped) = new_runtime(max_ticks)?;
     let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
@@ -693,13 +731,16 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
     ctx.with(|ctx| {
         install_globals(&ctx).map_err(|e| err("script-runtime", e.to_string()))?;
         // Defining `invoke` does not execute it; only the script's top level runs.
-        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| {
+            if tripped.get() { cpu_budget() } else { err("script-error", e.to_string()) }
+        })?;
         let invoke: Function = ctx
             .globals()
             .get("invoke")
             .map_err(|_| err("invalid-input", "script must define a function `invoke(input)`"))?;
         match invoke.call::<_, Value>((input,)).catch(&ctx) {
-            Ok(ret) => value_to_bytes(&ctx, ret),
+            _ if tripped.get() => Err(cpu_budget()),
+            Ok(ret) => value_to_bytes(&ctx, ret).map_err(|e| if tripped.get() { cpu_budget() } else { e }),
             // An UNCAUGHT host-capability error surfaces with its original code
             // (property-final → 409, forbidden → 403); a script-level throw — incl.
             // a host error the script caught and replaced — is a generic script-error.
@@ -718,7 +759,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let rt = new_runtime()?;
+    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS)?;
     let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
