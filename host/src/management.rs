@@ -70,6 +70,30 @@ pub(crate) struct UploadParams {
 /// host's own deploy-time policy.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
+/// Parse `RESTACT_MAX_ROUTE_BYTES` (#862): unset = 1024; else a plain positive decimal integer.
+pub(crate) fn parse_max_route_bytes(v: Option<&std::ffi::OsStr>) -> Result<usize, String> {
+    let Some(v) = v else { return Ok(1024) };
+    let bad = |why: &str| format!("RESTACT_MAX_ROUTE_BYTES{why}; set it to a positive integer (bytes), or unset it for 1024");
+    let s = v.to_str().ok_or_else(|| bad(" is not valid UTF-8"))?;
+    match s.parse::<usize>() {
+        Ok(n) if n > 0 && s.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+        _ => Err(bad(&format!("={s} is not a positive integer"))),
+    }
+}
+
+/// The route bound (#862), in decoded UTF-8 bytes of the longer of the request route and its stored (`{x}` -> `{id}`) form: every discovery surface repeats the
+/// route. Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to
+/// stored verbs, reads or deletes, so an over-long stored verb still loads and can go.
+fn route_len(route: &str) -> usize {
+    route.len().max(crate::registry::canonical_route(route).len())
+}
+
+fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
+    let max = state.max_route_bytes;
+    let n = route_len(route);
+    (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
+}
+
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
@@ -713,6 +737,9 @@ async fn upload_module_inner(
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
+    }
+    if let Some(resp) = route_too_long(&state, &p.verb) {
+        return resp;
     }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
@@ -1470,6 +1497,7 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
+        || (put_code && route_too_long(state, route).is_some())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
@@ -1513,6 +1541,12 @@ fn property_op_locked(
     // before any lookup, so no spelling can alias another's registration.
     if non_canonical_object_path(route) {
         return non_canonical_problem(route);
+    }
+    // #862: PUT :code / PUT :policy shadow-create a registration at the concrete route.
+    if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
+        if let Some(resp) = route_too_long(state, route) {
+            return resp;
+        }
     }
     // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
     // root deploy: operator-only on an auth host. Decided before the existence

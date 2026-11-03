@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test and `make check-lanes` (the suite-lane manifest). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest) and `make otel-tests-test` (the otel job's test selection). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -39,7 +39,7 @@
 #                              RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in three concurrent lanes.
 #   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
-#   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
+#   otel           arc-restact heavy, needs lint-test: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
@@ -74,6 +74,12 @@ on:
     # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      lanes:
+        # A soak of RESTACT_LANES=3 without flipping the repository variable for every PR (restact#872).
+        description: "RESTACT_LANES for the suites step: 1 or 3 (empty = the RESTACT_CI_LANES variable, else 1)"
+        type: string
+        default: ''
 
 # Least privilege: every job only reads the repo (checkout). No job pushes, comments or
 # publishes; release.yml and docker.yml carry their own, wider grants.
@@ -272,6 +278,8 @@ jobs:
         run: make ci-classify-test
       - name: suite lanes manifest check
         run: make check-lanes
+      - name: otel job selection self-test
+        run: make otel-tests-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
@@ -333,11 +341,20 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       # Only main saves (restact#367). A PR restores main's entry but never saves its own: a PR-scoped
       # cache is visible to that PR alone, yet counts against the 10 GB repo cap and evicted main's
-      # entries, so the next PR ran cold. Main's five entries (~6 GB) fit the cap.
+      # entries, so the next PR ran cold. The cap is tight: the repo held 9.19 GiB at last count, and each JS-runner entry adds ~200 MB of WASI SDK.
+      # The runner and example crates sit outside the Cargo workspace with their own target/, so each
+      # job lists the ones it builds under `workspaces:` (restact#875). The key hashes each listed
+      # workspace's Cargo.lock. Only third-party dependency artifacts are kept (rust-cache's default
+      # cache-workspace-crates: false): each workspace's own crates, the runners included, are
+      # recompiled every run, and cargo's fingerprints cover changed sources.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
       # clippy below reuses the wasmtime metadata it builds.
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
@@ -382,6 +399,9 @@ jobs:
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
         run: make sdk-package-check
+      # The verb templates and the marked whole-crate blocks of docs/guides/rust.md built against the in-tree SDK (restactd#925).
+      - name: Rust guide snippets and verb templates compile
+        run: make check-rust-snippets
       # The four publishable crates packaged for real on a scratch copy of the checkout (publish = false stripped
       # there): file lists, .crate sizes and the wit/migrations/README rules of scripts/release/package-check.sh. Uploads nothing.
       - name: crates package cleanly (restact#485)
@@ -439,10 +459,29 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-sdk -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -470,7 +509,7 @@ jobs:
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
       # restactd's whole suite, once, with every artifact above built and required (restact#366).
-      # scripts/ci/host-tests.sh owns the --test-threads pins; a unit failure stops the suites
+      # scripts/ci/thread-pins.sh (shared by host-tests.sh and otel-tests.sh) owns the --test-threads pins; a unit failure stops the suites
       # behind it. `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         run: scripts/ci/host-tests.sh
@@ -485,7 +524,7 @@ jobs:
       - name: black-box suites (scripts/ci/lanes.sh)
         timeout-minutes: 55
         env:
-          RESTACT_LANES: ${{ vars.RESTACT_CI_LANES || '1' }}
+          RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
@@ -576,10 +615,14 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -659,10 +702,14 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
@@ -767,18 +814,24 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
       - name: Install cargo-component
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      - name: host tests (--features otel, JS required)
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
+      # Only what the feature adds: the otel-only lib tests (diff of two --list runs) and the host/tests
+      # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
+      - name: host tests (--features otel, narrowed, JS required)
+        run: scripts/ci/otel-tests.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

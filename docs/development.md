@@ -78,6 +78,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
+| `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
@@ -228,6 +229,20 @@ run only when the change touches what they test.
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job.
 
+The otel job runs only what the feature adds, not the whole suite a second time.
+[`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
+
+- the lib tests that exist with `--features otel` and not without it (the diff of two
+  `--lib -- --list` runs, computed each time, so a new otel-only test is picked up by construction and
+  an empty diff fails the job), plus the `telemetry::` and `spans_tests::` modules whole;
+- each `host/tests` binary (about 69) whose source mentions `otel` in any case, every `adr0100_*`
+  binary, and every binary that uses a helper module (a dir with no `main.rs`, such as `support/`)
+  that mentions it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
+
+Every other test already runs without the feature in `host-tests.sh`, and `clippy --features otel
+--all-targets` compiles every target under it. `make ci-otel` runs the same script, and
+`make otel-tests-test` (a static gate) self-tests the binary selection.
+
 ### Suite lanes
 
 The `suites` job runs every black-box suite through one script,
@@ -255,7 +270,7 @@ adds a warning (a likely sign of CPU starvation of the host under the shared pod
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
 Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at
-least five `workflow_dispatch` soaks of `ci.yml` with the variable set to `3`: every run green, no 408
+least five `workflow_dispatch` soaks of `ci.yml` with its `lanes` input set to `3` (`gh workflow run ci.yml -f lanes=3`; the input wins over the variable for that run only): every run green, no 408
 warning, and cgroup throttling per wall-clock no worse than the serial run. Then set the variable to
 `3` in the repository settings; setting it back to `1` (or deleting it) is the rollback, with no commit.
 

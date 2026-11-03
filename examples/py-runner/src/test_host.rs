@@ -27,6 +27,7 @@ pub fn call(func: &'static str, args: &[&str]) -> Call {
 struct State {
     calls: Vec<Call>,
     text: Option<String>,
+    json: Option<String>,
     error: Option<(String, String)>,
 }
 
@@ -42,6 +43,17 @@ pub fn take_calls() -> Vec<Call> {
 /// Make every `option<string>` import on this thread return `v`.
 pub fn set_text(v: Option<&str>) {
     STATE.with(|s| s.borrow_mut().text = v.map(str::to_string));
+}
+
+/// Make `object::get` / `object::get_at` return a `json` property-value carrying exactly `v`
+/// (verbatim, so a test can hand the runner text it cannot parse). Takes precedence over `set_text`.
+pub fn set_json(v: Option<&str>) {
+    STATE.with(|s| s.borrow_mut().json = v.map(str::to_string));
+}
+
+fn pv_out() -> Option<crate::bindings::rest_act::plugin::object::PropertyValue> {
+    use crate::bindings::rest_act::plugin::object::PropertyValue;
+    STATE.with(|s| s.borrow().json.clone()).map(PropertyValue::Json).or_else(|| text().map(PropertyValue::Text))
 }
 
 /// Make every `result<_, invocation-error>` import on this thread fail with this error.
@@ -161,7 +173,7 @@ pub mod object {
     }
     pub fn get(name: &str) -> Option<PropertyValue> {
         rec("object::get", vec![name.to_string()]);
-        text().map(PropertyValue::Text)
+        super::pv_out()
     }
     pub fn set(name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set", vec![name.to_string(), pv(value)]);
@@ -177,7 +189,7 @@ pub mod object {
     }
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
-        text().map(PropertyValue::Text)
+        super::pv_out()
     }
     pub fn set_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);

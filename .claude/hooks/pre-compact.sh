@@ -36,7 +36,7 @@ AGE=$(handoff_age "$HANDOFF")
 if [ -z "$AGENT" ] && [ "$AGE" -gt "$HANDOFF_MAX_AGE" ]; then
   mkdir -p "$SNAP/.gate"
   [ -e "$STREAK" ] || touch "$STREAK"
-  BLOCKED=$(( $(date +%s) - $(stat -c %Y "$STREAK") ))
+  BLOCKED=$(( $(date +%s) - $(file_mtime "$STREAK") ))
   if [ "$BLOCKED" -le "$MAX_BLOCK" ]; then
     echo "Auto-compaction held: this session's handoff $(rel "$ROOT" "$HANDOFF") is ${AGE}s old (limit ${HANDOFF_MAX_AGE}s). The session is told via a PostToolUse reminder; compaction retries, and proceeds anyway after ${MAX_BLOCK}s." >&2
     exit 2

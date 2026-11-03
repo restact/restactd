@@ -10,7 +10,9 @@
 #   restact-conformance-v<V>-<T>.tar.gz     for the three targets (x86_64-unknown-linux-gnu,
 #                                           aarch64-unknown-linux-gnu, aarch64-apple-darwin)
 #   restactd-runners-v<V>.tar.gz            (packed once, by package.sh --product restactd-runners)
-# --x86-only expects the x86_64 linux archives and the runners only: the private repository's dry run,
+#   restactd-docs-v<V>.tar.gz               the built docs site, and its .sha256 beside it
+#   restactd-docs-v<V>.tar.gz.sha256        (the release workflow's docs job, docs-tarball.sh)
+# --x86-only expects the x86_64 linux archives and the runners only, not the docs files (the docs job is skipped there): the private repository's dry run,
 # where the aarch64 and macOS legs are skipped. A checksums.txt from an earlier run is replaced.
 # Failure: exit 1, `checksums: <reason>` on stderr, no checksums.txt written. Usage: exit 2.
 set -u
@@ -19,8 +21,8 @@ export LC_ALL=C
 die() { printf 'checksums: %s\n' "$*" >&2; exit 1; }
 usage() { printf 'usage: checksums.sh [--x86-only] ASSETS_DIR VERSION\n' >&2; exit 2; }
 
-TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
-if [ "${1:-}" = --x86-only ]; then TARGETS="x86_64-unknown-linux-gnu"; shift; fi
+TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin" DOCS=1
+if [ "${1:-}" = --x86-only ]; then TARGETS="x86_64-unknown-linux-gnu" DOCS=0; shift; fi
 [ $# -eq 2 ] || usage
 DIR="$1" VERSION="$2"
 
@@ -33,6 +35,7 @@ case "$VERSION" in *[![:print:]]*) die "the version is not a version" ;; esac
 
 WANT="$(
   printf 'restactd-runners-v%s.tar.gz\n' "$VERSION"
+  if [ "$DOCS" = 1 ]; then printf 'restactd-docs-v%s.tar.gz\nrestactd-docs-v%s.tar.gz.sha256\n' "$VERSION" "$VERSION"; fi
   for t in $TARGETS; do
     for p in restactd restactd-full restact restact-conformance; do printf '%s-v%s-%s.tar.gz\n' "$p" "$VERSION" "$t"; done
   done

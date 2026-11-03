@@ -1413,6 +1413,14 @@ async fn serve(
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check");
     }
+    // restactd#862: the route length bound; a bad value refuses boot before the store opens.
+    let max_route_bytes = match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
     // refuses boot, with the other env checks, before the store opens.
     let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
@@ -1943,6 +1951,7 @@ async fn serve(
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
+        max_route_bytes,
         host_allowlist,
         cors_origins: cors_origins.clone(),
         // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to
@@ -2221,6 +2230,8 @@ async fn serve(
                     "warning: {flipped} same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them"
                 );
             }
+            // Last, so a reader that sees it has seen the warning (the tests wait on it).
+            tracing::debug!(target: telemetry::facade::TARGET_BOOT, "precedence count finished: {flipped}");
         }
     });
     println!("REST:ACT host on http://{bound_addr}");

@@ -344,6 +344,46 @@ typed_query_matrix() {
   [ "$g" = "$want" ] && ok "[$p] probe: rows arrive in the D4 rank order" || bad "[$p] probe order — wanted $want, got $g"
 }
 
+# A query's ordering column never discloses a value the caller cannot read. Needs the
+# HS256 helpers (mint) and a host started with RESTACT_JWT_SECRET. $1 = backend label.
+order_scope_leg() {
+  local p="$1" A BOB g
+  A=(-H "Authorization: Bearer $(mint alice)"); BOB=(-H "Authorization: Bearer $(mint bob)")
+  local JSON=(-X PUT -H 'Content-Type: application/json')
+  local SEC="0-stale-secret-4b2e"
+  # `body` stays readable so a row survives when m is hidden (a row with an empty readable map is dropped)
+  local PUB='"$policy":{"read":["public"]}'
+  say "[$p] An ordering column never discloses a value the caller cannot read"
+  code "[$p] deploy q:ord as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:ord&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "[$p] declare ordo:decl (the verb that carries the declarations)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=ordo:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+
+  # (a) the declared owner-only ACL: orderValue is the path, rows in path order (restact#261).
+  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  code "[$p] alice seeds ordo/1 (m=b)"  204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
+  code "[$p] alice seeds ordo/2 (m=secret)" 204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
+  code "[$p] alice seeds ordo/3 (m=z)"  204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
+  case "$g" in *'"orderValue":"ordo/1"'*'"orderValue":"ordo/2"'*'"orderValue":"ordo/3"'*) ok "[$p] owner-only P: orderValue is the path, in path order";; *) bad "[$p] owner-only P: wanted path-valued orderValue in path order, got '$g'";; esac
+
+  # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
+  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *'"m"'*) bad "[$p] shared P: precondition, a row shows m: '$g'";; *) ok "[$p] shared P: precondition, no row shows m";; esac
+  case "$g" in *"$SEC"*) bad "[$p] shared P: bob's verb query discloses the stale instance value: '$g'";; *) ok "[$p] shared P: no stale value in bob's verb page";; esac
+  case "$g" in *'"path":"ordo/1"'*'"path":"ordo/2"'*'"path":"ordo/3"'*) ok "[$p] shared P: verb rows in path order";; *) bad "[$p] shared P: verb rows must be in path order, got '$g'";; esac
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","descending":true,"limit":10}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] shared P desc: verb page discloses the stale value: '$g'";; *) ok "[$p] shared P desc: no stale value";; esac
+  case "$g" in *'"path":"ordo/3"'*'"path":"ordo/2"'*'"path":"ordo/1"'*) ok "[$p] shared P desc: path order reversed";; *) bad "[$p] shared P desc: wanted ordo/3,2,1, got '$g'";; esac
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":1}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] shared P: the one-row page discloses the stale value: '$g'";; *) ok "[$p] shared P: the one-row page carries no stale value";; esac
+  case "$g" in *'"path":"ordo/1"'*) ok "[$p] shared P: the one-row page is ordo/1";; *) bad "[$p] shared P: the one-row page must be ordo/1, got '$g'";; esac
+  # Guard: an instance-scope public P still orders (the column is not dropped needlessly).
+  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *'"path":"ordo/2"'*'"path":"ordo/1"'*'"path":"ordo/3"'*) ok "[$p] public instance P: rows ordered by m";; *) bad "[$p] public instance P: wanted ordo/2,1,3 (m order), got '$g'";; esac
+}
+
 matrix "inproc"
 typed_query_matrix "inproc"
 cap_leg
@@ -415,6 +455,8 @@ if command -v openssl >/dev/null 2>&1; then
   nbody "bob's prefix=vault/ listing omits vault/1"             '"path":"vault/1"' "${BOB[@]}" "$B/v1?prefix=vault/"
   nbody "bob's prefix=vault/ listing omits vault/2"             '"path":"vault/2"' "${BOB[@]}" "$B/v1?prefix=vault/"
   body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/v1?prefix=vault/"
+
+  order_scope_leg "inproc"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
@@ -434,12 +476,17 @@ code "[worker] the server still lists (it holds the key in memory)" 200 "$B/v1?p
 code "[worker] and still accepts its own earlier token"             200 "$B/v1?pageSize=1&pageToken=$ITOK"
 KEEP_DATA=1 start_host RESTACT_ISOLATION=process || exit 1
 if [ -f "$KEYFILE" ]; then
-  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
-  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(stat -c %a "$KEYFILE"), want 600"
+  [ "$(file_size "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
+  [ "$(file_mode "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(file_mode "$KEYFILE"), want 600"
 else
   bad "[worker] a restart must re-create $KEYFILE"
 fi
 qbody "[worker] after the restart q:one answers again" '"objects"' q:one '{"prefix":"t/rows/","limit":2}'
+
+if command -v openssl >/dev/null 2>&1; then
+  start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
+  order_scope_leg "isolation"
+fi
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
