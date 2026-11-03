@@ -59,7 +59,8 @@ To serve several clients over the network instead, set `RESTACT_MCP_LISTEN` (see
 
 ## What the agent gets
 
-**One tool per verb.** Each verb in the discovery document becomes a tool. A function is called
+**One tool per verb.** Each verb the server lists for the caller becomes a tool. The server lists a
+verb only to a caller who may read or invoke it, so two callers can see different tools. A function is called
 with `GET /v1/<object>:<verb>` and an action with `POST`. A tool's input and output schemas come
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
 describes the route, and otherwise accept any object. Functions are marked read-only, since the
@@ -216,6 +217,8 @@ the MCP connection.
   `RESTACT_MCP_HOST_URL`.
 - **The agent cannot see a verb it just deployed.** The client cached the tool list. Have the agent
   call it through `invoke_verb`.
+- **A verb is deployed but has no tool.** The server does not list it for this caller's token.
+  `invoke_verb` can still call it, and the server decides whether the caller may.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or

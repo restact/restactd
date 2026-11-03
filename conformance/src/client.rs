@@ -123,6 +123,8 @@ pub struct Resp {
     pub csp: Option<String>,
     /// `Cache-Control` (ADR-0109 D2: every grants response is `no-store`).
     pub cache_control: Option<String>,
+    /// Every `Vary` header value, joined with `, `.
+    pub vary: Option<String>,
     pub body: String,
 }
 
@@ -215,8 +217,10 @@ impl Client {
         let nosniff = hdr("x-content-type-options");
         let csp = hdr("content-security-policy");
         let cache_control = hdr("cache-control");
+        let vary_values: Vec<&str> = resp.headers().get_all("vary").iter().filter_map(|v| v.to_str().ok()).collect();
+        let vary = if vary_values.is_empty() { None } else { Some(vary_values.join(", ")) };
         let body = resp.body_mut().read_to_string().unwrap_or_default();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, body })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, body })
     }
 }
 
