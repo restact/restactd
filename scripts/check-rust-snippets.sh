@@ -11,8 +11,8 @@
 #      comment is invisible in rendered markdown. Unmarked blocks are fragments and are skipped.
 # A rust fence that contains `export_verb!` without a valid marker, a line that mentions `verb-crate`
 # but is not a valid marker, and an unterminated fence all fail the check with file:line.
-# Each snippet becomes its own cdylib crate depending on the SDK by path (serde_json is added only
-# when the snippet uses it), with sdk/rust/Cargo.lock copied in. Built from the repo root so
+# Each snippet becomes its own cdylib crate depending on the SDK by path (serde_json is added only to templates that use it),
+# with sdk/rust/Cargo.lock copied in. Built from the repo root so
 # rust-toolchain.toml applies, with RUSTFLAGS=-D warnings, into target/check-rust-snippets.
 # Nothing is uploaded or run.
 set -euo pipefail
@@ -25,7 +25,7 @@ export RUSTFLAGS="-D warnings"
 
 sysroot=$(rustc --print sysroot)
 [ -d "$sysroot/lib/rustlib/wasm32-wasip2" ] || {
-  echo "check-rust-snippets: the wasm32-wasip2 target is not installed; run: rustup target add wasm32-wasip2"
+  echo "check-rust-snippets: the wasm32-wasip2 target is not installed; run: rustup target add wasm32-wasip2" >&2
   exit 1
 }
 rm -rf "$gen"
@@ -56,7 +56,7 @@ for p in sorted(glob.glob(os.path.join(tdir, "*.rs"))):
 
 guide = open(os.path.join(root, GUIDE)).read().split("\n")
 MARK = re.compile(r"\s*<!--\s*verb-crate:\s*([a-z][a-z-]*(?:\s*,\s*[a-z][a-z-]*)*)?\s*-->\s*$")
-FENCE = re.compile(r"(\s*)```rust\s*$")
+FENCE = re.compile(r"(\s*)```(?:rust|rs)\s*$")
 marked = set()  # fence line indexes that carry a valid marker
 for i, line in enumerate(guide):
     if "verb-crate" in line:
@@ -98,7 +98,7 @@ with open(os.path.join(gen, "index.tsv"), "w") as idx:
         d = os.path.join(gen, name)
         os.makedirs(d + "/src")
         fl = ", features = [" + ", ".join('"%s"' % f for f in feats) + "]" if feats else ""
-        sj = 'serde_json = "1"\n' if "serde_json" in src else ""
+        sj = 'serde_json = "1"\n' if label.startswith("plugins/") and "serde_json" in src else ""
         open(d + "/Cargo.toml", "w").write(
             f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n\n'
             f'[dependencies]\nrestact-sdk = {{ path = "{root}/sdk/rust"{fl} }}\n{sj}\n'
