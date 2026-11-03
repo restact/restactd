@@ -46,3 +46,8 @@ zizmor = "1.31.1"
 # block, zizmor audits the workflows for security issues. CI installs zizmor with taiki-e/install-action
 # (`tool: zizmor@...`) and actionlint from its release tarball (ACTIONLINT_VERSION + sha256 in ci.yml);
 # scripts/ci/test-bootstrap.sh fails if either differs from the pin here.
+
+# wasm-tools: `make sdk-abi-check` diffs its `component wit` output against sdk/rust/abi-golden/, so one
+# version for everyone. `mise install` fetches this version's release binary; scripts/bootstrap.sh installs
+# the same version with cargo (--locked) when it is not already on PATH.
+wasm-tools = "1.262.0"
