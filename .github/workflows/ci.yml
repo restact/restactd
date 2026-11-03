@@ -333,11 +333,12 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       # Only main saves (restact#367). A PR restores main's entry but never saves its own: a PR-scoped
       # cache is visible to that PR alone, yet counts against the 10 GB repo cap and evicted main's
-      # entries, so the next PR ran cold. Main's five entries (~6 GB) fit the cap.
-      # The runner and example crates sit outside the Cargo workspace with their own target/, so
-      # each job lists the ones it builds under `workspaces:`: dependency artifacts (rquickjs, monty,
-      # wit-bindgen) restore, and the key hashes each listed workspace's Cargo.lock (restact#875).
-      # The final .wasm is pruned and relinked each run; cargo fingerprints rebuild changed sources.
+      # entries, so the next PR ran cold. The cap is tight: the repo held 9.19 GiB at last count, and each JS-runner entry adds ~200 MB of WASI SDK.
+      # The runner and example crates sit outside the Cargo workspace with their own target/, so each
+      # job lists the ones it builds under `workspaces:` (restact#875). The key hashes each listed
+      # workspace's Cargo.lock. Only third-party dependency artifacts are kept (rust-cache's default
+      # cache-workspace-crates: false): each workspace's own crates, the runners included, are
+      # recompiled every run, and cargo's fingerprints cover changed sources.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
@@ -346,20 +347,6 @@ jobs:
             . -> target
             examples/js-runner -> target
             examples/py-runner -> target
-            examples/demo -> target
-            examples/render-html -> target
-            examples/render-pdf -> target
-            examples/obj-probe -> target
-            examples/obj-remove-probe -> target
-            examples/identity-probe -> target
-            examples/word-count -> target
-            examples/summarize -> target
-            examples/lifecycle-hook -> target
-            examples/netizen -> target
-            examples/word-count-sdk -> target
-            examples/summarize-sdk -> target
-            examples/clock-probe-sdk -> target
-            examples/obj-probe-sdk -> target
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
       # clippy below reuses the wasmtime metadata it builds.
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
@@ -457,10 +444,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
-      # The runner and example crates sit outside the Cargo workspace with their own target/, so
-      # each job lists the ones it builds under `workspaces:`: dependency artifacts (rquickjs, monty,
-      # wit-bindgen) restore, and the key hashes each listed workspace's Cargo.lock (restact#875).
-      # The final .wasm is pruned and relinked each run; cargo fingerprints rebuild changed sources.
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
@@ -468,6 +452,21 @@ jobs:
           workspaces: |
             . -> target
             examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-sdk -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -601,10 +600,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
-      # The runner and example crates sit outside the Cargo workspace with their own target/, so
-      # each job lists the ones it builds under `workspaces:`: dependency artifacts (rquickjs, monty,
-      # wit-bindgen) restore, and the key hashes each listed workspace's Cargo.lock (restact#875).
-      # The final .wasm is pruned and relinked each run; cargo fingerprints rebuild changed sources.
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
@@ -691,10 +687,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
-      # The runner and example crates sit outside the Cargo workspace with their own target/, so
-      # each job lists the ones it builds under `workspaces:`: dependency artifacts (rquickjs, monty,
-      # wit-bindgen) restore, and the key hashes each listed workspace's Cargo.lock (restact#875).
-      # The final .wasm is pruned and relinked each run; cargo fingerprints rebuild changed sources.
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
@@ -806,10 +799,14 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
+      # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            examples/js-runner -> target
       - name: Install cargo-component
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
