@@ -101,7 +101,7 @@ fi
 if [ -z "${RESTACT_TEST_BOOTSTRAP_MUTANT:-}" ]; then
   mut=$(mktemp -d "${TMPDIR:-/tmp}/test-bootstrap.XXXXXX")
   sed 's#"aqua:nextest-rs/nextest/cargo-nextest"#cargo-nextest#' "$B" > "$mut/bootstrap.sh"
-  if RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/bootstrap.sh" bash "$0" >"$mut/out" 2>&1; then
+  if RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/bootstrap.sh" bash scripts/ci/test-bootstrap.sh >"$mut/out" 2>&1; then
     bad "a bootstrap.sh installing the bare cargo-nextest name passed this test"
   else ok "a bootstrap.sh installing the bare cargo-nextest name fails this test"; fi
   rm -rf "$mut"
