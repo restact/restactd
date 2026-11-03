@@ -630,10 +630,21 @@ const BOOT_LINE: &str = "1 same-level pattern pairs are won by the leftmost lite
 #[test]
 fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {
     require_js!();
+    // The count runs off the serving path; a debug marker says it finished (the line precedes it).
+    let env = [("RESTACT_LOG", "warn,restactd=info,restact.=info,restact.boot=debug")];
+    let wait_count = |h: &Host, n: u32| {
+        let marker = format!("precedence count finished: {n}");
+        let end = Instant::now() + Duration::from_secs(120);
+        while !h.output().contains(&marker) {
+            assert!(Instant::now() < end, "the precedence count never finished:\n{}", h.output());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let flip = private_tempdir::private_tempdir();
     seed_crossed_pair(flip.path(), true);
-    let h = boot(flip.path(), &[]);
+    let h = boot(flip.path(), &env);
     assert!(h.healthy());
+    wait_count(&h, 1);
     let out = h.output();
     assert_eq!(out.lines().filter(|l| l.contains("same-level pattern pairs")).count(), 1, "one boot line:\n{out}");
     assert!(out.lines().any(|l| l.trim_end() == BOOT_LINE || l.contains(BOOT_LINE)), "the boot line:\n{out}");
@@ -644,8 +655,9 @@ fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {
 
     let clean = private_tempdir::private_tempdir();
     seed_uncrossed(clean.path());
-    let h = boot(clean.path(), &[]);
+    let h = boot(clean.path(), &env);
     assert!(h.healthy());
+    wait_count(&h, 0);
     let out = h.output();
     assert!(!out.contains("same-level pattern pairs"), "no boot line on a clean store:\n{out}");
     assert!(!out.contains("restactd audit ancestry"), "no hint on a clean store:\n{out}");

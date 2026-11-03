@@ -104,8 +104,8 @@ def check_release(t, d):
         out.append('R01-TRIGGERS on: must be push tags [v*] and workflow_dispatch only')
     jobs = d['jobs']
     want = {'preflight', 'verify', 'runners', 'build-linux-x86_64', 'build-hosted', 'image', 'publish'}
-    if set(jobs) != want:
-        out.append(f'R03-JOBS jobs must be exactly {sorted(want)}, got {sorted(jobs)}')
+    if set(jobs) not in (want, want | {'docs'}):   # `docs` (restact#901) is required of the real file by R50, not of the fixtures
+        out.append(f'R03-JOBS jobs must be exactly {sorted(want)} (plus docs), got {sorted(jobs)}')
         return out
     for n in jobs:
         if n != 'preflight' and 'preflight' not in needs_closure(jobs, n):
@@ -420,6 +420,89 @@ def check_release_r1(t, d):
 
 def _find(job, pred):
     return next((i for i, x in enumerate(steps(job)) if pred(x)), None)
+
+
+def _docs_env(job, s):
+    e = dict(job.get('env') or {})
+    e.update(s.get('env') or {})
+    return e
+
+
+def check_release_docs(t, d):
+    """R50 (restact#901): the docs job builds the restactd docs with the FULL gate under the restact.org
+    settings and attaches the tarball. Run on the REAL release.yml only; every rule is proven to bite by
+    DOCS_MUTANTS."""
+    out = []
+    jobs = d['jobs']
+    if 'docs' not in jobs:
+        return ['R50-DOCS-JOB the release must have a `docs` job (it builds and packs the docs tarball)']
+    j = jobs['docs']
+    ss = steps(j)
+    needs = j.get('needs')
+    needs = [needs] if isinstance(needs, str) else list(needs or [])
+    if 'preflight' not in needs:
+        out.append(f'R50-DOCS-NEEDS docs: must need preflight, got {needs}')
+    if j.get('runs-on') != 'ubuntu-latest':
+        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, Playwright libraries and public registries), got {j.get("runs-on")!r}')
+    if norm(j.get('if', '')) != '!github.event.repository.private':
+        out.append(f'R50-DOCS-IF docs: if must be exactly [!github.event.repository.private] like build-hosted, got [{norm(j.get("if", ""))}]')
+    # The only cache-named input allowed is setup-node's `package-manager-cache: false`, and it is required
+    # there: the release never caches, and the input says so instead of resting on an upstream default.
+    j2 = copy.deepcopy(j)
+    sn = [s for s in steps(j2) if str(s.get('uses', '')).startswith('actions/setup-node@')]
+    if not sn or any((s.get('with') or {}).get('package-manager-cache') is not False for s in sn):
+        out.append('R50-DOCS-NOCACHE docs: setup-node must set package-manager-cache: false explicitly')
+    for s in sn:
+        (s.get('with') or {}).pop('package-manager-cache', None)
+    jt = yaml.safe_dump(j2)
+    if re.search(r'(?i)\bcache\b', jt):
+        out.append('R50-DOCS-NOCACHE docs: no cache of any kind (no cache: pnpm, no actions/cache, no cache-dependency-path)')
+    if 'install-deps chromium' not in '\n'.join(runs(j)):
+        out.append('R50-DOCS-SETUP docs: must run `pnpm exec playwright install-deps chromium` (root), as docs-site.yml does')
+    if 'make docs-site-install' not in '\n'.join(runs(j)):
+        out.append('R50-DOCS-SETUP docs: must run make docs-site-install')
+    i_chk = _find(j, lambda x: re.search(r'make\s+docs-site-check\b', x.get('run', '')) is not None)
+    i_tar = _find(j, lambda x: 'docs-tarball.sh' in x.get('run', ''))
+    if i_chk is None:
+        out.append('R50-DOCS-GATE docs: must run the full gate, make docs-site-check')
+    else:
+        e = _docs_env(j, ss[i_chk])
+        if e.get('DOCS_SITE') != 'https://restact.org' or e.get('DOCS_BASE') != '/docs':
+            out.append(f'R50-DOCS-ENV docs: make docs-site-check must run with DOCS_SITE=https://restact.org and DOCS_BASE=/docs, got {e.get("DOCS_SITE")!r} / {e.get("DOCS_BASE")!r}')
+    if i_tar is None:
+        out.append('R50-DOCS-PACK docs: must run scripts/release/docs-tarball.sh')
+    else:
+        r = ss[i_tar].get('run', '')
+        if i_chk is not None and i_tar <= i_chk:
+            out.append('R50-DOCS-ORDER docs: docs-tarball.sh must run AFTER make docs-site-check (pack only what passed the gate)')
+        for tok in ('--dist docs-site/dist', '--out', '--mtime'):
+            if tok not in r:
+                out.append(f'R50-DOCS-PACK docs: docs-tarball.sh must be given {tok}')
+        if not re.search(r'--version\s+"?v\$\{?VERSION\}?"?', r):
+            out.append('R50-DOCS-PACK docs: docs-tarball.sh must be given --version "v$VERSION"')
+        if 'SOURCE_DATE_EPOCH' not in r or 'git log -1 --format=%ct' not in r:
+            out.append('R50-DOCS-PACK docs: the mtime must come from SOURCE_DATE_EPOCH=$(git log -1 --format=%ct), as verify does')
+        if (ss[i_tar].get('env') or {}).get('VERSION') != '${{ needs.preflight.outputs.version }}':
+            out.append('R50-DOCS-PACK docs: VERSION must reach the pack step as env VERSION: ${{ needs.preflight.outputs.version }}')
+    ups = [s for s in ss if str(s.get('uses', '')).startswith('actions/upload-artifact@')]
+    if not any((s.get('with') or {}).get('name') == 'build-docs' for s in ups):
+        out.append('R50-DOCS-UPLOAD docs: must upload an artifact named build-docs (verify downloads pattern build-*)')
+    elif i_tar is not None and _find(j, lambda x: (x.get('with') or {}).get('name') == 'build-docs') < i_tar:
+        out.append('R50-DOCS-UPLOAD docs: build-docs must be uploaded after the pack step')
+    vruns = '\n'.join(runs(jobs['verify']))
+    if not re.search(r'sha256sum\s+-c\s+--strict\s+"?restactd-docs-v"?\$\{?VERSION\}?"?\.tar\.gz\.sha256', vruns):
+        out.append('R50-DOCS-VERIFY-SHA verify: must check the docs tarball against its .sha256 (sha256sum -c --strict restactd-docs-v"$VERSION".tar.gz.sha256)')
+    elif 'cd assets' not in vruns:
+        out.append('R50-DOCS-VERIFY-SHA verify: the .sha256 check must run in assets')
+    v = jobs['verify'].get('needs')
+    v = [v] if isinstance(v, str) else list(v or [])
+    if 'docs' not in v:
+        out.append(f'R50-DOCS-VERIFY verify: needs must include docs, got {v}')
+    vi = norm(jobs['verify'].get('if', ''))
+    if '!cancelled()' not in vi or '!failure()' not in vi:
+        out.append('R50-DOCS-VERIFY verify: if must keep !cancelled() && !failure() so a skipped docs job (private repository) does not skip verify')
+    return out
+
 
 
 def _exec_run(run, files, env, cwd_setup=None):
@@ -975,6 +1058,78 @@ R3_MUTANTS = [
 ]
 
 
+def _docs_step(d, pred):
+    return next(x for x in d['jobs']['docs']['steps'] if pred(x))
+
+
+_is_docs_chk = lambda x: 'docs-site-check' in x.get('run', '')
+_is_docs_tar = lambda x: 'docs-tarball.sh' in x.get('run', '')
+
+
+def _docs_cache(d):
+    s = _docs_step(d, lambda x: str(x.get('uses', '')).startswith('actions/setup-node@'))
+    s.setdefault('with', {})['cache'] = 'pnpm'
+
+
+def _docs_tar_first(d):
+    ss = d['jobs']['docs']['steps']
+    i = next(i for i, x in enumerate(ss) if _is_docs_tar(x))
+    ss.insert(next(j for j, x in enumerate(ss) if _is_docs_chk(x)), ss.pop(i))
+
+
+def _docs_env_del(d, key):
+    j = d['jobs']['docs']
+    s = _docs_step(d, _is_docs_chk)
+    del s['env'][key]
+    if key in (j.get('env') or {}):
+        del j['env'][key]
+
+
+def _docs_upload_name(d):
+    s = _docs_step(d, lambda x: str(x.get('uses', '')).startswith('actions/upload-artifact@') and (x.get('with') or {}).get('name') == 'build-docs')
+    s['with']['name'] = 'docs'
+
+
+def _verify_drop_docs(d):
+    n = d['jobs']['verify']['needs']
+    if 'docs' not in n:
+        return False
+    n.remove('docs')
+
+
+def _docs_setup_node(d):
+    return _docs_step(d, lambda x: str(x.get('uses', '')).startswith('actions/setup-node@'))
+
+
+def _verify_drop_sha(d):
+    for s in d['jobs']['verify']['steps']:
+        r = s.get('run', '')
+        if '.tar.gz.sha256' in r:
+            s['run'] = '\n'.join(l for l in r.split('\n') if '.tar.gz.sha256' not in l)
+            return
+    return False
+
+
+DOCS_MUTANTS = [
+    ('docs setup-node with package-manager-cache true', lambda d: _docs_setup_node(d)['with'].__setitem__('package-manager-cache', True), 'R50-DOCS-NOCACHE'),
+    ('docs setup-node without package-manager-cache', lambda d: (_docs_setup_node(d)['with'].pop('package-manager-cache'), None)[1], 'R50-DOCS-NOCACHE'),
+    ('docs setup-node with cache: pnpm beside the false input', _docs_cache, 'R50-DOCS-NOCACHE'),
+    ('verify without the docs .sha256 check', _verify_drop_sha, 'R50-DOCS-VERIFY-SHA'),
+    ('docs without the private skip', lambda d: d['jobs']['docs'].pop('if'), 'R50-DOCS-IF'),
+    ('docs routed to arc-restact', lambda d: d['jobs']['docs'].__setitem__('runs-on', ROUTED % 'arc-restact'), 'R50-DOCS-HOSTED'),
+    ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
+    ('docs with cache: pnpm', _docs_cache, 'R50-DOCS-NOCACHE'),
+    ('docs-tarball before the gate', _docs_tar_first, 'R50-DOCS-ORDER'),
+    ('docs gate without DOCS_SITE', lambda d: _docs_env_del(d, 'DOCS_SITE'), 'R50-DOCS-ENV'),
+    ('docs gate without DOCS_BASE', lambda d: _docs_env_del(d, 'DOCS_BASE'), 'R50-DOCS-ENV'),
+    ('docs gate with the wrong base', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_BASE', '/'), 'R50-DOCS-ENV'),
+    ('docs gate replaced by a bare build', lambda d: _docs_step(d, _is_docs_chk).__setitem__('run', 'cd docs-site && pnpm build'), 'R50-DOCS-GATE'),
+    ('docs artifact renamed so verify would miss it', _docs_upload_name, 'R50-DOCS-UPLOAD'),
+    ('verify not waiting for docs', _verify_drop_docs, 'R50-DOCS-VERIFY'),
+    ('docs-tarball given another dist', lambda d: _step_sub(d['jobs']['docs'], _is_docs_tar, '--dist docs-site/dist', '--dist site'), 'R50-DOCS-PACK'),
+]
+
+
 CHECKS = {'release': check_release, 'docker': check_docker, 'action': check_action}
 
 
@@ -1109,6 +1264,19 @@ def main():
         hit = [x for x in mv if x.split()[0] == rule]
         clean = not [x for x in r3 + r2 if x.split()[0] == rule]
         row(bool(hit) and clean, f'r3: [{name}] is rejected as {rule}',
+            ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    r50 = check_release_docs(rt, rd)
+    row(not r50, 'the real release.yml satisfies every docs-asset rule (R50, restact#901)', '\n'.join(r50))
+    for name, mut, rule in DOCS_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'docs mutant [{name}] applies', 'the mutation target is absent from the real file (the docs job is not there yet)')
+            continue
+        mt = yaml.safe_dump(md)
+        mv = check_release_docs(mt, md) + check_release(mt, md)
+        hit = [x for x in mv if x.split()[0] == rule]
+        clean = not [x for x in r50 if x.split()[0] == rule]
+        row(bool(hit) and clean, f'docs: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
     md = copy.deepcopy(rd)
     md['jobs']['image']['steps'].append({'run': 'scripts/release/notes.sh --tag v1.0.0 --runner-sums x --no-images > /dev/null'})
