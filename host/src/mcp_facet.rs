@@ -39,9 +39,9 @@
 //! dispatch the HTTP plane uses — `invoke::invoke_op`/`invoke_action`,
 //! `object_list::list_objects_op`, `data_plane::data_plane_op` — so authorization,
 //! quota metering, and error shapes can never drift from the HTTP plane's own
-//! (D6.1/D6.4). `list_verbs` reads `state.exec.descriptors()` +
+//! (D6.1/D6.4). `list_verbs` reads `discovery::visible_descriptors` +
 //! `discovery::verb_descriptor_redacted`, the SAME data `GET /.well-known/restact`
-//! itself serves (D4's "derived from discovery, never per-connection").
+//! serves the same caller (D4's "derived from discovery, never per-connection").
 //! Deliberately absent, per D4/D7: `put_object`/`delete_object`, `deploy_verb`/
 //! `delete_verb`, resources, prompts, sampling, elicitation, tasks, and
 //! `tools/list_changed` (the list is static while the process runs).
@@ -284,9 +284,9 @@ fn invoke_verb_tool() -> Tool {
 fn list_verbs_tool() -> Tool {
     Tool::new(
         LIST_VERBS_TOOL,
-        "Lists every deployed verb's route, kind (function/action), and descriptor — \
-         the same inventory GET /.well-known/restact serves, as data. Call this before \
-         invoke_verb if you don't already know a route.",
+        "Lists the verbs you may read or invoke: each one's route, kind (function/action) \
+         and descriptor, as GET /.well-known/restact returns them to you, as data. Call \
+         this before invoke_verb if you don't already know a route.",
         exact_schema(serde_json::Map::new(), &[]),
     )
 }
@@ -378,8 +378,8 @@ impl ServerHandler for RestactMcpServer {
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \
                  and an absent bearer is anonymous, following whatever posture the HTTP plane \
-                 itself has. Workflow: 1) call list_verbs to see every deployed verb's route \
-                 and kind; 2) invoke one with invoke_verb, passing its CONCRETE route plus an \
+                 itself has. Workflow: 1) call list_verbs to see the routes you may \
+                 use and their kinds; 2) invoke one with invoke_verb, passing its CONCRETE route plus an \
                  optional JSON input; 3) use list_objects/get_object to browse or read the \
                  object data plane directly when no verb already covers what you need. This \
                  facet exposes exactly these four tools — no raw object writes, no verb \
@@ -488,7 +488,7 @@ impl RestactMcpServer {
         let args = params.arguments.unwrap_or_default();
         match name {
             INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg).await,
-            LIST_VERBS_TOOL => Ok(self.list_verbs()),
+            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal).await),
             GET_OBJECT_TOOL => Ok(self.get_object(args, &principal).await),
             other => Err(McpError::invalid_params(
@@ -574,11 +574,8 @@ impl RestactMcpServer {
         Ok(response_to_tool_result(resp).await)
     }
 
-    fn list_verbs(&self) -> CallToolResult {
-        let verbs: Vec<Value> = self
-            .state
-            .exec
-            .descriptors()
+    fn list_verbs(&self, principal: &Principal) -> CallToolResult {
+        let verbs: Vec<Value> = crate::discovery::visible_descriptors(&self.state, principal)
             .iter()
             .map(|vi| {
                 serde_json::json!({

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::mcp::problem::ProblemExt;
 use crate::mcp::tools;
 
-use restact::discovery::VerbKind;
+use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::{HostCall, Invocation};
 
 fn default_language() -> String {
@@ -247,8 +247,26 @@ pub async fn deploy_impl(
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
-    let route_exists = existing.is_some();
     let create_only = host.if_none_match_set();
+    // Whether the route is an existing verb is decided exactly, never by what `OPTIONS` says
+    // alone: `OPTIONS` reports whether a route RESOLVES (an ancestor or a wildcard definition
+    // answers for a child route), not whether it is registered. So: (1) listed exactly is
+    // existing; (2) otherwise a definition in the caller's own listing that covers the route
+    // (a template, or an ancestor, as the host's resolution walks) makes it a create, as it
+    // was before verbs were listed per caller; (3) otherwise an unauthenticated `OPTIONS`
+    // 200 is a verb the caller cannot see (ADR-0139). An ancestor the caller cannot see still
+    // sends a child deploy to `PUT :code`; the host decides (DESIGN.md D19).
+    let route_exists = if existing.is_some() {
+        true
+    } else if create_only || covered_by_listing(&doc, &route) {
+        false
+    } else {
+        match host.route_probe(&route).await {
+            Ok(restact::host::RouteProbe::Deployed { .. }) => true,
+            Ok(_) => false,
+            Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+        }
+    };
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc
         .service
@@ -321,7 +339,7 @@ pub async fn deploy_impl(
                 .await
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (ruling Q1: the D12 criterion is structural, not a source scan).
+        // `llm` (the D12 criterion is structural, not a source scan).
         let llm = kind == "action" && args.llm.as_deref() != Some("deny");
         (invocation, true, owner, llm)
     } else if options_redeploy {
@@ -461,9 +479,36 @@ pub(crate) fn canonical_route(route: &str) -> String {
     format!("{}:{verb}", segments.join("/"))
 }
 
+/// Whether a definition in the caller's own listing covers `route`: same verb name, and its
+/// object path is the route's path or one of its ancestors, each segment equal or a wildcard.
+/// This mirrors the host's resolution walk (`registry::resolve`), so a route that would
+/// inherit a listed verb is a create beside it, not the verb itself.
+pub(crate) fn covered_by_listing(doc: &DiscoveryDoc, route: &str) -> bool {
+    fn split(route: &str) -> (Vec<String>, String) {
+        let canonical = canonical_route(route);
+        let (path, verb) = canonical
+            .rsplit_once(':')
+            .map_or(("", canonical.as_str()), |(p, v)| (p, v));
+        (
+            path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            verb.to_string(),
+        )
+    }
+    let (segs, verb) = split(route);
+    doc.verbs.iter().any(|entry| {
+        let (pattern, entry_verb) = split(&entry.route);
+        entry_verb == verb
+            && pattern.len() <= segs.len()
+            && pattern
+                .iter()
+                .zip(&segs)
+                .all(|(p, c)| p == "{id}" || p == c)
+    })
+}
+
 /// D12 (upstream ADR-0095 B4), echoed to the model when a verb runs as its owner AND is
 /// granted `llm` (structural, from the deploy's own declarations or the verb's descriptor,
-/// never from scanning its source; ruling Q1).
+/// never from scanning its source).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
     every connector it names, so keep its execute list narrower than the \
@@ -910,6 +955,7 @@ mod tests {
         "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]
     }"#;
     const DISCOVERY_EMPTY: &str = r#"{"service": {}, "verbs": []}"#;
+    const OPTIONS_404: &[u8] = br#"{"status":404}"#;
 
     #[tokio::test]
     async fn existing_route_redeploys_via_put() {
@@ -953,6 +999,11 @@ mod tests {
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
             ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -974,15 +1025,197 @@ mod tests {
         assert!(changed);
 
         let captured = handle.await.unwrap();
-        assert_eq!(captured[1].method, "POST");
-        assert!(captured[1].path.starts_with("/v1/modules?"));
-        assert!(captured[1].path.contains("verb=demo%3Ashout"));
-        assert!(captured[1].path.contains("kind=action"));
-        assert!(captured[1].path.contains("lang=text%2Fjavascript"));
-        assert!(captured[1]
+        assert_eq!(captured[2].method, "POST");
+        assert!(captured[2].path.starts_with("/v1/modules?"));
+        assert!(captured[2].path.contains("verb=demo%3Ashout"));
+        assert!(captured[2].path.contains("kind=action"));
+        assert!(captured[2].path.contains("lang=text%2Fjavascript"));
+        assert!(captured[2]
             .path
             .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
-        assert!(captured[1].path.contains("produces=text%2Fplain"));
+        assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    // --- A verb the caller cannot see (ADR-0139) --------------------------------------
+
+    /// Discovery lists a verb only to a caller who may read or invoke it, so a write grantee
+    /// who cannot see one is not told it is absent: an unauthenticated `OPTIONS` confirms the
+    /// route, and a plain redeploy goes to `PUT :code` as it did when every verb was listed.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_redeploys_via_put() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "allow: GET, OPTIONS\r\n".to_string(), b""),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+
+        let (_result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].method, "PUT");
+        assert_eq!(captured[2].path, "/v1/demo:shout/code");
+    }
+
+    /// An options redeploy of an unlisted, deployed route goes through `read_descriptor`,
+    /// which refuses a caller who cannot read the verb: nothing is replaced.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_with_options_needs_read() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {"features": ["verb-private-default"]}, "verbs": []}"#,
+            ),
+            (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status":403,"detail":"read denied"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            produces: Some("text/plain".to_string()),
+            ..Default::default()
+        };
+
+        let (result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 3, "no write was sent");
+        assert_eq!(captured[2].path, "/v1/demo:shout/meta");
+    }
+
+    /// `OPTIONS` answers for any route that RESOLVES, so it cannot tell a child from the verb
+    /// itself. A route a listed definition covers (an ancestor, or a wildcard template) is a
+    /// create beside it, and the probe is not even sent.
+    #[tokio::test]
+    async fn a_route_covered_by_a_listed_definition_is_a_create_not_a_redeploy() {
+        for (listed, deploy_object, deploy_verb) in [
+            ("demo:shout", "demo/sub", "shout"),
+            ("ws/{id}:rowCreate", "ws/m1", "rowCreate"),
+        ] {
+            let route = listed.to_string();
+            let host = restact::testing::mock_router(move |req| {
+                if req.method == "GET" && req.path == "/.well-known/restact" {
+                    return restact::testing::json_reply(
+                        200,
+                        &json!({"service": {}, "verbs": [
+                            {"route": route, "verb": {"name": "x", "kind": "function"}}]}),
+                    );
+                }
+                if req.method == "OPTIONS" {
+                    return (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new());
+                }
+                (200, "content-type: application/json\r\n".to_string(), b"{}".to_vec())
+            })
+            .await;
+            let client = HostClient::new(&host.url, None).unwrap();
+            let args = DeployArgs {
+                object: deploy_object.to_string(),
+                verb: deploy_verb.to_string(),
+                kind: VerbKind::Function,
+                language: Some("text/javascript".to_string()),
+                source: "return 1;".to_string(),
+                ..Default::default()
+            };
+            let (_r, changed) = deploy_impl(&client.with_bearer(None), args, "default", false)
+                .await
+                .unwrap();
+            assert!(changed, "{listed}");
+            let seen = host.requests();
+            let last = seen.last().unwrap();
+            assert_eq!(last.method, "POST", "{listed}: {seen:?}");
+            assert!(last.path.starts_with("/v1/modules?"), "{listed}: {}", last.path);
+            assert!(seen.iter().all(|r| r.method != "OPTIONS"), "{listed}: no probe is sent");
+        }
+    }
+
+    /// A probe that fails at transport level is a failure to report, never a create. The host
+    /// would accept a POST here, so a create would succeed: only the mapping keeps it unsent.
+    #[tokio::test]
+    async fn a_failed_probe_is_surfaced_not_turned_into_a_create() {
+        let host = restact::testing::mock_router(|req| match req.method.as_str() {
+            "GET" => restact::testing::json_reply(200, &json!({"service": {}, "verbs": []})),
+            // A header line with no colon: the response cannot be parsed.
+            "OPTIONS" => (200, "not a header line\r\n".to_string(), Vec::new()),
+            _ => (201, "content-type: application/json\r\n".to_string(), b"{}".to_vec()),
+        })
+        .await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        // Either a tool error or a protocol error is a surfaced failure; a create is neither.
+        if let Ok((result, changed)) = deploy_impl(&client.with_bearer(None), args, "default", false).await {
+            assert!(!changed);
+            assert_eq!(result.is_error, Some(true));
+        }
+        let seen = host.requests();
+        assert!(seen.iter().any(|r| r.method == "OPTIONS"), "{seen:?}");
+        assert!(seen.iter().all(|r| r.method != "POST" && r.method != "PUT"), "{seen:?}");
+    }
+
+    /// The probe never carries a credential, not even the env-configured bearer.
+    #[tokio::test]
+    async fn the_probe_carries_no_authorization_even_with_an_env_bearer() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "allow: GET, OPTIONS\r\n".to_string(), b""),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, Some("env".to_string())).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].header("authorization"), Some("Bearer env"));
     }
 
     // --- Success content --------------------------------------------------------------
@@ -994,6 +1227,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -1040,6 +1278,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 422,
@@ -1158,6 +1401,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1189,6 +1437,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1216,6 +1469,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 403,
@@ -1249,6 +1507,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 503,
@@ -1339,6 +1602,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 200,
                 "content-type: application/json\r\n".to_string(),
                 host_body,
@@ -1369,7 +1637,7 @@ mod tests {
 
     /// The success text must name `invoke_verb` as the immediate-call path: a client
     /// that caches `tools/list` at connect time never surfaces the just-deployed
-    /// dynamic tool (a downstream M4 field failure — see DESIGN.md's M8 section), so
+    /// dynamic tool (a failure seen in a field run; see DESIGN.md's M8 section), so
     /// the deploy result itself has to hand the agent a way to call the verb that
     /// doesn't depend on a re-list.
     #[tokio::test]
@@ -1379,6 +1647,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])

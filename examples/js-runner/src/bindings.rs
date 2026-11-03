@@ -813,8 +813,8 @@ pub mod rest_act {
                 /// and are readable by the caller — the object-graph navigation axis.
                 pub children: _rt::Vec<_rt::String>,
                 /// Verb names invokable on the object (resolved up the path ancestry +
-                /// `{id}` patterns), as the bare verb tails. Listed regardless of execute
-                /// policy, mirroring the public discovery document.
+                /// `{id}` patterns), as the bare verb tails. Listed only when the frame's principal may
+                /// read or invoke the verb, as in that principal's discovery document.
                 pub verbs: _rt::Vec<_rt::String>,
             }
             impl ::core::fmt::Debug for ObjectShape {

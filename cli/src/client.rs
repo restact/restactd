@@ -158,6 +158,33 @@ impl Client {
         self.finish(resp).await
     }
 
+    /// `OPTIONS {base}{path}` with NO credential: whether the route is deployed and, from `Allow`,
+    /// its kind. A credential is never needed to confirm a route, and a refused one would turn the
+    /// probe into an authentication test. Only a transport failure is an error.
+    pub async fn route_probe(&self, path: &str) -> Result<restact::host::RouteProbe, CliError> {
+        let url = format!("{}{path}", self.base);
+        if self.verbose {
+            eprintln!("> OPTIONS {}", restact::output::sanitize(&url));
+        }
+        let resp = self
+            .http
+            .request(reqwest::Method::OPTIONS, &url)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(&e))?;
+        if self.verbose {
+            eprintln!("< {}", resp.status().as_u16());
+        }
+        let allow = resp
+            .headers()
+            .get_all(reqwest::header::ALLOW)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(restact::host::classify_route_probe(resp.status().as_u16(), &allow))
+    }
+
     /// Open a response stream: `GET {base}{path}` with the given headers, no total timeout, and
     /// `idle` as the time allowed to answer. A 2xx whose Content-Type `accept` refuses is
     /// `exit 1` with the body unread and unprinted; every other status maps as in [`Client::request`].

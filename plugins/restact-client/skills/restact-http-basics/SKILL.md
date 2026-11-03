@@ -1,6 +1,6 @@
 ---
 name: restact-http-basics
-description: Interact with any live REST:ACT (restact) server over HTTP. Use whenever the user gives a REST:ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), sigilverse-style servers, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
+description: Interact with any live REST:ACT (restact) server over HTTP. Use whenever the user gives a REST:ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), applications built on a REST:ACT host, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
 ---
 
 # REST:ACT over HTTP — the basics

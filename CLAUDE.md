@@ -37,7 +37,7 @@ one.
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
   **Bumping Rust = edit all four together** (the fourth is the Dockerfile builder stage's tag and digest), fix whatever the new clippy reports, and re-run
-  `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
+  `make clippy clippy-otel clippy-guests` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
@@ -166,7 +166,7 @@ below are the ones a session can break by not knowing them:
 
 The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
 document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
-source discovery redacts from, so it never reveals more than unauthenticated discovery does;
+source discovery redacts from, and filtered to the caller's verbs like discovery (ADR-0139), so it never reveals more than discovery shows that caller;
 advertised as `service.openapi` + feature `openapi-document` (ADR-0054; `openapi_doc.rs`) — the one
 surface with no on/off env var. `RESTACT_OPENAPI_SPEC` (path to an operator-authored OpenAPI 3.1
 base document, ADR-0055) has that endpoint MERGE the base with the same live generated parts instead
