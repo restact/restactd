@@ -43,7 +43,7 @@ In scope:
 Out of scope:
 
 - Findings that need an operator to misconfigure the host in a way the documentation warns against, such as exposing a host with no authentication, or trusting an identity header from clients that can reach restactd directly. The [production checklist](docs/operate/production.md) lists these.
-- Demo content (`demo/` and the seeded documentation objects).
+- Demo content (`examples/demo/` and the seeded documentation objects).
 - Denial of service by a caller who is within their granted quota.
 - Vulnerabilities in third-party dependencies with no demonstrated effect on restactd; report those upstream.
 

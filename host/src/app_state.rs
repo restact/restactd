@@ -103,6 +103,8 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// The decoded-route byte bound for deploys and `PUT :code`/`:policy` (#862, `RESTACT_MAX_ROUTE_BYTES`).
+    pub(crate) max_route_bytes: usize,
     /// ADR-0117 D1: the parsed `RESTACT_ALLOWED_HOSTS`; the Host guard reads it.
     pub(crate) host_allowlist: crate::origin_guard::HostAllowlist,
     /// ADR-0117 D3: the parsed `RESTACT_CORS_ALLOW_ORIGIN`, shared with `cors_layer`.

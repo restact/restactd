@@ -52,7 +52,7 @@ expect_out() { # label substring
 err_case() {
   reset "$1"; run "$1" --check
   expect_rc "$1 ($2)" 1
-  if printf '%s\n' "$OUT" | grep -- "^$(printf '%s' "$1/$2:$3:" | sed 's/[][\.*^$/]/\\&/g')" | grep -qF -- "$4"; then
+  if printf '%s\n' "$OUT" | grep -- "^$(printf '%s' "$1/$2:$3:" | sed 's|[][\.*^$]|\\&|g')" | grep -qF -- "$4"; then
     pass "$1: $2:$3: '$4'"
   else fail "$1: no '$1/$2:$3:' line containing '$4'; output: $(printf '%s' "$OUT" | head -5)"; fi
 }
