@@ -35,6 +35,10 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
 4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory, `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
 
+## Licence and sign-off
+
+restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
+
 ## Tests are the source of truth
 
 When you change observable behavior, extend the tests in the same change:

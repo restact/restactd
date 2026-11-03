@@ -56,7 +56,7 @@ exclude = ["sdk", "examples"]
 [workspace.package]
 version = "$v"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 rust-version = "1.99"
 
 [workspace.dependencies]

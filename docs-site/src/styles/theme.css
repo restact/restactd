@@ -1,8 +1,10 @@
 /* theme.css -- the REST:ACT identity (docs/design/restact-visual-identity.md) on Starlight.
  *
  * SOURCE OF TRUTH. §1 below is restact-site's src/styles/tokens.css, same names, same values, same
- * data-theme + prefers-color-scheme mechanism. §2 maps Starlight's `--sl-*` variables onto those
- * tokens and nothing else; every colour after that reads a token, never a hex. Dark is the default.
+ * data-theme mechanism. §2 maps Starlight's `--sl-*` variables onto those tokens and nothing else;
+ * every colour after that reads a token, never a hex. Light is the default and dark is opt-in, as on
+ * restact.org: ThemeProvider sets data-theme from the stored choice, else light, and never reads
+ * the OS preference. Without JavaScript, src/middleware.js has already served data-theme="light".
  *
  * THE ONE-LIGHT RULE. --signal marks links, focus, the primary action and the current
  * nav item, and syntax keywords (as on restact.org), and nothing else. --action is for POST method
@@ -24,6 +26,8 @@
    plate; scripts/gen-c4.mjs reads the --c4-* names from it. Keep every value here a plain hex. */
 :root {
   --font-sans: 'Space Grotesk Variable', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  /* restact-site's face, for the header wordmark and its label only. */
+  --font-brand: 'Public Sans Variable', 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --gutter: clamp(16px, 4vw, 40px);
 
@@ -62,6 +66,8 @@
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
+  --brand: #0a4952;
+  --on-brand: #ffffff;
   --ground: #0d1418;
   --band: #0f171c;
   --surface: #141c21;
@@ -88,6 +94,8 @@
 
 :root[data-theme='light'] {
   color-scheme: light;
+  --brand: #0b5560;
+  --on-brand: #ffffff;
   --ground: #f4f6f8;
   --band: #eef1f4;
   --surface: #ffffff;
@@ -112,34 +120,6 @@
   --venn: rgb(13 122 112 / 0.07);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) {
-    color-scheme: light;
-    --ground: #f4f6f8;
-    --band: #eef1f4;
-    --surface: #ffffff;
-    --surface-2: #e9edf1;
-    --raised: #ffffff;
-    --sunk: #ffffff;
-    --sunk-head: #f8fafb;
-    --hair: #e2e7ec;
-    --line: #d5dce2;
-    --line-strong: #b3bfc8;
-    --ink: #14212a;
-    --ink-2: #45525e;
-    --ink-3: #57646f;
-    --signal: #0d7a70;
-    --signal-hover: #095c55;
-    --on-signal: #ffffff;
-    --action: #b8461f;
-    --good: #177a4e;
-    --warn: #9a5b0b;
-    --danger: #b93a3a;
-    --header-bg: rgb(244 246 248 / 0.9);
-    --venn: rgb(13 122 112 / 0.07);
-  }
-}
-
 /* ---- 2. Starlight's variables, mapped ------------------------------------------------------ */
 
 :root {
@@ -160,6 +140,8 @@
   --sl-color-text-accent: var(--signal);
   --sl-color-text-invert: var(--on-signal);
 
+  /* The header paints the brand band itself (§6). Starlight still uses bg-nav for the mobile "On
+     this page" bar under it and for select menus, which keep the translucent ground. */
   --sl-color-bg-nav: var(--header-bg);
   --sl-color-bg-sidebar: var(--ground);
   --sl-color-bg-inline-code: var(--surface-2);
@@ -352,11 +334,34 @@ h1#_top {
 
 /* ---- 6. Header, sidebar, table of contents ------------------------------------------------- */
 
+/* The header is restact-site's masthead band in both schemes: --brand behind, --on-brand on it.
+   The search field keeps its own surface; the links, the divider before the theme toggle and the
+   mobile menu button take the band's ink. */
 header.header {
-  background: var(--header-bg);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--hair);
+  background: var(--brand);
+  border-bottom: 0;
+  color: var(--on-brand);
+}
+header.header .social-icons::after {
+  border-inline-end-color: rgb(255 255 255 / 0.35);
+}
+header.header :focus-visible {
+  outline-color: var(--on-brand);
+}
+/* The mobile menu button is fixed over the band, outside the header element. */
+.sl-menu-button,
+:root[data-theme='light'] .sl-menu-button {
+  background-color: transparent;
+  color: var(--on-brand);
+  box-shadow: none;
+}
+.sl-menu-button:hover,
+.sl-menu-button:has(~ :popover-open),
+:root[data-theme='light'] .sl-menu-button:has(~ :popover-open) {
+  background-color: rgb(255 255 255 / 0.14);
+}
+.sl-menu-button:focus-visible {
+  outline-color: var(--on-brand);
 }
 .sidebar-pane {
   background: var(--ground);
@@ -388,11 +393,6 @@ header.header {
 }
 :root[data-theme='light'] .sidebar-content a[aria-current='page'] {
   color: var(--signal-hover);
-}
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .sidebar-content a[aria-current='page'] {
-    color: var(--signal-hover);
-  }
 }
 .right-sidebar h2 {
   font-family: var(--font-mono);
@@ -485,6 +485,11 @@ site-search button[data-open-modal]:hover {
 }
 ::selection {
   background: color-mix(in srgb, var(--signal) 35%, transparent);
+}
+/* The docs home's hero sits in the docs column beside the sidebar, not on a splash page, so it
+   takes a page title's spacing rather than the splash's tall padding. */
+.hero {
+  padding-block: 1rem 2.5rem;
 }
 [data-has-hero] .hero h1 {
   font-size: clamp(2.4rem, 6vw, 3.6rem);
