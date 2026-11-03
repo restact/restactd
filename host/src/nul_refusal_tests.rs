@@ -305,6 +305,9 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
             let r = rq(&st, "POST", &format!("/v1/modules?{q}"), Some(&alice), Some("text/javascript"), &[], src.clone()).await;
             refused(&r, &format!("[{n}] deploy {what}"));
         }
+        let d = rq(&st, "GET", "/.well-known/restact", Some(&alice), None, &[], vec![]).await;
+        assert_eq!(d.status, StatusCode::OK, "[{n}] discovery: {}", d.text());
+        assert!(!d.text().contains(&t), "[{n}] a refused deploy left its verb in discovery");
         // Control: the same upload without U+0000 is not refused for that reason (it is 201, or 415 with no JS runner).
         let r = rq(&st, "POST", &format!("/v1/modules?{base}&description=ok"), Some(&alice), Some("text/javascript"), &[], src.clone()).await;
         assert!(
@@ -339,6 +342,8 @@ async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
             let r = rq(&st, "PUT", &format!("/v1/{t}/1:v/{leaf}"), Some(&alice), Some("application/json"), &[], body.as_bytes().to_vec()).await;
             refused(&r, &format!("[{n}] {what}"));
         }
+        let r = rq(&st, "POST", &format!("/v1/{t}/1:v/rollback"), Some(&alice), Some("application/json"), &[], br#"{"sha256":"a\u0000"}"#.to_vec()).await;
+        refused(&r, &format!("[{n}] rollback body"));
     }
 }
 
@@ -365,6 +370,8 @@ async fn nul_863_registrations_refuse_u0000() {
         let r = call(&st, "POST", "/v1/schedules", Some(&alice), Some(json!({"target": format!("{t}\u{0}/1:act"), "intervalSeconds": 10}))).await;
         refused_g(&r, &format!("[{n}] schedule target"));
         // Nothing was recorded.
+        let sl = call(&st, "GET", "/v1/schedules", Some(&alice), None).await;
+        assert!(!sl.text.contains("\\u0000") && !sl.text.contains(&t), "[{n}] a refused schedule is not listed: {}", sl.text);
         let l = call(&st, "GET", "/v1/subscriptions", Some(&alice), None).await;
         assert!(!l.text.contains("\\u0000") && !l.text.contains(&t), "[{n}] a refused registration is not listed: {}", l.text);
     }
@@ -595,13 +602,52 @@ async fn nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data
     }
 }
 
+/// The write core (`write_object_props_as`) checks property names itself: an embedder's `object_put` reaches
+/// no other NUL check.
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_863_embedder_object_put_refuses_a_nul_property_name() {
+    for b in backends() {
+        let n = b.name;
+        let f = Fx::new(b.store.clone(), false);
+        let path = f.path("emb");
+        let attrs = |k: &str| -> crate::store::Attrs { [(k.to_string(), json!("1"))].into_iter().collect() };
+        match f.exec.object_put(&path, &principal("alice"), attrs("a\0b"), None) {
+            Err(crate::wasm_exec::InvokeError::Refused { code, detail }) => {
+                assert_eq!(code, "invalid-input", "[{n}]");
+                assert!(!detail.contains('\0'), "[{n}] {detail:?}");
+            }
+            other => panic!("[{n}] expected invalid-input, got {other:?}"),
+        }
+        assert!(f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true), "[{n}] a refused object_put stored something");
+        // Control (the intercept): an ordinary name is written.
+        f.exec.object_put(&path, &principal("alice"), attrs("fine"), None).unwrap_or_else(|e| panic!("[{n}] control put: {e:?}"));
+        assert_eq!(f.attrs(&path)["fine"], "1", "[{n}]");
+    }
+}
+
 // ---- 11. async operation error (C7, maintainer ruling Q3) ------------------------------------------------------------------
+
+/// `mk_state` carries an in-process `SharedState`, so the PostgreSQL leg must swap in the database's own
+/// (`PgSharedState::op_settle` writes `operations.error`). A no-op on Mem and Fs.
+#[allow(unused_variables, unused_mut)]
+fn with_pg_shared(st: Arc<AppState>, backend: &str) -> Arc<AppState> {
+    #[cfg(feature = "postgres")]
+    if backend == "postgres" {
+        let url = std::env::var("RESTACT_DATABASE_URL").expect("RESTACT_DATABASE_URL (the postgres backend is live)");
+        let pg = crate::pg::tests::connect_serialized(&url).expect("connect postgres");
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.shared = pg.shared;
+        return Arc::new(st);
+    }
+    st
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
     for b in backends() {
         let n = b.name;
-        let f = Fx::new(b.store.clone(), false);
+        let mut f = Fx::new(b.store.clone(), false);
+        f.st = with_pg_shared(f.st.clone(), n);
         f.seed("o1").await;
         let route = format!("/v1/{}:run", f.path("o1"));
         let r = rq(&f.st, "POST", &route, Some(&f.alice), Some("text/plain"), &[("prefer", "respond-async")], "fail a\0b".as_bytes().to_vec()).await;

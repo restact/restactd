@@ -1407,10 +1407,14 @@ stop_hosts
 # fix: a data-plane value or a %00 path was a 5xx, a verb's `set` answered 200 and the write was silently
 # dropped, and an async operation whose error held U+0000 never settled.
 say "Phase S: U+0000 is refused on every write surface (restactd#863)"
+# Steps 4 and 5 deploy JS verbs; the rest need no runner and always run.
+HAVE_JS=1
 if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  HAVE_JS=
   if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
-  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
-else
+  else echo "  (skip) JS runner not built: Phase S steps 4-5 skipped (scripts/build-js-runner.sh)"; fi
+fi
+{
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
     s_pass=$(( ${s_pass:-0} + 1 )); ST="nulpg$$x$(date +%s)p$s_pass"
@@ -1435,10 +1439,11 @@ else
     c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "ok"}' \
       "$A/v1/modules?verb=$ST/dd:v&kind=action&lang=text/javascript&exec=public&description=a%00b&$WALL")
     [ "$c" = 400 ] && ok "[$lbl] S: a deploy with description=a%00b is 400" || bad "[$lbl] S: NUL description deploy: HTTP $c (want 400)"
+    if [ -n "$HAVE_JS" ]; then
     # 4. the silent drop: a verb's set of a NUL value is 422 invalid-input and stores nothing
     SETJS='function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }'
     c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$SETJS" \
-      "$A/v1/modules?verb=$ST/{id}:setter&kind=action&lang=text/javascript&exec=public&object=allow&$WALL")
+      "$A/v1/modules?verb=$ST/%7Bid%7D:setter&kind=action&lang=text/javascript&exec=public&object=allow&$WALL")
     [ "$c" = 201 ] && ok "[$lbl] S: deploy the setter verb" || bad "[$lbl] S: deploy setter: HTTP $c"
     c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"x":"1"}' "$A/v1/$ST/o1")
     [ "$c" = 204 ] && ok "[$lbl] S: create the bound object" || bad "[$lbl] S: create bound object: HTTP $c"
@@ -1447,18 +1452,19 @@ else
     case "$r" in *invalid-input*) ok "[$lbl] S: ... naming invalid-input";; *) bad "[$lbl] S: ... without invalid-input: $r";; esac
     got=$(curl -gs -m 10 "${AH[@]}" "$A/v1/$ST/o1")
     case "$got" in *'"kz"'*) bad "[$lbl] S: the refused verb write is stored: $got";; *) ok "[$lbl] S: ... and nothing named kz is stored";; esac
-    # 5. an async operation whose error holds U+0000 settles (it stayed running forever). NOTE: if the JS
-    #    runner does not carry a thrown message into the operation's detail this leg is vacuous; the
-    #    nul_863_async_* Rust test is the exact proof.
+    # 5. an async operation whose error holds U+0000 settles (it stayed running forever). The JS runner
+    #    carries the thrown message into the operation's detail, so this is the live PostgreSQL proof for
+    #    C7 (op_settle writes operations.error jsonb).
     BOOMJS='function invoke(i){ throw new Error(JSON.parse(i).m); }'
     c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$BOOMJS" \
-      "$A/v1/modules?verb=$ST/{id}:boom&kind=action&lang=text/javascript&exec=public&$WALL")
+      "$A/v1/modules?verb=$ST/%7Bid%7D:boom&kind=action&lang=text/javascript&exec=public&$WALL")
     [ "$c" = 201 ] && ok "[$lbl] S: deploy the throwing verb" || bad "[$lbl] S: deploy boom: HTTP $c"
     loc=$(curl -gs -m 10 -D - -o /dev/null -X POST "${AH[@]}" -H 'Prefer: respond-async' -d '{"m":"a\u0000b"}' "$A/v1/$ST/o1:boom" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
     if [ -z "$loc" ]; then bad "[$lbl] S: no operation Location from the async start"; else
       done_=""; for _ in $(seq 1 40); do op=$(curl -gs -m 10 "${AH[@]}" "$A$loc"); case "$op" in *'"done":true'*) done_=1; break;; esac; sleep 0.25; done
       [ -n "$done_" ] && ok "[$lbl] S: an async operation whose error held U+0000 settles" || bad "[$lbl] S: the operation never settled (got: ${op:0:300})"
       case "$op" in *'\u0000'*) bad "[$lbl] S: the recorded error still holds U+0000: ${op:0:300}";; *) ok "[$lbl] S: ... and the recorded error holds no U+0000";; esac
+    fi
     fi
     # 6. controls: other control characters, the text backslash-u0000, and a binary body with a 0x00 byte
     c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a":"x\u0001y","t":"\\u0000"}' "$A/v1/$ST/ctl")
@@ -1471,7 +1477,7 @@ else
     [ "$n" = 3 ] && ok "[$lbl] S: ... and node B reads 3 bytes back" || bad "[$lbl] S: binary read-back is $n bytes (want 3)"
     stop_hosts
   done
-fi
+}
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"
