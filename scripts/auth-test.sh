@@ -98,6 +98,7 @@ say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
+( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -387,6 +388,233 @@ for bad_env in 'RESTACT_RESERVED_SUBJECT_PREFIXES=agent :' 'RESTACT_EXTERNAL_SUB
     grep -q 'fatal:' "$LOG" && ok "$bad_env: boot refused with a fatal line" || bad "$bad_env: exited without a fatal line"
   fi
 done
+
+# ---- Policy-filtered discovery (ADR-0139) -----------------------------------------------------
+# GET /.well-known/restact and GET /openapi.json list only the verbs the caller may read or invoke
+# (or owns), mark their responses for caches, and a verb's own `shape` follows the same filter. Run
+# in process and under process isolation. The cells that need a script runner skip when it is
+# absent unless RESTACT_REQUIRE_JS / RESTACT_REQUIRE_PY is set.
+OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PYR=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+DISC_DATA=
+DISC_BASE="${TMPDIR:-/tmp}/restact-auth-base.$$.json"
+disc_data_rm() { [ -n "$DISC_DATA" ] && rm -rf "$DISC_DATA"; DISC_DATA=; }
+disc_cleanup() { disc_data_rm; rm -f "$DISC_BASE"; }
+trap 'cleanup; disc_cleanup' EXIT
+
+# The operator base documents alice's private verb and a route nothing ever deploys, with the same
+# operation body, so a hidden verb's documented path can be compared with an undeployed one.
+cat >"$DISC_BASE" <<'JSON'
+{"openapi":"3.1.0","info":{"title":"base","version":"1"},
+ "paths":{
+  "/v1/dpriv:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
+  "/v1/dnever:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
+  "/v1/dpub:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}}}}
+JSON
+
+disc_wait() { # disc_wait -> 0 once the host answers /healthz, 1 if it exits first
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
+  return 1
+}
+start_host_disc() { # start_host_disc [VAR=val ...] -> an HS256 host on a fresh data dir, the base merged
+  DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" \
+    RESTACT_EXAMPLES=0 RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!; disc_wait
+}
+start_host_open() { # a host with no authentication configured
+  DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
+  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!; disc_wait
+}
+
+# routes <curl-args...> -> the discovery routes, sorted, one per line (empty when the call fails)
+routes() { curl -gs "$@" "$B/.well-known/restact" | jq -r '(.verbs // [])[] | .route' 2>/dev/null | sort; }
+# disc_lists / disc_hides <desc> <route> <curl-args...>. disc_hides also requires that a verb list
+# came back at all, so a failed call cannot pass.
+disc_lists() { local d="$1" r="$2" l; shift 2; l="$(routes "$@")"
+  if printf '%s\n' "$l" | grep -qxF "$r"; then ok "$d"; else bad "$d: '$r' not in [$(echo "$l")]"; fi; }
+disc_hides() { local d="$1" r="$2" l; shift 2; l="$(routes "$@")"
+  if [ -z "$l" ]; then bad "$d: no verb list came back"
+  elif printf '%s\n' "$l" | grep -qxF "$r"; then bad "$d: '$r' leaked into [$(echo "$l")]"
+  else ok "$d"; fi; }
+oapi_paths() { curl -gs "$@" "$B/openapi.json" | jq -r '(.paths // {}) | keys[]' 2>/dev/null | sort; }
+oapi_lists() { local d="$1" r="$2" l; shift 2; l="$(oapi_paths "$@")"
+  if printf '%s\n' "$l" | grep -qxF "/v1/$r"; then ok "$d"; else bad "$d: /v1/$r not in the openapi paths"; fi; }
+oapi_hides() { local d="$1" r="$2" l; shift 2; l="$(oapi_paths "$@")"
+  if [ -z "$l" ]; then bad "$d: no openapi paths came back"
+  elif printf '%s\n' "$l" | grep -qxF "/v1/$r"; then bad "$d: /v1/$r leaked into the openapi paths"
+  else ok "$d"; fi; }
+oapi_item() { local r="$1"; shift; curl -gs "$@" "$B/openapi.json" | jq -S -c --arg p "/v1/$r" '.paths[$p] // null' 2>/dev/null; }
+headers() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk '{ i=index($0,":"); if (i>0) $0=tolower(substr($0,1,i-1)) substr($0,i); print }'; }
+vary_has() { local d="$1" w="$2" v; shift 2
+  v="$(headers "$@" | sed -n 's/^vary: *//p' | tr 'A-Z' 'a-z' | tr -d ' ' | tr '\n' ',')"
+  case ",$v" in *",$w,"*|*",$w") ok "$d";; *) bad "$d: Vary is '$v', wanted $w";; esac; }
+cc_has() { local d="$1" w="$2" want="$3" c; shift 3; c="$(headers "$@" | sed -n 's/^cache-control: *//p')"
+  case "$c" in *"$w"*) [ "$want" = yes ] && ok "$d" || bad "$d: Cache-Control '$c' carries $w";; *) [ "$want" = no ] && ok "$d" || bad "$d: Cache-Control '$c' lacks $w";; esac; }
+etag_of2() { headers "$@" | sed -n 's/^etag: *//p'; }
+verbs_of() { # verbs_of <kind> <curl-args...> -> the `verbs=` names an obj-probe/JS/Python shape probe returned
+  local k="$1"; shift
+  case "$k" in
+    wasm) curl -gs "$@" | sed -n 's/.*verbs=\[\([^]]*\)\].*/\1/p' | tr ',' '\n';;
+    js)   curl -gs "$@" | jq -r '.[]?' 2>/dev/null;;
+    py)   curl -gs "$@" | tr ',' '\n';;
+  esac
+}
+shape_cell() { # shape_cell <desc> <kind> <want in|out> <verb> <curl-args...>
+  local d="$1" k="$2" w="$3" v="$4" l; shift 4; l="$(verbs_of "$k" "$@")"
+  if [ -z "$l" ]; then bad "$d: no shape came back"; return; fi
+  if printf '%s\n' "$l" | grep -qxF "$v"; then
+    [ "$w" = in ] && ok "$d" || bad "$d: '$v' leaked into the shape [$(echo "$l")]"
+  else
+    [ "$w" = out ] && ok "$d" || bad "$d: '$v' missing from the shape [$(echo "$l")]"
+  fi
+}
+
+disc_block() { # disc_block <label> [VAR=val ...]
+  local lbl="$1"; shift
+  say "Policy-filtered discovery ($lbl, ADR-0139)"
+  start_host_disc RESTACT_TRUSTED_IDENTITY_HEADER=X-Forwarded-User RESTACT_CORS_ALLOW_ORIGIN=https://app.example "$@" \
+    || { echo "host did not start for the discovery block; see $LOG"; exit 2; }
+  local DAVE ERIN CAROL EXPIRED BADSIG
+  DAVE="$(mint dave)"; ERIN="$(mint erin)"; CAROL="$(mint carol)"
+  local DH=(-H "Authorization: Bearer $DAVE") EH=(-H "Authorization: Bearer $ERIN") CH=(-H "Authorization: Bearer $CAROL")
+  local exp h p sig
+  exp=$(( $(date +%s) - 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url); p=$(printf '%s' "{\"sub\":\"alice\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url); EXPIRED="$h.$p.$sig"
+  BADSIG="${ALICE%?}x"
+  local BADH=(-H "Authorization: Bearer $BADSIG") EXH=(-H "Authorization: Bearer $EXPIRED")
+
+  # Fixtures, all alice's. A verb is born owner-only; each policy below admits one more principal.
+  code "[$lbl] deploy dpub:op (execute public)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpub:op&exec=public&$WALL"
+  code "[$lbl] deploy dpriv:op (born private)"   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
+  code "[$lbl] deploy dexec:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dexec:op&$WALL"
+  code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/v1/dexec:op/policy"
+  code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dread:op&$WALL"
+  code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/v1/dread:op/policy"
+  code "[$lbl] object dr/1 readable by carol"    204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
+  code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dcar:op&$WALL"
+  code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/v1/dcar:op/policy"
+
+  say "[$lbl] Discovery lists the verbs the caller may read or invoke (check 1)"
+  disc_lists "[$lbl] anonymous sees the public verb"      dpub:op
+  disc_hides "[$lbl] anonymous does not see dpriv:op"     dpriv:op
+  disc_hides "[$lbl] anonymous does not see dexec:op"     dexec:op
+  disc_hides "[$lbl] anonymous does not see dread:op"     dread:op
+  disc_lists "[$lbl] bob sees the public verb"            dpub:op "${BH[@]}"
+  disc_hides "[$lbl] bob does not see dpriv:op"           dpriv:op "${BH[@]}"
+  disc_hides "[$lbl] bob does not see dexec:op"           dexec:op "${BH[@]}"
+  for r in dpub:op dpriv:op dexec:op dread:op dcar:op; do disc_lists "[$lbl] alice (owner) sees $r" "$r" "${AH[@]}"; done
+  disc_lists "[$lbl] dave (execute only) sees dexec:op"   dexec:op "${DH[@]}"
+  disc_hides "[$lbl] dave does not see dread:op"          dread:op "${DH[@]}"
+  disc_lists "[$lbl] erin (read only) sees dread:op"      dread:op "${EH[@]}"
+  disc_hides "[$lbl] erin does not see dexec:op"          dexec:op "${EH[@]}"
+  disc_lists "[$lbl] carol (readers:dr/1) sees dcar:op"   dcar:op "${CH[@]}"
+  disc_hides "[$lbl] bob does not see dcar:op"            dcar:op "${BH[@]}"
+  code "[$lbl] alice revokes carol's read of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["owner"]}}' "$B/v1/dr/1"
+  disc_hides "[$lbl] carol no longer sees dcar:op at the next request" dcar:op "${CH[@]}"
+  disc_lists "[$lbl] alice still sees dcar:op"            dcar:op "${AH[@]}"
+  # A forwarded identity is a principal like any other (the trusted-header leg).
+  disc_lists "[$lbl] forwarded alice sees dpriv:op"       dpriv:op -H "X-Forwarded-User: alice"
+  disc_hides "[$lbl] forwarded bob does not see dpriv:op" dpriv:op -H "X-Forwarded-User: bob"
+
+  local SA SB SANON
+  SANON="$(curl -gs "$B/.well-known/restact" | jq -S -c '.service')"; SA="$(curl -gs "${AH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"; SB="$(curl -gs "${BH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"
+  if [ -n "$SANON" ] && [ "$SANON" != null ] && [ "$SANON" = "$SA" ] && [ "$SA" = "$SB" ]; then ok "[$lbl] the service object is identical for anonymous, alice and bob"; else bad "[$lbl] the service object differs between callers"; fi
+
+  say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
+  code "[$lbl] discovery, bad signature -> 401"  401 "${BADH[@]}" "$B/.well-known/restact"
+  code "[$lbl] discovery, expired token -> 401"  401 "${EXH[@]}"  "$B/.well-known/restact"
+  code "[$lbl] openapi, bad signature -> 401"    401 "${BADH[@]}" "$B/openapi.json"
+  code "[$lbl] openapi, expired token -> 401"    401 "${EXH[@]}"  "$B/openapi.json"
+
+  say "[$lbl] A path-scoped sub-token reaches no verb route (check 1)"
+  local ST SUB
+  ST="$(curl -gs "${AH[@]}" -X POST -H 'Content-Type: application/json' --data-binary '{"prefix":"dr/1"}' "$B/v1/tokens/sub" | jq -r '.token')"
+  SUB=(-H "Authorization: Bearer $ST")
+  if [ "$(curl -gs "${SUB[@]}" "$B/.well-known/restact" | jq -c '.verbs')" = '[]' ]; then ok "[$lbl] a sub-token's discovery has verbs: []"; else bad "[$lbl] a sub-token's discovery lists verbs"; fi
+  if [ "$(curl -gs "${SUB[@]}" "$B/.well-known/restact" | jq -S -c '.service')" = "$SANON" ]; then ok "[$lbl] and the full service object"; else bad "[$lbl] a sub-token's service object differs"; fi
+
+  say "[$lbl] /openapi.json follows the same filter and the ETag is per caller (check 2)"
+  oapi_lists "[$lbl] openapi: alice sees dexec:op"        dexec:op "${AH[@]}"
+  oapi_hides "[$lbl] openapi: anonymous does not see dexec:op" dexec:op
+  oapi_hides "[$lbl] openapi: bob does not see dexec:op"  dexec:op "${BH[@]}"
+  oapi_lists "[$lbl] openapi: dave sees dexec:op"         dexec:op "${DH[@]}"
+  oapi_hides "[$lbl] openapi: dave does not see dread:op" dread:op "${DH[@]}"
+  oapi_lists "[$lbl] openapi: erin sees dread:op"         dread:op "${EH[@]}"
+  oapi_lists "[$lbl] openapi: anonymous sees the public verb" dpub:op
+  local TA TN
+  TA="$(etag_of2 "${AH[@]}" "$B/openapi.json")"; TN="$(etag_of2 "$B/openapi.json")"
+  if [ -n "$TA" ] && [ -n "$TN" ] && [ "$TA" != "$TN" ]; then ok "[$lbl] alice's and anonymous's ETags differ"; else bad "[$lbl] ETags: alice '$TA' anonymous '$TN'"; fi
+  code "[$lbl] alice's ETag sent anonymously does not 304"  200 -H "If-None-Match: $TA" "$B/openapi.json"
+  code "[$lbl] alice's own ETag -> 304"                     304 "${AH[@]}" -H "If-None-Match: $TA" "$B/openapi.json"
+  code "[$lbl] anonymous's own ETag -> 304"                 304 -H "If-None-Match: $TN" "$B/openapi.json"
+
+  say "[$lbl] The operator base merges a hidden verb as one that is not deployed (check 4)"
+  local IA IB IN IP
+  IN="$(oapi_item dnever:op)"; IB="$(oapi_item dpriv:op "${BH[@]}")"; IA="$(oapi_item dpriv:op "${AH[@]}")"; IP="$(oapi_item dpub:op "${BH[@]}")"
+  if [ -n "$IN" ] && [ "$IN" != null ] && [ "$(oapi_item dpriv:op)" = "$IN" ]; then ok "[$lbl] anonymous: the hidden verb's documented path equals an undeployed one"; else bad "[$lbl] anonymous path item for dpriv:op '$(oapi_item dpriv:op)' differs from the undeployed '$IN'"; fi
+  if [ "$IB" = "$IN" ]; then ok "[$lbl] bob: the hidden verb's documented path equals an undeployed one"; else bad "[$lbl] bob path item for dpriv:op '$IB' differs from the undeployed '$IN'"; fi
+  case "$IA" in *x-restact-verb*) ok "[$lbl] alice: the owner's path item carries the live x-restact-verb";; *) bad "[$lbl] alice's path item for dpriv:op lacks x-restact-verb: $IA";; esac
+  case "$IP" in *x-restact-verb*) ok "[$lbl] bob: a visible documented verb carries the live x-restact-verb";; *) bad "[$lbl] bob's path item for dpub:op lacks x-restact-verb: $IP";; esac
+
+  say "[$lbl] Cache headers (check 3)"
+  for ep in .well-known/restact openapi.json; do
+    vary_has "[$lbl] $ep anonymous 200: Vary names Authorization"   authorization "$B/$ep"
+    vary_has "[$lbl] $ep alice 200: Vary names Authorization"       authorization "${AH[@]}" "$B/$ep"
+    vary_has "[$lbl] $ep bad token 401: Vary names Authorization"   authorization "${BADH[@]}" "$B/$ep"
+    vary_has "[$lbl] $ep names the trusted identity header"         x-forwarded-user "$B/$ep"
+    vary_has "[$lbl] $ep keeps the CORS Vary: Origin"               origin -H "Origin: https://app.example" "$B/$ep"
+    vary_has "[$lbl] $ep with Origin still names Authorization"     authorization -H "Origin: https://app.example" "$B/$ep"
+    cc_has   "[$lbl] $ep alice's response is private"               private yes "${AH[@]}" "$B/$ep"
+    cc_has   "[$lbl] $ep anonymous's response is not private"       private no "$B/$ep"
+  done
+  vary_has "[$lbl] openapi alice 304: Vary names Authorization" authorization "${AH[@]}" -H "If-None-Match: $TA" "$B/openapi.json"
+  vary_has "[$lbl] openapi anonymous 304: Vary names Authorization" authorization -H "If-None-Match: $TN" "$B/openapi.json"
+  cc_has   "[$lbl] openapi alice's 304 is private" private yes "${AH[@]}" -H "If-None-Match: $TA" "$B/openapi.json"
+
+  say "[$lbl] A verb's shape lists the verbs its frame principal may see (check 7)"
+  local SHP="$B/v1/shp/1"
+  code "[$lbl] alice creates shp/1"       204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
+  code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
+  code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
+  code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"
+  code "[$lbl] deploy shp/{id}:secv (born private)"          201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:secv&kind=action&$WALL"
+  shape_cell "[$lbl] wasm: bob's shape lists the public verb"     wasm in  pubv "${BH[@]}" -X POST --data-binary shape "$SHP:probe"
+  shape_cell "[$lbl] wasm: bob's shape omits alice's private verb" wasm out secv "${BH[@]}" -X POST --data-binary shape "$SHP:probe"
+  shape_cell "[$lbl] wasm: alice's shape lists her private verb"   wasm in  secv "${AH[@]}" -X POST --data-binary shape "$SHP:probe"
+  shape_cell "[$lbl] wasm: runs-as-owner frame run by bob lists the owner's view" wasm in secv "${BH[@]}" -X POST --data-binary shape "$SHP:oprobe"
+  shape_cell "[$lbl] wasm: shape-at omits the verb for bob too"    wasm out secv "${BH[@]}" -X POST --data-binary "shapeat shp/1" "$SHP:probe"
+
+  if [ -f "$JSR" ]; then
+    code "[$lbl] deploy shp/{id}:jsprobe (JS)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.shape().verbs); }' "$B/v1/modules?verb=shp/{id}:jsprobe&kind=action&exec=public&lang=text/javascript&$WALL"
+    shape_cell "[$lbl] js: bob's shape lists the public verb"      js in  pubv "${BH[@]}" -X POST --data-binary x "$SHP:jsprobe"
+    shape_cell "[$lbl] js: bob's shape omits alice's private verb" js out secv "${BH[@]}" -X POST --data-binary x "$SHP:jsprobe"
+    shape_cell "[$lbl] js: alice's shape lists her private verb"   js in  secv "${AH[@]}" -X POST --data-binary x "$SHP:jsprobe"
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$lbl] JS runner missing ($JSR) but RESTACT_REQUIRE_JS=1: build it with scripts/build-js-runner.sh"
+  else say "[$lbl] skip: JS runner not built ($JSR)"; fi
+  if [ -f "$PYR" ]; then
+    code "[$lbl] deploy shp/{id}:pyprobe (Python)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$B/v1/modules?verb=shp/{id}:pyprobe&kind=action&exec=public&lang=text/x-python&$WALL"
+    shape_cell "[$lbl] py: bob's shape lists the public verb"      py in  pubv "${BH[@]}" -X POST --data-binary x "$SHP:pyprobe"
+    shape_cell "[$lbl] py: bob's shape omits alice's private verb" py out secv "${BH[@]}" -X POST --data-binary x "$SHP:pyprobe"
+    shape_cell "[$lbl] py: alice's shape lists her private verb"   py in  secv "${AH[@]}" -X POST --data-binary x "$SHP:pyprobe"
+  elif [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$lbl] Python runner missing ($PYR) but RESTACT_REQUIRE_PY=1: build it with scripts/build-py-runner.sh"
+  else say "[$lbl] skip: Python runner not built ($PYR)"; fi
+  stop_host; disc_data_rm
+}
+disc_block "in-process"
+disc_block "process isolation" RESTACT_ISOLATION=process
+
+say "Policy-filtered discovery on an anonymous-open host lists every verb (check 1)"
+start_host_open || { echo "open host did not start; see $LOG"; exit 2; }
+code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpub:op&exec=public&$WALL"
+code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
+disc_lists "open: anonymous sees the public verb"  dpub:op
+disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
+oapi_lists "open: openapi lists the born-private verb" dpriv:op
+stop_host; disc_data_rm
 
 echo
 say "Results: $PASS passed, $FAIL failed"

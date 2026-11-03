@@ -168,6 +168,9 @@ pub struct VerbInfo {
     /// (registration recording); the wire shows `elevated.actor` as `boundVia`
     /// on `meta` and never the grant id.
     pub elevated: Option<crate::store::DelegatedWrite>,
+    /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
+    /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
+    pub policy: crate::policy::Policy,
 }
 
 struct Entry {
@@ -602,8 +605,8 @@ impl Registry {
     /// ancestors), as bare verb tails, sorted. This is
     /// the ancestor/wildcard walk `resolve` performs, so an entity instance
     /// (`things/1`) sees the verbs bound to its `things/{id}` pattern. Drives the
-    /// `verbs` axis of `object.shape` (ADR-0033). Listed regardless of execute
-    /// policy, mirroring the public discovery document.
+    /// `verbs` axis of `object.shape` (ADR-0033). Not policy-filtered: the verb
+    /// tier uses [`visible_resolvable_verbs`](Self::visible_resolvable_verbs).
     pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
@@ -621,6 +624,21 @@ impl Registry {
         }
         names.sort();
         names
+    }
+
+    /// [`resolvable_verbs`](Self::resolvable_verbs), keeping a name only when the verb that
+    /// resolves for it at `object_path` (the most specific, as invocation picks) is visible to
+    /// `principal` (ADR-0139 D4).
+    pub fn visible_resolvable_verbs(
+        &self,
+        object_path: &str,
+        principal: &crate::auth::Principal,
+        readers: &dyn crate::policy::ReadersResolver,
+    ) -> Vec<String> {
+        self.resolvable_verbs(object_path)
+            .into_iter()
+            .filter(|name| self.resolve(object_path, name).is_some_and(|dv| dv.policy.visible_to(principal, readers)))
+            .collect()
     }
 
     /// Read-only existence check with the EXACT SAME filter [`Self::remove_exact`]
@@ -691,6 +709,7 @@ impl Registry {
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
+                    policy: e.dv.policy.clone(),
                 });
             }
         }
@@ -736,6 +755,7 @@ impl Registry {
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
+                    policy: e.dv.policy.clone(),
                 }
             })
             .collect();

@@ -2331,7 +2331,11 @@ impl ExecCtx {
                 None => false,
             })
             .collect();
-        let verbs = self.registry.resolvable_verbs(object_path);
+        // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
+        // One store read per distinct `readers:` path for this call (fail closed as before).
+        let ctx_readers: &dyn crate::policy::ReadersResolver = self;
+        let readers = crate::discovery::RequestReaders::new(ctx_readers);
+        let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
         ObjShape {
             properties,
             children,
