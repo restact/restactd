@@ -42,7 +42,7 @@
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
     "objectBindingMode": {
-      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "description": "How deploying a verb relates to the existence of the object it binds to (Objects draft §Object Binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
       "type": "string",
       "enum": ["implicit", "auto-create", "strict"]
     },
@@ -262,7 +262,7 @@
           "minLength": 1
         },
         "role": {
-          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (draft §Events); `view` = a presentation verb (ADR-0056): a function producing `application/vnd.restact.ui+json`, a declarative UI document a catalog-aware client renders.",
+          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, Objects draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (Events draft §Events, Triggers, and Scheduling); `view` = a presentation verb (ADR-0056): a function producing `application/vnd.restact.ui+json`, a declarative UI document a catalog-aware client renders.",
           "type": "string",
           "enum": ["application", "accessor", "lifecycle-hook", "view"],
           "default": "application"
@@ -389,7 +389,7 @@
           }
         },
         {
-          "$comment": "Read accessors (get/list) MUST be functions — GET-safe and cacheable (draft §Active Properties).",
+          "$comment": "Read accessors (get/list) MUST be functions — GET-safe and cacheable (Objects draft §Active Properties).",
           "if": {
             "required": ["role"],
             "properties": {
@@ -400,7 +400,7 @@
           "then": { "properties": { "kind": { "const": "function" } } }
         },
         {
-          "$comment": "Mutating accessors (set/update/create/delete) are actions (draft §Active Properties).",
+          "$comment": "Mutating accessors (set/update/create/delete) are actions (Objects draft §Active Properties).",
           "if": {
             "required": ["role"],
             "properties": {
@@ -411,7 +411,7 @@
           "then": { "properties": { "kind": { "const": "action" } } }
         },
         {
-          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
+          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (Events draft §Events, Triggers, and Scheduling). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
           "if": {
             "required": ["role"],
             "properties": { "role": { "const": "lifecycle-hook" } }
@@ -539,15 +539,15 @@
         },
         "objectBinding": {
           "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
-          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to strict on a server with authentication configured, otherwise implicit (ADR-0113). Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
+          "description": "How this server couples verb deployment to object existence (Objects draft §Object Binding, ADR-0030). Defaults to strict on a server with authentication configured, otherwise implicit (ADR-0113). Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
         },
         "accessorDispatch": {
-          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
+          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; Objects draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
           "type": "boolean",
           "default": true
         },
         "lifecycleHooks": {
-          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; draft §Events, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
+          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; Events draft §Events, Triggers, and Scheduling, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
           "type": "boolean",
           "default": true
         },
