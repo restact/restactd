@@ -10,14 +10,34 @@ integration tests.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
    advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
-3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a draft reference, and exits
-   non-zero on any failure.
+3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a label naming the specification
+   document and section that define the behavior, and exits non-zero on any failure.
 
-Each check has an id mapped to a draft section, e.g. `CORE/METH-03` (§HTTP Method Semantics — a GET
-on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composition-cycle`),
-`OPT/ASYNC-02` (§Async Operations — `202` → poll → `done`), `OPT/OPENAPI-01` (§Discovery — the
-`openapi-document` feature's `/openapi.json` parses and covers every discovered verb route,
-ADR-0054).
+Each check has an id and a label of the form `<document> §<section>`. The document is one of `core`,
+`objects`, `events`, `delegation`, `connectors` or `presentation` (the split drafts,
+`draft-byrd-restact-<document>-00`), and the section is a heading of it. For example `CORE/METH-03`
+is `core §HTTP Method Semantics` (a GET on an action is `405`), `OPT/COMP-03` is `core §Composition`
+(a cycle is `508 composition-cycle`), `OPT/OBJLIST-01` is `objects §Object collection listing` and
+`AUTHZ/DELEG-EXCHANGE` is `delegation §Delegated tokens`. The table that maps every id to its
+document and section is `CHECK_DOCS` in `conformance/src/checkdocs.rs`; the label is derived from it.
+A check that tests an extension's feature carries the `OPT/` prefix, for instance
+`OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`.
+
+## Profiles
+
+`restact-conformance --profile core` runs only the checks whose defining document is `core`, which
+is the definition of passing the core. The profile differs from a full run in three ways:
+
+- Checks defined by an extension document (`objects`, `events`, `delegation`, ...) are not run and
+  not listed.
+- Each core token (`query-input`, the "Core tokens" table of the feature-tokens registry) must be
+  advertised. A server that omits one fails the run, and a check gated on a core token runs even
+  when the token is missing, so it fails instead of skipping.
+- Every other token still gates its checks as before.
+
+The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
+or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
+`--profile` every check runs, each gated on discovery.
 
 ## Coverage
 
@@ -48,7 +68,7 @@ ADR-0054).
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
   `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
-  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id and `conformance/src/checkdocs.rs` maps it to its document, and a run prints each check it
   runs or skips with its outcome.
 
 ## Run
@@ -77,7 +97,7 @@ A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) th
 makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
 discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
-coupled-binding items are `CORE/OBJBIND-TOKEN`, `CORE/OBJBIND-IMPLICIT-DELETE`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,
+coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
 `AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the secret-value check.
