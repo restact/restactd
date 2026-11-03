@@ -10,16 +10,21 @@ set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The cargo-component version is read from the "Install cargo-component (pinned)" step of ci.yml; check-toolchain-pin.sh
-# enforces that the Dockerfile and every ci.yml install carry the same version.
-# `bootstrap.sh --print-ci-pins` prints it, so scripts/ci/test-bootstrap.sh checks the same extraction
-# this script uses. RESTACT_BOOTSTRAP_CI_YML points the read at another file (the test's mutation copies).
+# enforces that the Dockerfile and every ci.yml install carry the same version. The wasm-tools version is
+# read from mise.toml. `bootstrap.sh --print-ci-pins` prints both, so scripts/ci/test-bootstrap.sh checks the
+# same extraction this script uses. RESTACT_BOOTSTRAP_CI_YML and RESTACT_BOOTSTRAP_MISE point the reads at
+# other files (the test's mutation copies).
 ci_cargo_component_pin() {
-  sed -n 's/^ *tool: cargo-component@\([0-9.]*\).*/\1/p' "${RESTACT_BOOTSTRAP_CI_YML:-.github/workflows/ci.yml}" | head -n 1
+  sed -n 's/^ *tool: cargo-component@\([0-9]*\.[0-9]*\.[0-9]*\)[[:space:]]*$/\1/p' "${RESTACT_BOOTSTRAP_CI_YML:-.github/workflows/ci.yml}" | head -n 1
+}
+mise_wasm_tools_pin() {
+  sed -n 's/^wasm-tools = "\([0-9]*\.[0-9]*\.[0-9]*\)"[[:space:]]*$/\1/p' "${RESTACT_BOOTSTRAP_MISE:-mise.toml}" | head -n 1
 }
 if [ "${1:-}" = "--print-ci-pins" ]; then
-  pin=$(ci_cargo_component_pin)
-  echo "cargo-component=$pin"
-  [ -n "$pin" ]
+  cc=$(ci_cargo_component_pin); wt=$(mise_wasm_tools_pin)
+  echo "cargo-component=$cc"
+  echo "wasm-tools=$wt"
+  [ -n "$cc" ] && [ -n "$wt" ]
   exit
 fi
 
@@ -51,18 +56,24 @@ say "WASM component tooling"
 if ! command -v cargo-binstall >/dev/null 2>&1; then
   echo "    (tip: install cargo-binstall for fast prebuilt installs)"
 fi
-# install_pinned BINARY VERSION: present at that version, else installed at it.
+# install_pinned BINARY VERSION: present at that version, else installed at it. A different version
+# earlier on PATH than ~/.cargo/bin still wins after the install, so that case is reported.
+on_path_version() { command -v "$1" >/dev/null 2>&1 && "$1" --version | awk '{print $2}'; }
 install_pinned() {
   local bin="$1" ver="$2"
-  if command -v "$bin" >/dev/null 2>&1 && [ "$("$bin" --version | awk '{print $2}')" = "$ver" ]; then
+  if [ "$(on_path_version "$bin")" = "$ver" ]; then
     echo "    $bin: present ($ver)"
+    return
   elif command -v cargo-binstall >/dev/null 2>&1; then
     cargo binstall -y --locked "$bin@$ver"
   else
     cargo install --locked --version "$ver" "$bin"
   fi
+  if [ "$(on_path_version "$bin")" != "$ver" ]; then
+    echo "    $bin: installed $ver, but $(command -v "$bin" || echo "nothing on PATH") reports '$(on_path_version "$bin")'; put ~/.cargo/bin first on PATH"
+  fi
 }
-WASM_TOOLS_VERSION="$(sed -n 's/^wasm-tools = "\([0-9.]*\)".*/\1/p' mise.toml | head -n 1)"
+WASM_TOOLS_VERSION="$(mise_wasm_tools_pin)"
 if [ -z "$WASM_TOOLS_VERSION" ]; then
   echo "could not read the wasm-tools pin from mise.toml" >&2
   exit 1

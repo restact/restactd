@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Guard: the text `make help` prints says what each target does, with no issue references
-# (#123, restact#123) and no names of the project's own CI runners (ARC, arc-light).
+# (#123, restact#123), plan task ids (T4:) or names of the project's own CI runners (ARC, arc-light).
 #
 #   check-make-help.sh [MAKEFILE]
 #
 # Reads the `target: ## text` and `##@ Section` lines the help target prints. With no argument
 # it first checks itself against planted fixtures, then checks the repository's Makefile.
-# Exit 0 clean, 1 on a finding.
+# Exit 0 clean, 1 on a finding, 2 when the file is unreadable or has no help lines.
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -16,7 +16,7 @@ help_text() {
        /^##@/ { print substr($0, 5) }' "$1"
 }
 bad_lines() {
-  help_text "$1" | grep -E '#[0-9]+|\bARC\b|\barc-[a-z]+' || true
+  help_text "$1" | grep -E '#[0-9]+|(^|[^[:alnum:]_])(ARC([^[:alnum:]_]|$)|arc-[a-z]+|T[0-9]+:)' || true
 }
 
 if [ $# -eq 0 ]; then
@@ -24,7 +24,8 @@ if [ $# -eq 0 ]; then
   trap 'rm -rf "$tmp"' EXIT
   printf 'a: ## Build the host\n' > "$tmp/clean"
   for planted in 'a: ## Build the host (restact#12)' 'a: ## Build the host (#881)' \
-                 'a: ## Runs on arc-light' 'a: ## Lands on an ARC runner' '##@ Setup (restactd#9)'; do
+                 'a: ## Runs on arc-light' 'a: ## Lands on an ARC runner' '##@ Setup (restactd#9)' \
+                 'a: ## T4: package the crates'; do
     printf '%s\n' "$planted" > "$tmp/planted"
     if [ -z "$(bad_lines "$tmp/planted")" ]; then
       echo "check-make-help: self-test: '$planted' was not caught" >&2; exit 1
@@ -36,6 +37,8 @@ if [ $# -eq 0 ]; then
   set -- Makefile
 fi
 
+if [ ! -r "$1" ]; then echo "check-make-help: cannot read $1" >&2; exit 2; fi
+if [ -z "$(help_text "$1")" ]; then echo "check-make-help: $1 has no help lines" >&2; exit 2; fi
 found=$(bad_lines "$1")
 if [ -n "$found" ]; then
   echo "check-make-help: help text in $1 names an issue or an internal runner; say what the target does instead:" >&2

@@ -29,7 +29,7 @@ SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, and the gate tools (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component and wasm-tools at their pins, and the gate tools (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
 	./scripts/bootstrap.sh
 
 ##@ Build
@@ -297,41 +297,41 @@ check-image-pins-test: ## Self-test of the image-pin guard, then the guard on th
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
 
-check-host-wit: ## T4: host/wit is a byte-identical copy of wit/ in both directions (a packaged restactd cannot read ../wit)
+check-host-wit: ## host/wit is a byte-identical copy of wit/ in both directions (a packaged restactd cannot read ../wit)
 	bash scripts/check-host-wit.sh
 
-check-host-wit-selftest: ## T4: self-test of check-host-wit.sh (edited, missing and extra files), plus the real-tree vendoring
+check-host-wit-selftest: ## Self-test of check-host-wit.sh (edited, missing and extra files), plus the real-tree vendoring
 	bash scripts/check-host-wit-selftest.sh
 
-package-check: ## T4: package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
+package-check: ## Package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
 
-package-check-test: ## T4: fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
+package-check-test: ## Fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
 	bash scripts/release/package-check-test.sh
 
-crate-metadata-test: ## T4: crates.io publish metadata on every publishable crate (repository, readme, keywords, categories, include)
+crate-metadata-test: ## crates.io publish metadata on every publishable crate (repository, readme, keywords, categories, include)
 	bash scripts/release/crate-metadata-test.sh
 
 release-runners: ## Build the JS + Python runner components from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
 	bash scripts/release/build-runners.sh $(OUT)
 
-package-test: ## T6: package.sh (names, layout, modes, determinism, fail-closed), check-glibc-floor.sh and smoke.sh contract tests; stub inputs, no build
+package-test: ## package.sh (names, layout, modes, determinism, fail-closed), check-glibc-floor.sh and smoke.sh contract tests; stub inputs, no build
 	bash scripts/release/package-test.sh
 	bash scripts/release/check-glibc-floor-test.sh
 	bash scripts/release/smoke-test.sh
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## T6: build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
 	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
 
 .PHONY: release-images
-release-images: ## T8: build the slim and -full release images (linux/amd64, Docker, Linux x86_64) from the tarballs `make release-local` left in dist/; VERSION=x.y.z; nothing is pushed
+release-images: ## Build the slim and -full release images (linux/amd64, Docker, Linux x86_64) from the tarballs `make release-local` left in dist/; VERSION=x.y.z; nothing is pushed
 	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
 	bash scripts/release/images-local.sh "$(VERSION)"
 
-release-runners-test: ## T5: pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
+release-runners-test: ## Pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
 	bash scripts/release/build-runners-test.sh
 
 check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.sh against recorded registry fixtures

@@ -303,7 +303,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 ## Contributing
 
 `make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools` and the git hooks. `make help`
-lists the targets, `make ci` runs the full gate set, `make smoke` runs the fast
+lists the targets, `make ci` runs most of the CI gates, `make smoke` runs the fast
 black-box suite and `make suites` runs the rest.
 
 A behavior change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass

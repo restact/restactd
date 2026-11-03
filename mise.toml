@@ -45,5 +45,6 @@ zizmor = "1.31.1"
 # scripts/ci/test-bootstrap.sh fails if either differs from the pin here.
 
 # wasm-tools: `make sdk-abi-check` diffs its `component wit` output against sdk/rust/abi-golden/, so one
-# version for everyone. scripts/bootstrap.sh installs exactly this version (cargo install --locked).
+# version for everyone. `mise install` fetches this version's release binary; scripts/bootstrap.sh installs
+# the same version with cargo (--locked) when it is not already on PATH.
 wasm-tools = "1.262.0"

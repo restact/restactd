@@ -122,7 +122,8 @@ You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and networ
 git clone https://github.com/stackumi/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-cargo install cargo-component --locked --version 0.21.1   # builds the JavaScript runner; compiles from source
+# cargo-component builds the JavaScript runner; it compiles from source
+cargo install cargo-component --locked --version 0.21.1
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
