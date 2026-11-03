@@ -12,6 +12,7 @@
 //! The verb-tier tests need the js-runner artifact: they skip with a note when it is absent and
 //! panic under `RESTACT_REQUIRE_JS=1`.
 
+use crate::store::AttrsExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -99,8 +100,8 @@ fn tails(t: &str) -> Vec<String> {
 
 fn seed(st: &Arc<AppState>, path: &str) {
     let mut m = BTreeMap::new();
-    m.insert("k".to_string(), "secretval".to_string());
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("k".to_string(), "secretval".into());
+    m.insert("$owner".to_string(), "alice".into());
     st.store.put_attrs(path, &m).expect("seed");
 }
 
@@ -135,7 +136,7 @@ async fn a_dot_segment_on_the_data_plane_is_refused_for_every_method() {
                 assert_refused(n, &format!("{method} {tail}"), &r, &t);
             }
             let attrs = st.store.get_attrs(&path).expect("attrs");
-            assert_eq!(attrs.get("k").map(String::as_str), Some("secretval"), "[{n}] {tail}: the seeded object is untouched");
+            assert_eq!(attrs.str_of("k"), Some("secretval"), "[{n}] {tail}: the seeded object is untouched");
             st.store.delete_attrs(&path).ok();
             // PUT on a fresh path stores nothing.
             let r = raw(&st, "PUT", &uri, Some(&tok), Some("application/json"), r#"{"k":"new"}"#).await;
@@ -290,7 +291,7 @@ async fn the_verb_tier_refuses_literal_dot_segments() {
                 assert!(!r.text.contains("secretval"), "[{n}] {op} {dotted} read through: {}", r.text);
             }
             let attrs = st.store.get_attrs(&dotted).expect("attrs");
-            assert_eq!(attrs.get("k").map(String::as_str), Some("secretval"), "[{n}] {dotted}: write refused");
+            assert_eq!(attrs.str_of("k"), Some("secretval"), "[{n}] {dotted}: write refused");
         }
         // Controls: dotted names run through the same calls.
         let ctl = format!("{t}/a.b");
@@ -361,7 +362,7 @@ fn native_ctx_refuses_dot_segments() {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     register_native_probe(&exec, "natdot/{id}:go");
     let mut m = BTreeMap::new();
-    m.insert("k".to_string(), "secretval".to_string());
+    m.insert("k".to_string(), "secretval".into());
     for p in ["ws/../x", "ws/./x", "ws/x/..", "ws/../x/c", "ws/./x/c", "ws/x/../c"] {
         store.put_attrs(p, &m).unwrap();
     }
@@ -378,7 +379,7 @@ fn native_ctx_refuses_dot_segments() {
         assert_eq!(native(&exec, "set", p), want_set, "set_at {p}");
         assert_eq!(native(&exec, "get", p), "none", "get_at {p} reads through");
         assert_eq!(native(&exec, "query", &format!("{p}/")), want_query, "query {p}/");
-        assert_eq!(store.get_attrs(p).unwrap().get("k").map(String::as_str), Some("secretval"), "{p}: write refused");
+        assert_eq!(store.get_attrs(p).unwrap().str_of("k"), Some("secretval"), "{p}: write refused");
     }
 }
 
@@ -509,7 +510,7 @@ fn register_native_composer(exec: &WasmtimeExecutor) {
 }
 
 #[test]
-fn native_compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
+fn native_compose_refuses_dot_and_at_segment_targets_as_not_found() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     register_native_composer(&exec);
@@ -521,10 +522,10 @@ fn native_compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
     };
     assert_eq!(go("natc/ok/1:put"), "ok", "control: an ordinary target composes");
     assert!(!store.get_attrs("natc/ok/1").unwrap().is_empty(), "control: the target ran");
-    let reference = go("nomatch/x:put");
-    assert_ne!(reference, "ok", "reference: an unresolved target is an error");
+    assert_eq!(go("nomatch/x:put"), "verb-not-deployed", "reference: a well-formed target that resolves to no verb");
+    // ADR-0138 C4: an unaddressable target is `not-found`, never "nothing is deployed there".
     for target in ["natc/../x:put", "natc/./x:put", "natc/@x:put"] {
-        assert_eq!(go(target), reference, "compose {target}");
+        assert_eq!(go(target), "not-found", "compose {target}");
         let obj = target.trim_end_matches(":put");
         assert!(store.get_attrs(obj).unwrap().is_empty(), "nothing stored at {obj}");
     }

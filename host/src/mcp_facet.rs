@@ -517,14 +517,26 @@ impl RestactMcpServer {
         };
         let route = route.to_string();
 
-        let Some(kind) = self.state.exec.resolve_kind(&route) else {
-            let problem = problem_value(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("no verb resolves for route '{route}'"),
-                &route,
-            );
-            return Ok(CallToolResult::structured_error(problem));
+        // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
+        // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
+        let (object_path, _) = crate::wasm_exec::split_route(&route);
+        // One resolution, one match: `kind` is bound by the same lookup that decides the refusal,
+        // so an undeploy between two lookups cannot turn into `internal_error`.
+        let kind = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
+            let detail = format!("route '{route}' has a '.' or '..' segment");
+            return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, &route)));
+        } else {
+            match self.state.exec.resolve_kind(&route) {
+                Some(kind) => kind,
+                None => {
+                    let (code, detail) = if !object_path.is_empty() && !crate::wasm_exec::is_addressable_object_path(object_path) {
+                        ("not-found", "not found")
+                    } else {
+                        ("verb-not-deployed", "no verb deployed")
+                    };
+                    return Ok(CallToolResult::structured_error(problem_value(StatusCode::NOT_FOUND, code, detail.to_string(), &route)));
+                }
+            }
         };
 
         // D6.1 parity, exactly: the HTTP `:verb` dispatch arm's own action
@@ -945,6 +957,7 @@ mod tests {
             grant_llm: false,
             produces: None,
             description: Some("Rolls a die.".to_string()),
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -966,6 +979,33 @@ mod tests {
             .find(|e| e["route"] == "mcp:roll")
             .expect("mcp:roll in list_verbs");
         assert_eq!(entry["verb"]["description"], "Rolls a die.", "{body}");
+    }
+
+    /// ADR-0137 T8 — the facet's `list_verbs` entry carries the declared schemas (the redacted
+    /// descriptor passes through verbatim; this proves the wiring end to end).
+    #[tokio::test]
+    async fn list_verbs_entry_carries_declared_schemas() {
+        let state = fresh_state();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .unwrap();
+        let (s, b) = send(&state, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let state = with_mcp_enabled(state);
+        let (status, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_verbs", json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = body["result"]["structuredContent"]["verbs"]
+            .as_array()
+            .expect("verbs array")
+            .iter()
+            .find(|e| e["route"] == "mcp:schemas")
+            .expect("mcp:schemas in list_verbs");
+        assert_eq!(entry["verb"]["inputSchema"], json!({"type": "object"}), "{body}");
+        assert_eq!(entry["verb"]["outputSchema"], json!({"type": "string"}), "{body}");
     }
 
     // ---- D4/D6.1: invoke_verb ------------------------------------------
@@ -1158,7 +1198,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         for p in ["m/1", "m/2", "m/3"] {
             let mut a = std::collections::BTreeMap::new();
-            a.insert("k".to_string(), "v".to_string());
+            a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             store.put_attrs(p, &a).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("executor");
@@ -1205,7 +1245,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         for p in paths {
             let mut a = std::collections::BTreeMap::new();
-            a.insert("k".to_string(), "v".to_string());
+            a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             store.put_attrs(p, &a).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("executor");

@@ -275,7 +275,7 @@ credential into a request to an allowlisted destination.
 | `RESTACT_QUOTA_EGRESS_BYTES` | *(unset)* | Per-principal cap on mediated-call bytes; a principal at or over it is refused. Unset → metered, never gating. |
 | `RESTACT_QUOTA_EGRESS_WALL_MS` | *(unset)* | Per-principal cap on cumulative mediated-call wall-clock milliseconds. Unset → metered, never gating. |
 | `RESTACT_SECRETS_URL` | *(unset)* | Where the secrets backend lives, set together with `RESTACT_SECRETS_MOUNT`. `file:<path>` (or `file://<path>`) opens a local secrets file; `http://` or `https://` selects OpenBao, which needs a build with the `openbao` Cargo feature. Setting only one of URL and mount, an unknown scheme, an OpenBao URL without that feature, or an OpenBao mount path with an empty, `.` or `..` segment, a control character or any of `?#%` is a fatal boot error. Both unset means no secrets mount. |
-| `RESTACT_SECRETS_MOUNT` | *(unset)* | The route pattern of the objects that hold secrets, for example `ws/{ws}/secrets/{name}`. A `{…}` segment matches any single segment and the segment count must match exactly, so the mount names one object shape, not a subtree. Set together with `RESTACT_SECRETS_URL`. A `PUT` to a slot whose concrete path is not printable ASCII, contains a space or any of `:?#%\`, or has a `.` or `..` segment is refused `400` (`invalid-input`) before anything is stored, because a connector's `secretRefs` could never name it. |
+| `RESTACT_SECRETS_MOUNT` | *(unset)* | The route pattern of the objects that hold secrets, for example `ws/{ws}/secrets/{name}`. A `{…}` segment matches any single segment and the segment count must match exactly, so the mount names one object shape, not a subtree. Set together with `RESTACT_SECRETS_URL`. A `PUT` to a slot whose concrete path is not printable ASCII, contains a space or any of `:?#%\`, or has a `.` or `..` segment is refused `400` (`invalid-input`) before anything is stored, because a connector's `secretRefs` could never name it. A slot never serves binary content: a read answers the metadata representation, and `get-bytes` finds nothing. |
 | `RESTACT_SECRETS_TOKEN_FILE` | *(unset)* | Path to a file holding the OpenBao token. Required when `RESTACT_SECRETS_URL` selects OpenBao; the token is never read from an inline variable. |
 
 The numeric variables fall back to their default when the value does not parse. The three
@@ -523,10 +523,12 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   world imports. No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. Disallowed imports are rejected at
   upload (`403`).
 - **The built-in site is opt-in.** `RESTACT_BUILTIN_SITE` (unset by default, see above) also
-  gates the `repo_doc` fallback, which serves `spec/`, `docs/`, `openapi/`, `examples/`,
-  `conformance/` and `wit/` from the process's own working directory — a working-directory
-  disclosure surface that stays off unless the site is explicitly enabled. The Docker image
-  copies no `spec/`, so there `/spec/…` answers `404`.
+  gates the `repo_doc` fallback, which serves `docs/`, `openapi/`, `examples/`, `conformance/`
+  and `wit/` from the process's own working directory. That is a working-directory disclosure
+  surface, so it stays off unless the site is explicitly enabled. It never serves `spec/`:
+  `/spec/…` answers `404`. A symlink that resolves outside the directory it was requested
+  under answers `404` too, as does any of those directories when it resolves outside the
+  working directory or to the working directory itself.
 - **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends.
 - **Host and origin checks.** Every request's `Host` must be a loopback name or listed in

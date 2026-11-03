@@ -49,26 +49,41 @@ impl NativeCtx {
 
     // ---- object capability (ADR-0023/0033), gated on the verb's grant ----------
 
-    /// Read a declared property of the bound object `this` (`object.get`).
+    /// Read a declared property of the bound object `this` (`object.get`). A non-string value
+    /// reads as its canonical JSON text; use [`Self::get_value`] for the typed value.
     pub fn get(&mut self, name: &str) -> Option<String> {
-        _ObjectHost::get(&mut self.inner, name.to_string())
+        self.get_value(name).map(|v| crate::store::value_text(&v))
     }
-    /// Write a declared property of the bound object `this` (`object.set`).
+    /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
-        _ObjectHost::set(&mut self.inner, name.to_string(), value.to_string())
+        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()))
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
     pub fn get_at(&mut self, path: &str, name: &str) -> Option<String> {
-        _ObjectHost::get_at(&mut self.inner, path.to_string(), name.to_string())
+        self.get_value_at(path, name).map(|v| crate::store::value_text(&v))
     }
-    /// Write a property on ANOTHER object by path (`object.set-at`), ACL-gated.
+    /// Write a string property on ANOTHER object by path (`object.set-at`), ACL-gated.
     pub fn set_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
-        _ObjectHost::set_at(
-            &mut self.inner,
-            path.to_string(),
-            name.to_string(),
-            value.to_string(),
-        )
+        self.set_value_at(path, name, &serde_json::Value::String(value.to_string()))
+    }
+
+    /// [`Self::get`] with the stored JSON type (ADR-0136): a string is `Value::String`.
+    pub fn get_value(&mut self, name: &str) -> Option<serde_json::Value> {
+        self.inner.get_value(name.to_string())
+    }
+    /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.inner.set_value(name.to_string(), v)
+    }
+    /// [`Self::get_at`] with the stored JSON type.
+    pub fn get_value_at(&mut self, path: &str, name: &str) -> Option<serde_json::Value> {
+        self.inner.get_at_value(path.to_string(), name.to_string())
+    }
+    /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
+    pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        self.inner.set_at_value(path.to_string(), name.to_string(), v)
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -338,6 +353,7 @@ impl WasmtimeExecutor {
             // the ADR's declared-at-deploy surface is `?description=` on
             // `POST /v1/modules`, which a native verb never goes through.
             description: None,
+            schemas: Default::default(),
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
             invoker_grant: spec.invoker_grant,

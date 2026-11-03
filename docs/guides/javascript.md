@@ -109,8 +109,8 @@ An entity verb is bound to an object: the route `pages/{id}:view` runs against `
 ```js
 // view.js
 function invoke(input) {
-  const n = Number(obj.get("views") ?? "0") + 1;
-  obj.set("views", String(n));
+  const n = (obj.get("views") ?? 0) + 1;
+  obj.set("views", n);
   log("page viewed " + n + " times");
   return { views: n, path: obj.path() };
 }
@@ -127,12 +127,22 @@ curl localhost:8080/v1/pages/home
 ```json
 {"views":1,"path":"pages/home"}
 {"views":2,"path":"pages/home"}
-{"views":"2"}
+{"views":2}
 ```
 
 The deploy URL spells `{id}` as `%7Bid%7D` so the query string stays valid. The `-g` flag stops curl from treating braces as a glob in the other commands.
 
-Property values are strings, so numbers go through `String()` and `Number()`. `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
+Property values are typed. `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
+
+**Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
+
+| JavaScript | Stored as | Read back as |
+|---|---|---|
+| a string | `text` | the same string (the string `"5"` stays a string) |
+| a number, boolean, array or object | `json` (via `JSON.stringify`) | the `JSON.parse`d value |
+| `undefined` or `null` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
+
+For `obj.setAtIf`, `expected` maps the same way, and `null` or `undefined` means "absent". Query rows carry the same typed `properties` and `orderValue`.
 
 The `obj` object has these methods:
 
@@ -230,7 +240,7 @@ function hostCode(e) {
 }
 ```
 
-If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place turns it into a generic `script-error`.
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
 

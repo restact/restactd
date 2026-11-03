@@ -219,13 +219,17 @@ sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warni
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
 
 .PHONY: check-wit-contract
-check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need Chris's approval); re-bless only a declaration change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
+check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update (restact#374)
 	./scripts/check-wit-contract-selftest.sh
 	./scripts/check-wit-contract.sh
 
 .PHONY: check-bindings
 check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift from the canonical wit/ (regenerates into a throwaway tree; needs cargo-component)
 	./scripts/check-bindings.sh
+
+.PHONY: check-lanes
+check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint (restact#872, #881)
+	./scripts/ci/test-lanes.sh
 
 .PHONY: ci-classify-test
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip, restact#365) and classify-jobs.sh + the draft flag (restact#439) and pr-draft.sh (restact#445)
@@ -256,9 +260,12 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
 
-.PHONY: workflow-lint check-static-gates
+.PHONY: workflow-lint check-runner-routing check-static-gates
+check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on an ARC runner for a fork or public-repo PR (restact#470)
+	bash scripts/ci/test-runner-routing.sh
+	python3 -I scripts/ci/check-runner-routing.py
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
@@ -466,43 +473,13 @@ postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propa
 	./scripts/postgres-test.sh
 
 .PHONY: bench
-bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
+bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/remove/object-parity/persistence/quota/isolation/egress/cli + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes) + the mcp bridge suites
 	scripts/ci/host-tests.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
-	./scripts/auth-test.sh
-	./scripts/oidc-test.sh
-	./scripts/object-binding-test.sh
-	RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
-	./scripts/policy-inheritance-test.sh
-	./scripts/governed-creation-test.sh
-	./scripts/source-validate-test.sh
-	./scripts/native-test.sh
-	./scripts/binary-test.sh
-	./scripts/lifecycle-test.sh
-	./scripts/schedule-test.sh
-	./scripts/atomic-test.sh
-	./scripts/cas-test.sh
-	./scripts/query-test.sh
-	./scripts/self-path-test.sh
-	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
-	./scripts/object-parity-test.sh
-	./scripts/py-parity-test.sh
-	./scripts/transport-test.sh
-	./scripts/body-deadline-test.sh
-	./scripts/reset-test.sh
-	./scripts/checkpoint-test.sh
-	./scripts/persistence-test.sh
-	./scripts/quota-test.sh
-	./scripts/quota-deploy-test.sh
-	./scripts/isolation-test.sh
-	./scripts/egress-test.sh
-	./scripts/cli-test.sh
-	$(MAKE) mcp-black-box
+	scripts/ci/lanes.sh
 
 .PHONY: egress-test
 egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
@@ -519,6 +496,10 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 .PHONY: mcp-black-box
 mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
+	$(MAKE) mcp-black-box-run
+
+.PHONY: mcp-black-box-run
+mcp-black-box-run: ## The mcp suites WITHOUT any cargo build (scripts/ci/lanes.sh lane C; the binaries must already exist)
 	@for s in $(MCP_SUITES); do echo "== cli/scripts/mcp/$$s =="; bash cli/scripts/mcp/$$s.sh || exit 1; done
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)

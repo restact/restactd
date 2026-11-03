@@ -117,7 +117,7 @@ start_host() {
     echo "stale host already answering $BASE/healthz before start_host; a previous round didn't stop cleanly"
     return 1
   fi
-  DATA_DIR=$(mktemp -d)
+  DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lib.XXXXXX")
   # `env` so caller-supplied `KEY=VALUE` operands (e.g. RESTACT_JWT_SECRET=... via "$@") are
   # parsed as environment assignments rather than as a command word.
   env \
@@ -180,7 +180,7 @@ NOTIFS=()
 # mcp_start [ENV=VAL ...] -> launches the bridge, performs the initialize/initialized handshake.
 # Sets BODY to the initialize response and MCP_ERR to its .error (if any).
 mcp_start() {
-  MCP_STDERR_LOG=$(mktemp)
+  MCP_STDERR_LOG=$(mktemp "${TMPDIR:-/tmp}/lib.XXXXXX")
   MCP_ID=0
   NOTIFS=()
   coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }

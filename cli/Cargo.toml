@@ -3,8 +3,8 @@
 # default). A library user takes `default-features = false`, so clap, toml, rustix and the MCP
 # stack stay out of its graph.
 #
-# Licence is provisional, inherited from the workspace (TODO(#471)); `publish = false` until
-# the release task decides the crates.io question (#476).
+# The licence is inherited from the workspace (Apache-2.0); `publish = false` until the release
+# task decides the crates.io question (#476).
 [package]
 name = "restact"
 version.workspace = true
@@ -73,11 +73,13 @@ testing = ["dep:tokio"]
 [dependencies]
 anyhow = "1"
 # Pure-Rust TLS (rustls), the family's no-C-TLS-in-the-TCB posture.
-# `rustls-no-provider` (as the host): no aws-lc-rs C build; `restact::host::ensure_tls_provider`
-# installs the `ring` provider below before any client is built. https verifies against the OS
-# trust store. No `system-proxy`, no `http2`, no `http3`.
+# `rustls-no-provider` (as the host): no aws-lc-rs C build; every client carries its own rustls
+# `ClientConfig` on the `ring` provider below (restact#799, ADR-0133), so nothing installs a
+# process-wide default. https verifies against the OS trust store through the directly built
+# rustls-platform-verifier. No `system-proxy`, no `http2`, no `http3`.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The mock host in `restact::testing` and the binary's runtime use tokio directly.
@@ -96,7 +98,7 @@ toml = { version = "1", optional = true }
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP request's
 # extensions, which is how `bearer::bearer_override` sees the caller's own `Authorization` header
 # per request with no extra middleware.
-rmcp = { version = "=3.7.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+rmcp = { version = "=3.8.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
 # Hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when `RESTACT_MCP_LISTEN` is set
 # (transport.rs). `default-features = false`: just `http1` and `tokio` to nest a tower service
 # behind a TCP listener; all request handling stays inside rmcp.

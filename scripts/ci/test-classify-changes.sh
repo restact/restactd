@@ -85,7 +85,7 @@ check true  ''                   # a blank line
 check true  ''  docs/x/a.md
 
 # classify-event.sh against a scratch repo: event / diff-failure / SHA handling.
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-changes.XXXXXX")"; trap 'rm -rf "$T"' EXIT
 here="$PWD"
 ( cd "$T" && git init -q . && git config user.email t@t && git config user.name t \
   && mkdir -p docs/x host && echo a >docs/x/a.md && echo r >host/r.rs && git add -A && git commit -qm base ) >/dev/null

@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
+use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -686,6 +687,260 @@ async fn discovery_lists_deployed_verb_descriptor() {
     // The declared call graph is surfaced with each callee's resolved kind.
     let cg = entry["verb"]["callGraph"].as_array().unwrap();
     assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
+}
+
+// ---- ADR-0137: verb input/output schemas declared at deploy ----------------
+
+const VS_IN: &str = r##"{"type":"object","properties":{"q":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","description":"Zählt + & ü"}}}"##;
+const VS_OUT: &str = r#"{"type":"string"}"#;
+
+fn vs_in() -> serde_json::Value {
+    serde_json::from_str(VS_IN).unwrap()
+}
+fn vs_out() -> serde_json::Value {
+    serde_json::from_str(VS_OUT).unwrap()
+}
+
+/// Query suffix declaring both schemas, every byte percent-encoded (so `+`, `&`
+/// and multi-byte text survive the query string).
+fn vs_query(route: &str) -> String {
+    format!(
+        "verb={route}&input_schema={}&output_schema={}",
+        pct_encode_bytes(VS_IN),
+        pct_encode_bytes(VS_OUT)
+    )
+}
+
+async fn vs_disc_verb(st: &Arc<AppState>, route: &str) -> serde_json::Value {
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == route)
+        .unwrap_or_else(|| panic!("{route} in discovery: {disc}"))["verb"]
+        .clone()
+}
+
+async fn vs_meta_verb(st: &Arc<AppState>, route: &str, token: Option<&str>) -> serde_json::Value {
+    let uri = format!("/v1/{route}/meta");
+    let (_, meta) = match token {
+        Some(t) => get_as(st, &uri, t).await,
+        None => get(st, &uri).await,
+    };
+    serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"].clone()
+}
+
+/// ADR-0137 D1/D4 — declared schemas are reflected JSON-equal in discovery,
+/// `:meta` and `/openapi.json`'s `x-restact-verb`, unredacted.
+#[tokio::test]
+async fn deployed_schemas_reach_discovery_meta_and_openapi() {
+    let st = fresh_state();
+    deploy_demo(&st, &vs_query("vs:rt"), &component_with_no_imports()).await;
+
+    for (what, v) in [
+        ("discovery", vs_disc_verb(&st, "vs:rt").await),
+        ("meta", vs_meta_verb(&st, "vs:rt", None).await),
+    ] {
+        assert_eq!(v["inputSchema"], vs_in(), "{what}: {v}");
+        assert_eq!(v["outputSchema"], vs_out(), "{what}: {v}");
+    }
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let xv = &doc["paths"]["/v1/vs:rt"]["post"]["x-restact-verb"];
+    assert_eq!(xv["inputSchema"], vs_in(), "{xv}");
+    assert_eq!(xv["outputSchema"], vs_out(), "{xv}");
+}
+
+/// ADR-0137 D1 — undeclared (or `input_schema=` empty) means the keys are ABSENT
+/// everywhere: never `null`, never `{}`.
+#[tokio::test]
+async fn undeclared_schemas_are_absent_not_null_or_empty() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    deploy_demo(&st, "verb=vs:none", &c).await;
+    deploy_demo(&st, "verb=vs:empty&input_schema=&output_schema=", &c).await;
+    for route in ["vs:none", "vs:empty"] {
+        for (what, v) in
+            [("discovery", vs_disc_verb(&st, route).await), ("meta", vs_meta_verb(&st, route, None).await)]
+        {
+            assert!(v.get("inputSchema").is_none(), "{route} {what}: {v}");
+            assert!(v.get("outputSchema").is_none(), "{route} {what}: {v}");
+        }
+    }
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let xv = &doc["paths"]["/v1/vs:none"]["post"]["x-restact-verb"];
+    assert!(xv.get("inputSchema").is_none() && xv.get("outputSchema").is_none(), "{xv}");
+}
+
+/// ADR-0137 D4 lifecycle (mirrors ADR-0102 T5): `PUT :code`, rollback, and a
+/// policy rewrite preserve the schemas; a POST without them clears both; a
+/// write-grantee's POST may set them.
+#[tokio::test]
+async fn schemas_lifecycle_post_code_rollback_and_policy() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let both = |v: &serde_json::Value| (v.get("inputSchema").cloned(), v.get("outputSchema").cloned());
+    let set = (Some(vs_in()), Some(vs_out()));
+
+    // Declared, then POST-replaced without them: cleared.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set);
+    deploy_demo_as(&st, "verb=vs:lc", &alice, &comp_a).await;
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), (None, None), "POST re-declares");
+
+    // PUT :code preserves.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(put_code_as(&st, "/v1/vs:lc/code", &alice, &comp_b).await, StatusCode::NO_CONTENT);
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "PUT :code");
+
+    // Rollback keeps the CURRENT schemas (redeploy with different ones first).
+    let in2 = r#"{"type":"integer"}"#;
+    deploy_demo_as(
+        &st,
+        &format!("verb=vs:lc&input_schema={}", pct_encode_bytes(in2)),
+        &alice,
+        &comp_a,
+    )
+    .await;
+    let (s, body) = rollback_as(
+        &st,
+        "/v1/vs:lc/rollback",
+        &alice,
+        &crate::store::sha256_hex(&comp_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await),
+        (Some(serde_json::from_str(in2).unwrap()), None),
+        "rollback keeps the currently registered schemas"
+    );
+
+    // Policy-only rewrite preserves; a write-grantee may set them.
+    deploy_demo_as(&st, &vs_query("vs:lc"), &alice, &comp_a).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:lc/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "policy rewrite");
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"[{"name":"ok"}]"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "props rewrite");
+    let (s, body) = upload_as(
+        &st,
+        &format!("verb=vs:lc&output_schema={}", pct_encode_bytes(r#"{"type":"boolean"}"#)),
+        &bob,
+        &comp_a,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await),
+        (None, Some(serde_json::json!({"type": "boolean"}))),
+        "a write-grantee's redeploy may set the schemas"
+    );
+}
+
+/// Same lifecycle over the SOURCE (JS) path: `PUT :code` (source) and a policy
+/// rewrite keep the schemas (the source branches build their own records).
+#[tokio::test]
+async fn schemas_lifecycle_over_the_js_source_path() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let st = js_auth_state().expect("js runner artifact present");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let q = format!("{}&kind=action&lang=text/javascript", vs_query("vs:js"));
+    let (s, b) =
+        upload_src_as(&st, &q, &alice, "text/javascript", r#"function invoke(i){ return "v1"; }"#).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
+    assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()));
+    assert_eq!(
+        put_json_as(&st, "/v1/vs:js/policy", &alice, br#"{"write":["owner"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = put_source_code_as(
+        &st,
+        "/v1/vs:js/code",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "v2"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let v = vs_meta_verb(&st, "vs:js", Some(&alice)).await;
+    assert_eq!((v["inputSchema"].clone(), v["outputSchema"].clone()), (vs_in(), vs_out()), "{v}");
+}
+
+/// ADR-0137 D5 — every refusal is 400 invalid-input, names the parameter, and
+/// the route never reaches discovery (refusal precedes deploy side effects).
+#[tokio::test]
+async fn invalid_schema_parameters_are_refused_before_deploy() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let big = format!(r#"{{"description":"{}"}}"#, "a".repeat(8193 - 18));
+    assert_eq!(big.len(), 8193);
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("vs:utf8", "input_schema=%FF%FE".to_string(), "input_schema"),
+        ("vs:big", format!("input_schema={}", pct_encode_bytes(&big)), "input_schema"),
+        ("vs:nojson", format!("input_schema={}", pct_encode_bytes("{")), "input_schema"),
+        ("vs:id", format!("input_schema={}", pct_encode_bytes(r#"{"$id":"urn:x"}"#)), "input_schema"),
+        ("vs:outbad", format!("output_schema={}", pct_encode_bytes("5")), "output_schema"),
+        ("vs:oututf8", "output_schema=%FF".to_string(), "output_schema"),
+    ];
+    for (route, q, param) in cases {
+        let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
+        assert!(body.contains("invalid-input"), "{route}: {body}");
+        let pj: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert!(pj["detail"].as_str().is_some_and(|d| d.starts_with(param)), "{route} detail must start with {param}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
+    }
+    // The bound is on bytes: exactly 8192 is accepted.
+    let ok = format!(r#"{{"description":"{}"}}"#, "a".repeat(8192 - 18));
+    assert_eq!(ok.len(), 8192);
+    let (s, body) = upload(
+        &st,
+        &format!("verb=vs:atbound&input_schema={}", pct_encode_bytes(&ok)),
+        Some("application/wasm"),
+        &c,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`
+/// on the record fields, or a missed record construction, fails here).
+#[tokio::test]
+async fn schemas_survive_a_durable_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mk = || {
+        let store: Arc<dyn crate::store::Store> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        mk_state(Arc::new(WasmtimeExecutor::new(store).expect("exec")), None, Default::default())
+    };
+    let a = mk();
+    deploy_demo(&a, &vs_query("vs:persist"), &component_with_no_imports()).await;
+    drop(a);
+    let b = mk();
+    let v = vs_meta_verb(&b, "vs:persist", None).await;
+    assert_eq!(v["inputSchema"], vs_in(), "{v}");
+    assert_eq!(v["outputSchema"], vs_out(), "{v}");
 }
 
 // ---- ADR-0102: verb description declared at deploy, carried in discovery ---
@@ -1502,6 +1757,38 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
     let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"[{"name":"ok"}]"#)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
+#[tokio::test]
+async fn management_props_refuses_a_default_nested_past_the_bound() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:deep&kind=function", &demo).await;
+    let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    let body = |n: usize| format!(r#"[{{"name":"d","default":{}}}]"#, nest(n));
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(65).as_bytes())).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, b) = get(&st, "/v1/propz:deep/props").await;
+    assert!(!b.contains("\"d\""), "{b}");
+    let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(64).as_bytes())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// A double of magnitude >= 2^53 is refused as a VALUE (so `1e21` too), not only as a literal.
+#[tokio::test]
+async fn data_plane_refuses_an_integral_double_past_the_safe_range() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/t816/big")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"n":1e21}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -4125,9 +4412,8 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
     let mut pre_attrs = std::collections::BTreeMap::new();
     pre_attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+        serde_json::Value::from(r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws3/note",
         "onDelete",
@@ -4178,9 +4464,8 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
     let mut pre_attrs = std::collections::BTreeMap::new();
     pre_attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws4/secret",
         "onDelete",
@@ -4429,9 +4714,9 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("document") && b.contains("body"), "{b}");
 
-    // Validation: non-string value, non-object body, reserved $ field → 400.
+    // A non-string member is a typed value (admitted); a non-object body and a reserved $ field → 400.
     let (s, _, _) = send(&st, put_json("/v1/things/2", br#"{"document":123}"#)).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // A reserved system field (other than the writable `$policy`/`$owner`) → 400.
@@ -5942,7 +6227,7 @@ fn object_paths_filters_to_addressable() {
     // ordinary special char (a quote) — pins the addressability contract (T-F7).
     let store = Arc::new(MemStore::new());
     let mut a = std::collections::BTreeMap::new();
-    a.insert("k".to_string(), "v".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     for p in ["counters/1", "@shared/x", "foo/a'b", "a//b", "/a", "a/"] {
         store.put_attrs(p, &a).unwrap();
     }
@@ -5961,7 +6246,7 @@ fn object_paths_excludes_shared_namespace() {
     // listing can never name an internal storage key (ADR-0028 / review C1).
     let store = Arc::new(MemStore::new());
     let mut a = std::collections::BTreeMap::new();
-    a.insert("k".to_string(), "v".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("counters/1", &a).unwrap();
     store.put_attrs("@shared/counters/{id}", &a).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -5977,7 +6262,7 @@ fn native_verb_dispatches_and_queries_as_caller() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let put = |p: &str, ts: &str| {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("ts".to_string(), ts.to_string());
+        a.insert("ts".to_string(), serde_json::Value::from(ts.to_string()));
         store.put_attrs(p, &a).unwrap();
     };
     put("feed/alice/2", "2026-01-02");
@@ -6088,12 +6373,12 @@ fn native_query_excludes_objects_the_caller_cannot_read() {
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut pub_o = std::collections::BTreeMap::new();
-    pub_o.insert("k".to_string(), "v".to_string());
+    pub_o.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("pub/1", &pub_o).unwrap();
     let mut sec = std::collections::BTreeMap::new();
-    sec.insert("$owner".to_string(), "alice".to_string());
-    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
-    sec.insert("k".to_string(), "v".to_string());
+    sec.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+    sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("sec/1", &sec).unwrap();
 
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6241,7 +6526,7 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for p in ["pub/1", "pub/2"] {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(p, &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6334,12 +6619,12 @@ async fn read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut pub_o = std::collections::BTreeMap::new();
-    pub_o.insert("k".to_string(), "v".to_string());
+    pub_o.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("pub/x", &pub_o).unwrap();
     let mut sec = std::collections::BTreeMap::new();
-    sec.insert("$owner".to_string(), "alice".to_string());
-    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
-    sec.insert("k".to_string(), "v".to_string());
+    sec.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+    sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
     store.put_attrs("sec/y", &sec).unwrap();
 
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6400,7 +6685,7 @@ async fn read_set_exact_list_under_the_verb_object_query_fast_path() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for p in ["t/1", "t/2", "t/3"] {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(p, &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6432,7 +6717,7 @@ async fn read_set_overflow_coarsens_to_the_deepest_common_ancestor() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..40 {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs(&format!("bulk/o{i}"), &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -6465,7 +6750,7 @@ fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..5 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string()); // undeclared → public-read
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string())); // undeclared → public-read
         store.put_attrs(&format!("scan/{i}"), &a).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build");
@@ -6510,12 +6795,12 @@ fn query_scan_cap_counts_non_addressable_rows() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..30 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string());
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string()));
         store.put_attrs(&format!("@shared/def{i:02}"), &a).unwrap();
     }
     for i in 0..3 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("n".to_string(), i.to_string());
+        a.insert("n".to_string(), serde_json::Value::from(i.to_string()));
         store.put_attrs(&format!("zobj/{i}"), &a).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build");
@@ -6562,15 +6847,15 @@ fn query_scan_cap_progresses_over_unreadable_rows_with_sealed_tokens() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     for i in 0..25 {
         let mut a = std::collections::BTreeMap::new();
-        a.insert("$owner".to_string(), "alice".to_string());
-        a.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
-        a.insert("n".to_string(), "x".to_string());
+        a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
+        a.insert("n".to_string(), serde_json::Value::from("x".to_string()));
         store.put_attrs(&format!("prog/{i:02}"), &a).unwrap();
     }
     let mut a = std::collections::BTreeMap::new();
-    a.insert("$owner".to_string(), "alice".to_string());
-    a.insert("$policy".to_string(), r#"{"read":["public"]}"#.to_string());
-    a.insert("n".to_string(), "pub".to_string());
+    a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    a.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["public"]}"#.to_string()));
+    a.insert("n".to_string(), serde_json::Value::from("pub".to_string()));
     store.put_attrs("prog/99-public", &a).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build");
     let bob = crate::auth::Principal {
@@ -6841,7 +7126,7 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
 /// proving the fixture CAN disclose.
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    const SAFE_DIRS: &[&str] = &["spec/decisions", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE_DIRS: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let tree = tempfile::tempdir().expect("fixture repo tree");
     for dir in SAFE_DIRS {
         std::fs::create_dir_all(tree.path().join(dir)).unwrap();
@@ -6850,6 +7135,18 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
             format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
         )
         .unwrap();
+    }
+    // `spec/` exists in the tree but is not safelisted: 404 even with the site on.
+    std::fs::create_dir_all(tree.path().join("spec/decisions")).unwrap();
+    std::fs::write(tree.path().join("spec/decisions/README.md"), "# Fixture spec-decisions marker\n").unwrap();
+    {
+        let app = crate::build_router_rooted(fresh_state(), Vec::new(), true, false, Some(tree.path().to_path_buf()));
+        let (status, _h, body) = adr0106_send(app, "GET", "/spec/decisions/README.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "/spec/decisions/README.md must 404 even with the site on");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("Fixture spec-decisions marker"),
+            "spec content must never be served"
+        );
     }
     for dir in SAFE_DIRS {
         let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
@@ -7047,7 +7344,7 @@ fn native_action_writes_object_data_and_persists() {
     exec.invoke("ctr/1:bump", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
         .expect("ok");
     let attrs = exec.object_get("ctr/1", &anon).expect("object persisted");
-    assert_eq!(attrs.get("count").map(String::as_str), Some("7"));
+    assert_eq!(attrs.str_of("count"), Some("7"));
 }
 
 #[test]
@@ -7057,8 +7354,8 @@ fn binary_object_value_honors_read_and_write_policy() {
     use crate::store::Store;
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut seed = std::collections::BTreeMap::new();
-    seed.insert("$owner".to_string(), "alice".to_string());
-    seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+    seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
     store.put_attrs("media/x", &seed).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build");
 
@@ -7487,6 +7784,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_llm: false,
         produces: None,
         description: None,
+        schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,
         paused: false,
@@ -9475,35 +9773,32 @@ impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
     }
 }
 
-fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> {
+fn llm_connector_attrs(port: u16) -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    m.insert("kind".to_string(), "llm".to_string());
-    m.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    m.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+    m.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
     m.insert(
         "destination".to_string(),
-        format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#),
-    );
-    m.insert("secretRefs".to_string(), format!(r#"["{LLM_JS_SECRET}"]"#));
+        serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#)),);
+    m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_SECRET}"]"#)));
     m.insert(
         "models".to_string(),
-        // Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
+        serde_json::Value::from(// Fix round 1 (I-6): `claude-3-opus` added to `allowed` so a test can
         // pass an EXPLICIT `model` distinct from `default` and prove it was
         // not just silently ignored/defaulted.
         r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-            .to_string(),
-    );
+            .to_string()),);
     // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c (rebased
     // onto here) refuses a connector with no `budget` member at all
     // (`BUDGET_UNCONFIGURED`, D2 admission check) before it ever reaches the
     // stub — a budget-less connector fixture would 422 on merge. Shape
     // matches the `llm_connector`/`budget_state` test fixtures
     // (`llm.rs`) exactly, so the real-resolve work needs no second fixture pass.
-    m.insert("budget".to_string(), LLM_JS_BUDGET.to_string());
+    m.insert("budget".to_string(), serde_json::Value::from(LLM_JS_BUDGET.to_string()));
     m
 }
 
@@ -9514,28 +9809,25 @@ fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> 
 /// `budget.rs`'s own `base_totals`/`seed_state` test fixtures use. At this
 /// rev (943490c) only PRESENCE is checked (`resolve_budget`'s D2
 /// admission gate); the real resolve runs later against it.
-fn llm_budget_state_attrs() -> std::collections::BTreeMap<String, String> {
+fn llm_budget_state_attrs() -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
     m.insert(
         "totals".to_string(),
-        r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
     m
 }
 
-fn llm_secret_attrs() -> std::collections::BTreeMap<String, String> {
+fn llm_secret_attrs() -> crate::store::Attrs {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     m.insert(
         "$policy".to_string(),
-        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
-    m.insert("connectors".to_string(), format!(r#"["{LLM_JS_CONN}"]"#));
+        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+    m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{LLM_JS_CONN}"]"#)));
     m
 }
 
@@ -13370,8 +13662,8 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
         restored
             .get_attrs("ck/probe")
             .unwrap()
-            .get("v")
-            .map(String::as_str),
+            .str_of("v")
+            ,
         Some("before"),
         "snapshot holds the pre-checkpoint value"
     );
@@ -14071,6 +14363,32 @@ async fn secret_mount_put_dollar_member_alongside_value_is_refused() {
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
+/// An `@`-prefixed member is reserved like a `$` one: it may not accompany `value` on the same
+/// PUT (refused outright, nothing created), and a value-less mount PUT carrying one is refused as
+/// the ordinary object write it is. A declared `@x` once reached the mediated PUT and stored an
+/// `@`-named attribute.
+#[tokio::test]
+async fn secret_mount_put_at_member_is_refused_with_or_without_value() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, body) in [
+        ("value + @x", serde_json::json!({"value": "x", "@x": "y"})),
+        ("value + @x null", serde_json::json!({"value": "x", "@x": null})),
+        ("@x alone", serde_json::json!({"@x": "y"})),
+        ("@x null alone", serde_json::json!({"@x": null})),
+    ] {
+        let (status, text) = put_json_body(&st, &uri, &alice, body.to_string().as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {text}");
+        assert!(text.contains("invalid-input"), "{label}: {text}");
+        // Nothing was created by the refused attempt.
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "{label}: object exists");
+    }
+    // Control: the same mediated create without an `@` member succeeds.
+    let ok = serde_json::json!({"value": "x"}).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::NO_CONTENT);
+}
+
 /// R1: a non-JSON (blob) PUT on a mount path is refused.
 #[tokio::test]
 async fn secret_mount_put_blob_is_refused() {
@@ -14415,7 +14733,7 @@ async fn secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused()
     let (st, backend, _alice, bob, store) = secret_slot_probe_state_s(false).await;
     // Seed the legacy shape: $owner only, no $policy (what pre-fix PUT {} left).
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let w = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
@@ -14473,7 +14791,7 @@ async fn secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call() {
 async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
     let (st, backend, alice, bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "bob".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let bob_fill = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
@@ -14489,7 +14807,7 @@ async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
 async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
     let (st, backend, alice, bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("notes".to_string(), "touched".to_string());
+    attrs.insert("notes".to_string(), serde_json::Value::from("touched".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
@@ -14513,7 +14831,7 @@ async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
 async fn secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused() {
     let (st, backend, alice, _bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "bob".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let uri = format!("/v1/{MOUNT_PATH}");
     let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
@@ -15084,7 +15402,7 @@ fn egress_state(configured: bool) -> Arc<AppState> {
 /// header a handler could append would name the principal.
 fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let connector: std::collections::BTreeMap<String, String> = [
+    let connector: crate::store::Attrs = [
         ("$owner", "alice"),
         (
             "$policy",
@@ -15100,7 +15418,7 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
         .expect("seed connector");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
@@ -15490,7 +15808,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     let store = Arc::new(MemStore::new());
     // A marked governing anchor at `ws/1`, owned by alice: a first write beneath
     // it needs the anchor's `write` policy (ADR-0062 rule 5 / ADR-0085).
-    let anchor: std::collections::BTreeMap<String, String> = [
+    let anchor: crate::store::Attrs = [
         ("$owner", "alice"),
         (
             "$policy",
@@ -15499,7 +15817,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1", &anchor).expect("seed anchor");
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_policy_inheritance(true);
@@ -15547,7 +15865,7 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
 
     let store = Arc::new(MemStore::new());
     let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    let connector: std::collections::BTreeMap<String, String> = [
+    let connector: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         (
@@ -15565,8 +15883,8 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let reference: std::collections::BTreeMap<String, String> = [
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+    let reference: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         ("version", "1"),
@@ -15574,7 +15892,7 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("exec");
@@ -18161,9 +18479,9 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
     let bob = Principal { subject: Some("bob".to_string()), ..Principal::default() };
     let put = |path: &str, policy: &str| {
         let mut a = BTreeMap::new();
-        a.insert("n".to_string(), "1".to_string());
-        a.insert("$owner".to_string(), "alice".to_string());
-        a.insert("$policy".to_string(), policy.to_string());
+        a.insert("n".to_string(), serde_json::Value::from("1".to_string()));
+        a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".to_string(), serde_json::Value::from(policy.to_string()));
         store.put_attrs(path, &a).unwrap();
     };
     let state_file = |path: &str| {
@@ -18175,7 +18493,7 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
         put("rdn/mid", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
         // The object carries no `$policy` of its own (anchor-governed).
         let mut a = BTreeMap::new();
-        a.insert("n".to_string(), "1".to_string());
+        a.insert("n".to_string(), serde_json::Value::from("1".to_string()));
         store.put_attrs("rdn/mid/obj", &a).unwrap();
         // A second, own-policy object.
         put("rdn/own", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
@@ -18513,11 +18831,10 @@ async fn readers_token_inside_object_policy_is_a_non_match_and_never_recursed() 
     rd_put_object(&st, "rdn/a", &alice, &["owner", "sub:carol"]).await;
     // Overwrite ws/a's policy out of band (the HTTP path refuses `readers:`).
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("n".to_string(), "1".to_string());
+    attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
     attrs.insert(
         "$policy".to_string(),
-        r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
     let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
     st.exec
         .object_put("rdn/a", &alice_p, attrs, None)
@@ -18871,7 +19188,7 @@ async fn unreserved_root_verb_deploy_is_operator_only() {
 /// Pin of CURRENT behaviour, no ruling to change it: on an anonymous-open host
 /// (no auth configured) a root accessor deploy is accepted, because every caller
 /// is the same anonymous principal and there is no one to protect from. If the
-/// fix changes this, that is a behaviour change needing Chris's ruling first.
+/// fix changes this, that is a behaviour change needing a maintainer's ruling first.
 #[tokio::test]
 async fn anonymous_open_host_root_accessor_deploy_is_unchanged_pin() {
     if !artifact(JS_RUNNER).exists() {
@@ -19473,6 +19790,7 @@ fn c1_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, o
                 grant_llm: false,
                 produces: None,
                 description: None,
+                schemas: Default::default(),
                 runs_as_owner: false,
                 invoker_grant: false,
                 paused: false,
@@ -20831,16 +21149,16 @@ const HB_CAP_BYTES: usize = 1024 * 1024; // wasm_exec::types::MAX_OBJECT_BYTES
 fn hb_seed_capped(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     use crate::store::Store as _;
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     let mut used = "$owner".len() + "alice".len();
     for i in 0..keys.saturating_sub(1) {
         let k = format!("k{i:04}");
         used += k.len();
-        attrs.insert(k, String::new());
+        attrs.insert(k, serde_json::Value::from(String::new()));
     }
     // Pad one member so the total is exactly `bytes`.
     assert!(used <= bytes, "fixture: {used} > {bytes}");
-    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    attrs.insert("k0000".to_string(), serde_json::Value::from("p".repeat(bytes - used)));
     store.put_attrs("capobj", &attrs).expect("seed capobj");
 }
 
@@ -20923,10 +21241,10 @@ fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     for i in 0..keys {
         let k = format!("k{i:04}");
         used += k.len();
-        attrs.insert(k, String::new());
+        attrs.insert(k, serde_json::Value::from(String::new()));
     }
     assert!(used <= bytes, "fixture: {used} > {bytes}");
-    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    attrs.insert("k0000".to_string(), serde_json::Value::from("p".repeat(bytes - used)));
     store.put_attrs("@shared/capobj", &attrs).expect("seed @shared/capobj");
 }
 
@@ -21391,9 +21709,9 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     let _ = sse_drain(&mut bob_stream, 300).await;
     let snap = |read: &str| {
         let mut m = std::collections::BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), format!(r#"{{"read":["{read}"]}}"#));
-        m.insert("k".to_string(), "v".to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(format!(r#"{{"read":["{read}"]}}"#)));
+        m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         Arc::new(m)
     };
     // Snapshot admits public: delivered (control).
@@ -22331,7 +22649,7 @@ async fn n2_418(atomic: bool) {
     let store = Arc::new(MemStore::new());
     // An EXISTING object under the connector prefix with data but no `$owner`.
     let mut legacy = std::collections::BTreeMap::new();
-    legacy.insert("note".to_string(), "legacy".to_string());
+    legacy.insert("note".to_string(), serde_json::Value::from("legacy".to_string()));
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/old", &legacy).expect("seed");
     let Some(st) = n2_birth_state(atomic, store) else { return };
     let alice = tok("alice");
@@ -24511,7 +24829,7 @@ async fn r3_mount_fixture(
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
     Some((st, backend, alice, bob))
@@ -25123,9 +25441,9 @@ async fn r3p_mount_fixture(
         assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor_body).await, StatusCode::NO_CONTENT);
     }
     let mut attrs = std::collections::BTreeMap::new();
-    attrs.insert("$owner".to_string(), "alice".to_string());
+    attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     if own_policy {
-        attrs.insert("$policy".to_string(), R3_OWNER_ONLY.to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from(R3_OWNER_ONLY.to_string()));
     }
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
@@ -26323,6 +26641,159 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
 }
 
 // =========================================================================
+// restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
+// ==================================================================
+/// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
+/// stores it typed; before #816 it answered `400 must be a string value`.
+#[tokio::test]
+async fn issue_815_data_plane_stores_non_string_members_typed() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (n, body, want) in [
+        ("number", &br#"{"n":5}"#[..], serde_json::json!(5)),
+        ("bool", br#"{"n":true}"#, serde_json::json!(true)),
+        // `null` is a removal, not a value (ADR-0127 `put-null-removes`), so it is not a cell here.
+        ("array", br#"{"n":[1]}"#, serde_json::json!([1])),
+        ("object", br#"{"n":{"a":1}}"#, serde_json::json!({"a": 1})),
+    ] {
+        let uri = format!("/v1/t815/{n}");
+        let req = Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let b = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {b}");
+        let (s, got) = get_as(&st, &uri, &alice).await;
+        assert_eq!(s, StatusCode::OK, "[{n}] {got}");
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(got["n"], want, "[{n}] stored typed");
+    }
+}
+
+/// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
+/// number rule still refuses one outside the range.
+#[tokio::test]
+async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
+    let st = auth_state();
+    let re = crate::RouteExecutor { inner: st.exec.clone() };
+    let anon = crate::auth::Principal::anonymous();
+    for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
+        let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
+        assert!(r.is_ok(), "[{v}] {r:?}");
+        assert_eq!(re.object_get("t815/route", &anon).unwrap()["n"], v, "[{v}] reads back typed");
+    }
+    let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
+    match r {
+        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        other => panic!("expected invalid-input, got {other:?}"),
+    }
+    assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
+}
+
+/// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
+/// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
+#[tokio::test]
+async fn issue_815_non_string_dollar_members_fail_closed() {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let five = mint(r#"{"sub":"5","exp":9999999999}"#);
+    let seed = |path: &str, owner: serde_json::Value, policy: Option<serde_json::Value>| {
+        let mut m: std::collections::BTreeMap<String, serde_json::Value> = std::collections::BTreeMap::from([
+            ("secret".to_string(), serde_json::json!("SECRET815")),
+            ("$owner".to_string(), owner),
+        ]);
+        if let Some(p) = policy {
+            m.insert("$policy".to_string(), p);
+        }
+        store.put_attrs(path, &m).unwrap();
+    };
+    // Control: a well-formed public-read policy is readable by a stranger.
+    seed("t815/ok", serde_json::json!("alice"), Some(serde_json::json!(r#"{"read":["public"]}"#)));
+    let (s, b) = get_as(&st, "/v1/t815/ok", &bob).await;
+    assert!(s == StatusCode::OK && b.contains("SECRET815"), "control must be readable: {s} {b}");
+
+    // A non-string `$policy` is deny-all (as an unparseable string is, restact#205), never public.
+    for (n, bad) in [
+        ("number", serde_json::json!(7)),
+        ("bool", serde_json::json!(true)),
+        ("object", serde_json::json!({"read": ["public"]})),
+        ("array", serde_json::json!(["public"])),
+    ] {
+        let path = format!("t815/pol-{n}");
+        seed(&path, serde_json::json!("alice"), Some(bad));
+        let (s, b) = get_as(&st, &format!("/v1/{path}"), &bob).await;
+        assert!(s != StatusCode::OK && !b.contains("SECRET815"), "[{n}] non-string $policy leaked: {s} {b}");
+    }
+
+    // A non-string `$owner` is no owner: a caller whose subject is the number's text ("5") is not it.
+    seed("t815/own", serde_json::json!(5), None);
+    let s = put_json_as(&st, "/v1/t815/own", &five, br#"{"secret":"hijacked"}"#).await;
+    assert!(!s.is_success(), "a numeric $owner must not be coerced into an owner match, got {s}");
+    assert_eq!(
+        store.get_attrs("t815/own").unwrap().get("secret"),
+        Some(&serde_json::json!("SECRET815")),
+        "the hijack write must not land"
+    );
+
+    // `Subject::Owner` must not match an anonymous caller when `$owner` is a non-string.
+    seed("t815/anon", serde_json::json!(5), Some(serde_json::json!(r#"{"read":["owner"]}"#)));
+    let anon = Request::builder().method("GET").uri("/v1/t815/anon").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
+}
+
+/// D6 under policy inheritance (ADR-0062): a marked anchor whose stored `$owner` is a non-string
+/// (seeded through the store) governs its children as "no owner matches", never as `anonymous`.
+/// The anchor's owner-only read denies a stranger, and the creation gate (ADR-0085 `write:["owner"]`)
+/// refuses an anonymous creating write under it through the embedding seam.
+#[tokio::test]
+async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_policy_inheritance(true);
+    let exec = Arc::new(exec);
+    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    store
+        .put_attrs(
+            "t815i/anc",
+            &std::collections::BTreeMap::from([
+                ("$owner".to_string(), serde_json::json!(5)),
+                ("$policy".to_string(), serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["owner"]}"#)),
+            ]),
+        )
+        .unwrap();
+    store
+        .put_attrs("t815i/anc/child", &std::collections::BTreeMap::from([("secret".to_string(), serde_json::json!("SECRET815"))]))
+        .unwrap();
+
+    // (a) an anonymous read of a child with no `$policy` of its own is governed by the anchor and denied.
+    let anon_get = Request::builder().method("GET").uri("/v1/t815i/anc/child").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, anon_get).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read under a non-string-owner anchor leaked: {s} {b}");
+
+    // (b) the creation gate itself (the verb-side `obj.set` path reaches it with no effective-policy
+    // check in front, `creation_gate_at_call`): an anonymous creating write under the anchor is refused.
+    let anon = crate::auth::Principal::anonymous();
+    let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
+    assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
+    // (c) the two manage gates (ADR-0060 D3) deny the same way.
+    let r = exec.ctx().authorize_governed_policy_write("t815i/anc/new", &anon);
+    assert!(r.is_err(), "governed $policy write under a non-string-owner anchor must be refused, got {r:?}");
+    let cur = store.get_attrs("t815i/anc").unwrap();
+    let r = exec.ctx().authorize_marked_self_policy_rewrite("t815i/anc", &cur, &anon);
+    assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
+}
+
+// =========================================================================
 // ADR-0127 phase A: `"$policy": null` and `null` members on the secrets mount and the connector
 // prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
 // =========================================================================
@@ -26372,7 +26843,7 @@ async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_po
     for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
         let (st, backend, alice, bob, store) = rv2_state(false).await;
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("notes".to_string(), "legacy".to_string());
+        attrs.insert("notes".to_string(), "legacy".into());
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "control: planted ownerless");
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -26435,9 +26906,9 @@ fn verb_remove_refuses_the_mount_reserved_names() {
     use crate::store::Store;
     let store = Arc::new(MemStore::new());
     let mut seed = std::collections::BTreeMap::new();
-    seed.insert("$owner".to_string(), "alice".to_string());
-    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string());
-    seed.insert("notes".to_string(), "n".to_string());
+    seed.insert("$owner".to_string(), "alice".into());
+    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.into());
+    seed.insert("notes".to_string(), "n".into());
     store.put_attrs(MOUNT_PATH, &seed).unwrap();
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
@@ -26617,7 +27088,7 @@ async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let src = r#"function invoke(i){
         var me = obj.path();
@@ -26664,7 +27135,7 @@ async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dro
     assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     // Plant the pre-mount state directly in the store.
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let (s, out) = get_as(&st, &uri, &alice).await;
     assert_eq!(s, StatusCode::OK);
@@ -26744,7 +27215,7 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
-    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     let (s, b) = upload_src_as(
         &st,
@@ -26792,4 +27263,786 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
         at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
         "orderBy value ranked the slot by its stored value: {out}"
     );
+}
+
+// ---- a binary value stored at a slot before the mount existed -------------------------------------
+//
+// A slot's content lives only in the backend, so a `$blob` reference written before the mount was
+// configured must be neither served by any read path nor kept by the next mediated write (the same
+// rule a pre-mount `value` member already follows).
+
+const PRE_MOUNT_BLOB: &[u8] = b"\x89PNG\r\n\x1a\nPRE-MOUNT-BLOB-BYTES";
+
+/// A state whose mount covers `ws/w1/secrets/*`, with a `$blob` already stored at `path`, planted
+/// straight in the store the way a pre-mount binary PUT would have left it. Returns the store and
+/// the executor handle so a test can read the executor-level surface the verb tier and native
+/// `get_bytes` funnel through.
+fn state_with_pre_mount_blob(path: &str) -> (Arc<AppState>, Arc<MemStore>, Arc<WasmtimeExecutor>) {
+    let store = Arc::new(MemStore::new());
+    let sha = crate::store::sha256_hex(PRE_MOUNT_BLOB);
+    store.put_blob(&sha, PRE_MOUNT_BLOB).unwrap();
+    let attrs: crate::store::Attrs = [
+        ("$blob".to_string(), sha.into()),
+        ("$blob-type".to_string(), "image/png".into()),
+        ("$blob-size".to_string(), PRE_MOUNT_BLOB.len().to_string().into()),
+        ("$owner".to_string(), "alice".into()),
+    ]
+    .into_iter()
+    .collect();
+    store.put_attrs(path, &attrs).unwrap();
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let exec = Arc::new(exec);
+    let mut st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    (st, store, exec)
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Data-plane `GET` of a mount path never serves the stored bytes, under any `Accept`, and its ETag
+/// can neither be learned nor used: a conditional `GET` with the content-hash ETag is not a `304`.
+#[tokio::test]
+async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let sha_etag = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    for accept in [None, Some("image/png"), Some("*/*")] {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{MOUNT_PATH}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"));
+        if let Some(a) = accept {
+            b = b.header(header::ACCEPT, a);
+        }
+        let (s, h, body) = send(&st, b.body(Body::empty()).unwrap()).await;
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(!contains_bytes(&body, b"PRE-MOUNT-BLOB-BYTES"), "{accept:?}: bytes served: {s}");
+        assert!(!ct.starts_with("image/png"), "{accept:?}: served as the blob's content type: {ct}");
+        assert_ne!(
+            h.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(sha_etag.as_str()),
+            "{accept:?}: the content-hash ETag is an oracle for the hidden bytes"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("$blob"), "{accept:?}: reference leaked");
+    }
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::IF_NONE_MATCH, sha_etag)
+        .body(Body::empty())
+        .unwrap();
+    let (s, _h, _b) = send(&st, req).await;
+    assert_ne!(s, StatusCode::NOT_MODIFIED, "a blob ETag still validates on a mount path");
+}
+
+/// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
+/// (`object_get_blob`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+/// path, for the owner too.
+#[tokio::test]
+async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
+    use crate::executors::{Executor, ObjectRepr};
+    let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice).is_none(), "get-bytes served the blob");
+    assert!(
+        !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
+        "the data plane's representation read is still binary"
+    );
+}
+
+/// The next mediated write drops the stored `$blob` reference (and its siblings), and nothing
+/// binary is readable afterwards.
+#[tokio::test]
+async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
+    use crate::executors::Executor;
+    let (st, store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"rotated"}"#).await, StatusCode::NO_CONTENT);
+    let attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    for k in ["$blob", "$blob-type", "$blob-size"] {
+        assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");
+    }
+    let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice_p).is_none());
+    let (s, out) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
+}
+
+/// Guard: a blob outside the mount is untouched by any of this.
+#[tokio::test]
+async fn blob_outside_the_mount_is_still_served() {
+    use crate::executors::Executor;
+    let path = "ws/w1/pages/logo";
+    let (st, _store, exec) = state_with_pre_mount_blob(path);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+    assert_eq!(body, PRE_MOUNT_BLOB);
+    let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    assert_eq!(Executor::object_get_blob(&*exec, path, &alice_p).map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
+}
+
+/// The `If-Match`/`If-None-Match` answers on a slot are those of a mount object with no blob: the
+/// slot's own GET ETag validates a write, and the blob's content hash is just a non-matching tag.
+async fn mount_slot_conditional_put(hdr: Option<(&'static str, String)>, use_get_etag: bool) -> StatusCode {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (_s, h, _b) = send(&st, req).await;
+    let get_etag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut b = Request::builder()
+        .method("PUT")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if use_get_etag {
+        b = b.header(header::IF_MATCH, get_etag);
+    } else if let Some((n, v)) = hdr {
+        b = b.header(n, v);
+    }
+    let (s, _h, _b) = send(&st, b.body(Body::from(r#"{"note":"x"}"#)).unwrap()).await;
+    s
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_if_match_with_the_get_etag_succeeds() {
+    assert_eq!(mount_slot_conditional_put(None, true).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_match() {
+    let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    assert_eq!(
+        mount_slot_conditional_put(Some(("if-match", sha)), false).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+}
+
+#[tokio::test]
+async fn pre_mount_blob_slot_blob_hash_is_a_non_matching_tag_for_if_none_match() {
+    let sha = format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB));
+    assert_eq!(
+        mount_slot_conditional_put(Some(("if-none-match", sha)), false).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// The executor refuses to store a binary value on a mount path whoever calls it (the embedding
+/// seam included), with the data plane's answer.
+#[tokio::test]
+async fn executor_object_put_blob_is_refused_on_a_mount_path() {
+    use crate::executors::Executor;
+    let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
+    assert!(
+        matches!(&r, Err(crate::wasm_exec::InvokeError::Remote { status: 400, code, .. }) if code == "invalid-input"),
+        "{r:?}"
+    );
+    assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
+    let ok = Executor::object_put_blob(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None);
+    assert!(ok.is_ok(), "{ok:?}");
+}
+
+// =========================================================================
+// restact#816 (ADR-0136 D2, D4-D7): typed property values on the data plane, feature `typed-values`.
+// Every cell here fails on a host that still refuses a non-string member with 400.
+// =========================================================================
+
+fn t816_router(st: &Arc<AppState>) -> axum::Router {
+    crate::build_router(st.clone(), Vec::new())
+}
+
+async fn t816_put(st: &Arc<AppState>, uri: &str, body: &str) -> crate::grants_tests::Resp {
+    let tok = crate::grants_tests::token("alice");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = t816_router(st).oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    crate::grants_tests::Resp { status, headers, text, json }
+}
+
+async fn t816_get(st: &Arc<AppState>, uri: &str) -> crate::grants_tests::Resp {
+    let tok = crate::grants_tests::token("alice");
+    crate::grants_tests::send(t816_router(st), "GET", uri, Some(&tok), None).await
+}
+
+/// Cell 1: typed members round-trip with their JSON types; a top-level null still removes.
+#[tokio::test]
+async fn issue_816_typed_put_round_trips_json_types() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let r = t816_put(&st, "/v1/t816/rt", r#"{"n":5,"f":1.5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str"}"#).await;
+        assert!(r.status.is_success(), "[{n}] typed PUT must be admitted: {} {}", r.status, r.text);
+        let g = t816_get(&st, "/v1/t816/rt").await;
+        assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
+        for (k, want) in [
+            ("n", serde_json::json!(5)),
+            ("f", serde_json::json!(1.5)),
+            ("b", serde_json::json!(true)),
+            ("a", serde_json::json!([1, "x"])),
+            ("o", serde_json::json!({"x": null})),
+            ("s", serde_json::json!("str")),
+        ] {
+            assert_eq!(g.json[k], want, "[{n}] member {k}: {}", g.text);
+        }
+        // A top-level null still removes (ADR-0127); the nested null above stayed data.
+        let r = t816_put(&st, "/v1/t816/rt", r#"{"n":null}"#).await;
+        assert!(r.status.is_success(), "[{n}] {}", r.text);
+        let g = t816_get(&st, "/v1/t816/rt").await;
+        assert!(g.json.get("n").is_none(), "[{n}] null removed n: {}", g.text);
+        assert_eq!(g.json["b"], serde_json::json!(true), "[{n}] other typed members survive: {}", g.text);
+    }
+}
+
+/// Cell 2 (D2): the number rule.
+#[tokio::test]
+async fn issue_816_number_rule() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let ok = t816_put(&st, "/v1/t816/num", r#"{"w":5.0,"z":-0,"edge":9007199254740991,"neg":-9007199254740991}"#).await;
+    assert!(ok.status.is_success(), "in-range numbers are admitted: {} {}", ok.status, ok.text);
+    let g = t816_get(&st, "/v1/t816/num").await;
+    assert_eq!(g.json["w"].to_string(), "5", "5.0 reads back as 5: {}", g.text);
+    assert_eq!(g.json["z"].to_string(), "0", "-0 reads back as 0: {}", g.text);
+    assert_eq!(g.json["edge"], serde_json::json!(9007199254740991i64), "{}", g.text);
+    for (name, body) in [
+        ("over", r#"{"n":9007199254740992}"#),
+        ("under", r#"{"n":-9007199254740992}"#),
+        ("huge", r#"{"n":123456789012345678901234567890}"#),
+        ("overflow-float", r#"{"n":1e400}"#),
+    ] {
+        let r = t816_put(&st, &format!("/v1/t816/bad-{name}"), body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
+        assert!(r.text.contains("invalid-input"), "[{name}] {}", r.text);
+        assert_eq!(t816_get(&st, &format!("/v1/t816/bad-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+    }
+}
+
+/// Cell 3 (D6): `$` members. `$policy` as an object is stored as its JSON text; a non-string
+/// `$owner`, and any other non-string `$` member, is refused. Negative: nothing is stored.
+#[tokio::test]
+async fn issue_816_dollar_members() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    // A typed member makes the PUT meaningful on a host that already accepts `$policy` objects.
+    let r = t816_put(&st, "/v1/t816/pol", r#"{"n":5,"$policy":{"read":["public"]}}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/pol").await;
+    assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
+    // `$policy` is never part of the representation (ADR-0031); its read-back is the policy facet.
+    assert!(g.json.get("$policy").is_none(), "{}", g.text);
+    let pol = t816_get(&st, "/v1/t816/pol?meta=policy&raw=1").await;
+    assert_eq!(pol.status, StatusCode::OK, "{}", pol.text);
+    assert_eq!(pol.json["read"], serde_json::json!(["public"]), "{}", pol.text);
+    for (name, body) in [
+        ("owner-num", r#"{"n":5,"$owner":5}"#),
+        ("owner-obj", r#"{"n":5,"$owner":{"a":1}}"#),
+        ("other-num", r#"{"n":5,"$extra":7}"#),
+        ("other-bool", r#"{"n":5,"$flag":true}"#),
+        ("other-arr", r#"{"n":5,"$list":[1]}"#),
+    ] {
+        let r = t816_put(&st, &format!("/v1/t816/d-{name}"), body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{name}] {}", r.text);
+        assert_eq!(t816_get(&st, &format!("/v1/t816/d-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
+    }
+}
+
+/// Cell 4 (D2): the ETag is sha256 of the JCS of the readable map; an all-string object's ETag is
+/// the legacy serde_json encoding.
+#[tokio::test]
+async fn issue_816_etag_is_over_the_canonical_map() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/etag").await;
+    let m: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(g.json.clone()).unwrap();
+    assert_eq!(m["n"], serde_json::json!(5), "{}", g.text);
+    let want = format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&m)));
+    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want.as_str()), "{}", g.text);
+    // Hand-written JCS for the typed members only (the read view also carries `$owner`).
+    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
+    let sub: std::collections::BTreeMap<String, serde_json::Value> =
+        m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
+
+    // All-string: unchanged from the legacy encoding. (Written after the typed PUT so this test is
+    // red on the typed half; the legacy half pins that nothing regresses.)
+    let r = t816_put(&st, "/v1/t816/etag-s", r#"{"a":"x","b":"y"}"#).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let g = t816_get(&st, "/v1/t816/etag-s").await;
+    let sm: std::collections::BTreeMap<String, String> = serde_json::from_value(g.json.clone()).unwrap();
+    let legacy = format!("\"{}\"", crate::store::sha256_hex(&serde_json::to_vec(&sm).unwrap()));
+    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(legacy.as_str()));
+}
+
+/// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
+#[tokio::test]
+async fn issue_816_filter_matches_string_and_typed_values() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (p, body) in [
+            ("str5", r#"{"n":"5","b":"true"}"#),
+            ("num5", r#"{"n":5,"b":true}"#),
+            ("abc", r#"{"n":"abc","b":1}"#),
+        ] {
+            let r = t816_put(&st, &format!("/v1/t816f/{p}"), body).await;
+            assert!(r.status.is_success(), "[{n}] seed {p}: {} {}", r.status, r.text);
+        }
+        let run = |q: &'static str| {
+            let st = st.clone();
+            async move {
+                let g = t816_get(&st, &format!("/v1?prefix=t816f/&filter={q}")).await;
+                assert_eq!(g.status, StatusCode::OK, "{}", g.text);
+                let mut v = listing_paths(&g.text);
+                v.sort();
+                v
+            }
+        };
+        assert_eq!(run("n=5").await, ["t816f/num5", "t816f/str5"], "[{n}] n=5 matches \"5\" and 5");
+        assert_eq!(run("n=abc").await, ["t816f/abc"], "[{n}] n=abc matches only the string");
+        assert_eq!(run("b=true").await, ["t816f/num5", "t816f/str5"], "[{n}] b=true matches \"true\" and true, not 1");
+    }
+}
+
+/// Cell 6 (D4): type-rank order, tie-break by path, descending reverses, keyset paging walks the
+/// same sequence. `GET /v1` orders by path only, so this drives `query_objects` (the primitive
+/// behind the native/verb `query`) over objects written through the data plane.
+#[tokio::test]
+async fn issue_816_order_by_type_rank_and_paging() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (p, body) in [
+            ("k1", r#"{"n":"b"}"#),
+            ("k2", r#"{"other":"x"}"#),
+            ("k3", r#"{"n":10}"#),
+            ("k4", r#"{"n":9}"#),
+            ("k5", r#"{"n":true}"#),
+            ("k6", r#"{"n":[2]}"#),
+            ("k7", r#"{"n":{}}"#),
+            ("k0", r#"{"n":[1]}"#),
+        ] {
+            let r = t816_put(&st, &format!("/v1/t816o/{p}"), body).await;
+            assert!(r.status.is_success(), "[{n}] seed {p}: {} {}", r.status, r.text);
+        }
+        let al = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+        let asc = ["k2", "k1", "k4", "k3", "k5", "k0", "k6", "k7"];
+        let desc: Vec<&str> = asc.iter().rev().copied().collect();
+        for (descending, want) in [(false, asc.to_vec()), (true, desc)] {
+            for limit in [50usize, 2] {
+                let (mut got, mut tok) = (Vec::new(), None::<String>);
+                for _ in 0..20 {
+                    let (rows, next) = st.exec.query_objects("t816o/", Some("n"), descending, None, limit, tok.as_deref(), &al).unwrap();
+                    got.extend(rows.iter().map(|r| r.path.trim_start_matches("t816o/").to_string()));
+                    match next {
+                        Some(t) => tok = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(got, want, "[{n}] descending={descending} limit={limit}");
+            }
+        }
+    }
+}
+
+/// Cell 7 (D5): the token is advertised.
+#[tokio::test]
+async fn issue_816_discovery_advertises_typed_values() {
+    let st = fresh_state();
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "typed-values"), "typed-values advertised: {feats:?}");
+}
+
+/// Cell 8 (D7 row 9): a non-string `default` is admitted and an inherit read returns it
+/// (through the verb tier's string boundary, its canonical text). Needs the JS runner.
+#[tokio::test]
+async fn issue_816_typed_default_is_admitted() {
+    let Some(st) = hb_c1_state(false) else { return };
+    let alice = tok("alice");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=pt816/{id}:one&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "c=" + obj.get("c"); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"[{"name":"c","inherit":true,"default":0}]"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a non-string default is admitted: {b}");
+    let (s, b) = post_as(&st, "/v1/pt816/1:one", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("c=0"), "the inherit read yields the typed default: {b}");
+}
+
+/// Cell 9 (D6): a non-string value counts its canonical bytes against the object cap.
+#[tokio::test]
+async fn issue_816_non_string_value_counts_canonical_bytes_against_the_cap() {
+    let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
+    let ok = t816_put(&st, "/v1/t816/cap-ok", r#"{"a":[10,10,10]}"#).await;
+    assert!(ok.status.is_success(), "a small array is admitted: {} {}", ok.status, ok.text);
+    // 400_000 two-digit numbers: 1_199_999 canonical bytes, over the 1 MiB object cap.
+    let big = format!("{{\"a\":[{}]}}", vec!["10"; 400_000].join(","));
+    let r = t816_put(&st, "/v1/t816/cap", &big).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text.chars().take(200).collect::<String>());
+    assert_eq!(t816_get(&st, "/v1/t816/cap").await.status, StatusCode::NOT_FOUND, "nothing stored");
+}
+
+// ---- ADR-0137 D7: /openapi.json embeds the verb's schemas (restactd#808, closes #239) ----
+// Each declared schema is placed ONCE in `components.schemas` under a short name; the operation's
+// body/200/`?input=` schemas are `{"$ref":"#/components/schemas/<name>"}`.
+
+const OA_SCHEMA: &str = r##"{"type":"object","properties":{"self":{"$ref":"#"},"q":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","description":"s"}}}"##;
+
+async fn oa_raw(st: &Arc<AppState>) -> Vec<u8> {
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    body
+}
+
+async fn oa_doc(st: &Arc<AppState>) -> serde_json::Value {
+    serde_json::from_slice(&oa_raw(st).await).unwrap()
+}
+
+/// Resolve a document-local `#…` ref: strip `#`, STRICTLY percent-decode (an invalid
+/// `%` sequence is a failure, not a pass-through), then JSON Pointer.
+fn oa_resolve<'a>(doc: &'a serde_json::Value, r: &str) -> Option<&'a serde_json::Value> {
+    let frag = r.strip_prefix('#')?;
+    let b = frag.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() || !(b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()) {
+                return None;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let dec = percent_encoding::percent_decode_str(frag).decode_utf8().ok()?;
+    doc.pointer(&dec)
+}
+
+/// Every `$ref` string under `v`, skipping the unrelocated `x-restact-verb` descriptors.
+fn oa_refs(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                if k == "x-restact-verb" {
+                    continue;
+                }
+                match (k.as_str(), x) {
+                    ("$ref", serde_json::Value::String(s)) => out.push(s.clone()),
+                    _ => oa_refs(x, out),
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| oa_refs(x, out)),
+        _ => {}
+    }
+}
+
+fn oa_q(route: &str, kind: &str, extra: &str) -> String {
+    format!("verb={route}&kind={kind}{extra}")
+}
+
+fn oa_schema_q(which: &str, s: &str) -> String {
+    format!("&{which}={}", pct_encode_bytes(s))
+}
+
+const OA_PREFIX: &str = "#/components/schemas/";
+
+/// The component name an operation-side `{"$ref": …}` points at; asserts the name is short and
+/// URI-safe, and that the ref is exactly the bare component ref.
+fn oa_comp_name(site: &serde_json::Value) -> String {
+    let o = site.as_object().unwrap_or_else(|| panic!("site is not an object: {site}"));
+    assert_eq!(o.len(), 1, "site must be exactly a $ref: {site}");
+    let r = site["$ref"].as_str().unwrap_or_else(|| panic!("site is not a $ref: {site}"));
+    let name = r.strip_prefix(OA_PREFIX).unwrap_or_else(|| panic!("not a component ref: {r}"));
+    assert!(
+        !name.is_empty() && name.len() <= 64 && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "component name must match ^[A-Za-z0-9._-]{{1,64}}$: {name}"
+    );
+    name.to_string()
+}
+
+fn oa_body_site(op: &serde_json::Value) -> &serde_json::Value {
+    &op["requestBody"]["content"]["application/json"]["schema"]
+}
+fn oa_out_site(op: &serde_json::Value) -> &serde_json::Value {
+    &op["responses"]["200"]["content"]["application/json"]["schema"]
+}
+
+/// A verb with no schemas yields exactly today's operation, and adds no `components`.
+#[tokio::test]
+async fn openapi_schemaless_verb_operation_is_unchanged() {
+    let st = fresh_state();
+    deploy_demo(&st, &oa_q("docs/{id}:plain", "function", ""), &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    assert!(doc.get("components").is_none(), "no schemas, no components: {}", doc["components"]);
+    let mut op = doc["paths"]["/v1/docs/{id}:plain"]["get"].clone();
+    op.as_object_mut().unwrap().remove("x-restact-verb");
+    let permissive = serde_json::json!({"type":"object","additionalProperties":true});
+    assert_eq!(
+        op,
+        serde_json::json!({
+            "operationId": "get_docs__id__plain",
+            "summary": "Invoke the function verb docs/{id}:plain",
+            "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+            "requestBody": {"required": false, "content": {"application/json": {"schema": permissive}}},
+            "responses": {"200": {"description": "Invocation result",
+                "content": {"application/json": {"schema": permissive}}}}
+        })
+    );
+}
+
+/// An action at an entity route: the body schema is a bare component ref; the component holds
+/// the schema with refs relocated under it; no `input` param.
+#[tokio::test]
+async fn openapi_action_input_schema_is_a_component_with_relocated_refs() {
+    let st = fresh_state();
+    let q = oa_q("docs/{id}:act", "action", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/docs/{id}:act"]["post"];
+    assert_eq!(op["requestBody"]["required"], false);
+    let name = oa_comp_name(oa_body_site(op));
+    let comp = &doc["components"]["schemas"][&name];
+    let loc = format!("{OA_PREFIX}{name}");
+    assert_eq!(comp["properties"]["q"]["$ref"], format!("{loc}/$defs/S"), "{comp}");
+    assert_eq!(comp["properties"]["self"]["$ref"], loc, "{comp}");
+    let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
+    assert_eq!(oa_resolve(&doc, &format!("{loc}/$defs/S")), Some(&s["$defs"]["S"]));
+    assert_eq!(comp["$defs"], s["$defs"], "$defs travel with the schema");
+    assert!(oa_out_site(op)["type"] == "object", "no outputSchema: 200 stays permissive");
+    let params = op["parameters"].as_array().unwrap();
+    assert!(params.iter().all(|p| p["name"] != "input"), "an action never gets ?input=: {params:?}");
+    assert_eq!(params.len(), 1, "only the path parameter: {params:?}");
+}
+
+/// A function with an inputSchema gets a `?input=` parameter (content only, no `schema`) whose
+/// content schema is the SAME component ref as the body.
+#[tokio::test]
+async fn openapi_function_gets_input_query_parameter_referencing_the_component() {
+    let st = fresh_state();
+    let q = oa_q("docs/{id}:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/docs/{id}:fn"]["get"];
+    let params = op["parameters"].as_array().unwrap();
+    assert!(params.iter().any(|p| p["name"] == "id" && p["in"] == "path"), "{params:?}");
+    let p = params.iter().find(|p| p["name"] == "input").unwrap_or_else(|| panic!("no input param: {params:?}"));
+    assert_eq!(p["in"], "query");
+    assert_eq!(p["required"], false);
+    assert!(p.get("schema").is_none(), "content XOR schema: {p}");
+    let name = oa_comp_name(&p["content"]["application/json"]["schema"]);
+    assert_eq!(name, oa_comp_name(oa_body_site(op)), "parameter and body share one component");
+    assert!(doc["components"]["schemas"][&name].is_object());
+}
+
+/// An UNBOUND function route (no path params) still gets `?input=` and its ref resolves.
+#[tokio::test]
+async fn openapi_unbound_function_gets_input_parameter_that_resolves() {
+    let st = fresh_state();
+    let q = oa_q("o:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:fn"]["get"];
+    let params = op["parameters"].as_array().expect("parameters present for the input param");
+    assert_eq!(params.len(), 1, "{params:?}");
+    assert_eq!(params[0]["name"], "input");
+    assert!(params[0].get("schema").is_none());
+    let r = params[0]["content"]["application/json"]["schema"]["$ref"].as_str().unwrap();
+    assert!(oa_resolve(&doc, r).is_some_and(|v| v.is_object()), "dangling {r}");
+}
+
+/// outputSchema is a component too, referenced from the 200 response; a function without an
+/// inputSchema gets no `input` param.
+#[tokio::test]
+async fn openapi_output_schema_is_a_component_referenced_from_200() {
+    let st = fresh_state();
+    let q = oa_q("o:out", "function", &oa_schema_q("output_schema", OA_SCHEMA));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:out"]["get"];
+    let name = oa_comp_name(oa_out_site(op));
+    let comp = &doc["components"]["schemas"][&name];
+    let loc = format!("{OA_PREFIX}{name}");
+    assert_eq!(comp["properties"]["q"]["$ref"], format!("{loc}/$defs/S"), "{comp}");
+    assert_eq!(oa_resolve(&doc, &format!("{loc}/$defs/S")), Some(&comp["$defs"]["S"]));
+    assert!(oa_body_site(op)["type"] == "object", "no inputSchema: body stays permissive");
+    assert!(
+        op.get("parameters").is_none_or(|p| p.as_array().unwrap().iter().all(|x| x["name"] != "input")),
+        "no inputSchema, no ?input= parameter"
+    );
+}
+
+/// Boolean schemas are components holding the boolean; the operation still carries a `$ref`.
+#[tokio::test]
+async fn openapi_boolean_schemas_are_components_holding_booleans() {
+    let st = fresh_state();
+    let q = oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/o:bool"]["post"];
+    let (i, o) = (oa_comp_name(oa_body_site(op)), oa_comp_name(oa_out_site(op)));
+    assert_ne!(i, o, "input and output are distinct components");
+    assert_eq!(doc["components"]["schemas"][&i], true, "{doc}");
+    assert_eq!(doc["components"]["schemas"][&o], false, "{doc}");
+}
+
+/// `x-restact-verb` keeps the ORIGINAL (unrelocated) schemas, equal to discovery's.
+#[tokio::test]
+async fn openapi_x_restact_verb_keeps_unrelocated_schemas() {
+    let st = fresh_state();
+    let q = oa_q("o:xv", "action", &(oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA)));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let xv = oa_doc(&st).await["paths"]["/v1/o:xv"]["post"]["x-restact-verb"].clone();
+    let s: serde_json::Value = serde_json::from_str(OA_SCHEMA).unwrap();
+    assert_eq!(xv["inputSchema"], s, "{xv}");
+    assert_eq!(xv["outputSchema"], s, "{xv}");
+    assert_eq!(xv, vs_disc_verb(&st, "o:xv").await);
+}
+
+/// Every `$ref` in the generated document resolves within it, and component names are unique
+/// per operation+half: templated `{id}`, multi-wildcard `{id2}`, `$defs` + root self-ref.
+#[tokio::test]
+async fn openapi_every_ref_resolves_and_component_names_are_unique() {
+    let st = fresh_state();
+    let both = oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA);
+    let c = component_with_no_imports();
+    deploy_demo(&st, &oa_q("docs/{id}:act", "action", &both), &c).await;
+    deploy_demo(&st, &oa_q("docs/{id}:fn", "function", &both), &c).await;
+    deploy_demo(&st, &oa_q("a/{id}/b/{id}:act", "action", &both), &c).await;
+    let doc = oa_doc(&st).await;
+    assert!(doc["paths"]["/v1/a/{id}/b/{id2}:act"]["post"].is_object(), "disambiguated key");
+    let mut names = std::collections::BTreeSet::new();
+    for (k, m) in [("/v1/docs/{id}:act", "post"), ("/v1/docs/{id}:fn", "get"), ("/v1/a/{id}/b/{id2}:act", "post")] {
+        let op = &doc["paths"][k][m];
+        assert!(names.insert(oa_comp_name(oa_body_site(op))), "duplicate input name for {k}");
+        assert!(names.insert(oa_comp_name(oa_out_site(op))), "duplicate output name for {k}");
+    }
+    assert_eq!(names.len(), 6);
+    assert_eq!(doc["components"]["schemas"].as_object().unwrap().len(), 6, "exactly the six components");
+    let mut refs = Vec::new();
+    oa_refs(&doc["paths"], &mut refs);
+    oa_refs(&doc["components"], &mut refs);
+    // 6 site refs + 1 ?input= + 6 components x (self + q) = 19.
+    assert!(refs.len() >= 19, "expected refs in the document, got {}: {refs:?}", refs.len());
+    for r in &refs {
+        assert!(r.starts_with(OA_PREFIX), "ref escapes components.schemas: {r}");
+        assert!(oa_resolve(&doc, r).is_some(), "dangling ref {r}");
+    }
+}
+
+/// `oa_resolve` is strict: a malformed percent sequence does not resolve.
+#[test]
+fn oa_resolve_rejects_invalid_percent_sequences() {
+    let doc = serde_json::json!({"a b": 1, "a%zz": 2});
+    assert!(oa_resolve(&doc, "#/a%20b").is_some());
+    assert!(oa_resolve(&doc, "#/a%zz").is_none());
+    assert!(oa_resolve(&doc, "#/a%2").is_none());
+    assert!(oa_resolve(&doc, "#/a%").is_none());
+}
+
+/// Amplification bound: a long route + a ref-dense 8 KiB schema must not multiply the document
+/// (the old relocation-under-the-route design put the route text in every ref).
+#[tokio::test]
+async fn openapi_size_does_not_scale_with_route_length_times_ref_count() {
+    let st = fresh_state();
+    let props: Vec<String> = (0..380).map(|i| format!("\"p{i}\":{{\"$ref\":\"#\"}}")).collect();
+    let schema = format!("{{\"type\":\"object\",\"properties\":{{{}}}}}", props.join(","));
+    assert!(schema.len() < 8192, "fixture must fit the 8 KiB cap: {}", schema.len());
+    let route = format!("{}:run", "r".repeat(4000));
+    let q = oa_q(&route, "action", &oa_schema_q("input_schema", &schema));
+    deploy_demo(&st, &q, &component_with_no_imports()).await;
+    let doc_len = oa_raw(&st).await.len();
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let bound = 2 * (disc.len() + 64 * 1024);
+    assert!(doc_len < bound, "/openapi.json is {doc_len} bytes, bound {bound} (discovery {})", disc.len());
+}
+
+/// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched) and NO
+/// generated component is emitted for it (no orphan); operator `components.schemas` survive; a
+/// verb on a free route still gets its component beside them.
+#[tokio::test]
+async fn openapi_operator_documented_route_keeps_its_operation_and_emits_no_orphan_component() {
+    let pet = serde_json::json!({"type": "object", "title": "operator Pet"});
+    let base = serde_json::json!({
+        "openapi": "3.1.0", "info": {"title": "T", "version": "1"},
+        "components": {"schemas": {"Pet": pet}},
+        "paths": {"/v1/api:wc": {"post": {
+            "operationId": "ops",
+            "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}},
+            "responses": {"200": {"description": "operator's own"}}
+        }}}
+    });
+    let st = with_openapi_base(fresh_state(), base);
+    let c = component_with_no_imports();
+    deploy_demo(&st, &oa_q("api:wc", "action", &oa_schema_q("input_schema", OA_SCHEMA)), &c).await;
+    deploy_demo(&st, &oa_q("api:free", "action", &oa_schema_q("input_schema", OA_SCHEMA)), &c).await;
+    let doc = oa_doc(&st).await;
+    let op = &doc["paths"]["/v1/api:wc"]["post"];
+    assert_eq!(op["operationId"], "ops");
+    assert_eq!(
+        op["requestBody"],
+        serde_json::json!({"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}})
+    );
+    assert_eq!(op["x-restact-verb"]["inputSchema"], serde_json::from_str::<serde_json::Value>(OA_SCHEMA).unwrap());
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    assert_eq!(schemas["Pet"], pet, "operator component never overwritten");
+    let free = oa_comp_name(oa_body_site(&doc["paths"]["/v1/api:free"]["post"]));
+    assert!(schemas.contains_key(&free));
+    assert_eq!(schemas.len(), 2, "Pet + the free route's component only (no orphan): {:?}", schemas.keys());
+}
+
+/// An operator's `components.schemas` entry under a generated name is never overwritten.
+#[tokio::test]
+async fn openapi_operator_component_under_a_generated_name_survives() {
+    let c = component_with_no_imports();
+    let q = oa_q("api:free", "action", &oa_schema_q("input_schema", OA_SCHEMA));
+    let st = fresh_state();
+    deploy_demo(&st, &q, &c).await;
+    let name = oa_comp_name(oa_body_site(&oa_doc(&st).await["paths"]["/v1/api:free"]["post"]));
+    let mine = serde_json::json!({"title": "operator's own"});
+    let base = serde_json::json!({
+        "openapi": "3.1.0", "info": {"title": "T", "version": "1"},
+        "components": {"schemas": {name.clone(): mine.clone()}}, "paths": {}
+    });
+    let st = with_openapi_base(fresh_state(), base);
+    deploy_demo(&st, &q, &c).await;
+    assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
 }

@@ -1211,6 +1211,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         status(&r, 400)
     });
+    // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
+    // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
+    // members beside it.
+    r.run("OPT/DATAPLANE-RESERVED-01", "§Object data", Optional("data-plane"), |c| {
+        reserved_member_puts(c, "conf-reserved", &[r#"{"a":"1","@x":"v"}"#, r#"{"a":"1","$x":"v"}"#])
+    });
+    // A `null` reserved member is refused the same way. Only a server where `null` removes gives
+    // `null` a meaning to refuse; elsewhere a non-string value may answer `422`.
+    r.run("OPT/DATAPLANE-RESERVED-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        reserved_member_puts(c, "conf-reserved-null", &[r#"{"@x":null}"#, r#"{"$x":null}"#])
+    });
     // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
     // of the representation but a manager reads its effective value through the
     // metadata channel `GET /v1/<obj>?meta=policy`. The caller owns the object it
@@ -1445,6 +1456,58 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
         if v.get("a").is_none() {
             return Err(format!("a non-null member must never remove a: {}", got.body));
+        }
+        Ok(())
+    });
+    // Typed property values (ADR-0136, feature `typed-values`): members keep their JSON types.
+    r.run("OPT/TYPED-01", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        let put = c.send("PUT", "/v1/conftyped/1", j, Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#))?;
+        if ![200, 204].contains(&put.status) {
+            return Err(format!("a typed PUT must be admitted, got {}: {}", put.status, put.body));
+        }
+        let got = c.send("GET", "/v1/conftyped/1", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let want = serde_json::json!({"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5});
+        let Some(want) = want.as_object() else { return Err("want must be an object".to_string()) };
+        for (k, w) in want {
+            // serde_json number equality is variant-sensitive, so 5.0 stored as 5 passes and 5 vs "5" fails.
+            if &v[k] != w {
+                return Err(format!("member {k} must read back as {w}: {}", got.body));
+            }
+        }
+        Ok(())
+    });
+    // The number rule: an integer beyond +-(2^53-1) and a non-finite literal are refused, nothing stored.
+    r.run("OPT/TYPED-02", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        for (i, body) in [&br#"{"n":9007199254740993}"#[..], br#"{"n":1e400}"#].iter().enumerate() {
+            let put = c.send("PUT", &format!("/v1/conftyped/bad{i}"), j, Some(body))?;
+            status(&put, 400)?;
+            contains(&put.body, "invalid-input")?;
+            status(&c.send("GET", &format!("/v1/conftyped/bad{i}"), &[], None)?, 404)?;
+        }
+        Ok(())
+    });
+    // The filter literal matches a string byte for byte and a non-string by canonical JSON.
+    r.run("OPT/TYPED-03", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?, 204)?;
+        let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
+        status(&five, 200)?;
+        contains(&five.body, "conftypedf/s")?;
+        contains(&five.body, "conftypedf/n")?;
+        if five.body.contains("conftypedf/x") {
+            return Err(format!("n=5 must not match \"abc\": {}", five.body));
+        }
+        let abc = c.send("GET", "/v1?prefix=conftypedf/&filter=n=abc", &[], None)?;
+        status(&abc, 200)?;
+        contains(&abc.body, "conftypedf/x")?;
+        if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
+            return Err(format!("n=abc matches only the string: {}", abc.body));
         }
         Ok(())
     });
@@ -2241,6 +2304,145 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
+    // Verb schemas (ADR-0137): declared `input_schema`/`output_schema` are reflected unchanged in
+    // discovery, cleared (absent) by a deployment declaring none, and refused declarations change
+    // nothing. `:meta`, `PUT :code` and rollback legs run only where those features are advertised.
+    let code_mgmt = r.features.contains("code-management");
+    let history = r.features.contains("verb-history");
+    r.run("OPT/VERB-SCHEMAS-01", "§Verb declaration", Optional("verb-schemas"), move |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let ok2xx = |r: &Resp, what: &str| -> Result<(), String> {
+            if (200..300).contains(&r.status) { Ok(()) } else { Err(format!("{what} returned {}", r.status)) }
+        };
+        let input: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": {"q": {"$ref": "#/$defs/S"}},
+            "$defs": {"S": {"type": "string", "description": "Zählt Wörter \u{2014} a+b & c"}},
+            "required": ["q"]
+        });
+        let output = serde_json::json!({"type": "string"});
+        let path = format!(
+            "/v1/modules?verb=confschema:v&kind=function&input_schema={}&output_schema={}",
+            form_enc(&input.to_string()),
+            form_enc(&output.to_string())
+        );
+        status(&c.send("POST", &path, &ct, Some(&wc))?, 201)?;
+        let want = (Some(input.clone()), Some(output.clone()));
+        let got = schema_decl(c, "confschema:v")?;
+        if got != want {
+            return Err(format!("discovery must reflect both schemas unchanged, got {got:?}"));
+        }
+        if code_mgmt {
+            let m = c.send("GET", "/v1/confschema:v/meta", &[], None)?;
+            status(&m, 200)?;
+            let mv: serde_json::Value = serde_json::from_str(&m.body).map_err(|e| e.to_string())?;
+            let d = mv.get("verb").unwrap_or(&mv);
+            if d.get("inputSchema") != Some(&input) || d.get("outputSchema") != Some(&output) {
+                return Err(format!(":meta must carry both schemas unchanged, got '{}'", truncate(&m.body)));
+            }
+            ok2xx(&c.send("PUT", "/v1/confschema:v/code", &ct, Some(&wc))?, "PUT :code")?;
+            let got = schema_decl(c, "confschema:v")?;
+            if got != want {
+                return Err(format!("a code-only replacement must preserve both schemas, got {got:?}"));
+            }
+            // Rollback restores code only (draft: a rollback preserves the declaration).
+            if history {
+                if let Some(demo) = fixture_opt("RESTACT_FIX_DEMO") {
+                    let first = c.send("GET", "/v1/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
+                    ok2xx(&c.send("PUT", "/v1/confschema:v/code", &ct, Some(&demo))?, "PUT :code (demo)")?;
+                    let head = c.send("GET", "/v1/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
+                    let body = format!("{{\"sha256\":\"{}\"}}", first.trim_matches('"'));
+                    let hr = [("content-type", "application/json"), ("if-match", head.as_str())];
+                    ok2xx(&c.send("POST", "/v1/confschema:v/rollback", &hr, Some(body.as_bytes()))?, "rollback")?;
+                    let got = schema_decl(c, "confschema:v")?;
+                    if got != want {
+                        return Err(format!("a rollback must preserve both schemas, got {got:?}"));
+                    }
+                }
+            }
+        }
+        // A refused replacement deploys nothing: the existing declaration stays.
+        let bad = format!(
+            "/v1/modules?verb=confschema:v&kind=function&input_schema={}&output_schema=5",
+            form_enc(&input.to_string())
+        );
+        let resp = c.send("POST", &bad, &ct, Some(&wc))?;
+        status(&resp, 400)?;
+        let got = schema_decl(c, "confschema:v")?;
+        if got != want {
+            return Err(format!("a refused replacement must leave the schemas unchanged, got {got:?}"));
+        }
+        // Accept side: a boolean schema is a schema; an empty value declares none; a 2020-12 root
+        // `$schema` with a `$ref` to the root is valid.
+        let decl = |route: &str, v: &str| -> Result<Resp, String> {
+            let p = format!("/v1/modules?verb={route}&kind=function&input_schema={}", form_enc(v));
+            c.send("POST", &p, &ct, Some(&wc))
+        };
+        ok2xx(&decl("confschema:b", "true")?, "input_schema=true")?;
+        let got = schema_decl(c, "confschema:b")?;
+        if got.0 != Some(serde_json::Value::Bool(true)) {
+            return Err(format!("input_schema=true must be reflected as true, got {got:?}"));
+        }
+        ok2xx(&decl("confschema:e", "")?, "input_schema= (empty)")?;
+        let got = schema_decl(c, "confschema:e")?;
+        if got.0.is_some() {
+            return Err(format!("an empty input_schema declares none, got {got:?}"));
+        }
+        let root = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"c":{"$ref":"#"}}}"##;
+        ok2xx(&decl("confschema:r", root)?, "a 2020-12 root $schema with $ref #")?;
+        // Re-declaring with nothing clears both: absent, not null and not {}.
+        let resp = c.send("POST", "/v1/modules?verb=confschema:v&kind=function", &ct, Some(&wc))?;
+        ok2xx(&resp, "the clearing replacement")?;
+        let got = schema_decl(c, "confschema:v")?;
+        if got != (None, None) {
+            return Err(format!("a deployment declaring none must clear both (absent, not null), got {got:?}"));
+        }
+        Ok(())
+    });
+
+    // The MUST refusals: a declaration that is not a JSON Schema object/boolean document, that
+    // carries `$id` anywhere, `$schema` below the root, an anchor/dynamic/vocabulary keyword, or
+    // whose `$ref` is remote, a plain-name fragment, or does not resolve to a subschema is `400
+    // invalid-input` and nothing is deployed.
+    r.run("OPT/VERB-SCHEMAS-02", "§Verb declaration", Optional("verb-schemas"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let cases = [
+            ("input_schema", "5"),
+            ("input_schema", "null"),
+            ("input_schema", "{"),
+            ("input_schema", r##"{"$ref":"https://example.com/s.json"}"##),
+            ("input_schema", r#"{"$id":"urn:x"}"#),
+            ("input_schema", r#"{"properties":{"a":{"$id":"urn:x"}}}"#),
+            ("input_schema", r##"{"$ref":"#/$defs/missing"}"##),
+            ("input_schema", r##"{"properties":{"x":{"const":{"type":"string"}}},"$ref":"#/properties/x/const"}"##),
+            ("input_schema", r##"{"x-k":{"type":"string"},"$ref":"#/x-k"}"##),
+            ("input_schema", r##"{"$ref":"#a"}"##),
+            ("input_schema", r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#),
+            ("input_schema", r#"{"properties":{"a":{"$schema":"https://json-schema.org/draft/2020-12/schema"}}}"#),
+            ("input_schema", r##"{"$anchor":"a"}"##),
+            ("input_schema", r##"{"$dynamicAnchor":"a"}"##),
+            ("input_schema", r##"{"$dynamicRef":"#a"}"##),
+            ("input_schema", r#"{"$vocabulary":{}}"#),
+            ("output_schema", "5"),
+        ];
+        for (i, (k, v)) in cases.iter().enumerate() {
+            let case = format!("{k}={v}");
+            let route = format!("confschemabad:v{i}");
+            let path = format!("/v1/modules?verb={route}&kind=function&{k}={}", form_enc(v));
+            let resp = c.send("POST", &path, &ct, Some(&wc))?;
+            status(&resp, 400).map_err(|e| format!("{case}: {e}"))?;
+            if problem_code(&resp) != "invalid-input" {
+                return Err(format!("{case}: expected restact_code invalid-input, got '{}'", truncate(&resp.body)));
+            }
+            if route_listed(c, &route)? {
+                return Err(format!("{case}: the refused route {route} must not be deployed"));
+            }
+        }
+        Ok(())
+    });
+
     // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
     r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/v1/conf:wc/code", &[], None)?;
@@ -2585,6 +2787,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    vnd_checks(r, has_py, r.features.contains("source-languages"));
+
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
     // openssl is unavailable to mint them) so the AUTHZ checks SKIP cleanly rather
@@ -2594,11 +2798,204 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE", "AUTHZ/VND-HIDDEN", "AUTHZ/VND-EXEC", "AUTHZ/VND-EXEC-COMPOSE"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
     }
+}
+
+/// `hostCode`, as the authoring guide documents it, and a composer: composes the route in its input and
+/// reports what happened, as `ok:<output>` or `caught:<hostCode>:<message text>`.
+const VND_JS_COMPOSER: &str = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { return "ok:" + compose(String(i), "p"); } catch(e) { return "caught:" + hostCode(e) + ":" + String(e.message).split("\u0001").pop(); } }"#;
+
+const VND_PY_COMPOSER: &str = "def host_code(e):\n    m = str(e)\n    return m.split(\"\\u0001\")[2] if m.startswith(\"\\u0001restact-host-error\\u0001\") else None\n\ndef invoke(i):\n    try:\n        return \"ok:\" + str(compose(str(i), \"p\"))\n    except Exception as e:\n        return \"caught:\" + str(host_code(e)) + \":\" + str(e).split(\"\\u0001\")[-1]\n";
+
+/// A JavaScript verb that throws the tagged error for `code`.
+fn vnd_js_throw(code: &str, msg: &str) -> String {
+    format!(r#"function invoke(i){{ throw new Error("\u0001restact-host-error\u0001{code}\u0001{msg}"); }}"#)
+}
+
+fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), String> {
+    let h = [("content-type", lang)];
+    status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
+}
+
+/// A problem body of `want` status with `restact_code` `code`.
+fn vnd_problem(r: &Resp, want: u16, code: &str) -> Result<(), String> {
+    status(r, want)?;
+    if problem_code(r) == code {
+        Ok(())
+    } else {
+        Err(format!("wanted restact_code '{code}', got '{}'", truncate(&r.body)))
+    }
+}
+
+/// restactd#737: a route that resolves to no verb answers 404 `verb-not-deployed`; a verb that ran never
+/// passes the code to its caller. Every check is gated on the feature token, so it SKIPs on a server that
+/// does not advertise it (`RESTACT_CONFORMANCE_REQUIRE_FEATURES=verb-not-deployed` turns that into a
+/// FAIL). `CORE/ADDR-02` stays Must and checks the status only.
+fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
+    use Level::Optional;
+    let vnd = Optional("verb-not-deployed");
+    let composition = r.features.contains("composition");
+    let patterns = r.features.contains("compose-patterns");
+
+    r.run("OPT/VND-01", "§Resolution", vnd, |c| {
+        for (method, path) in [("GET", "/v1/vnd1:nosuch"), ("POST", "/v1/vnd1:nosuch"), ("GET", "/v1/vnd1/deep/x:nosuch"), ("POST", "/v1/:vnd1nosuch")] {
+            let r = c.send(method, path, &[], Some(b"x"))?;
+            vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("{method} {path}: {e}"))?;
+        }
+        // The same route for an anonymous caller: the answer does not depend on who asks.
+        let r = c.anonymous().send("POST", "/v1/vnd1:nosuch", &[], Some(b"x"))?;
+        vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("anonymous: {e}"))?;
+        // Control: resolution walks up the ancestry, so a deeper route finds `conf:wc`.
+        let r = c.send("GET", "/v1/conf/deep/x:wc", &[], Some(b"alpha beta gamma"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
+    r.run("OPT/VND-02", "§Resolution", vnd, |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        // A definition resolves and the method does not match its kind: 405, not "absent".
+        let r = c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?;
+        vnd_problem(&r, 405, "method-not-allowed")?;
+        // An entity verb resolves for an instance that was never stored.
+        status(&c.send("POST", "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function", &[("content-type", "application/wasm")], Some(&wc))?, 201)?;
+        let r = c.send("GET", "/v1/vnd2ctr/never-stored:wc", &[], Some(b"a b"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "2"))
+    });
+    if composition {
+        r.run("OPT/VND-03", "§Composition", vnd, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h = [("content-type", "application/wasm")];
+            status(&c.send("POST", "/v1/modules?verb=vnd3:caller&kind=action&calls=vnd3:absent", &h, Some(&demo))?, 201)?;
+            // The demo's `call` returns the composed call's error. The caller named `vnd3:caller`, which
+            // resolved and ran, so the answer is `not-found`, not the new code.
+            let r = c.send("POST", "/v1/vnd3:caller", &[], Some(b"call vnd3:absent x"))?;
+            vnd_problem(&r, 404, "not-found")
+        });
+    } else {
+        r.absent("OPT/VND-03", "§Composition", "composition");
+    }
+    if has_js && patterns {
+        r.run("OPT/VND-04", "§Composition", vnd, |c| {
+            let js = "text/javascript";
+            vnd_deploy(c, "vnd4hall:go&kind=action&calls=*:accept", js, VND_JS_COMPOSER.as_bytes())?;
+            let go = |target: &str| -> Result<String, String> {
+                let r = c.send("POST", "/v1/vnd4hall:go", &[], Some(target.as_bytes()))?;
+                status(&r, 200)?;
+                Ok(r.body)
+            };
+            let want = |got: String, prefix: &str, what: &str| {
+                if got.starts_with(prefix) {
+                    Ok(())
+                } else {
+                    Err(format!("{what}: wanted '{prefix}...', got '{got}'"))
+                }
+            };
+            // An absent declared target is `verb-not-deployed`.
+            want(go("vnd4none:accept")?, "caught:verb-not-deployed:", "an absent target")?;
+            // An ancestor's veto resolves for a descendant, and accepts.
+            vnd_deploy(c, "vnd4ws:accept&kind=action", js, br#"function invoke(i){ return "yes"; }"#)?;
+            want(go("vnd4ws/7:accept")?, "ok:yes", "an ancestor's veto")?;
+            // A veto that refuses `not-found` reads as `not-found`.
+            vnd_deploy(c, "vnd4nf:accept&kind=action", js, vnd_js_throw("not-found", "VETO-NF").as_bytes())?;
+            want(go("vnd4nf:accept")?, "caught:not-found:", "a veto's own not-found")?;
+            // A veto that passes up its own absent call reads as a refusal, not as absence.
+            vnd_deploy(c, "vnd4pu:accept&kind=action&calls=vnd4pu:audit", js, br#"function invoke(i){ return compose("vnd4pu:audit", "p"); }"#)?;
+            want(go("vnd4pu:accept")?, "caught:not-found:", "a pass-up of the veto's own absent call")?;
+            // A veto that forges the code is rewritten at its own frame.
+            vnd_deploy(c, "vnd4fg:accept&kind=action", js, vnd_js_throw("verb-not-deployed", "FORGED").as_bytes())?;
+            want(go("vnd4fg:accept")?, "caught:not-found:", "a forged code")?;
+            // An unaddressable target is never "absent": the composer must refuse.
+            want(go("vnd4x/@y:accept")?, "caught:not-found:", "an unaddressable target")?;
+            // Control: a target outside the declared pattern.
+            want(go("vnd4ws:other")?, "caught:not-declared:", "an undeclared target")
+        });
+    } else if !has_js {
+        r.skip("OPT/VND-04", "§Composition", "needs a JavaScript source tier");
+    } else {
+        r.absent("OPT/VND-04", "§Composition", "compose-patterns");
+    }
+    if has_py && patterns {
+        r.run("OPT/VND-05", "§Composition", vnd, |c| {
+            let py = "text/x-python";
+            vnd_deploy(c, "vnd5hall:go&kind=action&calls=*:accept", py, VND_PY_COMPOSER.as_bytes())?;
+            let go = |target: &str| -> Result<String, String> {
+                let r = c.send("POST", "/v1/vnd5hall:go", &[], Some(target.as_bytes()))?;
+                status(&r, 200)?;
+                Ok(r.body)
+            };
+            let want = |got: String, prefix: &str, what: &str| {
+                if got.starts_with(prefix) {
+                    Ok(())
+                } else {
+                    Err(format!("{what}: wanted '{prefix}...', got '{got}'"))
+                }
+            };
+            want(go("vnd5none:accept")?, "caught:verb-not-deployed:", "an absent target")?;
+            let forge = |code: &str| format!("def invoke(i):\n    raise RuntimeError(\"\\u0001restact-host-error\\u0001{code}\\u0001FORGED\")\n");
+            vnd_deploy(c, "vnd5nf:accept&kind=action", py, forge("not-found").as_bytes())?;
+            want(go("vnd5nf:accept")?, "caught:not-found:", "a veto's own not-found")?;
+            vnd_deploy(c, "vnd5fg:accept&kind=action", py, forge("verb-not-deployed").as_bytes())?;
+            want(go("vnd5fg:accept")?, "caught:not-found:", "a forged code")?;
+            vnd_deploy(c, "vnd5pu:accept&kind=action&calls=vnd5pu:audit", py, b"def invoke(i):\n    return compose(\"vnd5pu:audit\", \"p\")\n")?;
+            want(go("vnd5pu:accept")?, "caught:not-found:", "a pass-up")?;
+            want(go("vnd5x/@y:accept")?, "caught:not-found:", "an unaddressable target")
+        });
+    } else if !has_py {
+        r.skip("OPT/VND-05", "§Composition", "needs a Python source tier");
+    } else {
+        r.absent("OPT/VND-05", "§Composition", "compose-patterns");
+    }
+    if has_js && composition {
+        r.run("OPT/VND-06", "§Composition", vnd, |c| {
+            // A function composer's absent declared target is absent, not a side-effect refusal.
+            let src = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ try { return "ok:" + compose("vnd6:absentact", "p"); } catch(e) { return "caught:" + hostCode(e); } }"#;
+            vnd_deploy(c, "vnd6:fc&kind=function&calls=vnd6:absentact", "text/javascript", src.as_bytes())?;
+            let r = c.send("GET", "/v1/vnd6:fc", &[], None)?;
+            status(&r, 200)?;
+            if r.body == "caught:verb-not-deployed" {
+                Ok(())
+            } else {
+                Err(format!("wanted 'caught:verb-not-deployed', got '{}'", r.body))
+            }
+        });
+    } else if !has_js {
+        r.skip("OPT/VND-06", "§Composition", "needs a JavaScript source tier");
+    } else {
+        r.absent("OPT/VND-06", "§Composition", "composition");
+    }
+    let dispatches = r.features.contains("bare-path-accessor-dispatch");
+    r.run("OPT/VND-07", "§Active Properties", vnd, |c| {
+        if !dispatches || !r_has_dispatch(c) {
+            return Err(format!("{UNAVAILABLE}the server does not dispatch bare-path accessors"));
+        }
+        // A5: an explicit accessor route is an ordinary invocation.
+        vnd_problem(&c.send("GET", "/v1/vnd7pet/dog:get", &[], None)?, 404, "verb-not-deployed")?;
+        // A1: a bare path names no verb; an absent object is `not-found`.
+        vnd_problem(&c.send("GET", "/v1/vnd7pet/dog", &[], None)?, 404, "not-found")
+    });
+    if has_js {
+        r.run("OPT/VND-08", "§Composition", vnd, |c| {
+            vnd_deploy(c, "vnd8:forge&kind=action", "text/javascript", vnd_js_throw("verb-not-deployed", "FORGED-HTTP").as_bytes())?;
+            // The caller named `vnd8:forge`, which resolved and ran, so it hears `not-found`.
+            let r = c.send("POST", "/v1/vnd8:forge", &[], Some(b"x"))?;
+            vnd_problem(&r, 404, "not-found")?;
+            contains(&r.body, "FORGED-HTTP")
+        });
+    } else {
+        r.skip("OPT/VND-08", "§Composition", "needs a JavaScript source tier");
+    }
+}
+
+/// Whether the server dispatches bare-path accessors by default (the advertised `accessorDispatch` flag).
+fn r_has_dispatch(c: &Client) -> bool {
+    c.anonymous()
+        .send("GET", "/.well-known/restact", &[], None)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d.body).ok())
+        .and_then(|v| v["service"]["accessorDispatch"].as_bool())
+        .unwrap_or(false)
 }
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
@@ -3317,6 +3714,79 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)
         },
     );
+    // verb-not-deployed (restactd#737 D4, D2 H7/C7): the code never depends on who may read an object,
+    // and an execute denial is never "absent".
+    if gate(r, "AUTHZ/VND-HIDDEN", "§Resolution", "verb-not-deployed") && gate(r, "AUTHZ/VND-HIDDEN", "§Resolution", "object-policy") {
+        r.run("AUTHZ/VND-HIDDEN", "§Resolution", Level::Optional("verb-not-deployed"), |c| {
+            let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let b = [("authorization", bh.as_str())];
+            status(
+                &c.send("PUT", "/v1/vndpriv", &hj, Some(br#"{"k":"topsecret","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?,
+                204,
+            )?;
+            // Control: bob cannot read it.
+            status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
+            let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
+            for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch")] {
+                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, Some(b"x"))?;
+                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, Some(b"x"))?;
+                if norm(&hidden, "vndpriv") != norm(&free, "vndnever") {
+                    return Err(format!("{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}", hidden.body, free.body));
+                }
+                status(&hidden, 404)?;
+                if problem_code(&hidden) != "verb-not-deployed" {
+                    return Err(format!("{method} {tail}: wanted verb-not-deployed, got {}", hidden.body));
+                }
+                if hidden.body.contains("topsecret") {
+                    return Err(format!("the answer leaks object data: {}", hidden.body));
+                }
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "AUTHZ/VND-EXEC", "§Resolution", "verb-not-deployed") {
+        r.run("AUTHZ/VND-EXEC", "§Resolution", Level::Optional("verb-not-deployed"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            status(&c.send("POST", "/v1/modules?verb=vndx:own&exec=owner", &h, Some(&demo))?, 201)?;
+            let b = [("authorization", bh.as_str())];
+            // H7: a denied execute is 403 for bob and 401 for an anonymous caller, never "absent".
+            let denied = c.send("POST", "/v1/vndx:own", &b, Some(b"echo ok"))?;
+            status(&denied, 403)?;
+            let anon = c.anonymous().send("POST", "/v1/vndx:own", &[], Some(b"echo ok"))?;
+            status(&anon, 401)?;
+            for r in [&denied, &anon] {
+                if problem_code(r) == "verb-not-deployed" {
+                    return Err(format!("an execute denial answered verb-not-deployed: {}", r.body));
+                }
+            }
+            // The owner runs it: the route resolves.
+            status(&c.send("POST", "/v1/vndx:own", &[("authorization", ah.as_str())], Some(b"echo ok"))?, 200)
+        });
+    }
+    if gate(r, "AUTHZ/VND-EXEC-COMPOSE", "§Resolution", "compose-patterns") && js_gate(r, has_js, "AUTHZ/VND-EXEC-COMPOSE", "§Resolution", "verb-not-deployed") {
+        // C7: the callee's execute policy denies the frame's principal. Never "absent".
+        r.run("AUTHZ/VND-EXEC-COMPOSE", "§Resolution", Level::Optional("verb-not-deployed"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let b = [("authorization", bh.as_str())];
+            status(
+                &c.send("POST", "/v1/modules?verb=vndx2:accept&kind=action&exec=owner&lang=text/javascript&wall_ms=30000", &ha, Some(br#"function invoke(i){ return "yes"; }"#))?,
+                201,
+            )?;
+            status(
+                &c.send("POST", "/v1/modules?verb=vndx2hall:go&kind=action&exec=public&calls=*:accept&lang=text/javascript&wall_ms=30000", &ha, Some(VND_JS_COMPOSER.as_bytes()))?,
+                201,
+            )?;
+            let r = c.send("POST", "/v1/vndx2hall:go", &b, Some(b"vndx2:accept"))?;
+            status(&r, 200)?;
+            // Bob is authenticated, so the denial is `forbidden` exactly.
+            if r.body.starts_with("caught:forbidden:") {
+                Ok(())
+            } else {
+                Err(format!("an execute-denied veto must read as a forbidden refusal, got '{}'", r.body))
+            }
+        });
+    }
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
     r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery", Level::Should, |c| {
@@ -4008,6 +4478,28 @@ fn subscribe_as(c: &Client, auth: &str, topic: &str, target: &str, event: Option
         None => format!(r#"{{"topic":"{topic}","target":"{target}"}}"#),
     };
     c.send("POST", "/v1/subscriptions", &h, Some(body.as_bytes()))
+}
+
+/// `(inputSchema, outputSchema)` of a route's discovery entry; the entry's `verb` must be an object.
+fn schema_decl(c: &Client, route: &str) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    let e = v
+        .get("verbs")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+        .ok_or_else(|| format!("{route} is missing from discovery"))?;
+    let verb = e.get("verb").filter(|x| x.is_object()).ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
+    Ok((verb.get("inputSchema").cloned(), verb.get("outputSchema").cloned()))
+}
+
+/// Whether discovery lists exactly this route (not a prefix of another).
+fn route_listed(c: &Client, route: &str) -> Result<bool, String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    Ok(v.get("verbs")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| a.iter().any(|e| e.get("route").and_then(|r| r.as_str()) == Some(route))))
 }
 
 fn problem_code(r: &Resp) -> String {
@@ -6142,6 +6634,21 @@ fn report_and_exit(records: &[Record]) {
     }
 }
 
+/// PUT each body to a fresh path under `/v1/<root>/` and require `400 invalid-input` with no
+/// object left behind.
+fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), String> {
+    for (i, body) in bodies.iter().enumerate() {
+        let path = format!("/v1/{root}/{i}");
+        let resp = c.send("PUT", &path, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+        status(&resp, 400)
+            .and_then(|_| contains(&resp.body, "invalid-input"))
+            .map_err(|e| format!("PUT {body}: {e}"))?;
+        let got = c.send("GET", &path, &[], None)?;
+        status(&got, 404).map_err(|e| format!("a refused PUT of {body} left an object: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::openapi_path_key;
@@ -6542,3 +7049,4 @@ mod tests {
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }
+

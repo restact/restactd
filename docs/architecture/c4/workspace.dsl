@@ -32,6 +32,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 }
                 group "Capability confinement" {
                     auth = component "auth" "Authentication: forwarded-identity / bearer-JWT → principal." "Rust module" "Component"
+                    canonical_json = component "canonical_json" "RFC 8785 (JCS) canonical JSON and the value normalizer for typed property values." "Rust module" "Component"
                     policy = component "policy" "Authorization: the canonical-matcher policy profile." "Rust module" "Component"
                     store = component "store" "Persistence: a content-addressed blob store + a verb-deployment manifest." "Rust module" "Component"
                 }
@@ -44,6 +45,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Discovery" {
                     discovery = component "discovery" "The discovery document and verb descriptors (/.well-known/restact)." "Rust module" "Component"
                     openapi_doc = component "openapi_doc" "The generated OpenAPI 3.1 document (GET /openapi.json)." "Rust module" "Component"
+                    verb_schema = component "verb_schema" "Verb-schema profile validator and $ref relocation." "Rust module" "Component"
                 }
                 group "Support" {
                     admin = component "admin" "The operator clean-reset endpoint." "Rust module" "Component"
@@ -168,6 +170,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_ancestry_audit_wasm_exec = restactd.host.ancestry_audit -> restactd.host.wasm_exec "uses" "" "Minor"
         r_ancestry_guard_app_state = restactd.host.ancestry_guard -> restactd.host.app_state "uses" "" "Minor"
         r_ancestry_guard_auth = restactd.host.ancestry_guard -> restactd.host.auth "uses" "" "Minor"
+        r_ancestry_guard_store = restactd.host.ancestry_guard -> restactd.host.store "uses" "" "Minor"
         r_app_state_coordinator = restactd.host.app_state -> restactd.host.coordinator "uses" "" "Minor"
         r_app_state_executors = restactd.host.app_state -> restactd.host.executors "uses" "" "Minor"
         r_app_state_shared_state = restactd.host.app_state -> restactd.host.shared_state "uses" "" "Minor"
@@ -319,6 +322,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_auth = restactd.host.telemetry -> restactd.host.auth "uses" "" "Minor"
         r_telemetry_egress = restactd.host.telemetry -> restactd.host.egress "uses" "" "Minor"
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
@@ -482,6 +486,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
+            exclude r_ancestry_guard_store
             exclude r_budget_egress
             exclude r_budget_store
             exclude r_egress_store
@@ -504,6 +509,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
+            include restactd.host.canonical_json
             include restactd.host.cli
             include restactd.host.grants
             include restactd.host.pg
@@ -537,6 +543,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostDiscovery" {
             include restactd.host.discovery
             include restactd.host.openapi_doc
+            include restactd.host.verb_schema
             autoLayout tb
         }
         component restactd.host "HostSupport1" {
@@ -557,6 +564,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_admin_reown_wasm_exec
             exclude r_ancestry_audit_store
             exclude r_ancestry_audit_wasm_exec
+            exclude r_ancestry_guard_store
             exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
             exclude r_budget_store

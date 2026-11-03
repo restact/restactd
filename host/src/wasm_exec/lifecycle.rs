@@ -25,7 +25,8 @@ pub enum StoreRole {
 /// The unit tests' shared ADR-0119 disk cache, resolved once per test process under the checkout's
 /// own `target/` directory (created 0700 by the test user; a bad directory just turns it off).
 /// Without it every `ProcessExecutor` test would cold-compile its components in a debug-built
-/// worker, which wasmtime's old per-user cache used to hide. Entries are content-addressed and
+/// worker, which wasmtime's old per-user cache used to hide, and every `new`/`with_backends`
+/// executor would cold-compile the script runners on rehydration (#871). Entries are content-addressed and
 /// verified, so sharing them across tests and runs cannot change an outcome. Tests that assert on
 /// the cache build their own with [`WasmtimeExecutor::new_with_compile_cache`].
 #[cfg(test)]
@@ -80,7 +81,7 @@ impl WasmtimeExecutor {
     /// coordination and `quotas` for the per-tenant ledger (ADR-0050) — the parent
     /// injects the PostgreSQL backends here when clustered and shares the same `Arc`s
     /// with `AppState`. Rebuilds the in-memory verb index from the store's persisted
-    /// deployments (durable restart).
+    /// deployments (durable restart). Uses the unit tests' shared disk cache (`test_shared_cache`).
     #[cfg(test)]
     pub fn with_backends(
         store: Arc<dyn VerbStore>,
@@ -89,10 +90,10 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, None, key)
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key)
     }
 
-    /// `with_backends` (the test-only constructor) plus the ADR-0119 disk cache, which must exist
+    /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
     /// before the store rehydrates because rehydration compiles the script runners.
     pub fn with_backends_and_cache(
         store: Arc<dyn VerbStore>,
@@ -615,11 +616,11 @@ impl WasmtimeExecutor {
             .data_properties
             .iter()
             .filter(|p| {
-                let reserved = p.name.starts_with('$');
+                let reserved = crate::wasm_exec::props::is_reserved_property(&p.name);
                 if reserved {
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: dropping legacy declaration of reserved property '{}' on route '{}' (names beginning with '$' are host-reserved)",
+                        "warning: dropping legacy declaration of reserved property '{}' on route '{}' (names beginning with '$' or '@' are host-reserved)",
                         crate::egress::escape_field(&p.name),
                         crate::egress::escape_field(&rec.route)
                     );
@@ -647,6 +648,7 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 description: rec.description.clone(),
+                schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone().map(Into::into), output: rec.output_schema.clone().map(Into::into) },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,

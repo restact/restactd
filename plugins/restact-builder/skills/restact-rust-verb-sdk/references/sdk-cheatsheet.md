@@ -39,7 +39,7 @@ export_verb!(MyVerb);   // exactly once, at the crate root
 use restact_sdk::ErrorExt;
 Error::invalid_input(msg)   // code "invalid-input"  -> HTTP 422 (verb-returned)
 Error::not_found(msg)       // code "not-found"      -> HTTP 404
-Error::new(code, msg)       // arbitrary; unrecognized code -> 422
+Error::new(code, msg)       // lower-kebab-case, <= 64 bytes (else invalid-input); unrecognized code -> 422
 ```
 
 There is **no** `Error::forbidden` / `Error::final_property` helper. For any other code use
@@ -57,6 +57,8 @@ log(LogLevel::Debug, "msg");           // also Info / Warn / Error / Trace
 ```rust
 use restact_sdk::compose;
 let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
+// An undeployed target is Err(Error { code: "verb-not-deployed", .. }); only that code means
+// absent, any other failure (not-found included) is a refusal.
 ```
 
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
@@ -68,10 +70,11 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 `object` feature — bound-object data (`this`) and other objects:
 ```rust
 use restact_sdk::object;
-object::get("title")               -> Option<String>          // None if absent OR read-denied
-object::set("views", "42")         -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
-object::get_at("docs/intro", "n")  -> Option<String>          // another object, ACL-gated
-object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
+object::get("title")               -> Option<PropertyValue>        // None if absent OR read-denied
+object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
+object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
+object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, gated as caller
+// PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
 object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final
 object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, gated as caller; `not-found` if no object at the path
 object::shape()                    -> ObjectShape             // { properties, children, verbs }

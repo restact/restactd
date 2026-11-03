@@ -19,6 +19,7 @@
 //! faithful to the frozen §Errors table (Milestone 0).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::store::AttrsExt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -41,7 +42,7 @@ use crate::sync::LockExt;
 // is re-exported wholesale so existing `crate::wasm_exec::{InvokeError, …}` paths
 // keep resolving.
 mod frame;
-mod props;
+pub(crate) mod props;
 mod types;
 
 // The inherent `impl WasmtimeExecutor` is split by concern across these child
@@ -95,7 +96,7 @@ use frame::{
     frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
 pub(crate) use frame::resolve_source_validate_wall_ms;
-use props::{is_reserved_property, is_reserved_write_name, prop_read, prop_write_check, Deny};
+use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
 // The host binds the SUPERSET world (host + compose + object + event + llm), so
 // it can instantiate verbs built against any of `plugin`, `plugin-compose`,
@@ -118,6 +119,29 @@ wasmtime::component::bindgen!({
 // `InvocationError` is brought into module scope by `bindgen!` (the world
 // `use`s it); only `LogLevel` needs importing.
 use rest_act::plugin::types::LogLevel;
+use rest_act::plugin::object::PropertyValue;
+
+/// A stored value as it crosses the WIT boundary (ADR-0136 D1): a string as `text`, anything else
+/// as `json` carrying its canonical text.
+pub(crate) fn value_out(v: &serde_json::Value) -> PropertyValue {
+    match v {
+        serde_json::Value::String(s) => PropertyValue::Text(s.clone()),
+        other => PropertyValue::Json(crate::store::value_text(other)),
+    }
+}
+
+/// A guest's `property-value` as a stored value: `text` is a string; `json` must parse, pass the
+/// number rule and not be `null`, and a `json` string is stored as that string (ADR-0136 D1, D2).
+pub(crate) fn value_in(pv: PropertyValue) -> std::result::Result<serde_json::Value, InvokeError> {
+    let bad = |detail: String| InvokeError::Refused { code: "invalid-input".into(), detail };
+    match pv {
+        PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
+        PropertyValue::Json(t) => {
+            let v: serde_json::Value = crate::strict_json::from_slice(t.as_bytes()).map_err(|e| bad(format!("property value is not valid JSON: {e}")))?;
+            crate::canonical_json::normalize_value(v).map_err(|e| bad(e.to_string()))
+        }
+    }
+}
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginObjectComposeEventLlmPre<HostState>>;
@@ -318,11 +342,12 @@ impl ExecCtx {
         self.store
             .get_attrs(object_path)
             .ok()
-            .and_then(|attrs| attrs.get("$policy").cloned())
+            .and_then(|attrs| attrs.str_of("$policy").map(String::from))
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no
-    /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
+    /// data; [`crate::store::UNMATCHABLE_OWNER`] when it is stored as a non-string
+    /// (ADR-0136 D6, matches no caller). Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
     /// amendment §8's budget plane (`budget.rs`): [`resolve_budget`]
     /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
@@ -331,7 +356,10 @@ impl ExecCtx {
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
     pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
-        self.store.get_attrs(object_path).ok()?.get("$owner").cloned()
+        match self.store.get_attrs(object_path).ok()?.get("$owner")? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+        }
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -608,7 +636,7 @@ pub(crate) fn fire_hook(
     actor: Option<String>,
     // ADR-0120 D8: for `onDelete`, the object's attrs the instant before removal (the
     // read gate cannot read an object that is already gone); `None` for the others.
-    pre_delete_attrs: Option<&std::collections::BTreeMap<String, String>>,
+    pre_delete_attrs: Option<&crate::store::Attrs>,
 ) {
     if !ctx.hooks_enabled {
         return;
@@ -802,7 +830,7 @@ fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
 ) {
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
@@ -938,13 +966,13 @@ struct ObjData {
     /// `get` reads, and what `final` is checked against). Carries the object's
     /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
     /// the SAME whole-object `$policy` gate as the data plane.
-    instance_attrs: BTreeMap<String, String>,
+    instance_attrs: crate::store::Attrs,
     /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
-    stored_instance: BTreeMap<String, String>,
+    stored_instance: crate::store::Attrs,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
-    shared_attrs: BTreeMap<String, String>,
+    shared_attrs: crate::store::Attrs,
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
@@ -967,7 +995,7 @@ struct ObjData {
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
-    inherited: BTreeMap<String, (String, String)>,
+    inherited: BTreeMap<String, (String, serde_json::Value)>,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
 }
@@ -975,10 +1003,10 @@ struct ObjData {
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
-    attrs: BTreeMap<String, String>,
+    attrs: crate::store::Attrs,
     /// The snapshot as loaded, never overlaid: the write decision's view (see
     /// `ObjData::stored_instance`).
-    stored: BTreeMap<String, String>,
+    stored: crate::store::Attrs,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
     /// The foreign object did not exist at snapshot time: the writer is its pending
@@ -999,6 +1027,21 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     let _ = persist_object_data_checked(ctx, d, principal);
 }
 
+/// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
+/// comes from a verb's `remove` / `remove-at`, so one naming a `$`- or `@`-prefixed property is
+/// refused with the capability's own error and none of its buffered writes commit.
+fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeError> {
+    let scopes = [(&d.wrote_instance, &d.instance_attrs), (&d.wrote_shared, &d.shared_attrs)]
+        .into_iter()
+        .chain(d.foreign.values().map(|b| (&b.wrote, &b.attrs)));
+    for (written, src) in scopes {
+        if let Some(n) = written.iter().find(|n| is_reserved_property(n) && !src.contains_key(*n)) {
+            return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
+        }
+    }
+    Ok(())
+}
+
 /// Persist an object-data verb's buffered writes (called only on a successful
 /// invocation). Each storage key is locked *briefly* — reload, apply just the
 /// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
@@ -1007,9 +1050,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
 /// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks): the
+/// the commit's creation of an object (the race backstop for the call-time checks), or when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784): the
 /// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+    // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
+    // reserved name is refused before anything commits, on both commit paths.
+    refuse_reserved_tombstones(d)?;
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
         return persist_atomic(ctx, d, principal);
@@ -1022,7 +1069,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
     // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
     // `error` or `restact.wasm=off`.
-    let merge = |key: &str, written: &HashSet<String>, src: &BTreeMap<String, String>| {
+    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| {
         let _ = ctx.coordinator.with_locks(&[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
@@ -1205,7 +1252,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // later `prop:` ACL. Phase 2 folds the admitted pairs in.
                     let mut written: Vec<&String> = d.wrote_instance.iter().collect();
                     written.sort();
-                    let mut admitted: Vec<(String, Option<String>)> = Vec::new();
+                    let mut admitted: Vec<(String, Option<serde_json::Value>)> = Vec::new();
                     for name in written {
                     {
                         // `None` is a buffered removal; one of a property that is not stored
@@ -1313,7 +1360,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if created {
                     fresh
                         .entry("$owner".to_string())
-                        .or_insert_with(|| principal.label().to_string());
+                        .or_insert_with(|| principal.label().to_string().into());
                 }
                 // M1c (restact#295): the per-object size caps, on the merged result
                 // (including the stamped `$owner`), checked before anything is
@@ -1448,7 +1495,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     struct Pending<'a> {
         key: String,
         written: &'a HashSet<String>,
-        src: &'a BTreeMap<String, String>,
+        src: &'a crate::store::Attrs,
         /// `Some(path)` for an OBJECT write (re-validate + lifecycle hooks);
         /// `None` for the component-private `@shared` state (checked at buffer
         /// time; the object gates don't apply).
@@ -1491,7 +1538,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(BTreeMap<String, String>, bool, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
     let committed = ctx.coordinator.with_locks(&keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -1515,7 +1562,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             };
             let created = fresh.is_empty();
             let mut merged = fresh;
-            let incoming: BTreeMap<String, String> = p
+            let incoming: crate::store::Attrs = p
                 .written
                 .iter()
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
@@ -1529,10 +1576,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 continue;
             }
             // Authority sees each removed name as a member being written.
-            let authz: BTreeMap<String, String> = incoming
+            let authz: crate::store::Attrs = incoming
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .chain(removed.iter().map(|n| ((*n).clone(), String::new())))
+                .chain(removed.iter().map(|n| ((*n).clone(), serde_json::Value::from(String::new()))))
                 .collect();
             if let Some(op) = p.object_path {
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
@@ -1582,7 +1629,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             ctx.egress_connector_prefix.as_deref(),
                             op,
                             created,
-                            incoming.get("$policy").map(String::as_str),
+                            incoming.str_of("$policy"),
                         ) {
                             Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                             None => Ok(()),
@@ -1630,7 +1677,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     merged.remove(*n);
                 }
                 if created {
-                    merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
+                    merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
@@ -1662,7 +1709,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
         // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
         // keys' write locks are held for the whole body, so no other writer interleaves.
-        let batch: Vec<(String, BTreeMap<String, String>)> = pending
+        let batch: Vec<(String, crate::store::Attrs)> = pending
             .iter()
             .zip(&staged)
             .filter(|(_, (_, _, effective))| *effective)
@@ -1940,12 +1987,12 @@ impl HostState {
         // host function run at all), so that length IS the new frame's
         // depth — 1 for a direct child of the root, etc. Resolution mirrors
         // what `invoke_core` is about to do internally; a `None` here (an
-        // undeployed target) leaves this composed call unspanned — nothing
+        // undeployed or unaddressable target) leaves this composed call unspanned — nothing
         // downstream depends on this span existing, and `invoke_core` will
-        // itself return `NotFound`.
+        // itself return `VerbNotDeployed` or `NotFound`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
-        let resolved = self.ctx.registry.resolve_def_route(vobject_path, vverb);
+        let resolved = resolve_route_def(&self.ctx.registry, vobject_path, vverb).ok();
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
@@ -2019,6 +2066,283 @@ impl HostState {
 }
 
 impl HostState {
+    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+        // Attenuation: only reachable if `object` is in the effective set.
+        if !self.effective.data {
+            return None;
+        }
+        // restact#451: resolve (and remember, a miss included) an inherited member the
+        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        {
+            let d = self.data.as_mut()?;
+            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+                if let Some(found) =
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                {
+                    d.inherit_checked.insert(name.clone());
+                    if let Some(hv) = found {
+                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    }
+                }
+            }
+        }
+        let d = self.data.as_ref()?;
+        self.ctx.buffered_prop_read(
+            &d.object_path,
+            &d.instance_attrs,
+            &d.shared_attrs,
+            &d.inherited,
+            &d.def_path,
+            &self.principal,
+            &name,
+            d.pending_create,
+        )
+    }
+
+    fn set_value(&mut self, name: String, value: serde_json::Value) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a `function` verb may not mutate observable state,
+        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // Decide first (immutable view of the buffer + the shared enforcement core),
+        // then route the write into the buffer (mutable) — the borrows don't overlap.
+        let decision = {
+            let d = match self.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
+            self.ctx.buffered_prop_write_check(
+                &d.object_path,
+                &d.stored_instance,
+                &d.shared_attrs,
+                &d.def_path,
+                &self.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        match decision {
+            Ok(true) => {
+                // restact#450: the per-object size caps apply to the shared scope too.
+                if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((name.as_str(), &value))) {
+                    return Err(invoke_error_to_ie(e));
+                }
+                d.shared_attrs.insert(name.clone(), value);
+                d.wrote_shared.insert(name);
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
+                // restact#262: the per-object size caps apply to a bound `set` at
+                // EVERY consistency level, at the call (same refusal as a foreign
+                // `set-at` and the data-plane PUT), so the guest sees the error.
+                // M1b (restact#295): a create also stamps `$owner` at commit, so the
+                // call-time check counts it (the commit's check would otherwise drop
+                // a write the guest saw succeed).
+                let stamp = d.pending_create.then(|| self.principal.label().to_string());
+                let sized = data::check_object_size_stamped(
+                    &d.instance_attrs,
+                    Some((name.as_str(), &value)),
+                    stamp.as_deref(),
+                );
+                if let Err(e) = sized {
+                    return Err(invoke_error_to_ie(e));
+                }
+                // The ancestor-creation guard, asked once per invocation when this write would
+                // create the bound object; the answer is reused for every later `set`.
+                if d.pending_create {
+                    let verdict = match &d.ancestry_checked {
+                        Some(v) => v.clone(),
+                        None => {
+                            // Foreign creations already staged count against the owner too.
+                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+                            let v = match self.ctx.admit_creation_pending(
+                                &d.object_path,
+                                &self.principal,
+                                true,
+                                crate::ancestry_guard::CreateOrigin::VerbFrame,
+                                "verb set",
+                                staged,
+                            ) {
+                                Ok(()) => None,
+                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
+                                Err(e) => return Err(invoke_error_to_ie(e)),
+                            };
+                            d.ancestry_checked = Some(v.clone());
+                            v
+                        }
+                    };
+                    if let Some(detail) = verdict {
+                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
+                    }
+                }
+                d.instance_attrs.insert(name.clone(), value);
+                d.wrote_instance.insert(name);
+                Ok(())
+            }
+            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
+            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
+        }
+    }
+
+    fn get_at_value(&mut self, path: String, name: String) -> Option<serde_json::Value> {
+        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
+        // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
+        // `object_set_at`, so it is the single source of truth shared with any other
+        // caller and is unit-testable without a full `HostState`.
+        if !self.effective.data {
+            return None;
+        }
+        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
+        // buffered writes to reads through the buffer (read-your-writes), with
+        // the same gates over the buffered view.
+        if self.ctx.atomic_invocation {
+            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
+                return self
+                    .ctx
+                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
+            }
+        }
+        self.ctx.object_get_at(&path, &name, &self.principal)
+    }
+
+    fn set_at_value(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a `function` may not write any object's data. (The
+        // bound branch below also routes through `set`, which refuses; checked here
+        // too so the FOREIGN write path is covered.)
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // A `set-at` targeting the verb's OWN bound object routes to the buffered
+        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
+        // same key never has divergent in-invocation views; only writes to a
+        // FOREIGN object commit synchronously (ADR-0033).
+        let is_bound = self
+            .data
+            .as_ref()
+            .map(|d| d.object_path == path)
+            .unwrap_or(false);
+        if is_bound {
+            return self.set_value(name, value);
+        }
+        // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
+        // write set (bound + foreign) commits together at frame success, and a
+        // trap discards everything. The write-check runs NOW against the buffered
+        // snapshot (same `check_object_write` core as the synchronous path) so a
+        // refusal still surfaces to the guest immediately.
+        if self.ctx.atomic_invocation {
+            return self.buffer_foreign_set(path, name, value);
+        }
+        // Default (`conditional`) level: the foreign write runs as the caller and
+        // commits synchronously, gated exactly as a data-plane PUT by that caller
+        // (cross-object write-policy intersection; ADR-0033) — a verb is never a
+        // confused deputy.
+        // The bound object's buffered create is not in the owner's count yet; the call-time
+        // count check adds it.
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+        self.ctx
+            .object_set_at(&path, &name, value, &self.principal, pending)
+            .map_err(object_write_error_to_ie)
+    }
+
+    fn set_at_if_value(
+        &mut self,
+        path: String,
+        name: String,
+        value: serde_json::Value,
+        expected: Option<serde_json::Value>,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at/set-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a compare-and-swap is a write; a `function` may not
+        // mutate observable state, so a `GET` stays safe/cacheable.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
+        // invocation executes at the `atomic-invocation` level — no compare, no
+        // write. A CAS against committed state cannot join a buffered frame:
+        // ADR-0061's always-synchronous commit would otherwise durably land a
+        // CAS *reference* mid-frame while its buffered *referent* waits for
+        // frame end, so a mere trap (no crash needed) could manufacture a
+        // durable dangling reference. The refusal is interim by declaration —
+        // the write-intent journal (#229) lifts it by admitting CAS
+        // into the atomic write set. Discovery withdraws the `object-cas`
+        // token at this same level (`discovery.rs`, same `consistency_from_env()`
+        // seam) so the incompatibility is discoverable before any call.
+        if self.ctx.atomic_invocation {
+            return Err(ie(
+                "unsupported-consistency",
+                "set-at-if is not admitted under the atomic-invocation level; \
+                 a compare-and-swap commits synchronously and cannot join a \
+                 buffered frame"
+                    .to_string(),
+            ));
+        }
+        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
+        // even for the verb's OWN bound object — a CAS against committed state is
+        // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
+        // buffered-`set` reroute: the compare + write happen as one atomic step
+        // under the target's write lock, an explicit external effect that is not
+        // rolled back if the invocation later traps. Gated exactly as `set-at`
+        // (cross-object write-policy intersection).
+        self.ctx
+            .object_set_at_if(&path, &name, value, expected, &self.principal)
+            .map_err(object_write_error_to_ie)
+    }
+
+}
+
+impl HostState {
     /// Buffer a FOREIGN `set-at` under atomic-invocation (ADR-0046): load the
     /// target's snapshot on first touch (brief lock, like the bound snapshot),
     /// run the SAME write-authorization core the synchronous path applies
@@ -2031,7 +2355,7 @@ impl HostState {
         &mut self,
         path: String,
         name: String,
-        value: String,
+        value: serde_json::Value,
     ) -> std::result::Result<(), InvocationError> {
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
@@ -2040,10 +2364,10 @@ impl HostState {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_write_name(&name) {
+        if is_reserved_property(&name) {
             return Err(ie(
                 "forbidden",
-                format!("'{name}' is a reserved system field"),
+                format!("'{name}' is in a reserved namespace"),
             ));
         }
         // ADR-0087 R1 — see `object_set_at`'s identical check. This is the
@@ -2110,7 +2434,7 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        let mut incoming = BTreeMap::new();
+        let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
         // + object-level write gate on the EFFECTIVE policy (own/inherited/
@@ -2189,7 +2513,7 @@ impl HostState {
         candidate.insert(name.clone(), value.clone());
         // M1b: a create also stamps `$owner` at commit; count it now.
         if buf.pending_create && !candidate.contains_key("$owner") {
-            candidate.insert("$owner".to_string(), self.principal.label().to_string());
+            candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         if let Err(e) = data::check_object_size(&candidate) {
             return Err(invoke_error_to_ie(e));
@@ -2212,8 +2536,8 @@ impl HostState {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_write_name(&name) {
-            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        if is_reserved_property(&name) {
+            return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
         if crate::secrets::is_mount_reserved_member(
             self.ctx.secrets_mount_pattern.as_deref(),
@@ -2226,8 +2550,8 @@ impl HostState {
             ));
         }
         let ctx = self.ctx.clone();
-        let mut incoming = BTreeMap::new();
-        incoming.insert(name.clone(), String::new());
+        let mut incoming = crate::store::Attrs::new();
+        incoming.insert(name.clone(), serde_json::Value::from(String::new()));
         if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
@@ -2355,221 +2679,39 @@ impl rest_act::plugin::object::Host for HostState {
         Some(p.clone())
     }
 
-    fn get(&mut self, name: String) -> Option<String> {
-        // Attenuation: only reachable if `object` is in the effective set.
-        if !self.effective.data {
-            return None;
-        }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
-        {
-            let d = self.data.as_mut()?;
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
-                if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
-                {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), hv);
-                    }
-                }
-            }
-        }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
-            &d.object_path,
-            &d.instance_attrs,
-            &d.shared_attrs,
-            &d.inherited,
-            &d.def_path,
-            &self.principal,
-            &name,
-            d.pending_create,
-        )
+    fn get(&mut self, name: String) -> Option<PropertyValue> {
+        self.get_value(name).map(|v| value_out(&v))
     }
 
-    fn set(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` verb may not mutate observable state,
-        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // Decide first (immutable view of the buffer + the shared enforcement core),
-        // then route the write into the buffer (mutable) — the borrows don't overlap.
-        let decision = {
-            let d = match self.data.as_ref() {
-                Some(d) => d,
-                None => return Err(ie("forbidden", "object-data state unavailable".into())),
-            };
-            self.ctx.buffered_prop_write_check(
-                &d.object_path,
-                &d.stored_instance,
-                &d.shared_attrs,
-                &d.def_path,
-                &self.principal,
-                &name,
-                d.pending_create,
-            )
-        };
-        let d = match self.data.as_mut() {
-            Some(d) => d,
-            None => return Err(ie("forbidden", "object-data state unavailable".into())),
-        };
-        match decision {
-            Ok(true) => {
-                // restact#450: the per-object size caps apply to the shared scope too.
-                if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((&name, &value))) {
-                    return Err(invoke_error_to_ie(e));
-                }
-                d.shared_attrs.insert(name.clone(), value);
-                d.wrote_shared.insert(name);
-                Ok(())
-            }
-            Ok(false) => {
-                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
-                    return Err(ie("property-final", m));
-                }
-                // restact#262: the per-object size caps apply to a bound `set` at
-                // EVERY consistency level, at the call (same refusal as a foreign
-                // `set-at` and the data-plane PUT), so the guest sees the error.
-                // M1b (restact#295): a create also stamps `$owner` at commit, so the
-                // call-time check counts it (the commit's check would otherwise drop
-                // a write the guest saw succeed).
-                let stamp = d.pending_create.then(|| self.principal.label().to_string());
-                let sized = data::check_object_size_stamped(
-                    &d.instance_attrs,
-                    Some((&name, &value)),
-                    stamp.as_deref(),
-                );
-                if let Err(e) = sized {
-                    return Err(invoke_error_to_ie(e));
-                }
-                // The ancestor-creation guard, asked once per invocation when this write would
-                // create the bound object; the answer is reused for every later `set`.
-                if d.pending_create {
-                    let verdict = match &d.ancestry_checked {
-                        Some(v) => v.clone(),
-                        None => {
-                            // Foreign creations already staged count against the owner too.
-                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
-                            let v = match self.ctx.admit_creation_pending(
-                                &d.object_path,
-                                &self.principal,
-                                true,
-                                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                                "verb set",
-                                staged,
-                            ) {
-                                Ok(()) => None,
-                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                                Err(e) => return Err(invoke_error_to_ie(e)),
-                            };
-                            d.ancestry_checked = Some(v.clone());
-                            v
-                        }
-                    };
-                    if let Some(detail) = verdict {
-                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
-                    }
-                }
-                d.instance_attrs.insert(name.clone(), value);
-                d.wrote_instance.insert(name);
-                Ok(())
-            }
-            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
-            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
-            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
-        }
+    fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        self.set_value(name, value)
     }
 
-    fn get_at(&mut self, path: String, name: String) -> Option<String> {
-        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
-        // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
-        // `object_set_at`, so it is the single source of truth shared with any other
-        // caller and is unit-testable without a full `HostState`.
-        if !self.effective.data {
-            return None;
-        }
-        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
-        // buffered writes to reads through the buffer (read-your-writes), with
-        // the same gates over the buffered view.
-        if self.ctx.atomic_invocation {
-            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
-                return self
-                    .ctx
-                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
-            }
-        }
-        self.ctx.object_get_at(&path, &name, &self.principal)
+    fn get_at(&mut self, path: String, name: String) -> Option<PropertyValue> {
+        self.get_at_value(path, name).map(|v| value_out(&v))
     }
 
     fn set_at(
         &mut self,
         path: String,
         name: String,
-        value: String,
+        value: PropertyValue,
     ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` may not write any object's data. (The
-        // bound branch below also routes through `set`, which refuses; checked here
-        // too so the FOREIGN write path is covered.)
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // A `set-at` targeting the verb's OWN bound object routes to the buffered
-        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
-        // same key never has divergent in-invocation views; only writes to a
-        // FOREIGN object commit synchronously (ADR-0033).
-        let is_bound = self
-            .data
-            .as_ref()
-            .map(|d| d.object_path == path)
-            .unwrap_or(false);
-        if is_bound {
-            return self.set(name, value);
-        }
-        // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
-        // write set (bound + foreign) commits together at frame success, and a
-        // trap discards everything. The write-check runs NOW against the buffered
-        // snapshot (same `check_object_write` core as the synchronous path) so a
-        // refusal still surfaces to the guest immediately.
-        if self.ctx.atomic_invocation {
-            return self.buffer_foreign_set(path, name, value);
-        }
-        // Default (`conditional`) level: the foreign write runs as the caller and
-        // commits synchronously, gated exactly as a data-plane PUT by that caller
-        // (cross-object write-policy intersection; ADR-0033) — a verb is never a
-        // confused deputy.
-        // The bound object's buffered create is not in the owner's count yet; the call-time
-        // count check adds it.
-        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
-        self.ctx
-            .object_set_at(&path, &name, value, &self.principal, pending)
-            .map_err(object_write_error_to_ie)
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        self.set_at_value(path, name, value)
+    }
+
+    fn set_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
+    ) -> std::result::Result<(), InvocationError> {
+        let value = value_in(value).map_err(invoke_error_to_ie)?;
+        let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+        self.set_at_if_value(path, name, value, expected)
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
@@ -2591,8 +2733,8 @@ impl rest_act::plugin::object::Host for HostState {
             ));
         }
         // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
-        if is_reserved_write_name(&name) {
-            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        if is_reserved_property(&name) {
+            return Err(ie("forbidden", format!("'{name}' is in a reserved namespace")));
         }
         let decision = {
             let d = match self.data.as_ref() {
@@ -2711,63 +2853,6 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(())
     }
 
-    fn set_at_if(
-        &mut self,
-        path: String,
-        name: String,
-        value: String,
-        expected: Option<String>,
-    ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at/set-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a compare-and-swap is a write; a `function` may not
-        // mutate observable state, so a `GET` stays safe/cacheable.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
-        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
-        // invocation executes at the `atomic-invocation` level — no compare, no
-        // write. A CAS against committed state cannot join a buffered frame:
-        // ADR-0061's always-synchronous commit would otherwise durably land a
-        // CAS *reference* mid-frame while its buffered *referent* waits for
-        // frame end, so a mere trap (no crash needed) could manufacture a
-        // durable dangling reference. The refusal is interim by declaration —
-        // the write-intent journal (#229) lifts it by admitting CAS
-        // into the atomic write set. Discovery withdraws the `object-cas`
-        // token at this same level (`discovery.rs`, same `consistency_from_env()`
-        // seam) so the incompatibility is discoverable before any call.
-        if self.ctx.atomic_invocation {
-            return Err(ie(
-                "unsupported-consistency",
-                "set-at-if is not admitted under the atomic-invocation level; \
-                 a compare-and-swap commits synchronously and cannot join a \
-                 buffered frame"
-                    .to_string(),
-            ));
-        }
-        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
-        // even for the verb's OWN bound object — a CAS against committed state is
-        // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
-        // buffered-`set` reroute: the compare + write happen as one atomic step
-        // under the target's write lock, an explicit external effect that is not
-        // rolled back if the invocation later traps. Gated exactly as `set-at`
-        // (cross-object write-policy intersection).
-        self.ctx
-            .object_set_at_if(&path, &name, value, expected, &self.principal)
-            .map_err(object_write_error_to_ie)
-    }
-
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
         if !self.effective.data {
             return empty_object_shape();
@@ -2862,8 +2947,9 @@ impl rest_act::plugin::object::Host for HostState {
                     path: o.path,
                     // `BTreeMap` iteration order — the pairs cross the boundary sorted
                     // by name, so a guest sees a deterministic shape.
-                    properties: o.readable.into_iter().collect(),
-                    order_value: o.order_value,
+                    properties: o.readable.iter().map(|(k, v)| (k.clone(), value_out(v))).collect(),
+                    // Rank 1 (a string, the path, or an absent property) is `text`; 2-5 hold canonical JSON.
+                    order_value: if o.order_rank >= 2 { PropertyValue::Json(o.order_value) } else { PropertyValue::Text(o.order_value) },
                 })
                 .collect(),
             cursor: next.map(|t| rest_act::plugin::object::QueryCursor {
@@ -3250,7 +3336,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
             "shared request compute budget exhausted".into(),
         ),
         InvokeError::Composition(m) => ie("composition-cycle", m),
-        InvokeError::NotFound => ie("not-found", "sub-verb not deployed".into()),
+        // An object or an unaddressable composed target (ADR-0138 D2.4).
+        InvokeError::NotFound => ie("not-found", "not found".into()),
+        InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
         InvokeError::Guest { code, message } => ie(&code, message),
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
@@ -3410,10 +3498,7 @@ fn instantiate_and_call(
             .map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &payload) {
             Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(g)) => Err(InvokeError::Guest {
-                code: g.code,
-                message: g.message,
-            }),
+            Ok(Err(g)) => Err(guest_error(g.code, g.message)),
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
@@ -3430,10 +3515,88 @@ struct CallerCtx {
     kind: Option<VerbKind>,
 }
 
+/// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
+/// (a `.`/`..` or `@` segment; the empty root path stays valid), `VerbNotDeployed` when no
+/// definition resolves, else the definition, its definition path and its rendered route pattern.
+pub(crate) fn resolve_route_def(
+    registry: &Registry,
+    object_path: &str,
+    verb: &str,
+) -> std::result::Result<(Arc<DeployedVerb>, String, String), InvokeError> {
+    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+        return Err(InvokeError::NotFound);
+    }
+    registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
+}
+
+/// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single
+/// interior hyphens), at most 64 bytes.
+fn is_restact_code_token(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && !code.starts_with('-')
+        && !code.ends_with('-')
+        && !code.contains("--")
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The frame boundary for a code a guest or native verb returns, checked before any other
+/// judgement of the code. A code outside the token grammar (an SOH-suffixed forgery of a reserved
+/// code, say) becomes the ordinary application-error code `invalid-input`, which is also what a
+/// non-honoured reserved code becomes; the message is kept.
+pub(crate) fn guest_error(code: String, message: String) -> InvokeError {
+    if is_restact_code_token(&code) {
+        InvokeError::Guest { code, message }
+    } else {
+        InvokeError::Guest { code: "invalid-input".to_string(), message }
+    }
+}
+
+/// True when `code`, or its first SOH-separated field, is the reserved absent-route code.
+pub(crate) fn is_not_deployed_code(code: &str) -> bool {
+    code.split('\u{1}').next() == Some("verb-not-deployed")
+}
+
+/// The D3 rewrite (ADR-0138): an error from a verb that RAN never carries `verb-not-deployed`,
+/// whatever its shape, so no verb can tell its caller that the route it was invoked on is empty.
+/// The message is kept.
+fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
+    match e {
+        InvokeError::VerbNotDeployed => InvokeError::Guest { code: "not-found".into(), message: "no verb deployed".into() },
+        InvokeError::Guest { code, message } if is_not_deployed_code(&code) => InvokeError::Guest { code: "not-found".into(), message },
+        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
+        InvokeError::Refused { code, detail } if is_not_deployed_code(&code) => InvokeError::Refused { code: "not-found".into(), detail },
+        other => other,
+    }
+}
+
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
-/// Used for both the request root and every composed sub-invocation.
+/// Used for both the request root and every composed sub-invocation. Returns
+/// `VerbNotDeployed` exactly when `route` itself does not resolve (D3).
 #[allow(clippy::too_many_arguments)]
 fn invoke_core(
+    ctx: &ExecCtx,
+    route: &str,
+    input: Vec<u8>,
+    pool: &Arc<AtomicU64>,
+    llm_calls: &Arc<AtomicU32>,
+    delegation_refusal: &DelegationRefusal,
+    call_stack: &Arc<Mutex<Vec<String>>>,
+    principal: &Principal,
+    invoker: &Principal,
+    actor: &Option<String>,
+    caller: CallerCtx,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    let (object_path, verb) = split_route(route);
+    let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
+    invoke_core_resolved(
+        ctx, route, input, pool, llm_calls, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
+    )
+    .map_err(rewrite_not_deployed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_core_resolved(
     ctx: &ExecCtx,
     route: &str,
     input: Vec<u8>,
@@ -3460,24 +3623,15 @@ fn invoke_core(
     // except that a switch into STAMPED code takes the stamp's actor (D6 c).
     actor: &Option<String>,
     caller: CallerCtx,
+    // Resolved by `invoke_core` (the ancestor walk, draft §Resolution): the DEFINITION, its
+    // definition path (the pattern, e.g. `counters/{id}`, which a `shared` data property's single
+    // value is stored against) and the route rendered from the registry entry's OWN verb field.
+    // The concrete `route` is the call-stack identity, so two distinct target objects sharing one
+    // `{id}` definition are not a cycle.
+    resolved: (Arc<DeployedVerb>, String, String),
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    // Resolve the verb by walking up the object-path hierarchy (draft
-    // §Resolution). The concrete `route` is the call-stack identity, so two
-    // distinct target objects sharing one `{id}` definition are not a cycle.
-    let (object_path, verb) = split_route(route);
-    // A concrete object part that is not addressable (a `.`/`..` or `@` segment) names nothing;
-    // the empty root path stays valid.
-    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
-        return Err(InvokeError::NotFound);
-    }
-    // resolve_def_route yields the DEFINITION path (the pattern, e.g.
-    // `counters/{id}` — the object a `shared` data property's single value
-    // is stored against) AND the full route, rendered from the registry
-    // entry's OWN verb field, never re-spliced from `verb` below.
-    let (dv, def_path, route_pattern) = ctx
-        .registry
-        .resolve_def_route(object_path, verb)
-        .ok_or(InvokeError::NotFound)?;
+    let (object_path, _verb) = split_route(route);
+    let (dv, def_path, route_pattern) = resolved;
 
     // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
@@ -3851,7 +4005,7 @@ fn load_object_snapshot(
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
                 if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), hv);
+                    inherited.insert(p.name.clone(), (hv.0, hv.1));
                 }
             }
         }
@@ -3966,6 +4120,7 @@ fn invoke_native(
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
+                        InvokeError::Forbidden(m) => ie("forbidden", m),
                         other => ie("trap", other.to_string()),
                     });
                 }
@@ -3977,7 +4132,7 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
-    result.map_err(|g| InvokeError::Guest { code: g.code, message: g.message })
+    result.map_err(|g| guest_error(g.code, g.message))
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -4207,11 +4362,7 @@ impl WasmtimeExecutor {
         // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
         // `route`, rendered from the registry entry's own verb field, never
         // re-spliced from the local `verb` token.
-        let (dv, _def_path, route_pattern) = self
-            .ctx
-            .registry
-            .resolve_def_route(object_path, verb)
-            .ok_or(InvokeError::NotFound)?;
+        let (dv, _def_path, route_pattern) = resolve_route_def(&self.ctx.registry, object_path, verb)?;
         // ADR-0100 D4: the "verb arm" `restact.policy` span — the
         // request-root execute-policy decision, D4's tree parent of the root
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
@@ -4317,9 +4468,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
         let (object_path, verb) = split_route(route);
-        let dv = match self.ctx.registry.resolve(object_path, verb) {
-            Some(d) => d,
-            None => return (Err(InvokeError::NotFound), 0),
+        let dv = match resolve_route_def(&self.ctx.registry, object_path, verb) {
+            Ok((d, _, _)) => d,
+            Err(e) => return (Err(e), 0),
         };
         if let Some(req) = required {
             if dv.kind != req {
@@ -4630,22 +4781,21 @@ mod llm_call_site_tests {
     fn executor_with(port: u16) -> Arc<WasmtimeExecutor> {
         let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
         let mut connector = BTreeMap::new();
-        connector.insert("$owner".to_string(), "alice".to_string());
-        connector.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        connector.insert("kind".to_string(), "llm".to_string());
-        connector.insert("provider".to_string(), "anthropic-messages/v1".to_string());
-        connector.insert("destination".to_string(), destination);
-        connector.insert("secretRefs".to_string(), format!(r#"["{SECRET}"]"#));
+        connector.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        connector.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        connector.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+        connector.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
+        connector.insert("destination".to_string(), serde_json::Value::from(destination));
+        connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{SECRET}"]"#)));
         connector.insert(
             "models".to_string(),
-            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string()),);
         let budget_path = "ws/1/budgets/default".to_string();
-        connector.insert("budget".to_string(), budget_path.clone());
+        connector.insert("budget".to_string(), serde_json::Value::from(budget_path.clone()));
         let mut secret = BTreeMap::new();
-        secret.insert("$owner".to_string(), "alice".to_string());
-        secret.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        secret.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
+        secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        secret.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        secret.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
 
         // The real `resolve_budget` reads
         // PAST presence into the named root's own `<budget>/state` — this
@@ -4654,12 +4804,11 @@ mod llm_call_site_tests {
         // `budget_state()` helper, so a real admitted call actually reaches
         // the stub instead of refusing `budget-unconfigured`.
         let mut budget_state = BTreeMap::new();
-        budget_state.insert("$owner".to_string(), "alice".to_string());
-        budget_state.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        budget_state.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        budget_state.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
         budget_state.insert(
             "totals".to_string(),
-            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
 
         let store = Arc::new(MemStore::new());
         store.put_attrs(CONN, &connector).expect("seed connector");
@@ -4957,17 +5106,17 @@ mod script_blob_read_tests {
         let (store, exec) = setup();
         // Non-binary: a JSON object.
         let mut json = BTreeMap::new();
-        json.insert("name".to_string(), "alice".to_string());
+        json.insert("name".to_string(), serde_json::Value::from("alice".to_string()));
         store.put_attrs("users/alice", &json).unwrap();
         // Unreadable: alice-only read policy on a over-cap blob, with the size recorded.
         let mut seed = BTreeMap::new();
-        seed.insert("$owner".to_string(), "alice".to_string());
-        seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+        seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
         store.put_attrs("media/private", &seed).unwrap();
         put(&exec, "media/private", CAP + 1);
         // An over-cap size recorded on an object with no blob at all.
         let mut sized = BTreeMap::new();
-        sized.insert("$blob-size".to_string(), (CAP + 1).to_string());
+        sized.insert("$blob-size".to_string(), serde_json::Value::from((CAP + 1).to_string()));
         store.put_attrs("media/sizeonly", &sized).unwrap();
 
         let mut st = script(&exec, "bob", Some("media/private"));
@@ -5072,5 +5221,69 @@ mod script_blob_read_tests {
             assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
+    }
+}
+
+#[cfg(test)]
+mod frame_boundary_tests {
+    use super::*;
+
+    const FORGED: [&str; 3] = ["verb-not-deployed\u{1}x", "delegation-bound\u{1}x", "verb-unlinkable\u{1}x"];
+
+    fn code_of(e: &InvokeError) -> String {
+        match e {
+            InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. } | InvokeError::Refused { code, .. } => code.clone(),
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    #[test]
+    fn the_boundary_replaces_a_code_outside_the_token_grammar_and_keeps_the_message() {
+        for bad in FORGED.iter().copied().chain(["", "Upper", "a b", "a--b", "-a", "a-", "x\n", "caf\u{e9}", "under_score", &"a".repeat(65)]) {
+            let e = guest_error(bad.to_string(), "MSG".into());
+            match e {
+                InvokeError::Guest { code, message } => {
+                    assert_eq!(code, "invalid-input", "{bad:?}");
+                    assert_eq!(message, "MSG");
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundary_passes_a_well_formed_code() {
+        for ok in ["not-found", "verb-not-deployed", "delegation-bound", "verb-unlinkable", "x", "a1-b2", "bad"] {
+            assert_eq!(code_of(&guest_error(ok.to_string(), "m".into())), ok);
+        }
+    }
+
+    #[test]
+    fn rewrite_not_deployed_compares_the_first_soh_field_in_every_arm() {
+        let c = "verb-not-deployed\u{1}x".to_string();
+        let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
+        assert_eq!(code_of(&g), "not-found");
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
+        let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        let k = rewrite_not_deployed(InvokeError::Guest { code: "other\u{1}x".into(), message: "m".into() });
+        assert_eq!(code_of(&k), "other\u{1}x");
+    }
+
+    #[test]
+    fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
+        // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
+        for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
+            let e = guest_error(c.to_string(), "m".into());
+            let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
+        }
     }
 }

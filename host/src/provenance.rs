@@ -12,13 +12,12 @@
 //! member `{subject, actor?, at}`. **No grant id is ever stored here** (callers
 //! pass the actor only), so the facet cannot disclose one.
 
-use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
 /// The reserved attribute that holds the record. `$`-prefixed, so it is never
 /// part of an object's representation and a client write of it is refused
-/// (`400`, "reserved system field").
+/// (`400`, "reserved namespace").
 pub(crate) const ATTR: &str = "$provenance";
 
 fn member(subject: Option<&str>, actor: Option<&str>) -> Value {
@@ -45,13 +44,14 @@ fn member(subject: Option<&str>, actor: Option<&str>) -> Value {
 /// brought the object into existence: only then is `created` set (it is written
 /// once and never moves); `updated` is set on every write.
 pub(crate) fn stamp(
-    attrs: &mut BTreeMap<String, String>,
+    attrs: &mut crate::store::Attrs,
     subject: Option<&str>,
     actor: Option<&str>,
     created: bool,
 ) {
     let mut rec = attrs
         .get(ATTR)
+        .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
         .unwrap_or_default();
     let m = member(subject, actor);
@@ -59,14 +59,15 @@ pub(crate) fn stamp(
         rec.insert("created".into(), m.clone());
     }
     rec.insert("updated".into(), m);
-    attrs.insert(ATTR.to_string(), Value::Object(rec).to_string());
+    attrs.insert(ATTR.to_string(), Value::String(Value::Object(rec).to_string()));
 }
 
 /// The facet body for `attrs`: the stored record, or `{}` for an object last
 /// written before the feature existed.
-pub(crate) fn body(attrs: &BTreeMap<String, String>) -> Value {
+pub(crate) fn body(attrs: &crate::store::Attrs) -> Value {
     attrs
         .get(ATTR)
+        .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))

@@ -53,13 +53,14 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
-    // NOTE: `description` (ADR-0102) is deliberately NOT a field here. Axum's
+    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137) are
+    // deliberately NOT fields here. Axum's
     // typed `Query<UploadParams>` extractor decodes every string field via
     // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
     // (`form_urlencoded`'s `decode_utf8_lossy`) — the ADR requires a
-    // deployer-authored description to be REFUSED, not silently mangled, when
-    // it isn't valid UTF-8. `upload_module` reads it from the raw query string
-    // instead (`RawQuery` + `strict_decode_description`), so it gets this
+    // deployer-authored description or schema to be REFUSED, not silently mangled,
+    // when it isn't valid UTF-8. `upload_module` reads them from the raw query string
+    // instead (`RawQuery` + `strict_decode_param`), so it gets this
     // host's own non-lossy decode.
 }
 
@@ -69,6 +70,24 @@ pub(crate) struct UploadParams {
 /// host's own deploy-time policy.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
+/// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
+const MAX_VERB_SCHEMA_BYTES: usize = 8192;
+
+/// Decode, bound, parse and profile-check one schema upload param (ADR-0137 D1/D2):
+/// UTF-8, then size, then JSON, then `verb_schema::validate_schema`. Empty = none.
+fn decode_schema_param(raw_query: Option<&str>, name: &str) -> Result<Option<serde_json::Value>, String> {
+    let Some(text) = strict_decode_param(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))? else {
+        return Ok(None);
+    };
+    if text.len() > MAX_VERB_SCHEMA_BYTES {
+        return Err(format!("{name} exceeds {MAX_VERB_SCHEMA_BYTES} bytes (got {})", text.len()));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{name} is not JSON: {e}"))?;
+    crate::verb_schema::validate_schema(&v).map_err(|e| format!("{name} is not a valid verb schema: {e}"))?;
+    Ok(Some(v))
+}
+
 /// ADR-0109 D6(c): is the verb at `route` a reserved lifecycle hook
 /// (`onCreate`/`onChange`/`onDelete`, ADR-0035)? The name is the route's leaf
 /// (after the last `/` or `:`).
@@ -77,7 +96,8 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
     crate::wasm_exec::is_lifecycle_hook(leaf)
 }
 
-/// Strictly decode the `description` upload param straight from the raw query
+/// Strictly decode a text upload param (`description`, ADR-0102; `input_schema` and
+/// `output_schema`, ADR-0137) straight from the raw query
 /// string (ADR-0102 D1/S1) — bypassing `Query<UploadParams>`'s lossy UTF-8
 /// fallback for this one field (see the NOTE on `UploadParams` above). Applies
 /// form-encoding semantics — `+` decodes to a literal space, applied BEFORE
@@ -87,25 +107,25 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// U+FFFD. No query string, `description` absent from it, or present with an
 /// empty value, all decode to `Ok(None)` — the ADR draws no distinction
 /// between "omitted" and "empty" ("Absent/empty = none declared"). The first
-/// `description=` pair wins if the param repeats (undefined by the ADR; this
+/// `<name>=` pair wins if the param repeats (undefined by the ADR; this
 /// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
 /// for every OTHER param would need a second field on `UploadParams`, so
 /// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
-/// The KEY, `description`, is matched LITERALLY against each `pair`'s text
+/// The KEY, `name`, is matched LITERALLY against each `pair`'s text
 /// before the `=` — never percent-decoded itself. A percent-encoded key
 /// spelling (e.g. `%64escription=…`, `d` percent-encoded) does not match, so
 /// it is silently treated as an unrelated, ignored query param — exactly as
 /// `Query<UploadParams>`'s own `serde_urlencoded` path already treats every
 /// OTHER param name (no host code anywhere in this file percent-decodes a
 /// query KEY, only values).
-fn strict_decode_description(raw_query: Option<&str>) -> Result<Option<String>, ()> {
+fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
     let Some(raw_query) = raw_query else {
         return Ok(None);
     };
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
-        if key != "description" {
+        if key != name {
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
@@ -605,7 +625,7 @@ pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
     p: Query<UploadParams>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
-    // strictly (see `strict_decode_description`) instead of through
+    // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
     raw_query: RawQuery,
     headers: HeaderMap,
@@ -805,14 +825,14 @@ async fn upload_module_inner(
     };
     // Verb description (ADR-0102 D1, S1 fix-forward): decoded strictly from
     // the raw query string — invalid UTF-8 is REFUSED, never silently
-    // replaced with U+FFFD (see `strict_decode_description`'s doc comment for
+    // replaced with U+FFFD (see `strict_decode_param`'s doc comment for
     // why this can't go through `Query<UploadParams>`). An empty value means
     // absent — `description=` declares none, exactly like an omitted
     // parameter. Over the bound: refuse rather than truncate (the deployer's
     // own text, not the host's to trim); the bound is counted on the
     // strictly-decoded `String`'s own byte length, i.e. after both the `+`
     // and percent decoding steps.
-    let description = match strict_decode_description(raw_query.as_deref()) {
+    let description = match strict_decode_param(raw_query.as_deref(), "description") {
         Err(()) => {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -834,6 +854,15 @@ async fn upload_module_inner(
             Some(d)
         }
     };
+
+    // Declared schemas (ADR-0137): refused before any deploy side effect.
+    let mut schemas = crate::registry::VerbSchemas::default();
+    for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
+        match decode_schema_param(raw_query.as_deref(), name) {
+            Ok(v) => *slot = v.map(std::sync::Arc::new),
+            Err(detail) => return problem(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb),
+        }
+    }
 
     // ADR-0108 D10: the only precondition `POST /v1/modules` accepts is
     // `If-None-Match: *` (create-only). Any other `If-None-Match`, or any
@@ -872,6 +901,7 @@ async fn upload_module_inner(
         grant_llm,
         produces: p.produces.clone(),
         description,
+        schemas,
         runs_as_owner,
         invoker_grant,
         paused: false,
@@ -2395,15 +2425,23 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
 
 /// Parse the body of a `PUT …/props`: a JSON array of data-property
 /// declarations, or an object `{ "dataProperties": [...] }`.
-fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
+pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
         crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let arr = match v.get("dataProperties") {
         Some(a) => a.clone(),
         None => v,
     };
-    let props: Vec<store::PropertyDefRecord> =
+    let mut props: Vec<store::PropertyDefRecord> =
         serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
+    // ADR-0136 D7: a `default` may be any JSON value but null, under the same number rule as a stored one.
+    for p in &mut props {
+        if let Some(d) = p.default.take() {
+            p.default = Some(
+                crate::canonical_json::normalize_value(d).map_err(|e| format!("property '{}': default: {e}", p.name))?,
+            );
+        }
+    }
     // `inherit` (ADR-0031) is value inheritance up the concrete-object ancestry; it
     // is meaningful only for `instance` scope. A `shared` property already has one
     // value on its definition object, so `inherit` on it is contradictory — reject
@@ -2411,9 +2449,9 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     for p in &props {
         // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
         // `$owner` would make the owner's own restatement of it a 409.
-        if p.name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(&p.name) {
             return Err(format!(
-                "property '{}' is reserved: names beginning '$' cannot be declared",
+                "property '{}' is reserved: names beginning '$' or '@' cannot be declared",
                 p.name
             ));
         }
@@ -2569,6 +2607,7 @@ mod store_error_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 S=scripts/ci/pr-draft.sh
 [ -x "$S" ] || { echo "FAIL $S missing or not executable"; fail=1; }
-D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
+D="$(mktemp -d "${TMPDIR:-/tmp}/test-pr-draft.XXXXXX")"; trap 'rm -rf "$D"' EXIT
 # stub NAME BODY: a PR_DRAFT_CMD that logs its args to $D/NAME.args, then runs BODY.
 stub() { printf '#!/usr/bin/env bash\necho "$*" >"%s/%s.args"\n%s\n' "$D" "$1" "$2" >"$D/$1"; chmod +x "$D/$1"; }
 # run NAME WANT [pr-number-arg...]: stdout must be exactly WANT, exit 0.

@@ -75,7 +75,7 @@ ALICE=$(jwt alice); BOB=$(jwt bob)
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
 # ---- the loopback origin stub ----------------------------------------------
-ORIGIN_LOG=$(mktemp); ORIGIN_PORT=""
+ORIGIN_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX"); ORIGIN_PORT=""
 cat > /tmp/egress-origin-$$.py <<'PYEOF'
 import http.server, socketserver, sys, threading
 LOG = sys.argv[1]
@@ -141,10 +141,10 @@ HOST_BIN="$ROOT/target/debug/restactd"
 
 DATA=""; SECRETS=""; HOST_PID=""; HOST_LOG=""
 start_host() { # $1 = extra env assignments (as a string), $2 = isolation
-  DATA=$(mktemp -d); SECRETS=$(mktemp -d)/secrets.json
+  DATA=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX"); SECRETS=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/secrets.json
   mkdir -p "$(dirname "$SECRETS")"; chmod 700 "$(dirname "$SECRETS")"
   printf '{}' > "$SECRETS"; chmod 600 "$SECRETS"
-  HOST_LOG=$(mktemp)
+  HOST_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX")
   env RESTACT_BIND="127.0.0.1:$PORT" RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
       RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 \
       RESTACT_SECRETS_URL="file:$SECRETS" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
@@ -178,7 +178,7 @@ out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="examp
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
 has "interlock: and names the mount" "$out" "RESTACT_SECRETS_MOUNT"
-SEC2=$(mktemp -d)/s.json; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
+SEC2=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/s.json; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
 printf '{}' > "$SEC2"; chmod 600 "$SEC2"
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_SECRETS_URL="file:$SEC2" \

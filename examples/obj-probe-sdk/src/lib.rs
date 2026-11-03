@@ -12,6 +12,7 @@
 //!   query <prefix>                -> object::query (one page)    -> comma-joined paths
 //!   whoami | anon | roles | groups -> caller::*                  -> the caller's identity
 //!   publish <topic> <name> <data> -> event::publish              -> "ok"
+use restact_sdk::object::PropertyValue;
 use restact_sdk::{caller, export_verb, object, publish, Error, ErrorExt, Payload, Verb};
 
 struct ObjProbe;
@@ -20,6 +21,13 @@ fn bad_command() -> Error {
     Error::invalid_input(
         "commands: set|get|setat|getat|shape|path|bytes|query|whoami|anon|roles|groups|publish",
     )
+}
+
+/// The value text of either kind (string text raw, other JSON in canonical form).
+fn txt(v: PropertyValue) -> String {
+    match v {
+        PropertyValue::Text(s) | PropertyValue::Json(s) => s,
+    }
 }
 
 impl Verb for ObjProbe {
@@ -32,19 +40,19 @@ impl Verb for ObjProbe {
         let out = match cmd {
             "set" => {
                 let (key, val) = rest.split_once(' ').unwrap_or((rest, ""));
-                object::set(key, val)?;
+                object::set(key, PropertyValue::Text(val.to_string()))?;
                 "ok".to_string()
             }
-            "get" => object::get(rest.trim()).unwrap_or_else(none),
+            "get" => object::get(rest.trim()).map_or_else(none, txt),
             "setat" => {
                 let mut p = rest.splitn(3, ' ');
                 let (path, key, val) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
-                object::set_at(path, key, val)?;
+                object::set_at(path, key, PropertyValue::Text(val.to_string()))?;
                 "ok".to_string()
             }
             "getat" => {
                 let (path, key) = rest.split_once(' ').unwrap_or((rest, ""));
-                object::get_at(path, key.trim()).unwrap_or_else(none)
+                object::get_at(path, key.trim()).map_or_else(none, txt)
             }
             "shape" => {
                 let s = object::shape();

@@ -2958,57 +2958,60 @@ mod otlp {
         url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
     }
 
-    /// Give a plaintext (`http://`) signal its OWN HTTP client, built with
-    /// zero TLS roots (`tls_certs_only(Vec::new())`): reqwest then never
-    /// constructs the platform verifier, so an `http://` endpoint boots on a
-    /// host with no CA trust store exactly as before TLS existed (PR #161
-    /// review B1), and any `https` hop such as a redirect fails closed. There
-    /// is no skip-verify. An `https://` signal keeps the SDK-built client
-    /// (platform verifier, system roots). Built on a plain thread, as the SDK
-    /// does, because `reqwest::blocking` panics inside a tokio context.
+    /// The rustls config every exporter client carries (ADR-0133; restact#799): the
+    /// `ring` provider passed explicitly, so telemetry never installs a process-wide
+    /// default and an embedder may install any provider. `https` verifies through
+    /// rustls-platform-verifier (system roots; on Linux `SSL_CERT_FILE` /
+    /// `SSL_CERT_DIR` replace them); `http` gets an EMPTY root set, so reqwest never
+    /// constructs the platform verifier and an `http://` endpoint boots on a host with
+    /// no CA trust store (PR #161 review B1); any `https` hop such as a redirect then
+    /// fails closed. There is no skip-verify.
+    fn exporter_rustls(https: bool) -> Result<rustls::ClientConfig, ()> {
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ())?;
+        let mut cfg = if https {
+            use rustls_platform_verifier::BuilderVerifierExt;
+            builder.with_platform_verifier().map_err(|_| ())?.with_no_client_auth()
+        } else {
+            builder.with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth()
+        };
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(cfg)
+    }
+
+    /// Give every signal its OWN blocking HTTP client carrying [`exporter_rustls`].
+    /// Built on a plain thread, as the SDK does, because `reqwest::blocking` panics
+    /// inside a tokio context. A failure is `TrustStore` when an `https://`
+    /// endpoint's system roots are unusable, else `Exporter`.
     fn with_scheme_client<B: opentelemetry_otlp::WithHttpConfig>(
         builder: B,
         endpoint: &str,
-    ) -> Result<B, ()> {
-        if is_https(endpoint) {
-            return Ok(builder);
-        }
-        let client = std::thread::Builder::new()
-            .spawn(|| {
-                reqwest::blocking::Client::builder()
-                    .timeout(EXPORT_TIMEOUT)
-                    .tls_certs_only(Vec::new())
-                    .build()
-            })
-            .map_err(|_| ())?
-            .join()
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        Ok(builder.with_http_client(client))
-    }
-
-    /// The build-failure error for `endpoint`'s scheme and the SDK's failure
-    /// kind. An `InvalidConfiguration` (a malformed endpoint URL, a bad header)
-    /// is a plain exporter failure whatever the scheme: blaming the trust
-    /// store for a typo'd `https://` URL would send the operator the wrong
-    /// way. Only an `https://` `InternalFailure` (the HTTP client could not be
-    /// built, i.e. the system trust store is unusable) is a trust-store error.
-    fn exporter_error(
-        endpoint: &str,
-        err: &opentelemetry_otlp::ExporterBuildError,
         signal: &'static str,
         var: &'static str,
-    ) -> TelemetryError {
-        if is_https(endpoint)
-            && !matches!(
-                err,
-                opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(_)
-            )
-        {
-            TelemetryError::TrustStore { signal, var }
-        } else {
-            TelemetryError::Exporter { signal, var }
-        }
+    ) -> Result<B, TelemetryError> {
+        let https = is_https(endpoint);
+        let client = std::thread::Builder::new()
+            .spawn(move || {
+                let tls = exporter_rustls(https).map_err(|()| true)?;
+                reqwest::blocking::Client::builder()
+                    .timeout(EXPORT_TIMEOUT)
+                    .tls_backend_preconfigured(tls)
+                    .build()
+                    .map_err(|_| false)
+            })
+            .map_err(|_| false)
+            .and_then(|h| h.join().map_err(|_| false))
+            .and_then(|r| r)
+            .map_err(|trust| {
+                if trust && https {
+                    TelemetryError::TrustStore { signal, var }
+                } else {
+                    TelemetryError::Exporter { signal, var }
+                }
+            })?;
+        Ok(builder.with_http_client(client))
     }
 
     /// True when `url` starts with the `http://` or `https://` scheme (ASCII
@@ -3016,16 +3019,6 @@ mod otlp {
     fn is_http_or_https_scheme(url: &str) -> bool {
         url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
             || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    }
-
-    /// Install `ring` as the process-wide rustls provider. reqwest (built
-    /// with `rustls-no-provider`, so that no second provider such as aws-lc
-    /// is compiled) panics at client build without one -- for an `http://`
-    /// endpoint too. `ring` is the provider the host already links via
-    /// `ureq`. Idempotent: `Err` means a provider is already installed,
-    /// which is fine.
-    fn install_tls_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
     /// True when `url`'s authority carries userinfo. Conservative on
@@ -3140,9 +3133,6 @@ mod otlp {
                 }
             }
 
-            // Before any exporter builds its HTTP client (see the fn's note).
-            install_tls_provider();
-
             // `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` are honoured
             // through the SDK's default resource detectors.
             let resource = opentelemetry_sdk::Resource::builder().build();
@@ -3154,10 +3144,9 @@ mod otlp {
                         .with_protocol(Protocol::HttpJson)
                         .with_endpoint(endpoint.clone())
                         .with_timeout(EXPORT_TIMEOUT);
-                    let exporter = with_scheme_client(builder, &endpoint)
-                        .map_err(|()| TelemetryError::Exporter { signal: "traces", var })?
+                    let exporter = with_scheme_client(builder, &endpoint, "traces", var)?
                         .build()
-                        .map_err(|e| exporter_error(&endpoint, &e, "traces", var))?;
+                        .map_err(|_| TelemetryError::Exporter { signal: "traces", var })?;
                     // ADR-0100 C.8 (D8): the local ratio sampler, wrapped by
                     // R2's graft processor (buffers a pending root's spans
                     // until its parent/link decision is known, then rewrites
@@ -3182,10 +3171,9 @@ mod otlp {
                         .with_protocol(Protocol::HttpJson)
                         .with_endpoint(endpoint.clone())
                         .with_timeout(EXPORT_TIMEOUT);
-                    let exporter = with_scheme_client(builder, &endpoint)
-                        .map_err(|()| TelemetryError::Exporter { signal: "metrics", var })?
+                    let exporter = with_scheme_client(builder, &endpoint, "metrics", var)?
                         .build()
-                        .map_err(|e| exporter_error(&endpoint, &e, "metrics", var))?;
+                        .map_err(|_| TelemetryError::Exporter { signal: "metrics", var })?;
                     let provider = meter_provider_builder()
                         .with_periodic_exporter(exporter)
                         .with_resource(resource.clone())
@@ -3206,10 +3194,9 @@ mod otlp {
                         .with_protocol(Protocol::HttpJson)
                         .with_endpoint(endpoint.clone())
                         .with_timeout(EXPORT_TIMEOUT);
-                    let exporter = with_scheme_client(builder, &endpoint)
-                        .map_err(|()| TelemetryError::Exporter { signal: "logs", var })?
+                    let exporter = with_scheme_client(builder, &endpoint, "logs", var)?
                         .build()
-                        .map_err(|e| exporter_error(&endpoint, &e, "logs", var))?;
+                        .map_err(|_| TelemetryError::Exporter { signal: "logs", var })?;
                     // ADR-0100 C.8 (C.8a Q3): the log signal is regrafted
                     // the SAME way — a pending root's log records are
                     // buffered alongside its spans and restamped at flush

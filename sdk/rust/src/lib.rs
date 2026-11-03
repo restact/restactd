@@ -30,6 +30,14 @@
 //! widened build is accurately reported and gated, never a silent escalation.
 //! Keep verb crates leaf to keep the manifest minimal.
 //!
+//! ## Typed property values (`json` feature)
+//!
+//! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`query` carry an `object::PropertyValue`
+//! (`Text` or `Json`, ADR-0136). The optional `json` Cargo feature adds `TryFrom` conversions to and
+//! from `serde_json::Value` (a string is `Text`; anything else is `Json` in RFC 8785 canonical form;
+//! top-level null is `invalid-input`). `json` takes effect with `object`; the SDK does no validation of a `Json` payload, the host refuses a bad one with
+//! `invalid-input`.
+//!
 //! ## Authoring a verb
 //!
 //! A verb crate is a `cdylib` that depends on `restact-sdk` and builds with plain
@@ -61,6 +69,9 @@
 //!
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
 //! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
+
+#[cfg(all(feature = "json", feature = "object"))]
+mod canonical;
 
 /// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
 /// so downstream verb crates never touch wit-bindgen directly. The world is chosen
@@ -136,7 +147,8 @@ pub trait ErrorExt {
     fn invalid_input(message: impl Into<String>) -> Self;
     /// Code `not-found` → `404 Not Found`.
     fn not_found(message: impl Into<String>) -> Self;
-    /// An arbitrary `(code, message)` pair (unrecognized codes surface as `422`).
+    /// A `(code, message)` pair. The code is a lower-kebab-case token of at most 64 bytes; any other
+    /// code is reported as `invalid-input`. Unrecognized codes surface as `422`.
     fn new(code: impl Into<String>, message: impl Into<String>) -> Self;
 }
 
@@ -224,8 +236,9 @@ pub mod caller {
 /// (`forbidden-side-effect`). Ergonomic wrappers over `restact_sdk::bindings`.
 ///
 /// ```ignore
-/// let title = restact_sdk::object::get("title").unwrap_or_default();
-/// restact_sdk::object::set("views", &(views + 1).to_string())?;
+/// use restact_sdk::object::PropertyValue;
+/// let title = restact_sdk::object::get("title");
+/// restact_sdk::object::set("views", PropertyValue::Json((views + 1).to_string()))?;
 /// ```
 #[cfg(feature = "object")]
 pub mod object {
@@ -234,6 +247,41 @@ pub mod object {
 
     /// The shape of an object as visible to this verb.
     pub use raw::ObjectShape;
+
+    /// A property value (feature `typed-values`, ADR-0136): `Text` is a JSON string carried raw;
+    /// `Json` is any other JSON value as text (the host emits RFC 8785 canonical form). With the
+    /// SDK's `json` Cargo feature it converts to and from `serde_json::Value` (`TryFrom`).
+    pub use raw::PropertyValue;
+
+    #[cfg(feature = "json")]
+    impl TryFrom<serde_json::Value> for PropertyValue {
+        type Error = Error;
+        /// A string becomes `Text` (raw); any other value `Json` in canonical form. Top-level
+        /// null is `invalid-input` (a property is never null).
+        fn try_from(v: serde_json::Value) -> Result<Self, Error> {
+            match v {
+                serde_json::Value::Null => Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null")),
+                serde_json::Value::String(s) => Ok(PropertyValue::Text(s)),
+                other => Ok(PropertyValue::Json(crate::canonical::canonical(&other))),
+            }
+        }
+    }
+
+    #[cfg(feature = "json")]
+    impl TryFrom<PropertyValue> for serde_json::Value {
+        type Error = Error;
+        /// `Text` is a string; `Json` is parsed (malformed or null is `invalid-input`).
+        fn try_from(p: PropertyValue) -> Result<Self, Error> {
+            match p {
+                PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
+                PropertyValue::Json(t) => match serde_json::from_str::<serde_json::Value>(&t) {
+                    Ok(serde_json::Value::Null) => Err(<Error as crate::ErrorExt>::invalid_input("json property value is null")),
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}"))),
+                },
+            }
+        }
+    }
 
     /// The CONCRETE path of the bound object `this` — the object the verb was
     /// invoked on, never the route pattern it was deployed at (feature
@@ -248,12 +296,12 @@ pub mod object {
         raw::path()
     }
     /// Read a declared property of the bound object `this`.
-    pub fn get(name: &str) -> Option<String> {
+    pub fn get(name: &str) -> Option<PropertyValue> {
         raw::get(name)
     }
     /// Write a declared property of the bound object `this`.
-    pub fn set(name: &str, value: &str) -> Result<(), Error> {
-        raw::set(name, value)
+    pub fn set(name: &str, value: PropertyValue) -> Result<(), Error> {
+        raw::set(name, &value)
     }
     /// Remove a property of the bound object `this`. Removing an unset property succeeds; `not-found` when `this` holds no data.
     pub fn remove(name: &str) -> Result<(), Error> {
@@ -266,12 +314,12 @@ pub mod object {
         raw::remove_at(path, name)
     }
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
-    pub fn get_at(path: &str, name: &str) -> Option<String> {
+    pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         raw::get_at(path, name)
     }
     /// Write a property on ANOTHER object by path (cross-object write-policy intersection).
-    pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), Error> {
-        raw::set_at(path, name, value)
+    pub fn set_at(path: &str, name: &str, value: PropertyValue) -> Result<(), Error> {
+        raw::set_at(path, name, &value)
     }
     /// Conditional write — a per-property compare-and-swap. Write `value`
     /// to property `name` on `path` iff its current committed value equals `expected`
@@ -282,10 +330,10 @@ pub mod object {
     pub fn set_at_if(
         path: &str,
         name: &str,
-        value: &str,
-        expected: Option<&str>,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
     ) -> Result<(), Error> {
-        raw::set_at_if(path, name, value, expected)
+        raw::set_at_if(path, name, &value, expected.as_ref())
     }
     /// The shape of the bound object `this` (readable properties + children + verbs).
     pub fn shape() -> ObjectShape {

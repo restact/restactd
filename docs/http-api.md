@@ -85,7 +85,7 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, and a `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`; any other non-string value is `400`) (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+`GET` returns the properties the caller may read; `PUT` merges its members, each stored typed (feature `typed-values`: a string, number, boolean, array or object, returned as sent), and a top-level `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`). Numbers follow I-JSON: finite, and a whole-number value within ±(2^53−1), so `1e21` is `400` `invalid-input` (an integral double folds to an integer and `-0` to `0`; send a larger value as a string). Nesting deeper than 64 levels is `400`. `$` members keep their shapes: `$policy` may be a JSON object (stored and served as a JSON string via `?meta=policy`), a non-string `$owner` or any other `$` member is `400`. The `ETag` is over the RFC 8785 canonical form of the readable map, so it is unchanged for an all-string object (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
 per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
@@ -98,7 +98,7 @@ Boundaries:
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
-  through the data plane (every other is a reserved system field — `400`):
+  through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
@@ -127,14 +127,15 @@ Boundaries:
   (they aren't part of a concrete object's representation).
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
   read or written through the data plane or `get-at`, and no verb can be deployed or invoked under
-  an `@` segment.
+  an `@` segment. A property name beginning `@` is reserved like one beginning `$`: a `PUT` member,
+  a secrets-mount `PUT` member, a verb write and a declaration with such a name are refused, and
+  reads never return one.
 - **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
   percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
   `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
   `404` or `405` and does not echo the path. The `:verb/<property>` management routes and verb
   deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
-  such a path as they refuse an `@` segment, and a compose target with one answers as a target that
-  resolves to no verb; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
+  such a path as they refuse an `@` segment, and a compose target with one answers `not-found`; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
@@ -189,7 +190,7 @@ Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path
 GET /v1                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
 GET /v1?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
 GET /v1?prefix=library/book/             # only objects whose path begins with "library/book/"
-GET /v1?filter=kind=note                 # only objects whose readable `kind` property == "note"
+GET /v1?filter=kind=note                 # only objects whose readable `kind` property == "note" (a stored string matches byte-for-byte; a non-string matches when its canonical JSON equals the literal, so `filter=n=5` matches both "5" and 5)
 GET /v1?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
 ```
 
@@ -265,7 +266,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -280,6 +281,19 @@ re-declares it (an omitted value clears a previously-declared one); `PUT :verb/c
 preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
+
+`input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
+input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
+8192 bytes after decoding. They are documentation for clients and models: the host never validates
+an invocation against them. A schema must be self-contained: a JSON object or a boolean, `$schema`
+only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or
+`$vocabulary`, every `$ref` a `#/...` JSON Pointer that resolves to a subschema inside the document
+(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, and every
+standard keyword of the right shape. A violation is `400 invalid-input` naming the parameter and
+the pointer of the node, and nothing is deployed. They are emitted unredacted as `inputSchema` and
+`outputSchema` in discovery, `:verb/meta` and `x-restact-verb`, and re-declared by every POST
+(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. A host
+without the token ignores the parameters, so clients check `service.features` first.
 
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
@@ -375,7 +389,7 @@ methods. The conventional (RECOMMENDED, not required) names:
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -472,7 +486,11 @@ upload with `?lang=text/javascript` returns `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 discovered verb route as a path, `x-restact` carried through. `GET /openapi.json` serves it
-unconditionally; a client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
+unconditionally. A verb that declares `inputSchema`/`outputSchema` has each emitted once under
+`components.schemas` (named from a hash of the route, so bounded by the schema size, not the
+route length) and referenced as `{"$ref": "#/components/schemas/<name>"}` from the request body,
+the `200` response and, for a function, a `?input=` query parameter; a verb that declares none is
+unchanged. A client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
 schemas instead of guessing from the discovery document alone.
 
 An operator MAY additionally set `RESTACT_OPENAPI_SPEC=<path>` to an OpenAPI 3.1 **base document**: the host then MERGES it with the same generated parts on every request instead of serving
@@ -495,6 +513,21 @@ the presentation verbs in [the REST:ACT specification](https://github.com/stacku
 
 ## Cross-cutting semantics
 
+A route that resolves to no verb definition answers `404` with `restact_code` `verb-not-deployed` and
+the fixed detail `no verb deployed`, for every method and every caller. Resolution reads only the
+deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
+so the answer says nothing about which objects exist. Other checks keep their place: a `.` or `..`
+segment is `400`, a bad credential is `401`/`403`, and a wrong method on a deployed verb is `405`.
+A route with an empty segment, and a bare path that names no verb, are plain `404 not-found`. A route
+with an `@` segment is refused `400 invalid-input` at the edge, before resolution (the `@` namespace is
+reserved).
+The host advertises the feature `verb-not-deployed` in `service.features`.
+
+A verb that ran never produces the code for its caller. When a verb returns `verb-not-deployed`, or
+passes it up from a call it made, the caller of that verb gets `404 not-found` with the same
+message. A composing verb can therefore read `verb-not-deployed`, and only that, as "nothing is
+deployed there". See [Composition](authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+
 ### Errors — RFC 9457 Problem Details
 
 Errors use `application/problem+json` with REST:ACT extension members (`restact_code`,
@@ -506,7 +539,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and an undeclared call edge) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
-| `404` | no such verb/property/resolution |
+| `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |

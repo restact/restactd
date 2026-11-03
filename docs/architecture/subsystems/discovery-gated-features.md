@@ -4,6 +4,7 @@ name: 'Discovery-gated optional features: small core + advertised extensions'
 sources:
   - path: host/src/discovery.rs
   - path: host/src/openapi_doc.rs
+  - path: host/src/verb_schema.rs
   - path: conformance/src/main.rs
   - path: conformance/src/client.rs
   - path: cli/src/discovery.rs

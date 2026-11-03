@@ -2148,7 +2148,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
 
     let store = Arc::new(MemStore::new());
     let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
-    let connector: std::collections::BTreeMap<String, String> = [
+    let connector: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         ("destination", r#"{"host":"localhost","port":"9","tls":"required"}"#),
@@ -2157,8 +2157,8 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let reference: std::collections::BTreeMap<String, String> = [
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
+    let reference: crate::store::Attrs = [
         ("$owner", "alice"),
         ("$policy", owner_only),
         ("version", "1"),
@@ -2166,7 +2166,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("exec");

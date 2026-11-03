@@ -28,7 +28,7 @@ SHOUT_JS_V2='function invoke(input) { return { shout: "B!" }; }'
 
 # mcp26_start [ENV=VAL ...] -> a bridge session with no initialize handshake.
 mcp26_start() {
-  MCP_STDERR_LOG=$(mktemp)
+  MCP_STDERR_LOG=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
   MCP_ID=0
   NOTIFS=()
   coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }
@@ -276,8 +276,8 @@ run_http_round() {
   start_host || exit 1
   local port=$((HTTP_PORT)) url sse bridge_log bridge_pid
   url="http://127.0.0.1:$port/mcp"
-  sse=$(mktemp)
-  bridge_log=$(mktemp)
+  sse=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  bridge_log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
   test_host_kill_port "$port" 'restact'
   env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$VBIN" mcp >"$bridge_log" 2>&1 &
   bridge_pid=$!

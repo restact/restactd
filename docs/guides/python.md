@@ -99,8 +99,8 @@ An entity verb is bound to an object. Inside the script, `obj` reads and writes 
 ```python
 # visit.py
 def invoke(input):
-    n = int(obj.get("visits") or 0) + 1
-    obj.set("visits", str(n))
+    n = (obj.get("visits") or 0) + 1
+    obj.set("visits", n)
     log("visit " + str(n))
     return {"visits": n, "properties": obj.shape().properties}
 ```
@@ -116,10 +116,23 @@ curl localhost:8080/v1/guests/g1
 ```json
 {"visits":1,"properties":[]}
 {"visits":2,"properties":["visits"]}
-{"visits":"2"}
+{"visits":2}
 ```
 
-Property values are strings. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+Property values are typed. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+
+**Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
+
+| Python | Stored as | Read back as |
+|---|---|---|
+| `str` | `text` | the same `str` (`"5"` stays a `str`) |
+| `int`, `float`, `bool`, `list`, `dict` | `json` | the same type (an integral float is stored as an int) |
+| `None` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
+| `tuple`, `set`, `frozenset`, `bytes`, a dict with a non-`str` key, `nan`/`inf`, dates, paths, exceptions, functions, class instances (at any depth; `None` is allowed only inside a list or dict) | refused: `invalid-input` (`422`) before the call reaches the host | n/a |
+| an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
+| a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
+
+For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 
 | Call | Does |
 |---|---|
@@ -233,7 +246,7 @@ def invoke(input):
 {"code":"not-declared"}
 ```
 
-Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception becomes a generic `script-error`.
+Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 ## Limits
 

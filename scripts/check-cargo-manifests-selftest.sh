@@ -3,7 +3,7 @@
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-cargo-manifests.py"
-t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+t="$(mktemp -d "${TMPDIR:-/tmp}/check-cargo-manifests-selftest.XXXXXX")"; trap 'rm -rf "$t"' EXIT
 mk() { mkdir -p "$t/$1"; printf '[package]\nname = "%s"\nversion = "0.1.0"\n%s' "$2" "${3:-}" > "$t/$1/Cargo.toml"; }
 printf '[workspace]\nmembers = ["host"]\nexclude = ["ex"]\n' > "$t/Cargo.toml"
 mk host real; mk ex/a a

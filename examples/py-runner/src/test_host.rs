@@ -142,7 +142,15 @@ pub mod identity {
 
 pub mod object {
     use super::*;
-    pub use crate::bindings::rest_act::plugin::object::{ObjectShape, QueryCursor, QueryPage};
+    pub use crate::bindings::rest_act::plugin::object::{ObjectShape, PropertyValue, QueryCursor, QueryPage};
+
+    /// Recorded form: a `text` as itself, a `json` as `json:<text>`.
+    fn pv(v: &PropertyValue) -> String {
+        match v {
+            PropertyValue::Text(t) => t.clone(),
+            PropertyValue::Json(j) => format!("json:{j}"),
+        }
+    }
 
     fn shape_value() -> ObjectShape {
         ObjectShape { properties: Vec::new(), children: Vec::new(), verbs: Vec::new() }
@@ -151,12 +159,12 @@ pub mod object {
         rec("object::path", vec![]);
         text()
     }
-    pub fn get(name: &str) -> Option<String> {
+    pub fn get(name: &str) -> Option<PropertyValue> {
         rec("object::get", vec![name.to_string()]);
-        text()
+        text().map(PropertyValue::Text)
     }
-    pub fn set(name: &str, value: &str) -> Result<(), InvocationError> {
-        rec("object::set", vec![name.to_string(), value.to_string()]);
+    pub fn set(name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
+        rec("object::set", vec![name.to_string(), pv(value)]);
         unit()
     }
     pub fn remove(name: &str) -> Result<(), InvocationError> {
@@ -167,16 +175,16 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
-    pub fn get_at(path: &str, name: &str) -> Option<String> {
+    pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
-        text()
+        text().map(PropertyValue::Text)
     }
-    pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
-        rec("object::set_at", vec![path.to_string(), name.to_string(), value.to_string()]);
+    pub fn set_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
+        rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
         unit()
     }
-    pub fn set_at_if(path: &str, name: &str, value: &str, expected: Option<&str>) -> Result<(), InvocationError> {
-        rec("object::set_at_if", vec![path.to_string(), name.to_string(), value.to_string(), opt(expected)]);
+    pub fn set_at_if(path: &str, name: &str, value: &PropertyValue, expected: Option<&PropertyValue>) -> Result<(), InvocationError> {
+        rec("object::set_at_if", vec![path.to_string(), name.to_string(), pv(value), expected.map_or_else(|| "<none>".to_string(), pv)]);
         unit()
     }
     pub fn shape() -> ObjectShape {
@@ -246,13 +254,13 @@ mod pins {
     pin!(fn() -> Option<String>; real::identity::invoker, dbl::identity::invoker);
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
     pin!(fn() -> Option<String>; real::object::path, dbl::object::path);
-    pin!(fn(&str) -> Option<String>; real::object::get, dbl::object::get);
-    pin!(fn(&str, &str) -> Result<(), E>; real::object::set, dbl::object::set);
+    pin!(fn(&str) -> Option<real::object::PropertyValue>; real::object::get, dbl::object::get);
+    pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
-    pin!(fn(&str, &str) -> Option<String>; real::object::get_at, dbl::object::get_at);
-    pin!(fn(&str, &str, &str) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
-    pin!(fn(&str, &str, &str, Option<&str>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
+    pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
+    pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
+    pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
     pin!(fn() -> real::object::ObjectShape; real::object::shape, dbl::object::shape);
     pin!(fn(&str) -> real::object::ObjectShape; real::object::shape_at, dbl::object::shape_at);
     pin!(fn() -> Option<(String, Vec<u8>)>; real::object::get_bytes, dbl::object::get_bytes);

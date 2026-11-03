@@ -3,6 +3,7 @@
 //! reason text the HTTP door repeats.
 
 use std::cell::RefCell;
+use crate::store::AttrsExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -33,15 +34,15 @@ fn put_verb(store: &dyn Store, route: &str, owner: &str, runs_as: bool, invoker:
 
 fn put_obj(store: &dyn Store, path: &str, owner: Option<&str>) {
     let mut a = BTreeMap::new();
-    a.insert("k".to_string(), "\"v\"".to_string());
+    a.insert("k".to_string(), serde_json::Value::from("\"v\"".to_string()));
     if let Some(o) = owner {
-        a.insert("$owner".to_string(), o.to_string());
+        a.insert("$owner".to_string(), serde_json::Value::from(o.to_string()));
     }
     store.put_attrs(path, &a).expect("attrs");
 }
 
 fn owner(store: &dyn Store, path: &str) -> String {
-    store.get_attrs(path).expect("attrs").get("$owner").cloned().unwrap_or_else(|| "anonymous".into())
+    store.get_attrs(path).expect("attrs").str_of("$owner").map(String::from).unwrap_or_else(|| "anonymous".into())
 }
 
 /// A verb mover that records its calls and moves through the engine's record step.
@@ -113,7 +114,7 @@ fn move_object_owner_moves_stamps_and_skips_a_changed_owner() {
     put_obj(store.as_ref(), "c", None);
     assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "restactd:reown"), Ok(true));
     assert_eq!(owner(store.as_ref(), "a"), "alice");
-    let prov = store.get_attrs("a").unwrap().get("$provenance").cloned().unwrap_or_default();
+    let prov = store.get_attrs("a").unwrap().str_of("$provenance").map(String::from).unwrap_or_default();
     assert!(prov.contains("restactd:reown") && !prov.contains("actor"), "{prov}");
     assert_eq!(move_object_owner(store.as_ref(), &co, "b", "bob", "alice", "op"), Ok(false), "owner is not from");
     assert_eq!(owner(store.as_ref(), "b"), "carol");

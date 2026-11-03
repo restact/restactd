@@ -130,21 +130,20 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = Number(obj.get("visits") ?? 0) + 1;
-  obj.set("visits", String(n));
+  const n = (obj.get("visits") ?? 0) + 1;
+  obj.set("visits", n);
   return { visits: n };
 }
 EOF
 restact deploy visit.js --verb 'pages/{id}:visit' --kind action
 restact call pages/home:visit                         # {"visits":1}
 restact call pages/home:visit                         # {"visits":2}
-restact get pages/home                                # {"visits":"2"}
+restact get pages/home                                # {"visits":2}
 ```
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
 the URL names, and its writes are that object's data, readable with a plain GET. (With curl, `{id}`
-needs `-g`; `restact` sends it as written.) Object properties are stored as strings, so the verb returns the number `2`
-and the object holds `"2"`.
+needs `-g`; `restact` sends it as written.) Object properties are typed, so the verb stores the number `2` and a plain GET returns it as `2`.
 
 A verb that never returns is cut off:
 
@@ -288,7 +287,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
 | [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
 | [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
-| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
+| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, [performance](docs/operate/performance.md), troubleshooting |
 | [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
@@ -316,8 +315,11 @@ restactd treats every upload as hostile; the [security model](docs/architecture/
 explains the design and [Configuration](docs/configuration.md#security) lists the defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
-Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.
+Security tab), not in a public issue. If you cannot use GitHub, email security@restact.org.
+[SECURITY.md](SECURITY.md) has the details.
 
 ## License
 
-*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*
+restactd is licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted
+under the same licence, with a `Signed-off-by:` line on every commit; see
+[CONTRIBUTING.md](CONTRIBUTING.md).

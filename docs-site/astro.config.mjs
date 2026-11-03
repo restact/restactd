@@ -60,19 +60,16 @@ const sans = token('--font-sans');
 const system = token('--c4-element');
 const container = token('--c4-focus');
 
-/* The brand marks have one source, docs/images/. This copies them into the build (git-ignored
-   copies, never edited by hand): the logo pair into src/assets/brand/ for Starlight's `logo`
-   option, and the favicon cut into public/. It runs before Starlight's own setup. */
+/* The brand marks have one source, docs/images/. This copies the favicon cut into public/ (a
+   git-ignored copy, never edited by hand). The header carries no mark: it is the REST:ACT wordmark,
+   as on restact.org (src/components/SiteTitle.astro). It runs before Starlight's own setup. */
 const brandAssets = {
   name: 'restactd:brand',
   hooks: {
     'astro:config:setup': () => {
       const from = (/** @type {string} */ f) => fileURLToPath(new URL(`../docs/images/${f}`, import.meta.url));
       const to = (/** @type {string} */ f) => fileURLToPath(new URL(f, import.meta.url));
-      mkdirSync(to('./src/assets/brand'), { recursive: true });
       mkdirSync(to('./public'), { recursive: true });
-      copyFileSync(from('restact-mark.svg'), to('./src/assets/brand/restact-mark.svg'));
-      copyFileSync(from('restact-mark-light.svg'), to('./src/assets/brand/restact-mark-light.svg'));
       copyFileSync(from('restact-favicon.svg'), to('./public/favicon.svg'));
     },
   },
@@ -120,11 +117,6 @@ export default defineConfig({
           customSelectors: { all: ['.sl-anchor-link'] },
         }),
       ],
-      logo: {
-        light: './src/assets/brand/restact-mark-light.svg',
-        dark: './src/assets/brand/restact-mark.svg',
-        alt: '',
-      },
       favicon: '/favicon.svg',
       pagefind: true,
       /* Code blocks sit on the recessed surface (--sunk) with a --sunk-head strip, as restact-site's
@@ -156,6 +148,8 @@ export default defineConfig({
       /* No editLink: the repository is private, so an "Edit page" link would 404 for readers. */
       customCss: [
         '@fontsource-variable/space-grotesk',
+        // The header wordmark and its label, in restact-site's face.
+        '@fontsource-variable/public-sans',
         '@fontsource-variable/jetbrains-mono',
         './src/styles/theme.css',
       ],
@@ -163,8 +157,12 @@ export default defineConfig({
         // Replaces the icon-only social links with text links to the project site and the
         // specification, plus the GitHub icon.
         SocialIcons: './src/components/SocialIcons.astro',
-        // The mark, the REST:ACT wordmark and the product name (restact-site's header lockup).
+        // The REST:ACT wordmark (to the main site) and "restactd docs" (to the docs home), on the
+        // brand band as restact-site's masthead.
         SiteTitle: './src/components/SiteTitle.astro',
+        // Light unless the visitor chose dark, and a two-state toggle, as on restact-site.
+        ThemeProvider: './src/components/ThemeProvider.astro',
+        ThemeSelect: './src/components/ThemeSelect.astro',
         // Adds the deployment base to the hero action links (see the component).
         Hero: './src/components/Hero.astro',
       },

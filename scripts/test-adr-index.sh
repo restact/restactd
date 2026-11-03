@@ -20,7 +20,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/adr-index.py"
 DATA="$REPO_ROOT/scripts/testdata/adr-index"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/adr-index.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 FAILURES=0

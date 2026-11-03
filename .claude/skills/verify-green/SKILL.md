@@ -18,7 +18,8 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `host-tests.sh` step of `suites` | yes |
 | Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `host-tests.sh` step of `suites` + `supply-chain` + `plugins-static` | yes |
 | One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites` | see the port caveat below |
-| All black-box suites | `make suites` (builds both runners; spike-smoke + conformance + ~20 suites + `mcp-black-box`) | `suites` | see the port caveat below |
+| All black-box suites | `make suites` (`host-tests.sh`, then `scripts/ci/lanes.sh` over `scripts/ci/lanes.txt`: warmup builds + spike-smoke, then lanes A/B/C; serial by default, `RESTACT_LANES=3` runs the three lanes in parallel) | `suites` | see the port caveat below |
+| One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites` lanes step | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
 
@@ -56,9 +57,10 @@ default port fails its preflight (exit 2, naming the process that holds the port
    restactd it finds on its own port. Some suites also use port+1 (postgres node B, m4's
    second host) or fixed ports (spike-smoke's delegation host on 8087, m4's HTTP bridge on
    18080), so check those are free too.
+   `scripts/ci/lanes.sh` sets ports itself: warmup on 9171 and lanes A/B/C on 9181/9191/9201 (each plus the +1 neighbour), overridable with `RESTACT_LANES_PORTS="warmup=… A=… B=… C=…"` (every lane needs a numeric port, or it exits 2). Don't run it while a suite or `run-host` holds one of those ports.
 2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on `arc-restact` — that is the
    authoritative run.
-3. Only with Chris's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
+3. Only with a maintainer's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).
 
 Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd

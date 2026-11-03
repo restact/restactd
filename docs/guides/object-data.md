@@ -11,7 +11,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
 ## Write, read and delete an object
 
-1. Store properties with `PUT`. The body is a JSON object whose members are strings, or `null` to remove a property, and the write merges into whatever is already there.
+1. Store properties with `PUT`. The body is a JSON object whose members are any JSON value (stored typed), or `null` to remove a property, and the write merges into whatever is already there.
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
@@ -56,7 +56,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    {"kind":"note","title":"Hello"}
    ```
 
-   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy or the default. It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner` or any other `$` attribute is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
+   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy or the default. It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner`, any other `$` attribute or an `@` name is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
 
 5. Delete the object.
 
@@ -244,7 +244,7 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
-Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) when you order by them. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
+A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
 

@@ -8,6 +8,7 @@ sources:
   - path: host/src/wasm_exec/props.rs
   - path: host/src/policy.rs
   - path: host/src/store.rs
+  - path: host/src/canonical_json.rs
   - path: host/src/auth.rs
   - path: wit/object.wit
   - path: spec/decisions/0003-untrusted-upload-trust-model.md
@@ -37,6 +38,7 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.
+Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
 state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and

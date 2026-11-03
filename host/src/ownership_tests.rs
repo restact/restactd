@@ -10,6 +10,7 @@
 //! give-away step, which succeeds there.
 
 use std::path::PathBuf;
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -518,13 +519,13 @@ const TOUCH_JS: &str = r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"
 
 /// The stored `$owner` of `path`, read from the store (not the API), or None.
 fn stored_owner(st: &Arc<AppState>, path: &str) -> Option<String> {
-    st.store.get_attrs(path).expect("get_attrs").get("$owner").cloned()
+    st.store.get_attrs(path).expect("get_attrs").str_of("$owner").map(String::from)
 }
 
 /// Seed `path` as legacy data: attributes but no `$owner`.
 fn seed_ownerless(st: &Arc<AppState>, path: &str) {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("k".to_string(), "legacy".to_string());
+    m.insert("k".to_string(), serde_json::Value::from("legacy".to_string()));
     st.store.put_attrs(path, &m).expect("seed ownerless");
     assert_eq!(stored_owner(st, path), None, "fixture must be ownerless");
 }
@@ -653,11 +654,11 @@ async fn f1_verb_writes_on_existing_ownerless_object_never_record_an_owner() {
             let (s, b) = invoke_as(&st, "cm/1:claim", &carol).await;
             assert_eq!(s, StatusCode::OK, "[{tag}] carol's verb: {b}");
             // Vacuity guard: the foreign write actually landed.
-            assert_eq!(st.store.get_attrs("nn/4").unwrap().get("k").map(String::as_str), Some("mine"), "[{tag}]");
+            assert_eq!(st.store.get_attrs("nn/4").unwrap().str_of("k"), Some("mine"), "[{tag}]");
             assert_eq!(stored_owner(&st, "nn/4"), None, "[{tag}] carol's set-at must not claim the object");
             let (s, b) = invoke_as(&st, "nn/4:touch", &bob).await;
             assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
-            assert_eq!(st.store.get_attrs("nn/4").unwrap().get("k").map(String::as_str), Some("v"), "[{tag}]");
+            assert_eq!(st.store.get_attrs("nn/4").unwrap().str_of("k"), Some("v"), "[{tag}]");
             assert_eq!(stored_owner(&st, "nn/4"), None, "[{tag}] a bound write must not claim it either");
         }
     }
@@ -692,7 +693,7 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
             assert!(r.status.is_client_error(), "[{tag}] carol's plain PUT must be refused: {} {}", r.status, r.text);
             let (s, b) = invoke_as(&st, "cm/1:claim", &carol).await;
             assert_ne!(s, StatusCode::OK, "[{tag}] carol's set-at must be refused: {b}");
-            assert_eq!(st.store.get_attrs("nn/1").unwrap().get("k").map(String::as_str), Some("v"), "[{tag}]");
+            assert_eq!(st.store.get_attrs("nn/1").unwrap().str_of("k"), Some("v"), "[{tag}]");
             assert_ne!(stored_owner(&st, "nn/1").as_deref(), Some("carol"), "[{tag}] carol must not own it");
             let (s, b) = invoke_as(&st, "nn/1:touch", &bob).await;
             assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
@@ -965,17 +966,16 @@ fn governed_state_on(store: Arc<dyn Store>) -> Arc<AppState> {
 /// ownerless descendant `ws/x`.
 fn seed_governed_ownerless(st: &Arc<AppState>) {
     let mut a = std::collections::BTreeMap::new();
-    a.insert("$owner".to_string(), "alice".to_string());
+    a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     a.insert(
         "$policy".to_string(),
-        r#"{"read":["public"],"write":["sub:alice"],"delete":["owner"],"inherit":true}"#.to_string(),
-    );
+        serde_json::Value::from(r#"{"read":["public"],"write":["sub:alice"],"delete":["owner"],"inherit":true}"#.to_string()),);
     st.store.put_attrs("ws", &a).expect("seed anchor");
     seed_ownerless(st, "ws/x");
 }
 
 fn k_of(st: &Arc<AppState>, path: &str) -> Option<String> {
-    st.store.get_attrs(path).expect("get_attrs").get("k").cloned()
+    st.store.get_attrs(path).expect("get_attrs").str_of("k").map(String::from)
 }
 
 /// Data plane: bob's `PUT` of a data member onto the ownerless `ws/x` is refused and the
@@ -1083,8 +1083,8 @@ fn declare_dk(st: &Arc<AppState>, route: &str) {
 
 fn seed_anchor(st: &Arc<AppState>, policy: &str) {
     let mut a = std::collections::BTreeMap::new();
-    a.insert("$owner".to_string(), "alice".to_string());
-    a.insert("$policy".to_string(), policy.to_string());
+    a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    a.insert("$policy".to_string(), serde_json::Value::from(policy.to_string()));
     st.store.put_attrs("ws", &a).expect("seed anchor");
 }
 
@@ -1121,7 +1121,7 @@ async fn s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands() {
                 let (s, b) = invoke_as(&st, &name, &alice).await;
                 assert_eq!(s, StatusCode::OK, "[{tag}] alice {member}: {b}");
                 assert_eq!(
-                    st.store.get_attrs("ws/x").unwrap().get(member).map(String::as_str),
+                    st.store.get_attrs("ws/x").unwrap().str_of(member),
                     Some("w"),
                     "[{tag}] alice's bound {member} must land"
                 );

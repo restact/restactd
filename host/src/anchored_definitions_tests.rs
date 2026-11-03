@@ -19,6 +19,7 @@
 //! `scripts/object-binding-test.sh`.
 
 use std::sync::Arc;
+use crate::store::AttrsExt;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -501,7 +502,7 @@ async fn plain_reown_moves_the_definitions_anchored_at_the_path() {
         assert_eq!(n.st.store.deployment(&cv).unwrap().unwrap().owner, "carol", "carol's definition is not bob's to move");
         // The child objects are not part of a plain reown.
         let child = n.st.store.get_attrs(&n.p("zz/1")).unwrap();
-        assert_eq!(child.get("$owner").map(String::as_str), Some("bob"), "plain reown moves the object itself only");
+        assert_eq!(child.str_of("$owner"), Some("bob"), "plain reown moves the object itself only");
 
         // A node built over the same store sees the same owners.
         let peer = n.rebuilt();
@@ -552,7 +553,7 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         seed(&n).await;
         let zz = n.p("zz");
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "old".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("old".to_string()));
         for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
             n.st.store.put_attrs(&key, &attrs).unwrap();
             assert!(!n.st.store.get_attrs(&key).unwrap().is_empty(), "control: {key} is seeded");
@@ -625,7 +626,7 @@ async fn an_auto_create_deploy_racing_a_put_of_its_anchor_has_one_winner() {
             tokio::time::sleep(std::time::Duration::from_micros(700 * round)).await;
             let put = n.put_obj("bob", &obj).await;
             let dep = dep.await.expect("deploy task");
-            let owner = n.st.store.get_attrs(&obj).expect("attrs").get("$owner").cloned();
+            let owner = n.st.store.get_attrs(&obj).expect("attrs").str_of("$owner").map(String::from);
             let canonical = n.p(&format!("ac{round}/{{id}}:x"));
             let stored = n.stored().contains(&canonical);
             let registered = n.defined(&canonical).await;
@@ -662,6 +663,6 @@ async fn a_failed_auto_create_deploy_leaves_no_created_object() {
         assert!(!n.stored().contains(&n.p("acfail/{id}:x")));
         fs.heal();
         n.deploy_ok("alice", &route, "alice").await;
-        assert_eq!(n.st.store.get_attrs(&obj).expect("attrs").get("$owner").map(String::as_str), Some("alice"));
+        assert_eq!(n.st.store.get_attrs(&obj).expect("attrs").str_of("$owner"), Some("alice"));
     }
 }
