@@ -70,7 +70,7 @@ mutant "cargo install cargo-component is --locked" install_locked 's/ --locked( 
 mutant "js runner build is --locked" locked_both '/js-runner/ s/ --locked//'
 mutant "py runner build is --locked" locked_both '/py-runner/ s/ --locked//'
 for s in js py; do
-  chk "scripts/build-$s-runner.sh builds --locked" grep -qE 'cargo component build .*--locked' "$R/scripts/build-$s-runner.sh"
+  chk "scripts/build-$s-runner.sh builds --locked" grep -qE '^[[:space:]]*cargo component build .*--locked' "$R/scripts/build-$s-runner.sh"
 done
 
 chk "release/build.Dockerfile exists" test -f "$DF"

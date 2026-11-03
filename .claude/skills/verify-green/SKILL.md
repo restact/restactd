@@ -32,7 +32,7 @@ changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`,
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run
 in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touched,
-`make postgres-test`. Rust bumps also need the postgres and openbao clippy legs.
+`make postgres-test`. Rust bumps also need the postgres and openbao clippy legs and `make clippy-guests`.
 
 ## Merge check
 
