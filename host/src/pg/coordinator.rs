@@ -49,6 +49,15 @@ impl Coordinator for PgCoordinator {
             .clone()
     }
 
+    fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
+        // One mutex per distinct key (no stripes to collide on), taken in the sorted key
+        // order this coordinator's `with_locks` uses.
+        let mut sorted: Vec<&str> = keys.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.into_iter().map(|k| self.lock_for(k)).collect()
+    }
+
     fn with_locks(
         &self,
         keys: &[&str],

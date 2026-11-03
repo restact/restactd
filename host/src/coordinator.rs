@@ -62,6 +62,29 @@ pub trait Coordinator: Send + Sync {
     /// write commit in [`with_locks`](Self::with_locks) is what serializes writers).
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>>;
 
+    /// The snapshot-read locks for a SET of keys: the distinct `lock_for` mutexes, in the
+    /// global order a caller must take them in. The mutexes are non-reentrant, and two
+    /// keys can share one (a stripe), so a reader that takes `lock_for` per key blocks on
+    /// itself when they collide, and takes the stripes in a different order than
+    /// [`with_locks`](Self::with_locks) does, which can deadlock against a concurrent
+    /// writer. A caller locks the returned mutexes front to back, once each, and holds
+    /// them across its reads. The default orders by the in-process stripe index (what
+    /// `with_locks` sorts by) and dedupes by identity; like `lock_for` it takes no
+    /// cross-process or cross-node lock.
+    fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
+        let mut by_stripe: Vec<(usize, &str)> =
+            keys.iter().map(|k| (InProcessCoordinator::stripe_index(k), *k)).collect();
+        by_stripe.sort_unstable_by_key(|(i, _)| *i);
+        let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
+        for (_, k) in by_stripe {
+            let m = self.lock_for(k);
+            if !out.iter().any(|o| Arc::ptr_eq(o, &m)) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
     /// Hold exclusive write locks on `keys` (sorted internally) for the duration of
     /// `body`, which performs the reload→validate→persist. If `body` returns `Err`
     /// the locks are still released; whatever it persisted before erroring is the
