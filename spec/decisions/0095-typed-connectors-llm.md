@@ -541,7 +541,7 @@ tier, token counts, the reconciled usd figure and its estimate flag. Never the p
 completion: the audit plane records that a call happened and what it cost, not what was said; the
 ledger row is the durable accounting record and likewise carries no content.
 
-**Amendment (2026-11-03, pending maintainer approval): script verbs on a host without `llm-connector`.**
+**Amendment (Chris, 2026-11-03): script verbs on a host without `llm-connector`.**
 A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
