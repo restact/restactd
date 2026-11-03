@@ -81,4 +81,4 @@ Bridge config is the `RESTACT_MCP_*` environment, plus the selected `restact` co
 - Pure Rust, no wasm target: agent-authored verbs run on the host's interpreted JS/Python tiers, so the bridge never builds components.
 - Tests are the source of truth: any change to observable behavior should extend the black-box milestone suites (`cli/scripts/mcp/m<N>-*.sh`, one per milestone). Suites start a REST:ACT host plus the bridge and assert over MCP.
 - Record non-obvious design decisions in comments, the way the rest of this workspace does (see the existing comments in `cli/Cargo.toml` for the style).
-- The licence is undecided (TODO(#471)); `cli/Cargo.toml` takes the workspace's `license`.
+- `cli/Cargo.toml` takes the workspace's `license` (`Apache-2.0`).

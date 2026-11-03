@@ -46,7 +46,7 @@ ignore = [
 ]
 
 [licenses]
-# Permissive licenses only — REST:ACT itself is "Apache-2.0 OR MIT". This is the
+# Permissive licenses only (restactd itself is "Apache-2.0"). This is the
 # union actually seen across the axum/tokio/wasmtime/serde/jsonwebtoken/sha2/
 # rquickjs trees; CI will flag any addition, which is then a deliberate review.
 allow = [

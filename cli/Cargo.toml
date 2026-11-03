@@ -3,8 +3,8 @@
 # default). A library user takes `default-features = false`, so clap, toml, rustix and the MCP
 # stack stay out of its graph.
 #
-# Licence is provisional, inherited from the workspace (TODO(#471)); `publish = false` until
-# the release task decides the crates.io question (#476).
+# The licence is inherited from the workspace (Apache-2.0); `publish = false` until the release
+# task decides the crates.io question (#476).
 [package]
 name = "restact"
 version.workspace = true

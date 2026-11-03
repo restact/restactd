@@ -63,6 +63,8 @@ for k in source version revision licenses description; do
   has "org\.opencontainers\.image\.$k" "$TMP/final" && ok "OCI label $k" || bad "OCI label $k"
 done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/stackumi/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
+has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
+has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 if [ -f "$DF" ] && ! grep -qE '(^|[ /"])(app|site|docs|spec|examples)(/|[ "]|$)' <(grep -E '^(COPY|ADD)' "$TMP/df"); then ok "no /app, site, docs, spec or examples"; else bad "no /app, site, docs, spec or examples"; fi
 if [ -f "$DF" ] && ! has '^RUN ' "$TMP/final"; then ok "no RUN in the final stage (distroless has no shell)"; else bad "no RUN in the final stage (distroless has no shell)"; fi
 
