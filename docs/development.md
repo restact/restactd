@@ -229,6 +229,20 @@ run only when the change touches what they test.
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job.
 
+The otel job runs only what the feature adds, not the whole suite a second time.
+[`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
+
+- the lib tests that exist with `--features otel` and not without it (the diff of two
+  `--lib -- --list` runs, computed each time, so a new otel-only test is picked up by construction and
+  an empty diff fails the job), plus the `telemetry::` and `spans_tests::` modules whole;
+- each `host/tests` binary (about 69) whose source mentions `otel` in any case, every `adr0100_*`
+  binary, and every binary that uses a helper module (a dir with no `main.rs`, such as `support/`)
+  that mentions it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
+
+Every other test already runs without the feature in `host-tests.sh`, and `clippy --features otel
+--all-targets` compiles every target under it. `make ci-otel` runs the same script, and
+`make otel-tests-test` (a static gate) self-tests the binary selection.
+
 ### Suite lanes
 
 The `suites` job runs every black-box suite through one script,

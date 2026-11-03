@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test and `make check-lanes` (the suite-lane manifest). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest) and `make otel-tests-test` (the otel job's test selection). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -39,7 +39,7 @@
 #                              RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in three concurrent lanes.
 #   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
-#   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
+#   otel           arc-restact heavy, needs lint-test: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
@@ -278,6 +278,8 @@ jobs:
         run: make ci-classify-test
       - name: suite lanes manifest check
         run: make check-lanes
+      - name: otel job selection self-test
+        run: make otel-tests-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
       # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
@@ -475,7 +477,7 @@ jobs:
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
       # restactd's whole suite, once, with every artifact above built and required (restact#366).
-      # scripts/ci/host-tests.sh owns the --test-threads pins; a unit failure stops the suites
+      # scripts/ci/thread-pins.sh (shared by host-tests.sh and otel-tests.sh) owns the --test-threads pins; a unit failure stops the suites
       # behind it. `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         run: scripts/ci/host-tests.sh
@@ -782,8 +784,10 @@ jobs:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      - name: host tests (--features otel, JS required)
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
+      # Only what the feature adds: the otel-only lib tests (diff of two --list runs) and the host/tests
+      # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
+      - name: host tests (--features otel, narrowed, JS required)
+        run: scripts/ci/otel-tests.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true
