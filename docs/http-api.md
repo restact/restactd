@@ -383,7 +383,9 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
-methods. The conventional (RECOMMENDED, not required) names. `PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 decoded bytes) is `400 invalid-input` there too; reads, `DELETE`, `props` and rollback are not length-checked:
+methods. The conventional (RECOMMENDED, not required) names are below.
+
+`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback are not length-checked.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|

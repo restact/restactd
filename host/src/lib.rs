@@ -1411,6 +1411,13 @@ async fn serve(
     }
     // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
     // refuses boot, with the other env checks, before the store opens.
+    let max_route_bytes = match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
         std::env::var("RESTACT_SOURCE_VALIDATE_WALL_MS").ok().as_deref(),
         env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
@@ -1938,13 +1945,6 @@ async fn serve(
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
-    let max_route_bytes = match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
-        }
-    };
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,

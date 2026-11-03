@@ -1137,11 +1137,30 @@ async fn put_code_and_policy_refuse_over_long_concrete_route() {
         // Negative control: the same write at exactly 1024 bytes is not refused for length.
         let (s, b) = put_raw(&st, &format!("/v1/w/{id_at}:p/{prop}"), ct, body).await;
         assert!(!b.contains("route exceeds"), "{prop} at bound: {s} {b}");
+        assert!(s.is_success(), "{prop} at bound: {s} {b}");
     }
     let (_, after) = get(&st, "/.well-known/restact").await;
     assert!(!after.contains(&id_over), "a refused write must not reach discovery");
-    // Only the at-bound shadow-created routes (if any) may differ; the over-long one is absent.
-    let _ = before;
+    let _ = &before;
+}
+
+/// #862 (Nathan, 2026-11-02): the bound counts the longer of the request route and its
+/// stored (`{x}` -> `{id}`) form.
+#[tokio::test]
+async fn route_bound_counts_the_canonical_form() {
+    let component = component_with_no_imports();
+    // request "a/{}/{}:v" = 9 bytes, canonical "a/{id}/{id}:v" = 13 bytes
+    let enc = "verb=a/%7B%7D/%7B%7D:v";
+    let st = with_max_route_bytes(fresh_state(), 12);
+    let (s, body) = upload(&st, enc, Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("route exceeds 12 bytes (got 13)"), "{body}");
+    let (s, b) = put_raw(&st, "/v1/a/%7B%7D/%7B%7D:v/code", "application/wasm", &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("route exceeds 12 bytes (got 13)"), "{b}");
+    let st = with_max_route_bytes(fresh_state(), 13);
+    let (s, body) = upload(&st, enc, Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
 /// #862 ruling 4: a verb whose stored route is over the bound (seeded past the
@@ -1191,9 +1210,15 @@ fn parse_max_route_bytes_default_and_refusals() {
     use std::ffi::OsStr;
     assert_eq!(parse_max_route_bytes(None), Ok(1024));
     assert_eq!(parse_max_route_bytes(Some(OsStr::new("2048"))), Ok(2048));
-    for bad in ["", "0", "abc", "-1", " 5", "1.5"] {
+    for bad in ["", "0", "abc", "-1", " 5", "1.5", "+5"] {
         let e = parse_max_route_bytes(Some(OsStr::new(bad))).expect_err(bad);
         assert!(e.contains("RESTACT_MAX_ROUTE_BYTES"), "{bad:?}: {e}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let e = parse_max_route_bytes(Some(OsStr::from_bytes(&[0xff, 0xfe]))).expect_err("non-utf8");
+        assert!(e.contains("RESTACT_MAX_ROUTE_BYTES"), "{e}");
     }
 }
 
