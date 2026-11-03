@@ -228,7 +228,7 @@ run only when the change touches what they test.
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job.
 
-The otel job runs only what the feature adds, not the whole suite a second time (restact#873).
+The otel job runs only what the feature adds, not the whole suite a second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
 
 - the lib tests that exist with `--features otel` and not without it (the diff of two
