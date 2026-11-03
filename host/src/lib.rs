@@ -2211,6 +2211,7 @@ async fn serve(
     let _stop_count = StopOnDrop(count_stop.clone());
     tokio::task::spawn_blocking(move || {
         if let Some(flipped) = precedence_registry.precedence_change_count(&count_stop) {
+            tracing::debug!(target: telemetry::facade::TARGET_BOOT, "precedence count finished: {flipped}");
             if flipped > 0 {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
