@@ -592,10 +592,92 @@ run_multihost_bearer_round() {
   stop_host
 }
 
+# =================================================================================================
+# Round 5 — one HTTP bridge, two callers: each caller's tools/list is computed for its own bearer
+# (ADR-0139 D6). alice and bob each own a verb that only they may read or invoke. Concurrent
+# tools/list calls as each of them, on one bridge, never return the other's private tool.
+# =================================================================================================
+
+run_http_catalog_round() {
+  say "M4 — HTTP per-caller catalog (JWT host): concurrent tools/list as alice and bob never cross"
+
+  local alice_jwt bob_jwt
+  alice_jwt=$(mint '{"sub":"alice","exp":9999999999}')
+  bob_jwt=$(mint '{"sub":"bob","exp":9999999999}')
+
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+
+  # Strict object binding is the default on a host that signs tokens: each owner creates the
+  # object first. A verb uploaded through POST /v1/modules is born owner-only for read and execute.
+  local who jwt
+  for who in alice bob; do
+    jwt="$alice_jwt"; [ "$who" = bob ] && jwt="$bob_jwt"
+    req PUT "$BASE/v1/cat$who" '{"s":"anchor"}' "$jwt"
+    is_2xx || bad "create cat$who object as $who ($RC): $BODY"
+    deploy_js "cat$who:priv" function "" "$jwt" 'function invoke() { return { ok: true }; }'
+    if [ "$RC" = 201 ]; then ok "seed cat$who:priv as $who (201, born owner-only)"; else bad "seed cat$who:priv as $who ($RC): $BODY"; fi
+  done
+
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE"; then
+    bad "HTTP bridge failed to start on 127.0.0.1:$HTTP_PORT (round 5 skipped)"
+    stop_http_bridge
+    stop_host
+    return
+  fi
+
+  local url="http://127.0.0.1:$HTTP_PORT/mcp"
+  # One session per request (six per caller), initialised first and then all listed at once, so a
+  # catalog cached for one caller and served to the other shows up as a crossed name.
+  local sids_a=() sids_b=() i
+  for i in 1 2 3 4 5 6; do
+    if ! http_mcp_init "$url" "$alice_jwt"; then bad "alice handshake $i failed (RC=$INIT_RC): $INIT_BODY"; stop_http_bridge; stop_host; return; fi
+    sids_a+=("$HTTP_SID")
+    if ! http_mcp_init "$url" "$bob_jwt"; then bad "bob handshake $i failed (RC=$INIT_RC): $INIT_BODY"; stop_http_bridge; stop_host; return; fi
+    sids_b+=("$HTTP_SID")
+  done
+
+  local out; out=$(mktemp -d "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
+  local list='{"jsonrpc":"2.0","id":9,"method":"tools/list"}' pids=()
+  for i in 1 2 3 4 5 6; do
+    ( curl -sS -X POST "$url" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        -H "Authorization: Bearer $alice_jwt" -H "mcp-session-id: ${sids_a[$((i - 1))]}" --data-binary "$list" >"$out/a$i" 2>&1 ) &
+    pids+=($!)
+    ( curl -sS -X POST "$url" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        -H "Authorization: Bearer $bob_jwt" -H "mcp-session-id: ${sids_b[$((i - 1))]}" --data-binary "$list" >"$out/b$i" 2>&1 ) &
+    pids+=($!)
+  done
+  wait "${pids[@]}"   # only the curls: a bare wait would also wait on the host and the bridge
+
+  local sample='' names a_has_own=0 a_sees_bob=0 b_has_own=0 b_sees_alice=0 empty=0
+  for i in 1 2 3 4 5 6; do
+    names=$(http_json "$(cat "$out/a$i")" | jq -r '.result.tools[]?.name' 2>/dev/null)
+    [ -z "$names" ] && { empty=$((empty + 1)); sample=$(head -c 300 "$out/a$i"); }
+    printf '%s\n' "$names" | grep -qx 'catalice__priv' && a_has_own=$((a_has_own + 1))
+    printf '%s\n' "$names" | grep -qx 'catbob__priv' && a_sees_bob=$((a_sees_bob + 1))
+    names=$(http_json "$(cat "$out/b$i")" | jq -r '.result.tools[]?.name' 2>/dev/null)
+    [ -z "$names" ] && empty=$((empty + 1))
+    printf '%s\n' "$names" | grep -qx 'catbob__priv' && b_has_own=$((b_has_own + 1))
+    printf '%s\n' "$names" | grep -qx 'catalice__priv' && b_sees_alice=$((b_sees_alice + 1))
+  done
+  rm -rf "$out"
+
+  # Vacuity guards: every list answered, and each caller sees its own verb, so an empty or
+  # failed response cannot make the negative asserts pass.
+  if [ "$empty" -eq 0 ]; then ok "all 12 concurrent tools/list calls returned tools"; else bad "$empty of 12 tools/list calls returned no tools (sample: $sample)"; fi
+  if [ "$a_has_own" -eq 6 ]; then ok "alice's tools/list includes catalice__priv (6/6)"; else bad "alice's tools/list included catalice__priv in $a_has_own of 6"; fi
+  if [ "$b_has_own" -eq 6 ]; then ok "bob's tools/list includes catbob__priv (6/6)"; else bad "bob's tools/list included catbob__priv in $b_has_own of 6"; fi
+  if [ "$b_sees_alice" -eq 0 ]; then ok "bob's tools/list never returns alice's private tool"; else bad "bob's tools/list returned catalice__priv in $b_sees_alice of 6"; fi
+  if [ "$a_sees_bob" -eq 0 ]; then ok "alice's tools/list never returns bob's private tool"; else bad "alice's tools/list returned catbob__priv in $a_sees_bob of 6"; fi
+
+  stop_http_bridge
+  stop_host
+}
+
 run_stdio_round
 run_http_basic_round
 run_http_auth_round
 run_multihost_anonymous_round
 run_multihost_bearer_round
+run_http_catalog_round
 
 summary
