@@ -12,5 +12,8 @@ export const SITE_DESCRIPTION =
 
 export const REPO_URL = 'https://github.com/stackumi/restactd';
 export const SPEC_URL = 'https://github.com/stackumi/restact';
-/* The project site; the header links to it with the label "restact.org". */
+/* The project site; the header's REST:ACT wordmark and its "restact.org" link go to it. */
 export const SITE_HOME_URL = 'https://restact.org';
+
+/* localStorage key holding the chosen theme: "light" or "dark". Absent means light; dark is opt-in. */
+export const THEME_KEY = 'starlight-theme';
