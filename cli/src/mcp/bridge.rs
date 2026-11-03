@@ -3197,7 +3197,7 @@ mod tests {
             ),
         ])
         .await;
-        let host = HostClient::new(&url, None).unwrap();
+        let host = HostClient::new(&url, Some("env".to_string())).unwrap();
         let server = single_host_server(host, true, None);
 
         let err = server
@@ -3945,6 +3945,7 @@ mod tests {
         let (url, handle) = mock_sequence(vec![
             (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
             (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+            (404, JSON_CT.to_string(), OPTIONS_404),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -3964,8 +3965,8 @@ mod tests {
         );
         let captured = restact::testing::bounded(handle).await.unwrap();
         assert!(
-            captured.iter().all(|r| r.method == "GET"),
-            "only discovery may be sent"
+            captured.iter().all(|r| r.method == "GET" || r.method == "OPTIONS"),
+            "only discovery and the route probe may be sent"
         );
     }
 
@@ -5403,6 +5404,31 @@ mod m9_verb_admin_tests {
         assert_eq!(result.is_error, Some(true));
         let seen = sent(&host);
         assert!(seen.iter().any(|r| r == "GET /v1/demo:shout/meta"), "{seen:?}");
+    }
+
+    /// A concrete route a visible template covers keeps the "address it by its template"
+    /// refusal, with no `OPTIONS` probe: `OPTIONS` answers for any route that resolves.
+    #[tokio::test]
+    async fn admin_tools_refuse_a_concrete_route_a_listed_template_covers_without_probing() {
+        let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p == DISCOVERY => json_reply(
+                200,
+                &json!({"service": {}, "verbs": [
+                    {"route": "ws/{id}:rowCreate", "verb": {"name": "rowCreate", "kind": "action"}}]}),
+            ),
+            ("OPTIONS", _) => (200, "allow: POST, OPTIONS\r\n".to_string(), Vec::new()),
+            _ => problem_reply(404, "no"),
+        })
+        .await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "ws/m1", "verb": "rowCreate"})),
+            None,
+        ))
+        .await;
+        assert!(refused(&result), "{result:?}");
+        assert!(sent(&host).iter().all(|r| !r.starts_with("OPTIONS")), "{:?}", sent(&host));
     }
 
     /// A verb name carrying a facet or query ("shout/policy") must not be addressed.

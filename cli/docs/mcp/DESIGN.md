@@ -1284,6 +1284,13 @@ potentially side-effecting POST. `deploy_verb` and the verb admin tools use the 
 treat an unlisted route as existing when `OPTIONS` says so, so a write grantee who cannot see a
 verb still redeploys it and reads its facets under the host's own checks.
 
+Whether a route "exists" for a deploy is decided exactly, because `OPTIONS` answers for any route
+that resolves (an ancestor or a wildcard definition answers for a child route), not only for one
+registered there. A route listed exactly is existing; one a listed definition covers (a template,
+or an ancestor, as the host's resolution walks) is a create, as before; only an uncovered, unlisted
+route is probed. The residual: an ancestor the caller cannot see still sends a child deploy to
+`PUT :code`, and the host decides. The host's exact 412 on a create-only `POST` stays the backstop.
+
 ### D20 — ungated by design: invocation is not a write knob
 
 `invoke_verb` is present regardless of `RESTACT_MCP_ALLOW_DEPLOY` and `RESTACT_MCP_ALLOW_DATA_WRITES`

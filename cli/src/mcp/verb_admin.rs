@@ -145,7 +145,10 @@ async fn resolve_in(
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted)
     else {
-        let deployed = matches!(
+        // A concrete route a listed definition covers (a visible template or ancestor) keeps the
+        // refusal that says to address it by its template, with no probe: `OPTIONS` answers for
+        // any route that resolves, so it cannot tell a child from the verb itself.
+        let deployed = !crate::mcp::forge::covered_by_listing(doc, route) && matches!(
             host.with_bearer(bearer).route_probe(route).await,
             Ok(restact::host::RouteProbe::Deployed { .. })
         );

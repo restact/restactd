@@ -174,6 +174,13 @@ run_auth_round() {
     bad "PUT demo:greet/policy ($RC): $BODY"
   fi
 
+  # A verb the anonymous caller may READ but not EXECUTE is listed to it (ADR-0139), and calling its
+  # own dynamic tool must still reach the host's execute gate: the 401 comes from the host.
+  deploy_js "demo:peek" function "" "$WIZ_JWT" "$GREET_JS"
+  if [ "$RC" = 201 ]; then ok "seed demo:peek as wiz (201)"; else bad "seed demo:peek as wiz ($RC): $BODY"; fi
+  req PUT "$BASE/v1/demo:peek/policy" '{"read":"public","execute":"sub:wiz"}' "$WIZ_JWT"
+  if is_2xx; then ok "demo:peek: read public, execute sub:wiz ($RC)"; else bad "PUT demo:peek/policy ($RC): $BODY"; fi
+
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
   mcp_req tools/call '{"name":"demo__greet","arguments":{"name":"forge"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
@@ -194,6 +201,14 @@ run_auth_round() {
     ok "invoke_verb demo:greet anonymous: isError true, mentions 401/unauthorized"
   else
     bad "invoke_verb demo:greet anonymous should be denied ($BODY)"
+  fi
+
+  mcp_req tools/call '{"name":"demo__peek","arguments":{"name":"forge"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
+      && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
+    ok "tools/call demo__peek anonymous (listed, not executable): the host's 401"
+  else
+    bad "tools/call demo__peek anonymous should get the host's 401 ($BODY)"
   fi
 
   # ADR-0139: a caller who may neither read nor invoke a verb does not see its tool.
