@@ -255,7 +255,7 @@ adds a warning (a likely sign of CPU starvation of the host under the shared pod
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
 Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at
-least five `workflow_dispatch` soaks of `ci.yml` with the variable set to `3`: every run green, no 408
+least five `workflow_dispatch` soaks of `ci.yml` with its `lanes` input set to `3` (`gh workflow run ci.yml -f lanes=3`; the input wins over the variable for that run only): every run green, no 408
 warning, and cgroup throttling per wall-clock no worse than the serial run. Then set the variable to
 `3` in the repository settings; setting it back to `1` (or deleting it) is the rollback, with no commit.
 
