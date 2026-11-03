@@ -233,6 +233,32 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+    /// A source-language verb's effective grants from THIS deploy (its `imports`
+    /// are the shared runner's superset); `None` for a wasm component.
+    pub script_grants: Option<ScriptGrants>,
+}
+
+/// The gated interfaces a source-language verb effectively holds.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptGrants {
+    pub compose: bool,
+    pub object: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
+impl ScriptGrants {
+    /// Whether the gated interface `gate` (`compose`, `object`, `event`, `llm`) is held;
+    /// any other name is ungated.
+    pub fn holds(&self, gate: &str) -> bool {
+        match gate {
+            "compose" => self.compose,
+            "object" => self.object,
+            "event" => self.event,
+            "llm" => self.llm,
+            _ => true,
+        }
+    }
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into

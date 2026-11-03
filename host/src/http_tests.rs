@@ -9444,6 +9444,183 @@ fn js_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// restactd#932: the 201 body of a SOURCE-language deploy reports the verb's
+/// EFFECTIVE imports, not the shared runner's whole list: a gated
+/// `rest-act:plugin/{compose,object,event,llm}` entry the verb does not hold is
+/// dropped (`llm` also when the host has no connector); ungated ones stay.
+async fn js_deploy_imports(st: &Arc<AppState>, query: &str) -> Vec<String> {
+    let (s, b) = upload_src(
+        st,
+        &format!("{query}&lang=text/javascript&wall_ms=30000"),
+        "text/javascript",
+        "function invoke(i){ return 1; }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).expect("201 body is JSON");
+    v["imports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("201 body has no imports array: {b}"))
+        .iter()
+        .filter_map(|i| i.as_str().map(str::to_string))
+        .collect()
+}
+
+fn has_iface(imports: &[String], name: &str) -> bool {
+    imports.iter().any(|i| i.starts_with(&format!("rest-act:plugin/{name}")))
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_js_action_on_a_no_egress_host() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:plain&kind=action").await;
+    assert!(!has_iface(&imports, "llm"), "no connector, so no llm import in the 201: {imports:?}");
+    assert!(has_iface(&imports, "host"), "ungated host import must stay: {imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_withheld_compose_and_llm_for_a_js_function() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:fn&kind=function&compose=deny").await;
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(!has_iface(&imports, "compose"), "compose=deny must drop compose: {imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let st = fresh_state_egress_configured();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let imports = js_deploy_imports(&st, "verb=imp932:egress&kind=action").await;
+    assert!(has_iface(&imports, "llm"), "granted llm on a connector host must stay listed: {imports:?}");
+}
+
+/// restactd#932 (rule B): a source-language verb deployed while the host has no
+/// LLM connector is stored with `granted_llm = false` (the same predicate as the
+/// wasm upload gate), so its descriptor shows no llm and `none`; with a connector
+/// it is stored granted and shows llm and `outbound`. The descriptor reflects the
+/// stored grant, so `:meta` round-trips truthfully.
+#[tokio::test]
+async fn deploy_js_llm_grant_follows_connector_availability() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let none = fresh_state();
+    let egress = fresh_state_egress_configured();
+    for st in [&none, &egress] {
+        crate::bootstrap::bootstrap_js_runner(st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    for (label, st, want) in [("no egress", &none, false), ("egress configured", &egress, true)] {
+        let imports = js_deploy_imports(st, "verb=g932:act&kind=action").await;
+        assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
+        let vi = st.exec.verb_info("g932:act").expect("deployed");
+        assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
+        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(ifaces.contains(&"rest-act:plugin/llm"), want, "{label}: {ifaces:?}");
+        assert_eq!(
+            d["capabilities"]["networkAccess"],
+            if want { "outbound" } else { "none" },
+            "{label}"
+        );
+    }
+}
+
+/// A script verb granted `llm` while the connector was present keeps that grant
+/// across a policy write and a code replace on a host that no longer offers it
+/// (restactd#932): the connector check applies only where a grant is declared.
+#[tokio::test]
+async fn script_llm_grant_survives_policy_and_code_writes_without_a_connector() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let mut exec1 = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec1.set_egress_config(cfg.clone());
+    let st1 = with_egress(mk_state(Arc::new(exec1), None, Default::default()), cfg);
+    crate::bootstrap::bootstrap_js_runner(&st1, artifact(JS_RUNNER).to_str().unwrap());
+    js_deploy_imports(&st1, "verb=k932:keep&kind=action").await;
+    assert!(st1.exec.verb_info("k932:keep").expect("deployed").granted_llm, "granted with the connector");
+
+    // A restart without the connector, over the same store.
+    let st2 = mk_state(Arc::new(WasmtimeExecutor::new(store).expect("exec")), None, Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st2, artifact(JS_RUNNER).to_str().unwrap());
+    assert!(st2.exec.verb_info("k932:keep").expect("reloaded").granted_llm, "reload keeps the stored grant");
+    let pol = crate::policy::Policy::owner_only("anonymous");
+    st2.exec.set_policy("k932:keep", pol, None, None).expect("verb exists").expect("policy write");
+    assert!(st2.exec.verb_info("k932:keep").unwrap().granted_llm, "a policy write must keep the grant");
+    st2.exec
+        .replace_source("k932:keep", b"function invoke(i){ return 2; }", "text/javascript", None, None, None)
+        .expect("verb exists")
+        .expect("source replace");
+    assert!(st2.exec.verb_info("k932:keep").unwrap().granted_llm, "a source replace must keep the grant");
+}
+
+/// A script calling `llm.complete` on a connector-less host is refused as NOT
+/// GRANTED (`forbidden`), the existing ungranted path, not `mediated-egress-unavailable`.
+#[tokio::test]
+async fn js_llm_complete_on_a_connector_less_host_is_refused_forbidden() {
+    let Some(st) = js_state() else { return };
+    let src = r#"function invoke(i){ return JSON.stringify(llm.complete({connector:"ws/1/connectors/anthropic",messages:[{role:"user",content:"hi"}]})); }"#;
+    let (s, b) = upload_src(&st, "verb=g932:call&kind=action&lang=text/javascript&wall_ms=30000", "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder().method("POST").uri("/v1/g932:call").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let b = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("is not granted the llm typed-connector capability"), "{b}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_python_action_on_a_no_egress_host() {
+    if !artifact(PY_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
+        return;
+    }
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    let (s, b) = upload_src(
+        &st,
+        "verb=imp932:py&kind=action&lang=text/x-python&wall_ms=30000",
+        "text/x-python",
+        "def invoke(i):\n    return 1\n",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+/// A wasm component's 201 `imports` are its manifest, unchanged by the source rule:
+/// a component importing compose and deployed `compose=deny` still lists compose.
+#[tokio::test]
+async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
+    let st = fresh_state();
+    let wasm = component_importing("rest-act:plugin/compose@0.1.0");
+    let (s, b) = upload(&st, "verb=imp932:wasm&kind=action&compose=deny&wall_ms=30000", Some("application/wasm"), &wasm).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(has_iface(&imports, "compose"), "a component's own import stays listed: {imports:?}");
+}
+
 /// Like [`js_state`] but with HS256 bearer auth enabled, so a real principal can
 /// be threaded into a JS verb's `caller.*` (ADR-0027).
 fn js_auth_state() -> Option<Arc<AppState>> {
@@ -10063,11 +10240,17 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
         key: LLM_JS_SECRET.to_string(),
         value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
     }));
-    exec.set_egress_config(Arc::new(llm_egress_config()));
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    // The state carries the config too: a script verb is granted `llm` only on a host
+    // that advertises the connector, which the upload handler reads off `state.egress`.
+    let cfg = Arc::new(llm_egress_config());
+    exec.set_egress_config(cfg.clone());
+    let st = with_egress(
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
+        cfg,
     );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
@@ -10645,11 +10828,17 @@ fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
         key: LLM_JS_SECRET.to_string(),
         value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
     }));
-    exec.set_egress_config(Arc::new(llm_egress_config()));
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    // The state carries the config too: a script verb is granted `llm` only on a host
+    // that advertises the connector, which the upload handler reads off `state.egress`.
+    let cfg = Arc::new(llm_egress_config());
+    exec.set_egress_config(cfg.clone());
+    let st = with_egress(
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
+        cfg,
     );
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)

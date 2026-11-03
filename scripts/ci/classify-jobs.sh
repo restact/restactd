@@ -13,7 +13,7 @@
 #
 # Trigger sets. Evidence from an rg sweep at origin/main bb52966 (2026-10-19):
 #   common   .github/workflows/**, scripts/ci/**, scripts/lib/**, Makefile, Cargo.toml, Cargo.lock,
-#            host/Cargo.toml, rust-toolchain.toml, mise.toml, wit/**: the toolchain, the build and
+#            host/Cargo.toml, rust-toolchain.toml, mise.toml, .config/** (nextest), wit/**: the toolchain, the build and
 #            the CI plumbing every one of these jobs runs through. Triggers all four.
 #   otel     HEAD content `feature = "otel"` (host/src/telemetry.rs, telemetry/facade.rs,
 #            process_exec.rs, delegation_stamp_tests.rs, every host/tests/adr0100_*), plus
@@ -47,7 +47,7 @@ while IFS= read -r p || [ -n "$p" ]; do
   seen=1
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
-    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|wit/*) all; continue ;;
+    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*) all; continue ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;

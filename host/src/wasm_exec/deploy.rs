@@ -611,7 +611,7 @@ impl WasmtimeExecutor {
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
-        Ok(DeployInfo { sha256, imports })
+        Ok(DeployInfo { sha256, imports, script_grants: None })
     }
 
     /// Run the shared runner component (by content hash) with a framed payload
@@ -813,7 +813,10 @@ impl WasmtimeExecutor {
         // an EFFECTIVE-GRANT gate rather than a deploy-time refusal (see the
         // scope note above) — extracted to `source_granted_llm` (pure) so the
         // "a function is NEVER granted llm" conjunct is unit-tested directly,
-        // without needing a runner component that actually instantiates.
+        // without needing a runner component that actually instantiates. The
+        // connector check is NOT here: it applies where a grant is declared (the
+        // upload handler, bootstrap seeding), so a policy or code re-save carries
+        // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
 
         // The record previously stored at THIS exact route, if any — see the
@@ -910,7 +913,16 @@ impl WasmtimeExecutor {
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
-        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
+        Ok(DeployInfo {
+            sha256: source_sha,
+            imports: runtime.imports,
+            script_grants: Some(ScriptGrants {
+                compose: granted_compose,
+                object: granted_data,
+                event: granted_event,
+                llm: granted_llm,
+            }),
+        })
     }
 
     /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
