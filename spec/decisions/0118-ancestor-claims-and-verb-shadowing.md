@@ -18,8 +18,8 @@ adopted amendments ([board/board-report.md](board/board-report.md); votes in
 and #371) and 1c (restact#373) are implemented. Steps 1d and restact#213 are not.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
-restact#213 (may an entity owner shadow an inherited verb?) and stackumi/stackumi#631 (the same
-family, measured downstream). D8 fixes restact#370 (same-level precedence depends on deploy order).
+restact#213 (may an entity owner shadow an inherited verb?) and a downstream report of the same
+family, measured in a production consumer. D8 fixes restact#370 (same-level precedence depends on deploy order).
 Amends ADR-0113 D7 and its `implicit` boot warning, ADR-0079 residuals 2 and 4, ADR-0062's
 prefix-squatting residual, ADR-0031 §4 "Not covered", ADR-0030 (coupled `DELETE`, D6), ADR-0111
 (the reown selection, D6) and ADR-0029.
@@ -852,8 +852,7 @@ guard. Both orders work on today's host. The `rev-bump-restact` checklist names 
 **The stackumi issue.** One stackumi issue lists the items below, including the
 `RESTACT_ADMIN_REOWN` Helm value and the explicit signal, and Security's point that an agent's
 restraints stay out of agent-owned subtrees. It lists the three gaps in the security note as
-pre-existing items, not as consequences of this ADR. It is filed before the phase-1 PR merges, and
-this ADR links it (stackumi/stackumi#681).
+pre-existing items, not as consequences of this ADR. It is filed before the phase-1 PR merges.
 
 **Client handling.** The stackumi client handles `409 ancestor-claim` as terminal, not retryable.
 
@@ -887,8 +886,7 @@ this ADR links it (stackumi/stackumi#681).
   precondition, `precondition-failed` swallowed; `:288`, `:586`), then claim the message. The first
   poster owns the root today too, so ownership does not change.
 - **Flows 3 and 4 need an operator.** Stock stackumi configures none. Stackumi sets
-  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not the steward's everyday account
-  (stackumi/stackumi#603), and its operator requests carry the reference host's explicit signal
+  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not the steward's everyday account, and its operator requests carry the reference host's explicit signal
   (D1). The Helm chart has no env passthrough, so this needs a new Helm value, which
   `check-deploy.sh` checks.
   - **Flow 3, delete then re-create.** The objects screen (`objectsScreen.ts:546`) warns before it
@@ -977,8 +975,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
 
 Phase 2 (sealing) belongs to D10's own ADR.
 
-**Follow-up issues:** the stackumi issue (stackumi/stackumi#681, before the phase-1 PR merges;
-Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
+**Follow-up issues:** the stackumi issue (before the phase-1 PR merges; Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
 S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
 `object-binding` advertisement is #388.
 
@@ -992,8 +989,7 @@ loaded it. A store read error refuses the operation.
 ## References
 
 restact#292, restact#213, restact#285, restact#291, restact#205, restact#307, restact#370,
-restact#371, restact#373, restact#378, restact#380, restact#388, stackumi/stackumi#631,
-stackumi/stackumi#603. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
+restact#371, restact#373, restact#378, restact#380, restact#388. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
 ADR-0052, ADR-0060, ADR-0062, ADR-0079, ADR-0085, ADR-0087, ADR-0095, ADR-0100, ADR-0109, ADR-0110,
 ADR-0111, ADR-0112, ADR-0113. RFC 4918 §9.7.1. Expert-board record:
 [board/board-report.md](board/board-report.md), [board/votes.md](board/votes.md) and the papers
