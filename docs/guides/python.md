@@ -99,8 +99,8 @@ An entity verb is bound to an object. Inside the script, `obj` reads and writes 
 ```python
 # visit.py
 def invoke(input):
-    n = int(obj.get("visits") or 0) + 1
-    obj.set("visits", str(n))
+    n = (obj.get("visits") or 0) + 1
+    obj.set("visits", n)
     log("visit " + str(n))
     return {"visits": n, "properties": obj.shape().properties}
 ```
@@ -116,15 +116,29 @@ curl localhost:8080/v1/guests/g1
 ```json
 {"visits":1,"properties":[]}
 {"visits":2,"properties":["visits"]}
-{"visits":"2"}
+{"visits":2}
 ```
 
-Property values are strings. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+Property values are typed. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+
+**Typed values.** A property holds a string or a JSON value, and the runner maps them at the boundary:
+
+| Python | Stored as | Read back as |
+|---|---|---|
+| `str` | `text` | the same `str` (`"5"` stays a `str`) |
+| `int`, `float`, `bool`, `list`, `dict` | `json` | the same type (an integral float is stored as an int) |
+| `None` | refused: `invalid-input` (`422`); use `obj.remove` | n/a |
+| `tuple`, `set`, `frozenset`, `bytes`, a dict with a non-`str` key, `nan`/`inf`, dates, paths, exceptions, functions, class instances (at any depth; `None` is allowed only inside a list or dict) | refused: `invalid-input` (`422`) before the call reaches the host | n/a |
+| an `int` outside ±(2^53−1) (incl. big ints) | refused by the runner: `invalid-input` before the call reaches the host | n/a |
+| a `float` of magnitude 2^53 or more, or nesting deeper than 64 levels | refused by the host: `invalid-input` | n/a |
+
+For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out means "absent". Query rows carry the same typed `.properties` and `.order_value`.
 
 | Call | Does |
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
+| `obj.remove(name)`, `obj.remove_at(path, name)` | Remove a property of the bound object or of another object, checked against the caller like a write. Removing an unset property succeeds. `remove` raises `not-found` when the bound object holds no data, and `remove_at` raises `not-found` when no object is stored at `path`. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |

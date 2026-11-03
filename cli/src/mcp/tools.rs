@@ -466,19 +466,41 @@ pub fn build_catalog_with_gates(
 
         let description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
-        let mut input_schema = route_schemas
-            .and_then(|s| s.input.clone())
-            .unwrap_or_else(permissive_schema);
+        // ADR-0137 D8: per half, the verb's declared schema beats the OpenAPI chain, and a
+        // declared half is never backed by the chain even when it yields no MCP schema.
+        let mut wrapped_input = false;
+        let mut input_schema = match &verb.input_schema {
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
+                Arc::new(o.clone())
+            }
+            Some(declared) => {
+                wrapped_input = true;
+                Arc::new(wrap_input_schema(declared))
+            }
+            None => route_schemas
+                .and_then(|s| s.input.clone())
+                .unwrap_or_else(permissive_schema),
+        };
         // restact#78: a wildcard-templated route's own dynamic tool has no other way to
         // receive the concrete object path a call binds to — merge in a required
         // `__path` property (see `resolve_templated_route`'s doc comment for the
         // dispatch-side substitution this schema addition exists to feed).
         if route_is_templated(route) {
-            warn_if_path_param_collision(&input_schema, route);
+            if !wrapped_input {
+                warn_if_path_param_collision(&input_schema, route);
+            }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
         let mut tool = Tool::new(name.clone(), description, input_schema);
-        tool.output_schema = route_schemas.and_then(|s| s.output.clone());
+        let mut declared_output = false;
+        tool.output_schema = match &verb.output_schema {
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
+                declared_output = true;
+                Some(Arc::new(o.clone()))
+            }
+            Some(_) => None,
+            None => route_schemas.and_then(|s| s.output.clone()),
+        };
         // Pinned annotation map (M5-A brief): functions are read-only + idempotent
         // (host-enforced side-effect-free — see `describe`'s "Pure function" line);
         // actions get NO annotations at all, since a REST:ACT action may or may not
@@ -486,6 +508,7 @@ pub fn build_catalog_with_gates(
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
         }
+        let declared_output_schema = declared_output;
         tools.push(tool);
         by_name.insert(
             name,
@@ -493,6 +516,8 @@ pub fn build_catalog_with_gates(
                 host,
                 route: route.to_string(),
                 kind,
+                wrapped_input,
+                declared_output_schema,
             },
         );
     }
@@ -807,6 +832,18 @@ fn deploy_verb_tool(
             }),
         );
     }
+    for (key, what, note) in [
+        ("input_schema", "input", "A non-object-rooted input schema is exposed to agents as a single `input` argument. "),
+        ("output_schema", "output", "A tool with an object-rooted output schema returns a tool error for a non-object body. "),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": ["object", "null"],
+                "description": format!("Pass null to declare none (an options redeploy otherwise carries the verb's existing one over). A JSON Schema (2020-12, no $id/anchors, same-document pointer $refs only; pass {{}} for `true` and {{\"not\":{{}}}} for `false`) declaring the verb's {what}. Advisory: the host does not enforce it; `tools/list` shows it. Needs the host's `verb-schemas` feature (refused, nothing sent, without it). {note}Counts as an option on an existing verb.")
+            }),
+        );
+    }
     properties.insert(
         "if_match".to_string(),
         serde_json::json!({
@@ -1107,7 +1144,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "value".to_string(),
         serde_json::json!({
             "type": "object",
-            "description": "String-valued properties to write."
+            "description": "Properties to write: a string sets the property, and a JSON null removes it (on a host advertising put-null-removes; hosts without it refuse a null member)."
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
@@ -1122,7 +1159,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
              upsert-MERGE, not a replace: `value`'s string-valued fields are merged into \
              the object's existing stored properties, honoring each property's write ACL \
              and any `final` declaration — properties already stored but absent from \
-             `value` are left untouched. Creates the object (and its ownership) if it \
+             `value` are left untouched. A field whose value is JSON null REMOVES that \
+             property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
              doesn't exist yet. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."
@@ -1266,8 +1304,26 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // structured output, and no pretty-printed or summary copy of the same bytes (an
     // agent paid for every duplicate).
     let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
-    result.structured_content = Some(body);
+    // MCP types `structuredContent` as an object: a string/array/number body is text only.
+    result.structured_content = body.is_object().then_some(body);
     result
+}
+
+/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
+/// reject a result without an object `structuredContent`, so a non-object body (string, array,
+/// empty, or non-JSON as reported by the invocation's `is_json`) is a tool error. The body text is
+/// kept for debugging. An object body passes through unvalidated.
+pub(crate) fn object_output_result(body: Value, is_json: bool, route: &str) -> CallToolResult {
+    if is_json && body.is_object() {
+        return json_success_result(body);
+    }
+    let route = restact::output::sanitize_line(route);
+    CallToolResult::error(vec![
+        ContentBlock::text(format!(
+            "verb '{route}' returned non-object output; its declared outputSchema expects a JSON object"
+        )),
+        ContentBlock::text(body.to_string()),
+    ])
 }
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
@@ -1499,10 +1555,61 @@ fn describe(
     parts.join("\n\n")
 }
 
-/// Every REST:ACT verb accepts an unconstrained JSON object as input — the discovery
-/// document carries no per-verb input schema (see draft; verbs are typed at the host,
-/// not advertised to callers) — so every tool gets the same maximally permissive
-/// schema.
+/// `{"input": S'}` for a declared input schema whose root is not an object (ADR-0137 D8).
+fn wrap_input_schema(declared: &Value) -> JsonObject {
+    let mut inner = relocate_refs(declared, "/properties/input");
+    // 2020-12 section 8.1.1: `$schema` is legal only at a resource root, which is now the wrapper.
+    if let Value::Object(o) = &mut inner {
+        o.remove("$schema");
+    }
+    let mut props = serde_json::Map::new();
+    props.insert("input".to_string(), inner);
+    let mut w = serde_json::Map::new();
+    w.insert("type".to_string(), json!("object"));
+    w.insert("properties".to_string(), Value::Object(props));
+    w.insert("required".to_string(), json!(["input"]));
+    w.insert("additionalProperties".to_string(), json!(false));
+    w
+}
+
+/// Rewrite every schema-position `$ref` `#P` to `#<prefix>P`: the host's profile (no `$id`, no
+/// anchors, pointer refs resolving to subschemas) makes this mechanical. Mirrors the host's
+/// `verb_schema::relocate_refs`; data positions (`const`, `enum`, `default`, ...) are left alone.
+// Keep the keyword table in step with `kind()` in host/src/verb_schema.rs.
+fn relocate_refs(v: &Value, prefix: &str) -> Value {
+    let Value::Object(o) = v else { return v.clone() };
+    let each = |x: &Value| relocate_refs(x, prefix);
+    Value::Object(
+        o.iter()
+            .map(|(k, x)| {
+                let nx = match (k.as_str(), x) {
+                    ("$ref", Value::String(r)) => match r.strip_prefix('#') {
+                        Some(f) if f.is_empty() || f.starts_with('/') => {
+                            Value::String(format!("#{prefix}{f}"))
+                        }
+                        _ => x.clone(),
+                    },
+                    (
+                        "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then"
+                        | "else" | "not" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema",
+                        _,
+                    ) => each(x),
+                    ("$defs" | "properties" | "patternProperties" | "dependentSchemas", Value::Object(m)) => {
+                        Value::Object(m.iter().map(|(mk, mv)| (mk.clone(), each(mv))).collect())
+                    }
+                    ("prefixItems" | "allOf" | "anyOf" | "oneOf", Value::Array(a)) => {
+                        Value::Array(a.iter().map(each).collect())
+                    }
+                    _ => x.clone(),
+                };
+                (k.clone(), nx)
+            })
+            .collect(),
+    )
+}
+
+/// The fallback input schema: with no declared or OpenAPI-derived schema, a tool takes an
+/// unconstrained JSON object.
 fn permissive_schema() -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
@@ -3861,6 +3968,82 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_with_an_output_schema_errors_on_a_non_object_body() {
+        for body in [json!("hi"), json!([1]), json!(null), json!({"$raw": "plain"})] {
+            let r = object_output_result(body.clone(), body.get("$raw").is_none(), "demo:x");
+            assert_eq!(r.is_error, Some(true), "{body}");
+            assert_eq!(r.structured_content, None);
+            assert!(r.content[0].as_text().unwrap().text.contains("outputSchema"));
+            assert_eq!(r.content[1].as_text().unwrap().text, body.to_string());
+        }
+        // A verb whose real JSON is `{"$raw": ...}` is an object, not a non-JSON fallback.
+        let real = object_output_result(json!({"$raw": "x"}), true, "demo:x");
+        assert_ne!(real.is_error, Some(true));
+        assert_eq!(real.structured_content, Some(json!({"$raw": "x"})));
+        let ok = object_output_result(json!({"a": 1}), true, "demo:x");
+        assert_ne!(ok.is_error, Some(true));
+        assert_eq!(ok.structured_content, Some(json!({"a": 1})));
+    }
+
+    /// Only a DECLARED outputSchema marks the entry; an OpenAPI-derived one must not turn a
+    /// text/HTML-returning verb into a tool error.
+    #[test]
+    fn only_a_declared_output_schema_enables_the_call_time_check() {
+        let declared = doc_with_declared("demo:d", None, Some(json!({"type": "object"})));
+        let c = build_catalog(&[hd(0, "default", &declared)], false, true, true);
+        assert!(c.by_name["demo__d"].declared_output_schema);
+        let plain = doc_with_declared("demo:p", None, None);
+        let c = build_catalog(&[hd(0, "default", &plain)], false, true, true);
+        assert!(!c.by_name["demo__p"].declared_output_schema);
+        // An OpenAPI-derived outputSchema (present on the tool) is not a declared one.
+        let index = schema_index_with_docs_summarize();
+        let oa = doc_with_declared("docs:summarize", None, None);
+        let docs = vec![HostDiscovery { host: 0, name: "default", doc: &oa, schemas: Some(&index) }];
+        let c = build_catalog(&docs, false, true, true);
+        assert!(c.tools[0].output_schema.is_some());
+        assert!(!c.by_name["docs__summarize"].declared_output_schema);
+        let non_object = doc_with_declared("demo:s", None, Some(json!({"type": "string"})));
+        let c = build_catalog(&[hd(0, "default", &non_object)], false, true, true);
+        assert!(!c.by_name["demo__s"].declared_output_schema);
+    }
+
+    #[test]
+    fn a_wrapped_input_schema_drops_its_root_dollar_schema() {
+        let w = wrap_input_schema(&json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}));
+        assert_eq!(w["properties"]["input"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn only_an_object_body_is_structured_content() {
+        for body in [json!("hi"), json!([1]), json!(3), json!(null), json!(true)] {
+            let r = json_success_result(body.clone());
+            assert_eq!(r.structured_content, None, "{body}");
+            assert_eq!(r.content[0].as_text().unwrap().text, body.to_string());
+        }
+        assert_eq!(json_success_result(json!({"a": 1})).structured_content, Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn relocate_refs_covers_every_schema_keyword_and_leaves_data_and_anchors() {
+        let r = || json!({"$ref": "#/x"});
+        let want = || json!({"$ref": "#/p/x"});
+        for k in ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else",
+                  "not", "unevaluatedItems", "unevaluatedProperties", "contentSchema"] {
+            assert_eq!(relocate_refs(&json!({ k: r() }), "/p"), json!({ k: want() }), "{k}");
+        }
+        for k in ["$defs", "properties", "patternProperties", "dependentSchemas"] {
+            assert_eq!(relocate_refs(&json!({ k: {"a": r()} }), "/p"), json!({ k: {"a": want()} }), "{k}");
+        }
+        for k in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+            assert_eq!(relocate_refs(&json!({ k: [r()] }), "/p"), json!({ k: [want()] }), "{k}");
+        }
+        assert_eq!(relocate_refs(&json!({"$ref": "#"}), "/p"), json!({"$ref": "#/p"}));
+        let data = json!({"const": r(), "enum": [r()], "default": r(), "examples": [r()], "x-a": r(),
+                          "$ref": "#anchor", "properties": {"$ref": "http://e/x"}});
+        assert_eq!(relocate_refs(&data, "/p"), data);
+    }
+
+    #[test]
     fn if_match_is_offered_only_where_the_host_enforces_it() {
         let doc = rich_doc();
         let gates = Gates {
@@ -4412,5 +4595,258 @@ mod tests {
             .clone()
             .unwrap_or_default();
         assert!(d.contains("either may carry `actor`"), "{d}");
+    }
+
+    // --- verb-declared schemas (ADR-0137 D8, restactd#808) ---------------------------------
+
+    /// One-verb discovery doc whose descriptor carries the given `inputSchema`/`outputSchema`.
+    fn doc_with_declared(
+        route: &str,
+        input: Option<serde_json::Value>,
+        output: Option<serde_json::Value>,
+    ) -> DiscoveryDoc {
+        let mut verb = serde_json::json!({"name": "x", "kind": "function"});
+        if let Some(i) = input {
+            verb["inputSchema"] = i;
+        }
+        if let Some(o) = output {
+            verb["outputSchema"] = o;
+        }
+        serde_json::from_value(
+            serde_json::json!({"service": {}, "verbs": [{"route": route, "verb": verb}]}),
+        )
+        .unwrap()
+    }
+
+    fn tool_input(tool: &rmcp::model::Tool) -> serde_json::Value {
+        serde_json::Value::Object((*tool.input_schema).clone())
+    }
+
+    /// An object-rooted declared input schema is the tool's input schema verbatim.
+    #[test]
+    fn declared_object_input_schema_is_the_tool_input_schema_verbatim() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "required": ["q"]
+        });
+        let doc = doc_with_declared("demo:find", Some(schema.clone()), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name == "demo__find").unwrap();
+        assert_eq!(tool_input(tool), schema);
+        assert!(!catalog.by_name["demo__find"].wrapped_input);
+    }
+
+    /// A non-object root is wrapped as `{input}`; the dispatch flag is set.
+    #[test]
+    fn declared_string_input_schema_is_wrapped_under_input() {
+        let doc = doc_with_declared("demo:echo", Some(serde_json::json!({"type": "string"})), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name == "demo__echo").unwrap();
+        assert_eq!(
+            tool_input(tool),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+                "required": ["input"],
+                "additionalProperties": false
+            })
+        );
+        assert!(catalog.by_name["demo__echo"].wrapped_input);
+    }
+
+    /// `true`, a type array and a root with no `type` are not object-rooted either: wrapped.
+    #[test]
+    fn declared_non_object_roots_of_every_shape_are_wrapped() {
+        for (i, schema) in [
+            serde_json::json!(true),
+            serde_json::json!({"type": ["object", "null"]}),
+            serde_json::json!({"properties": {"a": {"type": "string"}}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let route = format!("demo:w{i}");
+            let doc = doc_with_declared(&route, Some(schema.clone()), None);
+            let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            let tool = catalog
+                .tools
+                .iter()
+                .find(|t| t.name == format!("demo__w{i}"))
+                .unwrap();
+            assert_eq!(tool_input(tool)["properties"]["input"], schema, "{schema}");
+            assert_eq!(tool_input(tool)["required"], serde_json::json!(["input"]));
+            assert!(catalog.by_name[&format!("demo__w{i}")].wrapped_input, "{schema}");
+        }
+    }
+
+    /// `#`-pointer refs are relocated under `/properties/input`, so they still resolve once the
+    /// schema is embedded; a non-pointer `$ref`-free subtree is untouched.
+    #[test]
+    fn wrapping_relocates_pointer_refs_under_properties_input() {
+        let schema = serde_json::json!({
+            "type": "array",
+            "items": {"$ref": "#/$defs/I"},
+            "$defs": {"I": {"type": "object", "properties": {"n": {"$ref": "#/$defs/N"}}},
+                      "N": {"type": "integer"}}
+        });
+        let doc = doc_with_declared("demo:many", Some(schema), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name == "demo__many").unwrap();
+        let input = &tool_input(tool)["properties"]["input"];
+        assert_eq!(input["items"]["$ref"], "#/properties/input/$defs/I");
+        assert_eq!(
+            input["$defs"]["I"]["properties"]["n"]["$ref"],
+            "#/properties/input/$defs/N"
+        );
+        assert_eq!(input["$defs"]["N"], serde_json::json!({"type": "integer"}));
+    }
+
+    /// A root `#` ref (recursion) relocates to the input position itself.
+    #[test]
+    fn wrapping_relocates_a_root_self_reference() {
+        let schema = serde_json::json!({
+            "type": ["array", "null"], "items": {"$ref": "#"}
+        });
+        let doc = doc_with_declared("demo:rec", Some(schema), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name == "demo__rec").unwrap();
+        assert_eq!(
+            tool_input(tool)["properties"]["input"]["items"]["$ref"],
+            "#/properties/input"
+        );
+    }
+
+    /// An object-rooted schema is NOT relocated: its refs already resolve at the root.
+    #[test]
+    fn object_rooted_schema_keeps_its_refs_unchanged() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"type": "string"}}
+        });
+        let doc = doc_with_declared("demo:keep", Some(schema.clone()), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name == "demo__keep").unwrap();
+        assert_eq!(tool_input(tool), schema);
+    }
+
+    /// A templated route with a wrapped schema carries both `input` and `__path`, both required.
+    #[test]
+    fn templated_route_with_a_wrapped_schema_has_input_and_path() {
+        let doc = doc_with_declared("ws/{id}:echo", Some(serde_json::json!({"type": "string"})), None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = catalog.tools.iter().find(|t| t.name.ends_with("echo")).unwrap();
+        let schema = tool_input(tool);
+        assert!(schema["properties"].get("input").is_some(), "{schema}");
+        assert!(schema["properties"].get("__path").is_some(), "{schema}");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(required.contains(&"input") && required.contains(&"__path"), "{schema}");
+    }
+
+    /// The descriptor's declaration beats the OpenAPI-derived schema, for input and output.
+    #[test]
+    fn declared_schemas_beat_the_openapi_index_for_input_and_output() {
+        let declared_in = serde_json::json!({
+            "type": "object", "properties": {"topic": {"type": "string"}}
+        });
+        let declared_out = serde_json::json!({
+            "type": "object", "properties": {"words": {"type": "integer"}}
+        });
+        let doc = doc_with_declared(
+            "docs:summarize",
+            Some(declared_in.clone()),
+            Some(declared_out.clone()),
+        );
+        let index = schema_index_with_docs_summarize();
+        let docs = vec![HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = &catalog.tools[0];
+        assert_eq!(tool_input(tool), declared_in);
+        assert_eq!(
+            serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone()),
+            declared_out
+        );
+    }
+
+    /// Precedence is per half: a declared input leaves the output to the OpenAPI chain.
+    #[test]
+    fn precedence_is_per_half() {
+        let declared_in = serde_json::json!({"type": "object", "properties": {"topic": {"type": "string"}}});
+        let doc = doc_with_declared("docs:summarize", Some(declared_in.clone()), None);
+        let index = schema_index_with_docs_summarize();
+        let docs = vec![HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }];
+        let tool = &build_catalog(&docs, false, true, true).tools[0];
+        assert_eq!(tool_input(tool), declared_in);
+        let out = tool.output_schema.as_ref().expect("OpenAPI output still applies");
+        assert!(out["properties"].get("summary").is_some());
+    }
+
+    /// An object-rooted declared output becomes the MCP outputSchema.
+    #[test]
+    fn declared_object_output_schema_becomes_the_tool_output_schema() {
+        let out = serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        let doc = doc_with_declared("demo:count", None, Some(out.clone()));
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = &catalog.tools[0];
+        assert_eq!(
+            serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone()),
+            out
+        );
+    }
+
+    /// A non-object declared output gives NO outputSchema, and does not fall back to OpenAPI.
+    #[test]
+    fn non_object_declared_output_gives_none_even_when_openapi_has_one() {
+        let doc = doc_with_declared(
+            "docs:summarize",
+            None,
+            Some(serde_json::json!({"type": "array", "items": {"type": "string"}})),
+        );
+        let index = schema_index_with_docs_summarize();
+        let docs = vec![HostDiscovery { host: 0, name: "default", doc: &doc, schemas: Some(&index) }];
+        let tool = &build_catalog(&docs, false, true, true).tools[0];
+        assert!(tool.output_schema.is_none(), "{:?}", tool.output_schema);
+    }
+
+    /// With no declaration the catalog is the permissive shape, unwrapped.
+    #[test]
+    fn undeclared_schemas_leave_the_catalog_unchanged() {
+        let doc = doc_with_declared("demo:plain", None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let tool = &catalog.tools[0];
+        assert_eq!(
+            tool_input(tool),
+            serde_json::json!({"type": "object", "additionalProperties": true})
+        );
+        assert!(tool.output_schema.is_none());
+        assert!(!catalog.by_name["demo__plain"].wrapped_input);
+    }
+
+    /// The generic `invoke_verb` tools keep their `input` as plain `{"type":"object"}`.
+    #[test]
+    fn invoke_verb_tool_input_stays_a_plain_object() {
+        let doc = doc_with_declared("demo:plain", None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let t = catalog.tools.iter().find(|t| t.name == "invoke_verb").unwrap();
+        assert_eq!(tool_input(t)["properties"]["input"]["type"], "object");
+    }
+
+    /// `deploy_verb` advertises `input_schema`/`output_schema` as object-or-null arguments (null declares none).
+    #[test]
+    fn deploy_verb_declares_input_and_output_schema_arguments() {
+        let doc = doc_with_declared("demo:plain", None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let t = catalog.tools.iter().find(|t| t.name == "deploy_verb").unwrap();
+        let props = &tool_input(t)["properties"];
+        for k in ["input_schema", "output_schema"] {
+            assert_eq!(props[k]["type"], json!(["object", "null"]), "{k}: {props}");
+            assert!(props[k]["description"].is_string(), "{k}");
+        }
     }
 }

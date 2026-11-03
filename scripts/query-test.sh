@@ -49,6 +49,11 @@
 #       the subtree (`lp/a/` is not `lp/ab/`), a prefix that is not empty-or-ending-in-`/` or
 #       that no object path can begin with is `400 invalid-input`, a page token is bound to
 #       its prefix, and under auth the prefix never widens what bob may read; both backends.
+#  (13) typed property values (ADR-0136 D4, #816): query rows carry typed `properties` and a typed
+#       `order-value`, mixed-type ordering follows the rank strings/absent < numbers < booleans <
+#       arrays < objects (numbers numerically, so 9 < 10), a stored string "10" stays a string, and
+#       a keyset walk across the ranks visits every row once; through the Rust probe component and
+#       the JS tier, both backends.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -286,7 +291,61 @@ body "discovery advertises verb-object-query" '"verb-object-query"' "$B/.well-kn
 # two must never be conflated, which is why the verb tier got its own name.
 body "discovery still advertises object-query" '"object-query"'     "$B/.well-known/restact"
 body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/.well-known/restact"
+
+# ---- (13) typed rows and the D4 rank order (ADR-0136, #816) ---------------------------------------
+#
+# PROBE EXTENSION (examples/obj-probe, implemented by dispatch 2 of #816): the command
+#   qry <prefix> <order_by|-> <desc 0|1> <limit>
+# calls object::query (no predicate, no cursor) and prints one line per row:
+#   "<path> ov=<kind>:<text> <key>=<kind>:<text>,<key>=<kind>:<text>"
+# where <kind> is "text" or "json" (json text is the canonical form) and the property list is empty for a
+# row with no readable member. See object-parity-test.sh (4) for the whole extension.
+PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+# One line per row: name=<typeof orderValue>:<json orderValue>/<json properties>
+Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.map(function(r){ return r.path.split("/")[1]+"="+typeof r.orderValue+":"+JSON.stringify(r.orderValue)+"/"+JSON.stringify(r.properties); }).join(";"); }'
+
+typed_query_matrix() {
+  local p="$1" g want J=(-H 'Content-Type: application/json')
+  say "[$p] (13) typed rows and the D4 rank order"
+  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
+    && ok "[$p] obj-probe builds against the typed WIT" \
+    || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"
+  code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/v1/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
+  # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".
+  local r
+  for r in 'r1 {"v":"b"}' 'r2 {"v":10}' 'r3 {"v":9}' 'r4 {"v":true}' 'r5 {"v":false}' 'r6 {"v":[1]}' 'r7 {"v":{"a":1}}' 'r8 {"v":"a"}' 'r9 {"x":"only"}' 'r10 {"v":"10"}'; do
+    code "[$p] seed tq/${r%% *}" 204 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
+  done
+  # ascending: strings/absent (bytewise: "" "10" "a" "b"), numbers (9 < 10), booleans, array, object.
+  # r9 carries the unrelated member x; its order value is the absent-as-"" text.
+  want='r9=string:""/{"x":"only"};r10=string:"10"/{"v":"10"};r8=string:"a"/{"v":"a"};r1=string:"b"/{"v":"b"};r3=number:9/{"v":9};r2=number:10/{"v":10};r5=boolean:false/{"v":false};r4=boolean:true/{"v":true};r6=object:[1]/{"v":[1]};r7=object:{"a":1}/{"v":{"a":1}}'
+  g="$(q tq:js '{"prefix":"tq/","orderBy":"v","limit":50}')"
+  [ "$g" = "$want" ] && ok "[$p] js rows: typed properties, typed orderValue, D4 rank order" || bad "[$p] js rows — wanted '$want', got '$g'"
+  want='r7=object:{"a":1}/{"v":{"a":1}};r6=object:[1]/{"v":[1]};r4=boolean:true/{"v":true};r5=boolean:false/{"v":false};r2=number:10/{"v":10};r3=number:9/{"v":9};r1=string:"b"/{"v":"b"};r8=string:"a"/{"v":"a"};r10=string:"10"/{"v":"10"};r9=string:""/{"x":"only"}'
+  g="$(q tq:js '{"prefix":"tq/","orderBy":"v","descending":true,"limit":50}')"
+  [ "$g" = "$want" ] && ok "[$p] js rows: descending reverses the whole key" || bad "[$p] js rows (desc) — wanted '$want', got '$g'"
+  qbody "[$p] a keyset walk across the ranks sees every row once (pages of 3)" '{"n":10,"uniq":10,"pages":4,"first":"tq/r9","last":"tq/r7"}' \
+        q:walk '{"prefix":"tq/","orderBy":"v","limit":3}'
+  qbody "[$p] and descending, pages of 1" '{"n":10,"uniq":10,"pages":10,"first":"tq/r7","last":"tq/r9"}' \
+        q:walk '{"prefix":"tq/","orderBy":"v","descending":true,"limit":1}'
+
+  # The Rust probe: same rows, rendered with their WIT kinds.
+  g="$(curl -gs -X POST --data-binary 'qry tq/ v 0 50' "$B/v1/tq:probe")"
+  case "$g" in
+    *"tq/r2 ov=json:10 v=json:10"*) ok "[$p] probe: a numeric row is json:10 (property and order value)";;
+    *) bad "[$p] probe: expected a 'tq/r2 ov=json:10 v=json:10' line, got '$g'";;
+  esac
+  case "$g" in *"tq/r10 ov=text:10 v=text:10"*) ok "[$p] probe: the stored string \"10\" is text";; *) bad "[$p] probe: expected 'tq/r10 ov=text:10 v=text:10', got '$g'";; esac
+  case "$g" in *"tq/r6 ov=json:[1] v=json:[1]"*) ok "[$p] probe: an array row is json";; *) bad "[$p] probe: expected 'tq/r6 ov=json:[1] v=json:[1]', got '$g'";; esac
+  case "$g" in *"tq/r9 ov=text: x=text:only"*) ok "[$p] probe: an absent order property reports text(\"\")";; *) bad "[$p] probe: expected 'tq/r9 ov=text: x=text:only', got '$g'";; esac
+  g="$(printf '%s' "$g" | awk '{print $1}' | paste -sd, -)"
+  want='tq/r9,tq/r10,tq/r8,tq/r1,tq/r3,tq/r2,tq/r5,tq/r4,tq/r6,tq/r7'
+  [ "$g" = "$want" ] && ok "[$p] probe: rows arrive in the D4 rank order" || bad "[$p] probe order — wanted $want, got $g"
+}
+
 matrix "inproc"
+typed_query_matrix "inproc"
 cap_leg
 
 say "ACL parity under HS256 auth — the query never widens authority"
@@ -361,6 +420,7 @@ fi
 say "Under process isolation (the capability runs in the worker over the same store)"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
+typed_query_matrix "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/page-token.key"

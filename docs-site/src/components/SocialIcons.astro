@@ -1,7 +1,7 @@
 ---
 /* Header links: the project site, the specification repo, and the restactd repo.
    Starlight renders this slot in the header's right-hand group, beside search and the theme
-   select. The text links hide below 50rem; the sidebar and GitHub icon remain on small screens. */
+   toggle, and again in the mobile menu footer. The text links hide below 50rem; the sidebar and GitHub icon remain on small screens. */
 import { Icon } from '@astrojs/starlight/components';
 import { REPO_URL, SITE_HOME_URL, SPEC_URL } from '../../site.config.mjs';
 ---
@@ -29,6 +29,16 @@ import { REPO_URL, SITE_HOME_URL, SPEC_URL } from '../../site.config.mjs';
   }
   a:hover {
     color: var(--sl-color-white);
+  }
+  /* On the header band; the mobile menu footer keeps the colours above. */
+  :global(header.header) a {
+    color: var(--on-brand);
+    text-underline-offset: 0.35em;
+  }
+  :global(header.header) a:hover {
+    color: var(--on-brand);
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
   }
   .icon-link {
     padding: 0.25rem;

@@ -56,11 +56,15 @@ for line in open(sys.argv[1]):
     m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
     if m: cur = jobs.setdefault(m.group(1), {"runs-on": None, "pc": False}); continue
     if cur is None: continue
-    m = re.match(r"^    runs-on:\s*(\S+)", line)
+    m = re.match(r"^    runs-on:\s*(.+?)\s*$", line)
     if m: cur["runs-on"] = m.group(1)
     if re.search(r"\bmake package-check(\s|$)", line) and not line.lstrip().startswith("#"): cur["pc"] = True
+def arc(r):
+    # A literal arc-* label, or the routed expression (#470) whose private-repo label is arc-*.
+    r = str(r)
+    return r.startswith("arc-") or re.search(r"&& '(arc-[A-Za-z0-9_-]+)' \|\| 'ubuntu-latest'", r) is not None
 hit = [j["runs-on"] for j in jobs.values() if j["pc"]]
-sys.exit(0 if hit and all(str(r).startswith("arc-") for r in hit) else 1)
+sys.exit(0 if hit and all(arc(r) for r in hit) else 1)
 PY
 then ok "ci.yml runs 'make package-check' in a job on an arc-* runner"
 else bad "ci.yml has no step running 'make package-check' on an arc-* (self-hosted) runner"; fi

@@ -8,6 +8,7 @@ sources:
   - path: host/src/wasm_exec/props.rs
   - path: host/src/policy.rs
   - path: host/src/store.rs
+  - path: host/src/canonical_json.rs
   - path: host/src/auth.rs
   - path: wit/object.wit
   - path: spec/decisions/0003-untrusted-upload-trust-model.md
@@ -28,8 +29,8 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
 
-**C1 — the `object` capability never exceeds the caller.** The bound `get`/`set` and `get-at`
-resolve through `ExecCtx::buffered_prop_read` / `buffered_prop_write_check` / `object_get_at` in
+**C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
+`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read` / `buffered_prop_write_check` / `object_get_at` in
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
 (`object_read_allowed`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
@@ -37,9 +38,10 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.
+Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
-state: `object.set`/`set-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
+state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
 `compose.invoke` refuses a function→action edge. Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
 `call_allowed` (`wasm_exec/types.rs`) evaluates declared calls including `*:<verb>` patterns

@@ -137,7 +137,7 @@ say "isolated call cost does not grow with the number of deployed verbs (restact
 # Compared against this host's own baseline, so absolute machine speed and load cancel out.
 # Latency alternates between two modes, so each side is the MIN of 5 samples; every sampled
 # call must also return 200.
-BADF="$(mktemp)"  # call_ms runs in a subshell, so a failure is recorded in a file
+BADF="$(mktemp "${TMPDIR:-/tmp}/isolation-test.XXXXXX")"  # call_ms runs in a subshell, so a failure is recorded in a file
 call_ms() {
   local t0 t1 c
   t0=$(date +%s%N); c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'x' "$B/v1/cc:js"); t1=$(date +%s%N)

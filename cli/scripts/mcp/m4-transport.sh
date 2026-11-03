@@ -44,7 +44,7 @@ start_host2() {
     echo "stale host2 already answering $BASE2/healthz before start_host2"
     return 1
   fi
-  DATA_DIR2=$(mktemp -d)
+  DATA_DIR2=$(mktemp -d "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   env \
     RESTACT_DATA_DIR="$DATA_DIR2" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
@@ -108,7 +108,7 @@ HDRS=""
 http_post() {
   local url="$1" data="$2" bearer="${3:-}" sid="${4:-}"
   local hdrfile
-  hdrfile=$(mktemp)
+  hdrfile=$(mktemp "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   local args=(-sS -D "$hdrfile" -X POST "$url" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
@@ -192,7 +192,7 @@ start_http_bridge() {
   local port="$1"
   shift
   test_host_kill_port "$port" 'restact'   # exact comm: never restactd; a stale bridge would satisfy wait_http_listening
-  BRIDGE_LOG=$(mktemp)
+  BRIDGE_LOG=$(mktemp "${TMPDIR:-/tmp}/m4-transport.XXXXXX")
   env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" mcp >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!
   if wait_http_listening "127.0.0.1:$port"; then

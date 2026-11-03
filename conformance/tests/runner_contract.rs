@@ -287,6 +287,119 @@ fn verb_description_check_fails_each_mangling() {
     }
 }
 
+// ---- restact#808: verb schemas ------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SchemaMode {
+    Faithful,
+    /// Clearing leaves `"inputSchema": null` behind.
+    NullAfterClear,
+    /// Clearing leaves `"inputSchema": {}` behind.
+    EmptyAfterClear,
+    /// A code-only PUT drops the declaration.
+    LosesItOnCodePut,
+}
+
+type Decl = (Option<Value>, Option<Value>);
+
+fn schema_server(mode: SchemaMode) -> stub::Stub {
+    let verbs: Arc<Mutex<Vec<(String, Decl, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    serve(move |req: &Req| {
+        let mut verbs = verbs.lock().unwrap();
+        let parse = |k: &str| -> Result<Option<Value>, ()> {
+            match req.query(k) {
+                None => Ok(None),
+                Some(t) if t.is_empty() => Ok(None),
+                Some(t) => match serde_json::from_str::<Value>(&t) {
+                    Ok(v) if v.is_object() || v.is_boolean() => Ok(Some(v)),
+                    _ => Err(()),
+                },
+            }
+        };
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/.well-known/restact") => {
+                let entries: Vec<Value> = verbs
+                    .iter()
+                    .map(|(route, (i, o), cleared)| {
+                        let mut verb = json!({"name": "v", "kind": "function"});
+                        let junk = |on: bool| match (on, mode) {
+                            (true, SchemaMode::NullAfterClear) => Some(Value::Null),
+                            (true, SchemaMode::EmptyAfterClear) => Some(json!({})),
+                            _ => None,
+                        };
+                        if let Some(v) = i.clone().or_else(|| junk(*cleared)) {
+                            verb["inputSchema"] = v;
+                        }
+                        if let Some(v) = o.clone() {
+                            verb["outputSchema"] = v;
+                        }
+                        json!({"route": route, "verb": verb})
+                    })
+                    .collect();
+                let mut doc = discovery_doc(Value::Array(entries));
+                doc["service"]["features"] = json!(["verb-schemas", "code-management"]);
+                Reply::json(200, doc)
+            }
+            ("POST", "/v1/modules") => {
+                let route = req.query("verb").unwrap_or_default();
+                let (Ok(i), Ok(o)) = (parse("input_schema"), parse("output_schema")) else {
+                    return Reply {
+                        status: 400,
+                        content_type: "application/problem+json",
+                        body: json!({"title": "bad", "restact_code": "invalid-input"}).to_string(),
+                    };
+                };
+                let cleared = i.is_none() && o.is_none() && verbs.iter().any(|(r, ..)| *r == route);
+                verbs.retain(|(r, ..)| *r != route);
+                verbs.push((route, (i, o), cleared));
+                Reply::empty(201)
+            }
+            ("GET", p) if p.ends_with("/meta") => {
+                let route = p.trim_start_matches("/v1/").trim_end_matches("/meta");
+                let d = verbs.iter().find(|(r, ..)| r == route).map(|(_, d, _)| d.clone()).unwrap_or_default();
+                let mut verb = json!({"name": "v"});
+                if let Some(v) = d.0 {
+                    verb["inputSchema"] = v;
+                }
+                if let Some(v) = d.1 {
+                    verb["outputSchema"] = v;
+                }
+                Reply::json(200, json!({ "verb": verb }))
+            }
+            ("PUT", p) if p.ends_with("/code") => {
+                let route = p.trim_start_matches("/v1/").trim_end_matches("/code").to_string();
+                if mode == SchemaMode::LosesItOnCodePut {
+                    for v in verbs.iter_mut().filter(|(r, ..)| *r == route) {
+                        v.1 = (None, None);
+                    }
+                }
+                Reply::empty(204)
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+fn schema_verdict(mode: SchemaMode) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = schema_server(mode);
+    run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())))
+}
+
+#[test]
+fn verb_schemas_check_passes_a_faithful_server() {
+    let rep = schema_verdict(SchemaMode::Faithful);
+    assert_eq!(rep.tag("OPT/VERB-SCHEMAS-01"), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn verb_schemas_check_fails_each_mangling() {
+    for mode in [SchemaMode::NullAfterClear, SchemaMode::EmptyAfterClear, SchemaMode::LosesItOnCodePut] {
+        let rep = schema_verdict(mode);
+        assert_eq!(rep.tag("OPT/VERB-SCHEMAS-01"), "FAIL", "{mode:?} must be caught (mutation check): {}", rep.dump());
+    }
+}
+
 // ---- T7: fixtures next to the binary (release.md 4.2, 16.9) -----------------------------------
 
 /// Run a COPY of the runner placed at `<root>/bin/restact-conformance`, so `<exe>/../share/...` is

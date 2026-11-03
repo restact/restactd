@@ -274,6 +274,9 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
+    /// validated at the management plane.
+    pub schemas: crate::registry::VerbSchemas,
     /// Runs-as-owner (ADR-0044): deploy the verb to execute with its OWNER's
     /// authority (setuid-style opt-in via `?runs_as=owner`). Default false.
     pub runs_as_owner: bool,

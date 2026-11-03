@@ -67,6 +67,12 @@ pub struct DeployArgs {
     /// A description for people and models
     #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
+    /// JSON Schema (draft 2020-12) file for the verb's JSON input (needs verb-schemas on the server)
+    #[arg(long, value_name = "FILE")]
+    pub input_schema: Option<String>,
+    /// JSON Schema (draft 2020-12) file for the verb's JSON output (needs verb-schemas on the server)
+    #[arg(long, value_name = "FILE")]
+    pub output_schema: Option<String>,
     /// Who may invoke it: public, or owner (the default)
     #[arg(long, value_enum)]
     pub exec: Option<ExecArg>,
@@ -297,6 +303,8 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         || !a.calls.is_empty()
         || a.produces.is_some()
         || a.description.is_some()
+        || a.input_schema.is_some()
+        || a.output_schema.is_some()
         || a.exec.is_some()
         || !a.deny.is_empty()
         || a.fuel.is_some()
@@ -308,6 +316,17 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
         ));
     }
+    // Read and parse before any network call; sent compact.
+    let schema = |f: &Option<String>| -> Result<Option<String>, CliError> {
+        let Some(f) = f else { return Ok(None) };
+        let v: Value = serde_json::from_slice(&read_file(f, cx.max_bytes)?).map_err(|e| {
+            CliError::usage(format!("{} is not valid JSON: {e}", sanitize_line(f)))
+        })?;
+        Ok(Some(v.to_string()))
+    };
+    let input_schema = schema(&a.input_schema)?;
+    let output_schema = schema(&a.output_schema)?;
+    let has_schema = input_schema.is_some() || output_schema.is_some();
     if !a.lib.is_empty() && lang == "application/wasm" {
         return Err(CliError::usage(
             "--lib is for script tiers only (.js or .py); a .wasm component has no libraries",
@@ -347,7 +366,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
-    if source || a.create_only {
+    if source || a.create_only || has_schema {
         let doc = read_discovery(cx.client).await?;
         if source
             && !doc
@@ -366,6 +385,12 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 format!(
                     "this server does not accept {lang} (accepted source languages: {accepted})"
                 ),
+            ));
+        }
+        if has_schema && !doc.service.has_feature("verb-schemas") {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-schemas, so --input-schema/--output-schema are not available",
             ));
         }
         if a.create_only && !doc.service.has_feature("verb-conditional-requests") {
@@ -394,6 +419,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         if let Some(d) = &a.description {
             q.push(("description".into(), d.clone()));
+        }
+        for (k, v) in [("input_schema", input_schema), ("output_schema", output_schema)] {
+            if let Some(v) = v {
+                q.push((k.into(), v));
+            }
         }
         if let Some(e) = a.exec {
             q.push(("exec".into(), value_name(&e)));
@@ -570,6 +600,8 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 host: 0,
                 route: v.route.clone(),
                 kind: v.verb.kind,
+                wrapped_input: false,
+                declared_output_schema: false,
             })
             .collect();
         let route = drop_empty_segments(&a.route);

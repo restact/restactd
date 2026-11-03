@@ -19,7 +19,9 @@ over additions to the mandatory core — see the [spec README](https://github.co
 **Interim:** how restact-mcp works around it today, and where in the code.
 ```
 
-## (a) Verb input schemas for tool descriptors — OPEN
+## (a) Verb input schemas for tool descriptors — SHIPPED (restact ADR-0137)
+
+**Shipped (restactd#808):** a verb declares `inputSchema`/`outputSchema` at deploy (feature `verb-schemas`); discovery and `:meta` carry them, and `restact mcp` prefers them over the OpenAPI chain, per half (DESIGN.md D29). `deploy_verb` takes `input_schema`/`output_schema`. The history below is kept as the record of the gap.
 
 **Wanted:** MCP `tools/list` requires a JSON Schema `inputSchema` per tool; REST:ACT verb
 descriptors (`x-restact-verb`) declare kind/capabilities/callGraph but nothing about the input

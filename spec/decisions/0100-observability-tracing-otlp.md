@@ -611,18 +611,19 @@ each on its own host-spawned thread and waits at most 2 s in total.
 **TLS.** `OTEL_EXPORTER_OTLP_ENDPOINT` and each per-signal endpoint accept `http://` (plaintext) and
 `https://` (TLS); the scheme is the option and there is no flag. TLS is **rustls on the `ring`
 provider** (reqwest's `rustls-no-provider` plus a direct `rustls` dependency on `ring`, which the host
-already links through `ureq`); the provider is installed process-wide before any exporter is built
-(`telemetry::otlp::install_tls_provider`), because reqwest panics at client build without one. The `otel`
+already links through `ureq`); each exporter client carries its own `ring` rustls config ([ADR-0133 amendment of 2026-10-30](0133-client-https-trust-store.md)), so no
+process-wide provider is installed. The `otel`
 tree contains no `aws-lc-rs`, `native-tls` or `openssl` (a C TLS stack must not enter the process that
 executes untrusted verbs) and exactly one `rustls`; `adr0100_c7a_supply_chain.rs` pins this and
 `cargo deny check` runs with and without the feature. Trust roots are the **system CA store** via the
 platform verifier, overridden by `SSL_CERT_FILE`/`SSL_CERT_DIR` (the private-CA route); a slim container
 base needs `ca-certificates`. `OTEL_EXPORTER_OTLP_*CERTIFICATE` and `CLIENT_*` are refused at boot (D2)
-because the SDK's http path has no CA option. There is **no skip-verify knob anywhere**. An `http://`
-signal gets its own zero-root client (`tls_certs_only(Vec::new())`), so a plaintext endpoint never needs
-a CA store and any `https` redirect fails closed; an `https://` signal keeps the SDK-built client, and
-an HTTP-client build failure there is the distinct `TrustStore` refusal naming the system trust store,
-`ca-certificates` and `SSL_CERT_FILE`, never the URL.
+because the SDK's http path has no CA option. There is **no skip-verify knob anywhere**.
+Every signal gets its own HTTP client. An `http://` signal's client has an empty root set, so a plaintext
+endpoint never needs a CA store and a redirect to `https` fails closed; an `https://` signal's client
+verifies through the platform verifier. A trust store that cannot be loaded fails telemetry init with the
+distinct `TrustStore` refusal naming the system trust store, `ca-certificates` and `SSL_CERT_FILE`, never
+the URL.
 
 **reqwest 0.13.** `reqwest-blocking-client` brings reqwest `^0.13` into the workspace, the version the
 `restact` client also uses ([ADR-0133](0133-client-https-trust-store.md)). Consequences adopted knowingly: certificate verification uses the OS trust store with no opt-out, the

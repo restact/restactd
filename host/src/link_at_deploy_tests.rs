@@ -165,6 +165,7 @@ fn opts(kind: VerbKind, grant_compose: bool, grant_data: bool) -> DeployOptions 
         grant_llm: false,
         produces: None,
         description: None,
+        schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,
         paused: false,

@@ -1211,6 +1211,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         status(&r, 400)
     });
+    // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
+    // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
+    // members beside it.
+    r.run("OPT/DATAPLANE-RESERVED-01", "§Object data", Optional("data-plane"), |c| {
+        reserved_member_puts(c, "conf-reserved", &[r#"{"a":"1","@x":"v"}"#, r#"{"a":"1","$x":"v"}"#])
+    });
+    // A `null` reserved member is refused the same way. Only a server where `null` removes gives
+    // `null` a meaning to refuse; elsewhere a non-string value may answer `422`.
+    r.run("OPT/DATAPLANE-RESERVED-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        reserved_member_puts(c, "conf-reserved-null", &[r#"{"@x":null}"#, r#"{"$x":null}"#])
+    });
     // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
     // of the representation but a manager reads its effective value through the
     // metadata channel `GET /v1/<obj>?meta=policy`. The caller owns the object it
@@ -1373,6 +1384,130 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let none = c.send("GET", &format!("/v1?pageSize=1&pageToken={tok}"), &[], None)?;
             status(&none, 400)?;
             contains(&none.body, "invalid-input")?;
+        }
+        Ok(())
+    });
+    // Property removal on the data plane (ADR-0127 D2, restact#197): a JSON `null` member in a
+    // PUT body removes that property. Gated on the put-null-removes feature.
+    r.run("OPT/PUTNULL-01", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+        let before = c.send("GET", "/v1/confnull/1", &[], None)?;
+        status(&before, 200)?;
+        let e0 = before.etag.clone();
+        // `a` is restated so a server whose PUT replaces rather than merges passes too.
+        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":null}"#))?, 204)?;
+        let after = c.send("GET", "/v1/confnull/1", &[], None)?;
+        status(&after, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+        if v.get("b").is_some() || v["a"] != "1" {
+            return Err(format!("{{\"a\":\"1\",\"b\":null}} must remove b and keep a=1: {}", after.body));
+        }
+        if e0.is_some() && after.etag == e0 {
+            return Err("the ETag did not change after a removal".into());
+        }
+        Ok(())
+    });
+    // A null for an absent member is a no-op write: still 204, nothing else changes.
+    r.run("OPT/PUTNULL-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1","nope":null}"#))?, 204)?;
+        let got = c.send("GET", "/v1/confnull/2", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("nope").is_some() || v["a"] != "1" {
+            return Err(format!("a null for an absent member must change nothing: {}", got.body));
+        }
+        Ok(())
+    });
+    // A PUT mixing a set and a removal is one write: one request, both effects.
+    r.run("OPT/PUTNULL-03", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"9","b":null,"c":"3"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/confnull/3", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("b").is_some() || v["a"] != "9" || v["c"] != "3" {
+            return Err(format!("mixed PUT must set a=9, c=3 and remove b: {}", got.body));
+        }
+        Ok(())
+    });
+    // Ownership is fixed: a null `$owner` is refused, and the refused write leaves the object alone.
+    r.run("OPT/PUTNULL-04", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/4", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        let got = c.send("PUT", "/v1/confnull/4", j, Some(br#"{"$owner":null,"a":"2"}"#))?;
+        status(&got, 400)?;
+        let after = c.send("GET", "/v1/confnull/4", &[], None)?;
+        status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))
+    });
+    // A non-null, non-string member never removes anything: it is refused (or coerced), and `a` survives.
+    r.run("OPT/PUTNULL-05", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        let put = c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":1}"#))?;
+        if ![204, 400, 422].contains(&put.status) {
+            return Err(format!("PUT {{\"a\":1}} must be 204, 400 or 422, got {}: {}", put.status, put.body));
+        }
+        let got = c.send("GET", "/v1/confnull/5", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("a").is_none() {
+            return Err(format!("a non-null member must never remove a: {}", got.body));
+        }
+        Ok(())
+    });
+    // Typed property values (ADR-0136, feature `typed-values`): members keep their JSON types.
+    r.run("OPT/TYPED-01", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        let put = c.send("PUT", "/v1/conftyped/1", j, Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#))?;
+        if ![200, 204].contains(&put.status) {
+            return Err(format!("a typed PUT must be admitted, got {}: {}", put.status, put.body));
+        }
+        let got = c.send("GET", "/v1/conftyped/1", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let want = serde_json::json!({"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5});
+        let Some(want) = want.as_object() else { return Err("want must be an object".to_string()) };
+        for (k, w) in want {
+            // serde_json number equality is variant-sensitive, so 5.0 stored as 5 passes and 5 vs "5" fails.
+            if &v[k] != w {
+                return Err(format!("member {k} must read back as {w}: {}", got.body));
+            }
+        }
+        Ok(())
+    });
+    // The number rule: an integer beyond +-(2^53-1) and a non-finite literal are refused, nothing stored.
+    r.run("OPT/TYPED-02", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        for (i, body) in [&br#"{"n":9007199254740993}"#[..], br#"{"n":1e400}"#].iter().enumerate() {
+            let put = c.send("PUT", &format!("/v1/conftyped/bad{i}"), j, Some(body))?;
+            status(&put, 400)?;
+            contains(&put.body, "invalid-input")?;
+            status(&c.send("GET", &format!("/v1/conftyped/bad{i}"), &[], None)?, 404)?;
+        }
+        Ok(())
+    });
+    // The filter literal matches a string byte for byte and a non-string by canonical JSON.
+    r.run("OPT/TYPED-03", "§Object data (typed values)", Optional("typed-values"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?, 204)?;
+        let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
+        status(&five, 200)?;
+        contains(&five.body, "conftypedf/s")?;
+        contains(&five.body, "conftypedf/n")?;
+        if five.body.contains("conftypedf/x") {
+            return Err(format!("n=5 must not match \"abc\": {}", five.body));
+        }
+        let abc = c.send("GET", "/v1?prefix=conftypedf/&filter=n=abc", &[], None)?;
+        status(&abc, 200)?;
+        contains(&abc.body, "conftypedf/x")?;
+        if abc.body.contains("conftypedf/s") || abc.body.contains("conftypedf/n\"") {
+            return Err(format!("n=abc matches only the string: {}", abc.body));
         }
         Ok(())
     });
@@ -1618,7 +1753,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // JavaScript counter fixture (source) that increments a `count` attribute.
     match fixture_opt("RESTACT_FIX_COUNTER") {
         None => {
-            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03"] {
+            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03", "OPT/PUTNULL-FINAL"] {
                 r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
             }
         }
@@ -1640,6 +1775,20 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let second = c.send("POST", "/v1/dp-final/1:bump", &[], None)?;
                 status(&second, 409).and_then(|_| contains(&second.body, "property-final"))
             });
+            // A null for a set `final` property is refused 409 property-final (ADR-0127 D2), and the
+            // property survives. Needs both features.
+            if gate(r, "OPT/PUTNULL-FINAL", "§Object data (null removes)", "data-properties") {
+                r.run("OPT/PUTNULL-FINAL", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+                    dp_deploy(c, "dp-nfinal/%7Bid%7D:bump", &counter)?;
+                    dp_props(c, "dp-nfinal/%7Bid%7D:bump", r#"[{"name":"count","final":true}]"#)?;
+                    status(&c.send("POST", "/v1/dp-nfinal/1:bump", &[], None)?, 200)?;
+                    let j = &[("content-type", "application/json")];
+                    let rm = c.send("PUT", "/v1/dp-nfinal/1", j, Some(br#"{"count":null}"#))?;
+                    status(&rm, 409).and_then(|_| contains(&rm.body, "property-final"))?;
+                    let got = c.send("GET", "/v1/dp-nfinal/1", &[], None)?;
+                    status(&got, 200).and_then(|_| contains(&got.body, "\"count\""))
+                });
+            }
             // acl: a write requiring a role the caller lacks → 403 forbidden, and
             // the refused write does not persist (count stays absent → still 0).
             r.run("OPT/DATAPROP-03", "§Data Properties", Optional("data-properties"), |c| {
@@ -1731,6 +1880,56 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
     });
+
+    // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
+    // authored in the JS tier. Gated on object-remove and the JS tier.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "§Object data (remove)", "object-remove") {
+        r.run("OPT/OBJREMOVE-01", "§Object data (remove)", Optional("object-remove"), |c| {
+            let src = br#"function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }"#;
+            dp_deploy(c, "confrm/%7Bid%7D:rm", src)?;
+            let j = &[("content-type", "application/json")];
+            status(&c.send("PUT", "/v1/confrm/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm b"))?, 200)?;
+            let got = c.send("GET", "/v1/confrm/1", &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            if v.get("b").is_some() || v["a"] != "1" {
+                return Err(format!("obj.remove(b) must remove b and keep a: {}", got.body));
+            }
+            // removeAt on another object.
+            status(&c.send("PUT", "/v1/confrm/other", j, Some(br#"{"x":"1","y":"2"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"at confrm/other x"))?, 200)?;
+            let o = c.send("GET", "/v1/confrm/other", &[], None)?;
+            status(&o, 200)?;
+            let ov: serde_json::Value = serde_json::from_str(&o.body).map_err(|e| e.to_string())?;
+            if ov.get("x").is_some() || ov["y"] != "2" {
+                return Err(format!("obj.removeAt(confrm/other, x) must remove x and keep y: {}", o.body));
+            }
+            // A missing property is a no-op, not an error.
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm nothere"))?, 200)?;
+            // removeAt on an absent object is not-found.
+            let uniq = std::process::id();
+            let miss = c.send("POST", "/v1/confrm/1:rm", &[], Some(format!("at confrm/absent-{uniq} x").as_bytes()))?;
+            status(&miss, 404).and_then(|_| contains(&miss.body, "not-found"))?;
+            // Removing the last member leaves an empty object, still readable.
+            status(&c.send("PUT", "/v1/confrm/last", j, Some(br#"{"only":"1"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/last:rm", &[], Some(b"rm only"))?, 200)?;
+            status(&c.send("GET", "/v1/confrm/last", &[], None)?, 200)?;
+            // A function (read-only kind) cannot remove: 403 forbidden-side-effect, nothing removed.
+            let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
+            status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
+            status(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
+            status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+            let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
+            status(&keep, 200)?;
+            let kv: serde_json::Value = serde_json::from_str(&keep.body).map_err(|e| e.to_string())?;
+            if kv["b"] != "2" {
+                return Err(format!("a function's refused remove must leave b: {}", keep.body));
+            }
+            Ok(())
+        });
+    }
 
     // Lifecycle hooks + event subscriptions (ADR-0039). The hook fixtures are JS
     // source, so they need a JS runtime; gate the hook block on that, and each
@@ -2103,6 +2302,145 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
+    });
+
+    // Verb schemas (ADR-0137): declared `input_schema`/`output_schema` are reflected unchanged in
+    // discovery, cleared (absent) by a deployment declaring none, and refused declarations change
+    // nothing. `:meta`, `PUT :code` and rollback legs run only where those features are advertised.
+    let code_mgmt = r.features.contains("code-management");
+    let history = r.features.contains("verb-history");
+    r.run("OPT/VERB-SCHEMAS-01", "§Verb declaration", Optional("verb-schemas"), move |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let ok2xx = |r: &Resp, what: &str| -> Result<(), String> {
+            if (200..300).contains(&r.status) { Ok(()) } else { Err(format!("{what} returned {}", r.status)) }
+        };
+        let input: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": {"q": {"$ref": "#/$defs/S"}},
+            "$defs": {"S": {"type": "string", "description": "Zählt Wörter \u{2014} a+b & c"}},
+            "required": ["q"]
+        });
+        let output = serde_json::json!({"type": "string"});
+        let path = format!(
+            "/v1/modules?verb=confschema:v&kind=function&input_schema={}&output_schema={}",
+            form_enc(&input.to_string()),
+            form_enc(&output.to_string())
+        );
+        status(&c.send("POST", &path, &ct, Some(&wc))?, 201)?;
+        let want = (Some(input.clone()), Some(output.clone()));
+        let got = schema_decl(c, "confschema:v")?;
+        if got != want {
+            return Err(format!("discovery must reflect both schemas unchanged, got {got:?}"));
+        }
+        if code_mgmt {
+            let m = c.send("GET", "/v1/confschema:v/meta", &[], None)?;
+            status(&m, 200)?;
+            let mv: serde_json::Value = serde_json::from_str(&m.body).map_err(|e| e.to_string())?;
+            let d = mv.get("verb").unwrap_or(&mv);
+            if d.get("inputSchema") != Some(&input) || d.get("outputSchema") != Some(&output) {
+                return Err(format!(":meta must carry both schemas unchanged, got '{}'", truncate(&m.body)));
+            }
+            ok2xx(&c.send("PUT", "/v1/confschema:v/code", &ct, Some(&wc))?, "PUT :code")?;
+            let got = schema_decl(c, "confschema:v")?;
+            if got != want {
+                return Err(format!("a code-only replacement must preserve both schemas, got {got:?}"));
+            }
+            // Rollback restores code only (draft: a rollback preserves the declaration).
+            if history {
+                if let Some(demo) = fixture_opt("RESTACT_FIX_DEMO") {
+                    let first = c.send("GET", "/v1/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
+                    ok2xx(&c.send("PUT", "/v1/confschema:v/code", &ct, Some(&demo))?, "PUT :code (demo)")?;
+                    let head = c.send("GET", "/v1/confschema:v/code", &[], None)?.etag.ok_or("no ETag on GET code")?;
+                    let body = format!("{{\"sha256\":\"{}\"}}", first.trim_matches('"'));
+                    let hr = [("content-type", "application/json"), ("if-match", head.as_str())];
+                    ok2xx(&c.send("POST", "/v1/confschema:v/rollback", &hr, Some(body.as_bytes()))?, "rollback")?;
+                    let got = schema_decl(c, "confschema:v")?;
+                    if got != want {
+                        return Err(format!("a rollback must preserve both schemas, got {got:?}"));
+                    }
+                }
+            }
+        }
+        // A refused replacement deploys nothing: the existing declaration stays.
+        let bad = format!(
+            "/v1/modules?verb=confschema:v&kind=function&input_schema={}&output_schema=5",
+            form_enc(&input.to_string())
+        );
+        let resp = c.send("POST", &bad, &ct, Some(&wc))?;
+        status(&resp, 400)?;
+        let got = schema_decl(c, "confschema:v")?;
+        if got != want {
+            return Err(format!("a refused replacement must leave the schemas unchanged, got {got:?}"));
+        }
+        // Accept side: a boolean schema is a schema; an empty value declares none; a 2020-12 root
+        // `$schema` with a `$ref` to the root is valid.
+        let decl = |route: &str, v: &str| -> Result<Resp, String> {
+            let p = format!("/v1/modules?verb={route}&kind=function&input_schema={}", form_enc(v));
+            c.send("POST", &p, &ct, Some(&wc))
+        };
+        ok2xx(&decl("confschema:b", "true")?, "input_schema=true")?;
+        let got = schema_decl(c, "confschema:b")?;
+        if got.0 != Some(serde_json::Value::Bool(true)) {
+            return Err(format!("input_schema=true must be reflected as true, got {got:?}"));
+        }
+        ok2xx(&decl("confschema:e", "")?, "input_schema= (empty)")?;
+        let got = schema_decl(c, "confschema:e")?;
+        if got.0.is_some() {
+            return Err(format!("an empty input_schema declares none, got {got:?}"));
+        }
+        let root = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"c":{"$ref":"#"}}}"##;
+        ok2xx(&decl("confschema:r", root)?, "a 2020-12 root $schema with $ref #")?;
+        // Re-declaring with nothing clears both: absent, not null and not {}.
+        let resp = c.send("POST", "/v1/modules?verb=confschema:v&kind=function", &ct, Some(&wc))?;
+        ok2xx(&resp, "the clearing replacement")?;
+        let got = schema_decl(c, "confschema:v")?;
+        if got != (None, None) {
+            return Err(format!("a deployment declaring none must clear both (absent, not null), got {got:?}"));
+        }
+        Ok(())
+    });
+
+    // The MUST refusals: a declaration that is not a JSON Schema object/boolean document, that
+    // carries `$id` anywhere, `$schema` below the root, an anchor/dynamic/vocabulary keyword, or
+    // whose `$ref` is remote, a plain-name fragment, or does not resolve to a subschema is `400
+    // invalid-input` and nothing is deployed.
+    r.run("OPT/VERB-SCHEMAS-02", "§Verb declaration", Optional("verb-schemas"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let cases = [
+            ("input_schema", "5"),
+            ("input_schema", "null"),
+            ("input_schema", "{"),
+            ("input_schema", r##"{"$ref":"https://example.com/s.json"}"##),
+            ("input_schema", r#"{"$id":"urn:x"}"#),
+            ("input_schema", r#"{"properties":{"a":{"$id":"urn:x"}}}"#),
+            ("input_schema", r##"{"$ref":"#/$defs/missing"}"##),
+            ("input_schema", r##"{"properties":{"x":{"const":{"type":"string"}}},"$ref":"#/properties/x/const"}"##),
+            ("input_schema", r##"{"x-k":{"type":"string"},"$ref":"#/x-k"}"##),
+            ("input_schema", r##"{"$ref":"#a"}"##),
+            ("input_schema", r#"{"$schema":"http://json-schema.org/draft-07/schema#"}"#),
+            ("input_schema", r#"{"properties":{"a":{"$schema":"https://json-schema.org/draft/2020-12/schema"}}}"#),
+            ("input_schema", r##"{"$anchor":"a"}"##),
+            ("input_schema", r##"{"$dynamicAnchor":"a"}"##),
+            ("input_schema", r##"{"$dynamicRef":"#a"}"##),
+            ("input_schema", r#"{"$vocabulary":{}}"#),
+            ("output_schema", "5"),
+        ];
+        for (i, (k, v)) in cases.iter().enumerate() {
+            let case = format!("{k}={v}");
+            let route = format!("confschemabad:v{i}");
+            let path = format!("/v1/modules?verb={route}&kind=function&{k}={}", form_enc(v));
+            let resp = c.send("POST", &path, &ct, Some(&wc))?;
+            status(&resp, 400).map_err(|e| format!("{case}: {e}"))?;
+            if problem_code(&resp) != "invalid-input" {
+                return Err(format!("{case}: expected restact_code invalid-input, got '{}'", truncate(&resp.body)));
+            }
+            if route_listed(c, &route)? {
+                return Err(format!("{case}: the refused route {route} must not be deployed"));
+            }
+        }
+        Ok(())
     });
 
     // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
@@ -3872,6 +4210,28 @@ fn subscribe_as(c: &Client, auth: &str, topic: &str, target: &str, event: Option
         None => format!(r#"{{"topic":"{topic}","target":"{target}"}}"#),
     };
     c.send("POST", "/v1/subscriptions", &h, Some(body.as_bytes()))
+}
+
+/// `(inputSchema, outputSchema)` of a route's discovery entry; the entry's `verb` must be an object.
+fn schema_decl(c: &Client, route: &str) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    let e = v
+        .get("verbs")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+        .ok_or_else(|| format!("{route} is missing from discovery"))?;
+    let verb = e.get("verb").filter(|x| x.is_object()).ok_or_else(|| format!("{route}: discovery entry has no verb object"))?;
+    Ok((verb.get("inputSchema").cloned(), verb.get("outputSchema").cloned()))
+}
+
+/// Whether discovery lists exactly this route (not a prefix of another).
+fn route_listed(c: &Client, route: &str) -> Result<bool, String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    Ok(v.get("verbs")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| a.iter().any(|e| e.get("route").and_then(|r| r.as_str()) == Some(route))))
 }
 
 fn problem_code(r: &Resp) -> String {
@@ -6006,6 +6366,21 @@ fn report_and_exit(records: &[Record]) {
     }
 }
 
+/// PUT each body to a fresh path under `/v1/<root>/` and require `400 invalid-input` with no
+/// object left behind.
+fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), String> {
+    for (i, body) in bodies.iter().enumerate() {
+        let path = format!("/v1/{root}/{i}");
+        let resp = c.send("PUT", &path, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+        status(&resp, 400)
+            .and_then(|_| contains(&resp.body, "invalid-input"))
+            .map_err(|e| format!("PUT {body}: {e}"))?;
+        let got = c.send("GET", &path, &[], None)?;
+        status(&got, 404).map_err(|e| format!("a refused PUT of {body} left an object: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::openapi_path_key;
@@ -6406,3 +6781,4 @@ mod tests {
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }
+

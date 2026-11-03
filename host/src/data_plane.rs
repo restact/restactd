@@ -48,15 +48,17 @@ fn is_script_capable_media_type(ct: &str) -> bool {
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
 /// the caller may read); `PUT` merges a JSON object of string-valued properties,
-/// honoring per-property write ACL and `final`. Values are strings (the v1
-/// property model). Object-level ownership/policy is intentionally minimal in v1
+/// honoring per-property write ACL and `final`. Values are strings until typed
+/// values land (ADR-0136 D8). Object-level ownership/policy is intentionally minimal in v1
 /// (reads filtered by per-property ACL; undeclared properties are public).
-/// A weak ETag over an object's representation: the sha256 of its canonical
-/// (BTreeMap-ordered) JSON. Stable for a given stored state + caller view, so it
+/// A weak ETag over an object's representation: the sha256 of its RFC 8785
+/// canonical JSON. Stable for a given stored state + caller view, so it
 /// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
 /// concurrency on the data plane (ADR-0013 `conditional` level).
-pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
-    let canonical = serde_json::to_vec(attrs).unwrap_or_default();
+pub(crate) fn object_etag(attrs: &crate::store::Attrs) -> String {
+    // RFC 8785 bytes (ADR-0136 D2): for an all-string map these equal serde_json's output.
+    // `canonical_json` is total (it never refuses a value), so every state gets its own hash.
+    let canonical = crate::canonical_json::canonical_json_map(attrs);
     format!("\"{}\"", crate::store::sha256_hex(&canonical))
 }
 
@@ -65,7 +67,7 @@ pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) ->
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
 pub(crate) fn if_match_satisfied(
-    current: &Option<std::collections::BTreeMap<String, String>>,
+    current: &Option<crate::store::Attrs>,
     want: &str,
 ) -> bool {
     match current {
@@ -234,10 +236,7 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
-                    let map: serde_json::Map<String, serde_json::Value> = attrs
-                        .into_iter()
-                        .map(|(k, v)| (k, serde_json::Value::String(v)))
-                        .collect();
+                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
                     let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
@@ -364,7 +363,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "body must be a JSON object of string-valued properties".into(),
+                    "body must be a JSON object of properties".into(),
                     object_path,
                 );
             };
@@ -406,11 +405,11 @@ pub(crate) fn data_plane_op(
                     // than silently stripped, so a confused/malicious client
                     // never sees a PARTIAL success (e.g. `value` rotated but
                     // `$policy` silently dropped).
-                    if obj.keys().any(|k| k.starts_with('$')) {
+                    if obj.keys().any(|k| crate::wasm_exec::props::is_reserved_property(k)) {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
+                            "'$'- and '@'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
                             object_path,
                         );
                     }
@@ -429,7 +428,7 @@ pub(crate) fn data_plane_op(
                         }
                         match v.as_str() {
                             Some(s) => {
-                                other.insert(k.clone(), s.to_string());
+                                other.insert(k.clone(), s.into());
                             }
                             None => {
                                 return problem(
@@ -463,7 +462,14 @@ pub(crate) fn data_plane_op(
                 }
             }
             let mut incoming = std::collections::BTreeMap::new();
+            // Members given `null` (feature `put-null-removes`): removed, under the authority
+            // that sets them.
+            let mut removals = std::collections::BTreeSet::new();
             for (k, v) in obj {
+                if k == "$policy" && v.is_null() {
+                    removals.insert(k.clone());
+                    continue;
+                }
                 // `$policy` is the one reserved field a client may write: the object
                 // owner setting the object-level authorization policy (ADR-0031).
                 // Validate it here (well-formed doc, recognized matcher tokens) so a
@@ -498,7 +504,7 @@ pub(crate) fn data_plane_op(
                             object_path,
                         );
                     }
-                    incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
+                    incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
                     continue;
                 }
                 // `$owner` is the second client-writable reserved field, but ownership
@@ -507,7 +513,7 @@ pub(crate) fn data_plane_op(
                 if k == "$owner" {
                     match v.as_str().map(str::trim) {
                         Some(s) if !s.is_empty() => {
-                            incoming.insert(k.clone(), s.to_string());
+                            incoming.insert(k.clone(), s.into());
                             continue;
                         }
                         _ => {
@@ -520,25 +526,31 @@ pub(crate) fn data_plane_op(
                         }
                     }
                 }
-                // Every other `$`-prefixed name is a reserved system field,
+                // Every other `$`- or `@`-prefixed name is in a reserved namespace,
                 // host-managed and not client-writable (ADR-0023 / §13).
-                if k.starts_with('$') {
+                if crate::wasm_exec::props::is_reserved_property(k) {
                     return problem(
                         StatusCode::BAD_REQUEST,
                         "invalid-input",
-                        format!("'{k}' is a reserved system field and cannot be set"),
+                        format!("'{k}' is in a reserved namespace and cannot be set"),
                         object_path,
                     );
                 }
-                match v.as_str() {
-                    Some(s) => {
-                        incoming.insert(k.clone(), s.to_string());
+                // ADR-0136 D6: any JSON value but a top-level `null` (which removes). The number
+                // rule and normalization run on admission, so each stored state has one form.
+                if v.is_null() {
+                    removals.insert(k.clone());
+                    continue;
+                }
+                match crate::canonical_json::normalize_value(v.clone()) {
+                    Ok(nv) => {
+                        incoming.insert(k.clone(), nv);
                     }
-                    None => {
+                    Err(e) => {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            format!("property '{k}' must be a string value"),
+                            format!("property '{k}': {e}"),
                             object_path,
                         )
                     }
@@ -564,6 +576,7 @@ pub(crate) fn data_plane_op(
                 object_path,
                 principal,
                 incoming,
+                removals,
                 (pre != Preconditions::default()).then_some(pre),
                 origin,
             ) {

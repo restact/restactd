@@ -842,7 +842,7 @@ mod tests {
     /// Seed `path` as a plain public object (readable by anyone).
     fn seed_public(exec: &WasmtimeExecutor, path: &str) {
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         exec.object_put(path, &anon(), attrs, None).expect("put");
     }
 
@@ -870,8 +870,8 @@ mod tests {
         let exec = mem_exec();
         // `sec/1` exists but is owner-only; `anon()` cannot read it directly.
         let mut sec = std::collections::BTreeMap::new();
-        sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
-        sec.insert("k".to_string(), "v".to_string());
+        sec.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        sec.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         exec.object_put("sec/1", &alice(), sec, None).expect("put");
         let out = read_set_headers(&exec, &["sec/1".to_string()], false, &anon());
         assert!(matches!(out, ReadSetHeader::None));

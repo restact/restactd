@@ -32,7 +32,7 @@ request's principal ONCE, before the handler runs — ADR-0094 amendment A1), an
   operations, per-verb `produces` + nosniff/CSP hardening.
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
-  dispatch, lifecycle hooks under registrant authority.
+  dispatch, lifecycle hooks under registrant authority. Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops.
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only

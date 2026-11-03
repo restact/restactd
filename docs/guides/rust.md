@@ -159,7 +159,7 @@ pages/about: 2 hits, last by anonymous
 {"hits":"2","last":"anonymous"}
 ```
 
-With authentication configured, `last` holds the caller's subject. The `object` module also has `get_at`, `set_at`, `set_at_if`, `shape`, `shape_at`, `query` and `path`, and `get_bytes` for binary values; see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
+With authentication configured, `last` holds the caller's subject. The `object` module also has `get_at`, `set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `query` and `path`, and `get_bytes` for binary values; see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
 
 ## Compose another verb
 

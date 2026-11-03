@@ -80,13 +80,13 @@ t "$F" host/src/does_not_exist_anywhere.rs
 t "false true false false" host/src/pg/does_not_exist_anywhere.rs
 
 # A file named `-` must not make grep read the path list (review C1): run in a scratch dir where it exists.
-D0="$(mktemp -d)"; echo x >"$D0/-"
+D0="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-jobs.XXXXXX")"; echo x >"$D0/-"
 got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | tr '\n' ' ')"
 if [ "$got" = "otel=true postgres=true plugins_e2e=true mcp=true " ]; then echo "ok   file named '-' then Cargo.lock"; else echo "FAIL file named '-': got '$got'"; fail=1; fi
 rm -rf "$D0"
 
 # classify-event.sh against a scratch repo: event / SHA / diff-failure / draft handling.
-T0="$(mktemp -d)"; trap 'rm -rf "$T0"' EXIT
+T0="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-jobs.XXXXXX")"; trap 'rm -rf "$T0"' EXIT
 here="$PWD"
 ( cd "$T0" && git init -q . && git config user.email t@t && git config user.name t \
   && mkdir -p docs/x host/src/pg && echo a >docs/x/a.md && echo r >host/src/lib.rs && echo l >Cargo.lock \

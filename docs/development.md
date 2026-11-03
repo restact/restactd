@@ -79,7 +79,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
+| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -118,7 +118,7 @@ running instance first.
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
-| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
+| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
 The conformance suite is the executable definition of "compliant"; the others target the reference
@@ -200,6 +200,21 @@ Test locally with `make ci` and the suites that cover your change, then mark the
 with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
 first, then restactd's own tests and the black-box suites. Each later push runs them again.
 
+In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
+runs, and pull requests, forks included. The self-hosted runners serve only a private repository
+and are not registered to the public one. That registration is the
+control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
+`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) only picks the runner for cost and
+speed, each self-hosted job opens with a step that fails if it finds itself on a non-hosted runner
+outside that private repository (a guard against our own misconfiguration), and `make check-runner-routing`
+keeps the expression and that step in place. The hosted runners are smaller than the self-hosted
+ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
+before treating it as a regression.
+
+A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.
+Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
+executes that code on a GitHub-hosted runner with a read-only token and no secrets.
+
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
 subdirectory or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
@@ -212,6 +227,37 @@ run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job.
+
+### Suite lanes
+
+The `suites` job runs every black-box suite through one script,
+[`scripts/ci/lanes.sh`](../scripts/ci/lanes.sh), from one manifest,
+[`scripts/ci/lanes.txt`](../scripts/ci/lanes.txt); `make suites` runs the same pair, so local and CI
+runs cover the same list. `make check-lanes` (a static gate) fails when a `scripts/*-test.sh` suite is
+missing or listed twice, a fixed-port or shared-binary suite (the `restact mcp` suites, `cli-test.sh`,
+`plugins-e2e.sh`) is outside lane C, or the lane port blocks overlap. A new suite goes into the manifest
+or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
+
+| Setting | Meaning |
+|---|---|
+| `RESTACT_LANES=1` (default) | every entry serially, in manifest order, on port 9171. This is the local default and the CI kill switch. |
+| `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
+| repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
+| `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI keeps its separate `plugins-e2e` job for now). |
+| `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
+
+No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
+suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
+lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
+adds a warning (a likely sign of CPU starvation of the host under the shared pod quota). The lane logs
+(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile (`run-host`'s 9180 is in no block). `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
+under lanes is moved to another lane or given a looser wall-clock margin, never retried.
+
+Rollout: the lanes merged with `RESTACT_CI_LANES` unset (serial, as before). Before switching, run at
+least five `workflow_dispatch` soaks of `ci.yml` with the variable set to `3`: every run green, no 408
+warning, and cgroup throttling per wall-clock no worse than the serial run. Then set the variable to
+`3` in the repository settings; setting it back to `1` (or deleting it) is the rollback, with no commit.
 
 ## Conventions & constraints
 

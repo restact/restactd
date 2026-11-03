@@ -105,32 +105,32 @@ pub fn http_client_for(
     build_client(b, target.is_none_or(|t| !bypasses_ambient_proxy(t)))
 }
 
-/// Installs the `ring` rustls provider as the process default, once. reqwest is built with
-/// `rustls-no-provider` (no aws-lc-rs), and panics at client build when no provider is set, so
-/// every client builder in this crate goes through [`build_client`], which calls this, and the
-/// binary calls it first thing in `main`. An already-installed provider is left alone. The side
-/// effect is process-wide: an embedding app that later calls `install_default().unwrap()` itself
-/// would panic, so it should install its own provider first.
-pub fn ensure_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// The rustls `ClientConfig` every client in this crate carries (ADR-0133; restact#799). The
+/// `ring` provider is passed to the config explicitly, so this crate never installs a
+/// process-wide default and an embedding app may install whichever provider it likes. An `https`
+/// config verifies servers through rustls-platform-verifier (the operating system's CA store; on
+/// Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it); a plain-http config has an empty root set,
+/// so it never loads or depends on a trust store.
+fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    let mut cfg = if https {
+        use rustls_platform_verifier::BuilderVerifierExt;
+        builder.with_platform_verifier().map_err(|e| e.to_string())?.with_no_client_auth()
+    } else {
+        builder.with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(cfg)
 }
 
-/// Builds a client from `b`. An `https` client verifies servers against the operating system's CA
-/// store (rustls-platform-verifier; on Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it). A
-/// plain-http client gets an empty root set, so it never loads or depends on a trust store.
-pub fn build_client(mut b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<reqwest::Client> {
-    ensure_tls_provider();
-    if !https {
-        b = b.tls_certs_only(Vec::new());
-    }
-    b.build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
+/// Builds a client from `b`, with its own preconfigured rustls config (see [`client_tls_config`]).
+/// TLS options already set on `b` (`min_tls_version`, `tls_sni`, `add_root_certificate`, `danger_*`)
+/// are ignored: the client always uses that preconfigured config.
+pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<reqwest::Client> {
+    let fail = |chain: String| {
         if https {
             anyhow::anyhow!(
                 "cannot build the HTTPS client: {chain}. https servers are verified against the \
@@ -140,6 +140,17 @@ pub fn build_client(mut b: reqwest::ClientBuilder, https: bool) -> anyhow::Resul
         } else {
             anyhow::anyhow!("cannot build the HTTP client: {chain}")
         }
+    };
+    let tls = client_tls_config(https).map_err(fail)?;
+    b.tls_backend_preconfigured(tls).build().map_err(|e| {
+        let mut chain = e.to_string();
+        let mut src = std::error::Error::source(&e);
+        while let Some(s) = src {
+            chain.push_str(": ");
+            chain.push_str(&s.to_string());
+            src = s.source();
+        }
+        fail(chain)
     })
 }
 
@@ -683,6 +694,8 @@ pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /v1/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
+pub const VERB_SCHEMAS: &str = "verb-schemas";
 /// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
 pub const VERB_PRIVATE_DEFAULT: &str = "verb-private-default";
 /// ADR-0108 D13: the host accepts verb creation through `POST /v1/modules`.

@@ -8,7 +8,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 chk="$here/check-wit-contract.sh"
 root="$(cd "$here/.." && pwd)"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-wit-contract-selftest.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }

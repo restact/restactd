@@ -212,7 +212,7 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
 fn an_oversized_mount_creation_leaves_no_backend_value() {
     let (exec, backend) = fixture();
     let mut other = BTreeMap::new();
-    other.insert("notes".to_string(), "x".repeat(2 * 1024 * 1024));
+    other.insert("notes".to_string(), serde_json::Value::from("x".repeat(2 * 1024 * 1024)));
     let r = exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v1".to_vec()), other, &crate::Preconditions::default());
     assert!(r.is_err(), "an oversized creation must be refused, got {r:?}");
     assert!(!backend.has(PATH), "a refused creation must not leave a backend value");

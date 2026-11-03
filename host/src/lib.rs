@@ -53,6 +53,8 @@ mod bootstrap;
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
+mod canonical_json;
+mod verb_schema;
 mod checkpoint;
 mod compile_cache;
 mod coordinator;
@@ -92,6 +94,9 @@ mod preconditions;
 mod install_layout_tests;
 #[cfg(test)]
 mod page_token_tests;
+/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
+#[cfg(test)]
+mod typed_values_tests;
 #[cfg(test)]
 mod store_checkpoint_tests;
 #[cfg(test)]
@@ -182,6 +187,15 @@ mod fault_store_tests;
 mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
+// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+#[cfg(test)]
+mod put_null_tests;
+// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+#[cfg(test)]
+mod object_remove_tests;
+// `@`-prefixed property names are reserved everywhere, as `$` names are.
+#[cfg(test)]
+mod reserved_at_tests;
 #[cfg(test)]
 mod transport_guard_tests;
 #[cfg(test)]
@@ -624,15 +638,16 @@ impl RouteExecutor {
         &self,
         path: &str,
         principal: &Principal,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
+    ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge string-valued properties into an object's data, ACL/`final`-gated.
+    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
+    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,
         principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
     ) -> Result<bool, wasm_exec::InvokeError> {
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).

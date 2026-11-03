@@ -20,6 +20,7 @@
 //! skips with a note when it is absent, and panics when `RESTACT_REQUIRE_JS=1`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use crate::store::AttrsExt;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -257,7 +258,7 @@ impl Fx {
     async fn obj_owner(&self, path: &str) -> String {
         let attrs = self.st.store.get_attrs(path).expect("store read");
         assert!(!attrs.is_empty(), "{path} does not exist");
-        attrs.get("$owner").cloned().unwrap_or_else(|| "anonymous".to_string())
+        attrs.str_of("$owner").unwrap_or("anonymous").to_string()
     }
 
     /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
@@ -674,8 +675,8 @@ async fn reown_skips_and_counts_secret_slots() {
     let put = raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
     assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
     // Bob's value-less slot under the mount, written as the store holds it.
-    let attrs: std::collections::BTreeMap<String, String> =
-        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().collect();
+    let attrs: crate::store::Attrs =
+        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
     store.put_attrs(&slot, &attrs).expect("seed the slot");
 
     let body = json!({"from": "bob", "to": "alice", "path": ws, "subtree": true});
@@ -684,9 +685,9 @@ async fn reown_skips_and_counts_secret_slots() {
     assert_eq!(r.json["skipped"]["secretSlots"], json!(1), "{}", r.text);
     assert_eq!(r.json["objects"], json!(1), "the workspace object moves, the slot does not: {}", r.text);
     let after = store.get_attrs(&slot).expect("read the slot");
-    assert_eq!(after.get("$owner").map(String::as_str), Some("bob"), "the slot is still bob's: {after:?}");
+    assert_eq!(after.str_of("$owner"), Some("bob"), "the slot is still bob's: {after:?}");
     let ws_after = store.get_attrs(&ws).expect("read the workspace object");
-    assert_eq!(ws_after.get("$owner").map(String::as_str), Some("alice"));
+    assert_eq!(ws_after.str_of("$owner"), Some("alice"));
 }
 
 // ---- per-verb effects -------------------------------------------------------------------
@@ -1021,14 +1022,14 @@ impl Store for FailStore {
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.countdown.load(Ordering::SeqCst) > 0 && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
             return Err(std::io::Error::other("injected store failure"));
         }
         self.inner.put_attrs(p, a)
     }
-    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         // Reown writes through the owner move; the injected fault applies to it as to a plain put.
         if self.countdown.load(Ordering::SeqCst) > 0 && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
             return Err(std::io::Error::other("injected store failure"));
@@ -1038,7 +1039,7 @@ impl Store for FailStore {
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
@@ -1301,8 +1302,8 @@ impl Store for ProbeStore {
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         if self.panic_attrs.load(Ordering::SeqCst) {
             panic!("injected: the store panicked in put_attrs");
         }
@@ -1315,7 +1316,7 @@ impl Store for ProbeStore {
         }
         self.inner.put_attrs(p, a)
     }
-    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
         // Reown writes through the owner move; the injected panic and gate apply to it as to a plain put.
         if self.panic_attrs.load(Ordering::SeqCst) {
             panic!("injected: the store panicked in put_attrs");
@@ -1332,7 +1333,7 @@ impl Store for ProbeStore {
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
@@ -1466,9 +1467,12 @@ impl Executor for ConflictExec {
     fn reload_all(&self) { self.inner.reload_all() }
     fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
-    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<std::collections::BTreeMap<String, String>> { self.inner.object_get(p, who) }
-    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
+    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> { self.inner.object_get(p, who) }
+    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, pre)
+    }
+    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+        self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
     fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
@@ -1479,7 +1483,7 @@ impl Executor for ConflictExec {
     fn object_get_blob(&self, p: &str, who: &crate::auth::Principal) -> Option<(String, Vec<u8>)> { self.inner.object_get_blob(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
-    fn object_readable_from_snapshot(&self, p: &str, attrs: &std::collections::BTreeMap<String, String>, who: &crate::auth::Principal) -> bool {
+    fn object_readable_from_snapshot(&self, p: &str, attrs: &crate::store::Attrs, who: &crate::auth::Principal) -> bool {
         self.inner.object_readable_from_snapshot(p, attrs, who)
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
@@ -1493,7 +1497,7 @@ impl Executor for ConflictExec {
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
     fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
-    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
+    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: crate::store::Attrs, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(p, who, value, other, pre)
     }
     fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre, cascade) }

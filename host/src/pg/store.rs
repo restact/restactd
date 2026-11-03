@@ -7,6 +7,7 @@
 //! the other stores (`ORDER BY` the key) so the rebuilt registry is deterministic.
 
 use std::collections::BTreeMap;
+use crate::store::AttrsExt;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -78,7 +79,7 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 /// is owned by `anonymous`, or by anyone but `$3`; the first foreign row (by path) wins, else the
 /// `n = $4` row means the bound was reached.
 #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
-pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, attrs->>'$owner' AS owner, ($3::text IS NULL OR (attrs->>'$owner') IS NULL OR (attrs->>'$owner') = 'anonymous' OR (attrs->>'$owner') <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
+pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,32 +134,68 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
             sql.push_str(&format!(" AND object_path ~<~ {hi}"));
         }
     }
-    let order_expr = match &q.order_by {
-        Some(col) => {
-            let k = ph(&mut binds, BindValue::Text(col.clone()));
-            format!("coalesce(attrs->>{k}, '')")
-        }
-        None => "object_path".to_string(),
+    // ADR-0136 D4: the sort key is (type rank, within-rank value, path); `K` is the order-by
+    // property name, bound once. Rank 1 is strings and absent, 2 numbers, 3 booleans, 4/5 containers.
+    let ord_k = q.order_by.as_ref().map(|col| ph(&mut binds, BindValue::Text(col.clone())));
+    let (rank, txt, num, bol) = match &ord_k {
+        Some(k) => (
+            format!("(CASE jsonb_typeof(attrs->{k}) WHEN 'number' THEN 2 WHEN 'boolean' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END)"),
+            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'string' THEN attrs->>{k} ELSE '' END)"),
+            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'number' THEN (attrs->>{k})::numeric END)"),
+            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'boolean' THEN (attrs->>{k})::boolean END)"),
+        ),
+        None => (String::new(), String::new(), String::new(), String::new()),
     };
     if let Some((k, v)) = &q.predicate {
         let kp = ph(&mut binds, BindValue::Text(k.clone()));
         let vp = ph(&mut binds, BindValue::Text(v.clone()));
-        sql.push_str(&format!(" AND attrs->>{kp} = {vp}"));
+        // D4 equality: a string matches byte for byte; a non-string matches when the literal parses
+        // as JSON and the values are jsonb-equal. A literal that is not JSON can match no
+        // non-string, so it keeps the plain (index-friendly) text comparison.
+        let parsed = serde_json::from_str::<serde_json::Value>(v)
+            .ok()
+            .and_then(|p| crate::canonical_json::normalize_value(p).ok())
+            .and_then(|p| crate::canonical_json::canonical_json(&p).ok())
+            .and_then(|b| String::from_utf8(b).ok());
+        match parsed {
+            Some(pj) => {
+                let pp = ph(&mut binds, BindValue::Text(pj));
+                sql.push_str(&format!(
+                    " AND ((jsonb_typeof(attrs->{kp}) = 'string' AND attrs->>{kp} = {vp}) OR (jsonb_typeof(attrs->{kp}) <> 'string' AND attrs->{kp} = ({pp}::text)::jsonb))"
+                ));
+            }
+            None => sql.push_str(&format!(" AND attrs->>{kp} = {vp}")),
+        }
     }
     if let Some(cur) = &q.cursor {
+        let cp = ph(&mut binds, BindValue::Text(cur.path.clone()));
         if q.order_by.is_some() {
+            let cmp = if q.descending { "<" } else { ">" };
+            let r = cur.rank;
             let cv = ph(&mut binds, BindValue::Text(cur.order_value.clone()));
-            let cp = ph(&mut binds, BindValue::Text(cur.path.clone()));
-            sql.push_str(&format!(
-                " AND ({order_expr} {gt} {cv} OR ({order_expr} = {cv} AND object_path {gt} {cp}))"
-            ));
+            let tie = format!("object_path {gt} {cp}");
+            let within = match r {
+                2 => {
+                    let n = format!("({cv}::text)::numeric");
+                    format!("({num} {cmp} {n} OR ({num} = {n} AND {tie}))")
+                }
+                3 => {
+                    let b = format!("({cv}::text)::boolean");
+                    format!("({bol} {cmp} {b} OR ({bol} = {b} AND {tie}))")
+                }
+                4 | 5 => tie,
+                _ => format!("({txt} {gt} {cv} OR ({txt} = {cv} AND {tie}))"),
+            };
+            sql.push_str(&format!(" AND ({rank} {cmp} {r} OR ({rank} = {r} AND {within}))"));
         } else {
-            let cp = ph(&mut binds, BindValue::Text(cur.path.clone()));
             sql.push_str(&format!(" AND object_path {gt} {cp}"));
         }
     }
     if q.order_by.is_some() {
-        sql.push_str(&format!(" ORDER BY {order_expr} USING {lt}, object_path USING {lt}"));
+        let c = if q.descending { ">" } else { "<" };
+        sql.push_str(&format!(
+            " ORDER BY {rank} USING {c}, {txt} USING {lt}, {num} USING {c}, {bol} USING {c}, object_path USING {lt}"
+        ));
     } else {
         sql.push_str(&format!(" ORDER BY object_path USING {lt}"));
     }
@@ -201,12 +238,12 @@ impl PgStore {
     /// `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
     /// nothing written.
-    fn write_rows(&self, writes: &[(String, BTreeMap<String, String>)], cap: Option<u64>) -> io::Result<()> {
+    fn write_rows(&self, writes: &[(String, crate::store::Attrs)], cap: Option<u64>) -> io::Result<()> {
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
         let rows: Vec<(String, Option<String>, serde_json::Value)> = writes
             .iter()
             .map(|(k, a)| {
-                serde_json::to_value(a).map(|v| (k.clone(), a.get("$owner").cloned(), v)).map_err(to_io)
+                serde_json::to_value(a).map(|v| (k.clone(), a.str_of("$owner").map(String::from), v)).map_err(to_io)
             })
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
@@ -217,7 +254,7 @@ impl PgStore {
             if let [(key, owner, value)] = rows.as_slice() {
                 let updated = sqlx::query(
                     "UPDATE object_attrs SET attrs = $2 \
-                     WHERE object_path = $1 AND attrs->>'$owner' IS NOT DISTINCT FROM $3::text",
+                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text",
                 )
                 .bind(key)
                 .bind(value)
@@ -232,7 +269,7 @@ impl PgStore {
             let mut tx = pool.begin().await.map_err(to_io)?;
             let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
             let stored: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT object_path, attrs->>'$owner' FROM object_attrs WHERE object_path = ANY($1) \
+                "SELECT object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) FROM object_attrs WHERE object_path = ANY($1) \
                  ORDER BY object_path FOR UPDATE",
             )
             .bind(&keys)
@@ -499,7 +536,7 @@ impl Store for PgStore {
         })
     }
 
-    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+    fn get_attrs(&self, object_path: &str) -> io::Result<crate::store::Attrs> {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
@@ -523,11 +560,11 @@ impl Store for PgStore {
         })
     }
 
-    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
         self.write_rows(&[(object_path.to_string(), attrs.clone())], self.object_cap)
     }
 
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
         self.write_rows(&[(object_path.to_string(), attrs.clone())], None)
     }
 
@@ -537,7 +574,7 @@ impl Store for PgStore {
     /// key's cross-node advisory lock across this call, so two writers of the same set
     /// still can't interleave — this adds the atomicity/isolation the per-key autocommit
     /// path lacked.
-    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, writes: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
@@ -551,7 +588,7 @@ impl Store for PgStore {
             // One statement: the row goes and its owner's count is credited together.
             let before: Option<i64> = sqlx::query_scalar(
                 "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING attrs->>'$owner' AS owner) \
+                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner) \
                  UPDATE object_counts c SET n = GREATEST(c.n - 1, 0) \
                  WHERE c.owner = (SELECT owner FROM gone) \
                  RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
@@ -598,8 +635,8 @@ impl Store for PgStore {
             sqlx::query("DELETE FROM object_counts").execute(&mut *tx).await.map_err(to_io)?;
             sqlx::query(
                 "INSERT INTO object_counts (owner, n) \
-                 SELECT attrs->>'$owner', count(*) FROM object_attrs \
-                 WHERE attrs->>'$owner' IS NOT NULL GROUP BY 1",
+                 SELECT (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), count(*) FROM object_attrs \
+                 WHERE (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT NULL GROUP BY 1",
             )
             .execute(&mut *tx)
             .await
@@ -678,10 +715,13 @@ impl Store for PgStore {
             // string (`SqlSafeStr`). Audit, for `build_query`: the only pieces ever
             // concatenated into `sql` are (a) `$n` placeholder names built from the
             // length of the `binds` vector, never from input, (b) the constant operator
-            // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, and (c)
-            // `order_expr`, which is either the literal `object_path` or
-            // `coalesce(attrs->>$n, '')` -- again a counter-built placeholder. EVERY
-            // caller-supplied value (the prefix and its upper bound, the predicate key
+            // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, (c) the
+            // ADR-0136 D4 `CASE jsonb_typeof(..)` expressions (rank/text/number/boolean),
+            // built only from constant keywords and counter-built `$n` placeholders, and
+            // (d) the cursor's rank `{r}`, a `u8` formatted as decimal digits (safe whatever
+            // its source: the AEAD page token range-checks it 1..=5, an embedder's
+            // `Cursor::with_rank` is still only a byte).
+            // EVERY caller-supplied string (the prefix and its upper bound, the predicate key
             // AND value, both cursor components, the limit) reaches Postgres through
             // `query.bind(..)`, never through the string. No caller-controlled byte is
             // interpolated, so there is nothing here to escape.
@@ -1919,7 +1959,6 @@ mod tests {
             );
             return;
         };
-        use std::collections::BTreeMap;
         let pg = lp_connect(&url);
         let tag = format!(
             "lpd{}x{}",
@@ -1929,7 +1968,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
-        let attrs = |k: &str| BTreeMap::from([("k".to_string(), k.to_string())]);
+        let attrs = |k: &str| crate::store::Attrs::from([("k".to_string(), k.into())]);
         // (path suffix, k): two rows share k = "d", two share "a".
         let rows = [
             ("r1", "b"),
@@ -1994,7 +2033,6 @@ mod tests {
 
     use super::PROBE_FOREIGN_DESCENDANT_SQL;
     use crate::store::Probe;
-    use std::collections::BTreeMap;
 
     fn ancestry_tag(kind: &str) -> String {
         format!(
@@ -2019,10 +2057,10 @@ mod tests {
         url
     }
 
-    fn owned(owner: Option<&str>) -> BTreeMap<String, String> {
-        let mut a = BTreeMap::from([("k".to_string(), "v".to_string())]);
+    fn owned(owner: Option<&str>) -> crate::store::Attrs {
+        let mut a = crate::store::Attrs::from([("k".to_string(), "v".into())]);
         if let Some(o) = owner {
-            a.insert("$owner".to_string(), o.to_string());
+            a.insert("$owner".to_string(), o.into());
         }
         a
     }
@@ -2354,7 +2392,7 @@ mod tests {
         let tag = ancestry_tag("oc13");
         let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
         let s = oc_store(&url, None);
-        let row = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let row = |o: &str| crate::store::Attrs::from([("$owner".to_string(), o.into())]);
         let paths = [format!("{tag}/a1"), format!("{tag}/a2")];
         for p in &paths {
             s.put_attrs(p, &row(&alice)).unwrap();

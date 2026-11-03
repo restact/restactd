@@ -47,8 +47,9 @@ Anonymous writes are `401` once auth is configured.
 
 ## Rules that bite (full semantics: references/objects.md)
 
-- **PUT merges, values are strings.** `{"count": "3"}` not `{"count": 3}`;
-  booleans come back as `"true"` — compare strings.
+- **PUT merges, values are typed.** `{"count": 3}` stores and returns a number
+  (I-JSON: finite, whole numbers within ±(2^53−1)); `"3"` stays a string.
+- **A `null` member removes a property; `""` does not.**
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).

@@ -7,7 +7,7 @@
 //! must not hold a store lock across a guest run, to avoid deadlock — see
 //! `ObjData` / `persist_object_data` in the parent module).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::auth::Principal;
 use crate::policy::{PropScope, PropertyDef};
@@ -26,18 +26,11 @@ pub(crate) enum Deny {
     Refused { code: String, detail: String },
 }
 
-/// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).
+/// `$`- and `@`-prefixed names are RESERVED (concepts.md §13, e.g. `$owner`).
 /// The host manages them; they are never readable or writable by a guest verb or
-/// a data-plane client, and never appear in an object's representation.
+/// a data-plane client, never declarable, and never appear in an object's
+/// representation. One rule for every path that reserves property names.
 pub(crate) fn is_reserved_property(name: &str) -> bool {
-    name.starts_with('$')
-}
-
-/// The names a verb's write capability (`set`, `set-at`, `set-at-if`) refuses:
-/// both reserved namespaces, `$` and `@`. The draft's Object Data Access text for
-/// `set-at` says the call refuses "the reserved (`@`/`$`) namespaces"; the data
-/// plane and the read paths reserve `$` only, so they keep `is_reserved_property`.
-pub(crate) fn is_reserved_write_name(name: &str) -> bool {
     name.starts_with('$') || name.starts_with('@')
 }
 
@@ -56,10 +49,10 @@ pub(crate) fn prop_read(
     props: &HashMap<String, PropertyDef>,
     principal: &Principal,
     owner: &str,
-    instance: &BTreeMap<String, String>,
-    shared: &BTreeMap<String, String>,
+    instance: &crate::store::Attrs,
+    shared: &crate::store::Attrs,
     name: &str,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     if is_reserved_property(name) {
         return None;
     }
@@ -86,12 +79,12 @@ pub(crate) fn prop_write_check(
     props: &HashMap<String, PropertyDef>,
     principal: &Principal,
     owner: &str,
-    instance: &BTreeMap<String, String>,
-    shared: &BTreeMap<String, String>,
+    instance: &crate::store::Attrs,
+    shared: &crate::store::Attrs,
     name: &str,
 ) -> Result<bool, Deny> {
-    if is_reserved_write_name(name) {
-        return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
+    if is_reserved_property(name) {
+        return Err(Deny::Forbidden(format!("'{name}' is in a reserved namespace")));
     }
     match props.get(name) {
         Some(p) => {
@@ -143,33 +136,32 @@ mod tests {
     #[test]
     fn reserved_property_detects_dollar_prefix() {
         assert!(is_reserved_property("$owner"));
-        assert!(!is_reserved_property("@x"));
-        assert!(is_reserved_write_name("@x") && is_reserved_write_name("$x") && !is_reserved_write_name("x"));
+        assert!(is_reserved_property("@x") && is_reserved_property("$x") && !is_reserved_property("x"));
         assert!(!is_reserved_property("owner"));
         assert!(!is_reserved_property("document"));
     }
 
     #[test]
     fn prop_read_honors_reserved_scope_and_acl() {
-        let mut instance = BTreeMap::new();
-        instance.insert("doc".to_string(), "hi".to_string());
-        instance.insert("$owner".to_string(), "alice".to_string());
-        let mut shared = BTreeMap::new();
-        shared.insert("count".to_string(), "5".to_string());
+        let mut instance = crate::store::Attrs::new();
+        instance.insert("doc".to_string(), serde_json::Value::from("hi".to_string()));
+        instance.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        let mut shared = crate::store::Attrs::new();
+        shared.insert("count".to_string(), serde_json::Value::from("5".to_string()));
         let anon = Principal::anonymous();
         let alice = Principal { subject: Some("alice".into()), ..Default::default() };
         let empty: HashMap<String, PropertyDef> = HashMap::new();
 
         // Undeclared instance property → public read.
-        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
         // Reserved system field → never readable.
         assert_eq!(prop_read(&empty, &alice, "alice", &instance, &shared, "$owner"), None);
         // Declared shared, public-read → reads the shared map.
         let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Owner));
-        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_deref(), Some("5"));
+        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_ref().and_then(|v| v.as_str()), Some("5"));
         // Declared read:owner → owner sees it, non-owner does not.
         let op = pmap(pdef("doc", PropScope::Instance, false, Subject::Owner, Subject::Owner));
-        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_ref().and_then(|v| v.as_str()), Some("hi"));
         assert_eq!(prop_read(&op, &anon, "alice", &instance, &shared, "doc"), None);
     }
 
@@ -177,27 +169,27 @@ mod tests {
     fn prop_read_falls_back_to_declared_default() {
         // ADR-0031: a declared property with no stored value reads its default;
         // a stored value (an override) shadows it; an undeclared property has none.
-        let instance: BTreeMap<String, String> = BTreeMap::new();
-        let shared: BTreeMap<String, String> = BTreeMap::new();
+        let instance: crate::store::Attrs = crate::store::Attrs::new();
+        let shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
         let mut withdef = pdef("aura", PropScope::Instance, false, Subject::Public, Subject::Public);
-        withdef.default = Some("an unremarkable aura".to_string());
+        withdef.default = Some(serde_json::json!("an unremarkable aura"));
         let p = pmap(withdef);
         // absent value -> the inherited default
         assert_eq!(
-            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_deref(),
+            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_ref().and_then(|v| v.as_str()),
             Some("an unremarkable aura")
         );
         // a stored value overrides the default
         let mut over = instance.clone();
-        over.insert("aura".to_string(), "a rosy glow".to_string());
+        over.insert("aura".to_string(), serde_json::Value::from("a rosy glow".to_string()));
         assert_eq!(
-            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_deref(),
+            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_ref().and_then(|v| v.as_str()),
             Some("a rosy glow")
         );
         // read-denied still returns None, never the default
         let mut secret = pdef("aura", PropScope::Instance, false, Subject::Owner, Subject::Owner);
-        secret.default = Some("hidden".to_string());
+        secret.default = Some(serde_json::json!("hidden"));
         assert_eq!(prop_read(&pmap(secret), &anon, "alice", &instance, &shared, "aura"), None);
         // undeclared property: no declaration, so no default
         let empty: HashMap<String, PropertyDef> = HashMap::new();
@@ -206,8 +198,8 @@ mod tests {
 
     #[test]
     fn prop_write_check_enforces_reserved_scope_acl_final() {
-        let instance: BTreeMap<String, String> = BTreeMap::new();
-        let mut shared: BTreeMap<String, String> = BTreeMap::new();
+        let instance: crate::store::Attrs = crate::store::Attrs::new();
+        let mut shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
         let empty: HashMap<String, PropertyDef> = HashMap::new();
 
@@ -223,7 +215,7 @@ mod tests {
         assert!(matches!(prop_write_check(&op, &anon, "alice", &instance, &shared, "k"), Err(Deny::Forbidden(_))));
         // final + already present → property-final.
         let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
-        shared.insert("once".to_string(), "set".to_string());
+        shared.insert("once".to_string(), serde_json::Value::from("set".to_string()));
         assert!(matches!(prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"), Err(Deny::PropertyFinal(_))));
     }
 }

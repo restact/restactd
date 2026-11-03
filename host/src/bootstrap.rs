@@ -101,6 +101,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -112,8 +113,8 @@ impl BootVerb {
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
-    /// (a grant is the capability the component declares AND the option), produces, description,
-    /// runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
+    /// (a grant is the capability the component declares AND the option), produces, description, the declared input/output
+    /// schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
     /// property. The times, the provenance of the version and the history ring are not compared.
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
         use crate::policy::render_subjects;
@@ -143,6 +144,8 @@ impl BootVerb {
             granted_llm,
             produces,
             description,
+            input_schema,
+            output_schema,
             source_sha256,
             data_properties,
             runs_as_owner,
@@ -174,6 +177,8 @@ impl BootVerb {
             && *granted_llm == llm
             && *produces == o.produces
             && *description == o.description
+            && input_schema.as_ref() == o.schemas.input.as_deref()
+            && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
             && *invoker_grant == o.invoker_grant
             && *paused == o.paused
@@ -192,7 +197,7 @@ impl BootVerb {
 /// One `docs/<stem>` object the bootstrap writes: the stem and the attributes exactly as stored.
 pub(crate) struct BootDoc {
     pub(crate) stem: String,
-    pub(crate) attrs: std::collections::BTreeMap<String, String>,
+    pub(crate) attrs: crate::store::Attrs,
 }
 
 /// The files and directories the bootstrap reads, each from the environment variable the server
@@ -306,8 +311,8 @@ impl BootPaths {
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
             let mut attrs = std::collections::BTreeMap::new();
             let title = doc_title(&content, stem);
-            attrs.insert("document".to_string(), content);
-            attrs.insert("title".to_string(), title);
+            attrs.insert("document".to_string(), content.into());
+            attrs.insert("title".to_string(), title.into());
             out.push(BootDoc { stem: (*stem).to_string(), attrs });
         }
         out.sort_by(|a, b| a.stem.cmp(&b.stem));
@@ -320,7 +325,7 @@ impl BootPaths {
 pub(crate) struct Seeds {
     /// Object path to the user attributes it is written with: a backing object holds none, a doc
     /// holds `{document, title}`.
-    pub(crate) objects: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    pub(crate) objects: std::collections::BTreeMap<String, crate::store::Attrs>,
     /// Canonical route to the bootstrap verb and the sha256 of its file's content.
     pub(crate) verbs: std::collections::BTreeMap<String, (BootVerb, String)>,
     /// Objects a bootstrap action verb is bound to by a `{id}` segment directly below them
@@ -714,6 +719,12 @@ mod tests {
         let mut r = rec.clone();
         r.description = Some("x".into());
         assert!(!v.matches_record("h", &r), "description");
+        let mut r = rec.clone();
+        r.input_schema = Some(serde_json::json!(true));
+        assert!(!v.matches_record("h", &r), "input schema");
+        let mut r = rec.clone();
+        r.output_schema = Some(serde_json::json!(true));
+        assert!(!v.matches_record("h", &r), "output schema");
         let mut r = rec.clone();
         r.deployed_by = Some("alice".into());
         assert!(!v.matches_record("h", &r), "deployer");

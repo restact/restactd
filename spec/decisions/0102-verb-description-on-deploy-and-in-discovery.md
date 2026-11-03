@@ -71,6 +71,8 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 
 ### D6 — Not provided
 
+> **Amended 2026-11-02 by [ADR-0137](0137-verb-schemas.md) (restactd#808).** Item one below, `inputSchema` in the descriptor, is now provided (with `outputSchema`) under the `verb-schemas` feature, and the schema change, plugin copies and bounded size it names as costs are accepted there. The rest of D6 stands.
+
 **`inputSchema` in the discovery descriptor.** Three reasons:
 - **It is a real schema change.** `$defs.verb` is `additionalProperties: false` and declares no input schema. A host that emitted one would fail every validator of the vendored schema — the plugins' `verify-discovery.sh` validates each whole descriptor against `$defs/verb` — until the schema, both plugin copies and `sources.lock` moved together.
 - **The need is already met.** The bridge resolves per-route input schemas from an OpenAPI document: `RESTACT_MCP_OPENAPI`, then the discovery-advertised `service.openapi` the host serves itself, then a probe. A host already merges an operator-supplied base document ([ADR-0055](0055-operator-supplied-openapi-base.md)).

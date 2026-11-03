@@ -8,8 +8,8 @@ wasm verb. No build step, no imports.
 ```js
 // JavaScript: function invoke(input)
 function invoke(input) {
-  const n = Number(obj.get("views") ?? "0") + 1;
-  obj.set("views", String(n));
+  const n = (obj.get("views") ?? 0) + 1;
+  obj.set("views", n);
   return { views: n };            // objects/arrays are JSON-stringified
 }
 ```
@@ -17,8 +17,8 @@ function invoke(input) {
 ```python
 # Python: def invoke(input)
 def invoke(input):
-    n = int(obj.get("count") or 0) + 1
-    obj.set("count", str(n))
+    n = (obj.get("count") or 0) + 1
+    obj.set("count", n)
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
 
@@ -30,9 +30,18 @@ def invoke(input):
 - The return value becomes the body: a string passes through;
   object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
   a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes.
-- **Object property values are strings.** `obj.get("count")` returns `"3"`,
-  not `3`; a boolean you stored is the string `"true"` — compare with
-  `=== "true"`, never truthiness. Convert explicitly on every read/write.
+- **Object property values are typed** (feature `typed-values`). `obj.get("count")`
+  returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
+  `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
+  as a value are refused (`invalid-input`; use `obj.remove`). Numbers are I-JSON
+  (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
+  A property written as a string (`"3"`) reads back as a string, so check the
+  type when a client may have written it. `setAtIf`/`set_at_if` `expected`
+  matches the stored form (text vs JSON never match across kinds); `null`/`None`
+  expected means absent. A Python tuple, set, bytes, date, class instance or
+  non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
+  `invalid-input`. **Redeploy every stored script verb after upgrading to
+  this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm.
@@ -51,6 +60,7 @@ invoker's rights.
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |

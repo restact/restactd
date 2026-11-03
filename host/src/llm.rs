@@ -69,7 +69,6 @@
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
 //!   is advertised by the host (`discovery.rs`) whenever the connector is available.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -576,7 +575,7 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
-    let connector_owner = ctx.object_owner(&req.connector).ok_or_else(|| {
+    let connector_owner = ctx.object_owner(&req.connector).filter(|o| o != crate::store::UNMATCHABLE_OWNER).ok_or_else(|| {
         EgressError::new(
             budget::BUDGET_UNCONFIGURED,
             format!(
@@ -848,10 +847,11 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
 /// `"llm"`, `provider` must be a registered/implemented row, `destination`
 /// is ADR-0094 D1's member reused verbatim, exactly one `secretRefs` entry
 /// with NO `splice` present (a typed connector MUST NOT carry one), and an
-/// optional `models`/`pathPrefixes`.
+/// optional `models`/`pathPrefixes`. Every host-read member fails closed on a
+/// non-string stored value (never read as absent).
 fn validate_llm_record(
     connector: &str,
-    record: &BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<LlmConnectorRecord, LlmError> {
     let invalid = |rule: &str, why: String| {
         EgressError::new(
@@ -859,7 +859,8 @@ fn validate_llm_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    match record.get("kind").map(String::as_str) {
+    let member = |key: &str, rule: &str| str_member(&invalid, record, key, rule);
+    match member("kind", "connector-kind")? {
         Some("llm") => {}
         Some(other) => {
             return Err(EgressError::new(
@@ -881,8 +882,7 @@ fn validate_llm_record(
         }
     }
     let destination = egress::parse_destination(connector, record)?;
-    let provider = record
-        .get("provider")
+    let provider = member("provider", "provider")?
         .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
     // Fix round 1 (I-3): D2's table and the LLM Providers registry's
     // own Notes (added by THIS commit) draw a two-arm distinction —
@@ -891,7 +891,7 @@ fn validate_llm_record(
     // has exactly one row, so every non-`anthropic-messages/v1` value is
     // UNREGISTERED, not merely unimplemented, and the wrong code was being
     // returned for it.
-    let Some(registered) = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider.as_str()) else {
+    let Some(registered) = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider) else {
         return Err(EgressError::new(
             egress::EGRESS_CONNECTOR_INVALID,
             format!(
@@ -954,17 +954,27 @@ fn validate_llm_record(
             ),
         ));
     }
-    let (models_default, models_allowed) = match record.get("models") {
+    let (models_default, models_allowed) = match member("models", "models")? {
         None => (None, None),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("models", "`models` is not JSON".into()))?;
-            let default = v.get("default").and_then(Value::as_str).map(str::to_string);
-            let allowed = v.get("allowed").and_then(Value::as_array).map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
+            let bad = |why: &str| invalid("models", why.into());
+            let v: Value = serde_json::from_str(raw).map_err(|_| bad("`models` is not JSON"))?;
+            let obj = v.as_object().ok_or_else(|| bad("`models` is not a JSON object"))?;
+            let default = match obj.get("default") {
+                None => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(bad("`models.default` is not a string")),
+            };
+            let allowed = match obj.get("allowed") {
+                None => None,
+                Some(Value::Array(arr)) => Some(
+                    arr.iter()
+                        .map(|x| x.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad("a `models.allowed` entry is not a string"))?,
+                ),
+                Some(_) => return Err(bad("`models.allowed` is not a JSON array")),
+            };
             (default, allowed)
         }
     };
@@ -984,17 +994,20 @@ fn validate_llm_record(
     // path segment); changing `request_path_ok` itself to close that would
     // touch every existing untyped-connector call site for a risk that is
     // specific to concatenation, not containment.
-    let path_prefix = record
-        .get("pathPrefixes")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| {
-            v.as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .map(|p| p.trim_end_matches('/').to_string())
-        .unwrap_or_default();
+    let path_prefix = match member("pathPrefixes", "path-prefixes")? {
+        None => String::new(),
+        Some(raw) => {
+            let v: Value = serde_json::from_str(raw)
+                .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
+            let bad = |why: &str| invalid("path-prefixes", why.into());
+            let arr = v.as_array().ok_or_else(|| bad("`pathPrefixes` is not a JSON array"))?;
+            let first = arr.first().ok_or_else(|| bad("`pathPrefixes` is an empty array"))?;
+            if arr.iter().any(|x| !x.is_string()) {
+                return Err(bad("a `pathPrefixes` entry is not a string"));
+            }
+            first.as_str().unwrap_or_default().trim_end_matches('/').to_string()
+        }
+    };
     if !path_prefix.is_empty() {
         if let Err(reason) = llm_path_prefix_ok(&path_prefix) {
             return Err(invalid(
@@ -1014,11 +1027,10 @@ fn validate_llm_record(
     // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
     // (`budget.rs`) validates the ROOT itself; this validator only rejects a
     // MALFORMED member, never resolves anything against the store.
-    let budget = record
-        .get("budget")
+    let budget = member("budget", "budget")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let meter_tier: u8 = match record.get("meterTier").map(String::as_str) {
+    let meter_tier: u8 = match member("meterTier", "meter-tier")? {
         None | Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
@@ -1029,7 +1041,7 @@ fn validate_llm_record(
             ))
         }
     };
-    let estimate_usd_micros_per_call = match record.get("estimateUsdMicrosPerCall") {
+    let estimate_usd_micros_per_call = match member("estimateUsdMicrosPerCall", "estimate-usd-micros-per-call")? {
         None if meter_tier == 0 => None,
         None => {
             return Err(invalid(
@@ -1048,7 +1060,7 @@ fn validate_llm_record(
             )
         })?),
     };
-    let pricing = match record.get("pricing") {
+    let pricing = match member("pricing", "pricing")? {
         None if meter_tier < 2 => None,
         None => {
             return Err(invalid(
@@ -1094,11 +1106,25 @@ fn validate_llm_record(
     })
 }
 
+/// A host-read record member as a string: absent is `None`, a non-string is refused.
+fn str_member<'a>(
+    invalid: &impl Fn(&str, String) -> LlmError,
+    record: &'a crate::store::Attrs,
+    key: &str,
+    rule: &str,
+) -> Result<Option<&'a str>, LlmError> {
+    match record.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(invalid(rule, format!("`{key}` is not a string"))),
+    }
+}
+
 fn parse_secret_refs(
     invalid: &impl Fn(&str, String) -> LlmError,
-    record: &BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<Vec<String>, LlmError> {
-    match record.get("secretRefs") {
+    match str_member(invalid, record, "secretRefs", "secret-refs")? {
         None => Ok(Vec::new()),
         Some(raw) => {
             let v: Value = serde_json::from_str(raw)
@@ -1298,6 +1324,7 @@ fn parse_anthropic_response(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::AttrsExt;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
@@ -1493,41 +1520,40 @@ mod tests {
     /// owner-only `$policy`, `kind:"llm"`, a registered `provider`, one
     /// `secretRefs` entry (NO `splice`), and `models` — with `extra` merged
     /// over it.
-    fn llm_connector(port: u16, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn llm_connector(port: u16, extra: &[(&str, &str)]) -> crate::store::Attrs {
         let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("kind".to_string(), "llm".to_string());
-        m.insert("provider".to_string(), ANTHROPIC_MESSAGES_V1.to_string());
-        m.insert("destination".to_string(), destination);
-        m.insert("secretRefs".to_string(), format!(r#"["{SECRET}"]"#));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+        m.insert("provider".to_string(), serde_json::Value::from(ANTHROPIC_MESSAGES_V1.to_string()));
+        m.insert("destination".to_string(), serde_json::Value::from(destination));
+        m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{SECRET}"]"#)));
         m.insert(
             "models".to_string(),
-            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-                .to_string(),
-        );
+            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
+                .to_string()),);
         // I-4: D2 requires SOME `budget` member present (an
         // object PATH). The real budget plane reads PAST presence —
         // reserve/reconcile/release resolve this path's state — so the
         // fixture now names a real budget root every test's state seeds,
         // not a fixed placeholder no code reads past.
-        m.insert("budget".to_string(), BUDGET.to_string());
+        m.insert("budget".to_string(), serde_json::Value::from(BUDGET.to_string()));
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
     }
 
-    fn secret_obj() -> BTreeMap<String, String> {
+    fn secret_obj() -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("connectors".to_string(), serde_json::Value::from(format!(r#"["{CONN}"]"#)));
         m
     }
 
@@ -1536,14 +1562,13 @@ mod tests {
     /// ceilings configured (so no test here hits `budget-exhausted` unless it
     /// seeds one itself — that matrix lives in `budget::tests` and this
     /// module's own D6 integration tests).
-    fn budget_state() -> BTreeMap<String, String> {
+    fn budget_state() -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
         m.insert(
             "totals".to_string(),
-            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
         m
     }
 
@@ -1579,17 +1604,21 @@ mod tests {
         connector_extra: &[(&str, &str)],
         budget_extra: &[(&str, &str)],
     ) -> Arc<WasmtimeExecutor> {
+        executor_over(llm_connector(port, connector_extra), budget_extra)
+    }
+
+    /// [`executor_with_budget`] over an already-built connector record, so a
+    /// test can store a member as a NON-string `Value`.
+    fn executor_over(connector: crate::store::Attrs, budget_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
         let store = Arc::new(MemStore::new());
-        store
-            .put_attrs(CONN, &llm_connector(port, connector_extra))
-            .expect("seed connector");
+        store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut budget = budget_state();
         for (k, v) in budget_extra {
             if v.is_empty() {
                 budget.remove(*k);
             } else {
-                budget.insert((*k).to_string(), (*v).to_string());
+                budget.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         store
@@ -1703,7 +1732,7 @@ mod tests {
         let listener = Listener::start(ok_reply(r#"{}"#));
         let store = Arc::new(MemStore::new());
         let mut connector = llm_connector(listener.port(), &[]);
-        connector.insert("secretRefs".to_string(), format!(r#"["{secret_path}"]"#));
+        connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{secret_path}"]"#)));
         store.put_attrs(CONN, &connector).expect("seed connector");
         store
             .put_attrs(&secret_path, &secret_obj())
@@ -2075,6 +2104,17 @@ mod tests {
         assert!(listener.requests().is_empty());
     }
 
+    /// Refs restactd#825: an ABSENT `kind` keeps the mismatch code; only a
+    /// non-string one takes the invalid-record code.
+    #[test]
+    fn a_connector_with_no_kind_is_a_kind_mismatch() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("kind", "")]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, CONNECTOR_KIND_MISMATCH);
+        assert!(listener.requests().is_empty());
+    }
+
     #[test]
     fn a_connector_of_the_wrong_kind_is_refused() {
         let listener = Listener::start(ok_reply(r#"{}"#));
@@ -2119,7 +2159,7 @@ mod tests {
         let listener = Listener::start(ok_reply(r#"{}"#));
         let store = Arc::new(MemStore::new());
         let mut connector = llm_connector(listener.port(), &[]);
-        connector.insert("budget".to_string(), String::new());
+        connector.insert("budget".to_string(), serde_json::Value::from(String::new()));
         store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -2233,6 +2273,157 @@ mod tests {
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
         assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
         assert!(listener.requests().is_empty());
+    }
+
+    /// Runs `complete` against a connector with `key` overridden by `value`
+    /// (any JSON type) and returns the refusal, asserting nothing was sent.
+    fn refusal_for_member(key: &str, value: serde_json::Value) -> egress::EgressError {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let mut rec = llm_connector(listener.port(), &[]);
+        rec.insert(key.to_string(), value);
+        let exec = executor_over(rec, &[]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err(&format!("`{key}` stored as a non-string must refuse"));
+        assert!(listener.requests().is_empty(), "`{key}`: a refused record must never reach the network");
+        err
+    }
+
+    /// A non-string `pathPrefixes` fails closed instead of reading as "no prefix".
+    /// Refs restactd#825
+    #[test]
+    fn a_non_string_path_prefixes_member_is_refused() {
+        for v in [serde_json::json!(["/base"]), serde_json::json!(7)] {
+            let err = refusal_for_member("pathPrefixes", v.clone());
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
+            assert!(err.detail.contains("`pathPrefixes` is not a string"), "for {v}: {}", err.detail);
+            assert!(err.detail.contains("; rule path-prefixes"), "for {v}: {}", err.detail);
+        }
+    }
+
+    /// An unparseable `pathPrefixes` string fails closed instead of reading as "no prefix".
+    /// Refs restactd#825
+    #[test]
+    fn an_unparseable_path_prefixes_member_is_refused() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", "not json")]);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
+        assert!(err.detail.contains("`pathPrefixes` is not JSON"), "{}", err.detail);
+        assert!(listener.requests().is_empty());
+    }
+
+    /// Every record member the host reads refuses a non-string stored value.
+    /// Refs restactd#825
+    #[test]
+    fn a_non_string_record_member_is_refused() {
+        for key in ["models", "budget", "meterTier", "estimateUsdMicrosPerCall", "pricing", "secretRefs", "provider", "kind"] {
+            for v in [serde_json::json!(1), serde_json::json!({})] {
+                let err = refusal_for_member(key, v.clone());
+                assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "`{key}` = {v}: {}", err.detail);
+                assert!(
+                    err.detail.contains(&format!("`{key}` is not a string")),
+                    "`{key}` = {v}: {}",
+                    err.detail
+                );
+            }
+        }
+    }
+
+    /// `models` that parses but is not an object, `allowed` that is not an
+    /// array, and a non-string `allowed`/`default` entry all refuse instead of
+    /// reading as absent or silently dropping the entry.
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_models_member_is_refused() {
+        for raw in [
+            r#"[]"#,
+            r#""claude-3-opus""#,
+            r#"7"#,
+            r#"null"#,
+            r#"{"allowed":"claude-3-opus"}"#,
+            r#"{"allowed":{"a":"b"}}"#,
+            r#"{"allowed":["claude-3-opus",7]}"#,
+            r#"{"allowed":[null]}"#,
+            r#"{"default":5,"allowed":["claude-3-opus"]}"#,
+        ] {
+            let err = refusal_for_member("models", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
+            assert!(err.detail.contains("; rule models"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// `allowed` as a bare string used to read as "no allow-list" (any model);
+    /// a request for a model outside the intended list must now be refused.
+    /// Refs restactd#832
+    #[test]
+    fn a_string_allowed_list_does_not_open_every_model() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("models", r#"{"default":"m","allowed":"m"}"#)]);
+        let mut r = req(one_message());
+        r.model = Some("other-model".to_string());
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, r).expect_err("must refuse");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{}", err.detail);
+        assert!(err.detail.contains("; rule models"), "{}", err.detail);
+        assert!(listener.requests().is_empty());
+    }
+
+    /// `pathPrefixes` that parses but is not an array, is empty, or whose first
+    /// entry is not a string refuses (it used to read as "no prefix").
+    /// Refs restactd#832
+    #[test]
+    fn a_wrongly_shaped_path_prefixes_member_is_refused() {
+        for (raw, why) in [
+            (r#""/base""#, "`pathPrefixes` is not a JSON array"),
+            (r#"{"a":"/base"}"#, "`pathPrefixes` is not a JSON array"),
+            (r#"7"#, "`pathPrefixes` is not a JSON array"),
+            (r#"null"#, "`pathPrefixes` is not a JSON array"),
+            (r#"[]"#, "`pathPrefixes` is an empty array"),
+            (r#"[7]"#, "a `pathPrefixes` entry is not a string"),
+            (r#"[null,"/base"]"#, "a `pathPrefixes` entry is not a string"),
+        ] {
+            let err = refusal_for_member("pathPrefixes", serde_json::json!(raw));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{raw}");
+            assert!(err.detail.contains("; rule path-prefixes"), "{raw}: {}", err.detail);
+            assert!(err.detail.contains(why), "{raw}: {}", err.detail);
+        }
+    }
+
+    /// Control for #832: well-shaped `models` and `pathPrefixes` still complete.
+    /// Refs restactd#832
+    #[test]
+    fn well_shaped_models_and_path_prefixes_still_validate() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", r#"["/base"]"#)]);
+        let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
+    }
+
+    /// A non-string `destination` is refused as such, not as "no `destination`
+    /// member" (shared `parse_destination`, reached by the typed connector).
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_destination_is_refused_as_not_a_string() {
+        for v in [serde_json::json!(5), serde_json::json!({"host":"localhost","port":"9","tls":"required"})] {
+            let err = refusal_for_member("destination", v.clone());
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
+            assert!(err.detail.contains("`destination` is not a string"), "for {v}: {}", err.detail);
+        }
+    }
+
+    /// Control: the unmodified all-string fixture still completes, so the
+    /// refusals above are about the member's type and nothing else.
+    /// Refs restactd#825
+    #[test]
+    fn an_all_string_record_still_validates() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[]);
+        let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
     }
 
     // ---- (5) function-frame refusal — the pure precedence check -----------
@@ -2427,7 +2618,7 @@ mod tests {
     // ---- (D6) the budget plane, end to end through a real stub -------------
     // ---- (ADR-0095 amendment §8) -----------------------------------
 
-    fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> BTreeMap<String, String> {
+    fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> crate::store::Attrs {
         exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice())
             .expect("ledger row exists")
     }
@@ -2436,7 +2627,7 @@ mod tests {
         let attrs = exec
             .object_get(&format!("{BUDGET}/state"), &alice())
             .expect("state readable");
-        serde_json::from_str(attrs.get("totals").expect("totals present")).expect("totals parses")
+        serde_json::from_str(attrs.str_of("totals").expect("totals present")).expect("totals parses")
     }
 
     /// A connector with no `budget` at all refuses `budget-unconfigured`
@@ -2527,7 +2718,7 @@ mod tests {
         let exec = executor_with(listener.port(), &[]);
         complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("principal").map(String::as_str), Some("bob"));
+        assert_eq!(row.str_of("principal"), Some("bob"));
         let totals = budget_totals(&exec);
         let by_subject = totals.get("bySubject").and_then(Value::as_object).expect("bySubject");
         assert_eq!(
@@ -2551,7 +2742,7 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 0);
         assert!(resp.usage.estimated_usd_micros.is_none());
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"));
+        assert_eq!(row.str_of("usdMicros"), Some("0"));
     }
 
     /// Tier 1: the response reports the connector's own conservative
@@ -2569,8 +2760,8 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 1);
         assert_eq!(resp.usage.estimated_usd_micros, Some(777));
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("777"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row.str_of("usdMicros"), Some("777"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
     }
 
     /// Tier 2 with a real usage block: the response reports the RECONCILED
@@ -2601,10 +2792,10 @@ mod tests {
         assert_eq!(resp.usage.estimated_usd_micros, Some(expected as u64));
         assert_ne!(expected, 1000, "the reconciled figure must differ from the pre-send estimate");
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some(expected.to_string().as_str()));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("false"));
-        assert_eq!(row.get("cacheState").map(String::as_str), Some("warm"));
-        assert_eq!(row.get("inputTokens").map(String::as_str), Some("100"));
+        assert_eq!(row.str_of("usdMicros"), Some(expected.to_string().as_str()));
+        assert_eq!(row.str_of("estimate"), Some("false"));
+        assert_eq!(row.str_of("cacheState"), Some("warm"));
+        assert_eq!(row.str_of("inputTokens"), Some("100"));
     }
 
     /// Tier 2 with NO usage block in the response: reconciles at the
@@ -2630,8 +2821,8 @@ mod tests {
         assert_eq!(resp.usage.meter_tier, 2);
         assert_eq!(resp.usage.estimated_usd_micros, Some(555));
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("555"));
-        assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row.str_of("usdMicros"), Some("555"));
+        assert_eq!(row.str_of("estimate"), Some("true"));
     }
 
     /// A post-send failure (an upstream error status) still reconciles — at
@@ -2648,7 +2839,7 @@ mod tests {
             .expect_err("5xx refuses");
         assert_eq!(err.code, LLM_UPSTREAM_ERROR);
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("321"));
+        assert_eq!(row.str_of("usdMicros"), Some("321"));
         assert!(row.contains_key("reconciledAt"), "reconciled, not left open for the fold");
         let totals = budget_totals(&exec);
         assert_eq!(
@@ -2730,9 +2921,9 @@ mod tests {
             "the release decremented calls too — no call ever happened"
         );
         let row = budget_row(&exec, 1);
-        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"), "the row is released, not billed at the estimate");
-        assert_eq!(row.get("released").map(String::as_str), Some("true"));
-        assert_eq!(row.get("calls").map(String::as_str), Some("0"), "m-2: the row must agree with totals.calls");
+        assert_eq!(row.str_of("usdMicros"), Some("0"), "the row is released, not billed at the estimate");
+        assert_eq!(row.str_of("released"), Some("true"));
+        assert_eq!(row.str_of("calls"), Some("0"), "m-2: the row must agree with totals.calls");
         // I-4: a released row's terminal timestamp is
         // `releasedAt`, distinct from a real reconcile's `reconciledAt`.
         assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");

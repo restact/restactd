@@ -250,7 +250,7 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1
 # invalid-component, like any malformed upload. The probe is the wat-compiled
 # binary of `(component (core module (func (result anyref) unreachable)))`,
 # embedded base64 so the check needs no toolchain at run time.
-GC_PROBE="$(mktemp)"
+GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
 check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
@@ -417,6 +417,11 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  # Typed property values (ADR-0136, #816). Also the D8 redeploy cell: a JS verb deployed on THIS host
+  # runs on the current runner. obj.set(k, 5) stores a typed number (it threw before), obj.get returns the number.
+  check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
+  check_body "js obj.set(5)/get round trips a number" '["number",5]' -X POST --data x "$B/v1/jtv/1:rt"
+  check_body "js typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/jtv/1"
   check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
   check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
   check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript&$WALL"
@@ -522,6 +527,12 @@ if [ -f "$PYRUNNER" ]; then
   check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
   check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&$WALL"
   check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
+  # Typed property values (ADR-0136, #816): an int crosses as json, so obj.get returns an int; before, obj.set(k, 5) stored "".
+  check_code "deploy py typed round trip (ADR-0136)" 201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set("n", 5)
+    return {"n": obj.get("n"), "int": isinstance(obj.get("n"), int)}' "$B/v1/modules?verb=ptv/{id}:rt&kind=action&lang=text/x-python&$WALL"
+  check_body "py obj.set(5)/get round trips an int" '{"n":5,"int":true}' -X POST --data x "$B/v1/ptv/1:rt"
+  check_body "py typed number is stored typed (data plane shows 5, not \"5\")" '"n":5' "$B/v1/ptv/1"
   check_header "GET :code default is Python source"  "text/x-python"    "$B/v1/pyt:echo/code"
   check_header "GET :code Accept wasm is component"  "application/wasm" -H 'Accept: application/wasm' "$B/v1/pyt:echo/code"
   check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python&$WALL"
@@ -600,8 +611,27 @@ say "Object data plane (the noun; ADR-0023, feature data-plane)"
 check_code "PUT object data -> 204"        204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
 check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
-check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
+# Typed property values (ADR-0136, feature typed-values): a non-string member keeps its JSON type.
+check_body "discovery advertises typed-values"     '"typed-values"' -X GET "$B/.well-known/restact"
+check_code "PUT typed members -> 204"              204 -X PUT -H "$JA" -d '{"n":5,"b":true,"a":[1,"x"],"s":"str"}' "$B/v1/things/2"
+check_body "typed GET: number stays a number"      '"n":5,' -X GET "$B/v1/things/2"
+check_body "typed GET: array/bool keep their types" '"a":[1,"x"]' -X GET "$B/v1/things/2"
+check_code "PUT integer beyond 2^53-1 -> 400"      400 -X PUT -H "$JA" -d '{"n":9007199254740993}' "$B/v1/things/3x"
+check_code "refused typed PUT stored nothing"      404 -X GET "$B/v1/things/3x"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
+# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is a typed value (typed-values).
+check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
+check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
+check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
+check_body "null rule: a was set"                  '"a":"9"' -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: b is removed"              '"b"'     -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: no null is stored"         'null'    -X GET "$B/v1/nullrule/1"
+check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"nope":null}' "$B/v1/nullrule/1"
+check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
+check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
+check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
+check_code "PUT non-null non-string is a typed value" 204 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
+check_body "a typed member replaced a"             '"a":1' -X GET "$B/v1/nullrule/1"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 # Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
 # Anonymous owns things/1, so it is the manager and reads the effective $policy;
@@ -738,6 +768,20 @@ check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name"
 # documented exceptions $policy (ADR-0031) and $owner, which since ADR-0111 may only
 # RESTATE the current owner (ownership is fixed; it can never be assigned).
 check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$created":"now"}' "$B/v1/things/1"
+# The `@` prefix is reserved the same way: refused 400 invalid-input, null included (a null member
+# would otherwise be a removal), the whole PUT refused, and nothing created or changed.
+check_code 'data-plane PUT @reserved -> 400'          400 -gX PUT -H "$JA" -d '{"@x":"v"}' "$B/v1/atres/new"
+check_body 'data-plane PUT @reserved is invalid-input' 'invalid-input' -gX PUT -H "$JA" -d '{"@x":"v"}' "$B/v1/atres/new"
+check_code 'data-plane PUT @reserved null -> 400'     400 -gX PUT -H "$JA" -d '{"@x":null}' "$B/v1/atres/new"
+check_code 'refused @ PUT created nothing -> 404'     404 -gX GET "$B/v1/atres/new"
+check_code 'create atres/1 (ordinary member)'         204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/atres/1"
+check_code 'ordinary + @ member refuses the whole PUT' 400 -gX PUT -H "$JA" -d '{"k":"changed","@x":"v"}' "$B/v1/atres/1"
+check_body 'refused mixed PUT changed nothing'        '"k":"v"' -gX GET "$B/v1/atres/1"
+check_code 'ordinary + @ null member -> 400'          400 -gX PUT -H "$JA" -d '{"k":null,"@x":null}' "$B/v1/atres/1"
+check_body 'refused null PUT removed nothing'         '"k":"v"' -gX GET "$B/v1/atres/1"
+check_code 'a non-leading @ stays an ordinary name'   204 -gX PUT -H "$JA" -d '{"a@b":"1"}' "$B/v1/atres/2"
+check_code 'declare @x on confl:a -> 400'             400 -gX PUT -H "$JA" -d '[{"name":"@x"}]' "$B/v1/confl:a/props"
+check_code 'declare $x on confl:a -> 400 (control)'   400 -gX PUT -H "$JA" -d '[{"name":"$x"}]' "$B/v1/confl:a/props"
 # Dedicated object, so a failure here can't lock anonymous out elsewhere.
 check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
@@ -894,6 +938,16 @@ check_body "discovery advertises openapi-document"   '"openapi-document"'       
 check_body "GET /openapi.json is OpenAPI 3.1"        '"openapi":"3.1.0"'         "$B/openapi.json"
 check_body "openapi paths list a deployed verb"      '"/v1/text:wc2"'            "$B/openapi.json"
 check_body "openapi operation carries x-restact-verb" '"x-restact-verb"'         "$B/openapi.json"
+# Verb schemas (ADR-0137, restact#808): token, declare -> discovery -> /openapi.json, malformed -> 400.
+check_body "discovery advertises verb-schemas"       '"verb-schemas"'            "$B/.well-known/restact"
+check_code "deploy with input_schema"                201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=schemasmoke:v&kind=function&$WALL&input_schema=%7B%22type%22%3A%22object%22%2C%22properties%22%3A%7B%22n%22%3A%7B%22type%22%3A%22integer%22%7D%7D%7D"
+check_json "discovery entry inputSchema equals the declared value" \
+  "next(v['verb'] for v in d['verbs'] if v['route'] == 'schemasmoke:v').get('inputSchema') == {'type':'object','properties':{'n':{'type':'integer'}}}" \
+  "$B/.well-known/restact"
+check_json "openapi operation body schema \$refs the declared schema (properties.n integer)" \
+  "d['components']['schemas'][d['paths']['/v1/schemasmoke:v']['get']['requestBody']['content']['application/json']['schema']['\$ref'].rsplit('/',1)[-1]]['properties']['n'] == {'type':'integer'}" \
+  "$B/openapi.json"
+check_code "malformed input_schema -> 400"           400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=schemasmokebad:v&kind=function&$WALL&input_schema=%7B"
 OAPI_ETAG="$(curl -gs -o /dev/null -D - "$B/openapi.json" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
 check_code "openapi.json If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $OAPI_ETAG" "$B/openapi.json"
 # Operator-supplied OpenAPI base merge (ADR-0055): the host was started with

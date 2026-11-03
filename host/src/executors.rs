@@ -42,7 +42,7 @@ pub enum ObjectRepr {
     /// A content-addressed binary value (`$blob`) — `(content_type, bytes)`.
     Binary { content_type: String, bytes: Vec<u8> },
     /// The caller-readable JSON properties (per-property ACL applied).
-    Json(std::collections::BTreeMap<String, String>),
+    Json(crate::store::Attrs),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
     /// The object store failed (own record unreadable, or the governing-policy
@@ -337,7 +337,7 @@ pub trait Executor: Send + Sync {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<std::collections::BTreeMap<String, String>>;
+    ) -> Option<crate::store::Attrs>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
@@ -354,23 +354,22 @@ pub trait Executor: Send + Sync {
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
-    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
-    /// The default ignores the origin (never more permissive).
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided,
+    /// and which may name properties to remove (`removals`, the `null` members of the body;
+    /// feature `put-null-removes`).
     fn object_put_origin(
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put(object_path, principal, incoming, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
@@ -465,7 +464,7 @@ pub trait Executor: Send + Sync {
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,
-        attrs: &std::collections::BTreeMap<String, String>,
+        attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> bool;
 
@@ -486,7 +485,8 @@ pub trait Executor: Send + Sync {
         }
     }
 
-    /// The object's owner (`$owner`), or `None` if unset / no data. Host-side ACL
+    /// The object's owner (`$owner`), or `None` if unset / no data, or
+    /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
     fn object_owner(&self, object_path: &str) -> Option<String>;
 
@@ -604,7 +604,7 @@ pub trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: std::collections::BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError>;
 
@@ -614,7 +614,7 @@ pub trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: std::collections::BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {

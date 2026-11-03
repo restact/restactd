@@ -47,7 +47,7 @@ path doesn't count, and neither does "safe" without an argument.
   amendment>`, or `object: <rationale you are prepared to sustain>`. Never abstain; never vote
   outside your competence without saying which parts you weighed lightly.
 - **You recommend, never enact.** A change to the REST:ACT standard (the draft, `wit/`, the
-  x-restact schema, a registry) or to an accepted ADR is a recommendation routed to Chris per
+  x-restact schema, a registry) or to an accepted ADR is a recommendation routed to a maintainer per
   CLAUDE.md — the board cannot authorize it.
 - Write to the exact path the brief names, follow its template, and return only a ≤10-line
   summary — the file is the deliverable.

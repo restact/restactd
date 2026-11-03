@@ -21,7 +21,7 @@ impl Guest for Component {
         // observable. The hook runs under registrant authority (the hook verb's
         // owner), so `set-at` can only write where that OWNER could — never the
         // triggering caller; the hook is never a confused deputy.
-        object::set_at("hooklog", "last", &event)
+        object::set_at("hooklog", "last", &object::PropertyValue::Text(event))
             .map_err(|e| InvocationError { code: e.code, message: e.message })?;
         Ok(b"ok".to_vec())
     }

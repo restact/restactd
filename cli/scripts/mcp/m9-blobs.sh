@@ -38,7 +38,7 @@ make_png() { { printf '\x89PNG\r\n\x1a\n\x00\xff\xfe'; head -c "$2" /dev/urandom
 
 run_roundtrip_round() {
   say "M9 task 4 — a PNG round-trips byte-identically with Content-Type and ETag"
-  FILE_ROOT=$(mktemp -d)
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
   make_png "$FILE_ROOT/logo.png" 5000
   mkdir "$FILE_ROOT/dl"
@@ -145,7 +145,7 @@ run_roundtrip_round() {
 
 run_cap_round() {
   say "M9 task 4 — RESTACT_MCP_MAX_BLOB_BYTES refuses locally; the host's 413 surfaces"
-  FILE_ROOT=$(mktemp -d)
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
   head -c 500 /dev/urandom >"$FILE_ROOT/ok.bin"
   head -c 2000 /dev/urandom >"$FILE_ROOT/over.bin"
@@ -177,8 +177,8 @@ run_cap_round() {
 
 run_confinement_round() {
   say "M9 task 4 — root escapes and facet paths are refused before anything reaches the host"
-  FILE_ROOT=$(mktemp -d)
-  OUTSIDE=$(mktemp -d)
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
+  OUTSIDE=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || exit 1
   make_png "$FILE_ROOT/logo.png" 200
   echo "secret" >"$OUTSIDE/secret.txt"
@@ -225,7 +225,7 @@ run_confinement_round() {
 
 run_gating_round() {
   say "M9 task 4 — gates: no root means no blob tools; data writes off means no put_blob"
-  FILE_ROOT=$(mktemp -d)
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || exit 1
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'

@@ -1035,7 +1035,7 @@ impl Executor for ProcessExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
+    ) -> Option<crate::store::Attrs> {
         self.inner.object_get(object_path, principal)
     }
     fn object_get_repr(
@@ -1051,7 +1051,7 @@ impl Executor for ProcessExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming, pre)
@@ -1060,11 +1060,12 @@ impl Executor for ProcessExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
+        incoming: crate::store::Attrs,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put_origin(object_path, principal, incoming, pre, origin)
+        self.inner.object_put_origin(object_path, principal, incoming, removals, pre, origin)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -1074,7 +1075,7 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: std::collections::BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(object_path, principal, value, other, pre)
@@ -1084,7 +1085,7 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: std::collections::BTreeMap<String, String>,
+        other: crate::store::Attrs,
         pre: &crate::Preconditions,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
@@ -1167,7 +1168,7 @@ impl Executor for ProcessExecutor {
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,
-        attrs: &std::collections::BTreeMap<String, String>,
+        attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> bool {
         // A policy check over a caller-supplied snapshot, not verb execution — safe
@@ -1484,6 +1485,7 @@ mod tests {
             grant_llm: true,
             produces: Some("text/plain".to_string()),
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -1851,11 +1853,11 @@ mod tests {
 
         // Data plane delegations.
         let mut attrs = BTreeMap::new();
-        attrs.insert("greeting".to_string(), "hi".to_string());
+        attrs.insert("greeting".to_string(), serde_json::Value::from("hi".to_string()));
         let anon = Principal::anonymous();
         pe.object_put("peobj/1", &anon, attrs, None).expect("object_put");
         let got = pe.object_get("peobj/1", &anon).expect("object_get");
-        assert_eq!(got.get("greeting").map(String::as_str), Some("hi"));
+        assert_eq!(got.get("greeting").and_then(|v| v.as_str()), Some("hi"));
 
         // Quota delegations (no caps configured → never exceeded).
         assert!(pe.quota_exceeded("anonymous").is_none());
@@ -2136,11 +2138,10 @@ mod tests {
         let (alice, bob, carol) = (who("alice"), who("bob"), who("carol"));
         let put_ws = |read: &str| {
             let mut attrs = BTreeMap::new();
-            attrs.insert("n".to_string(), "1".to_string());
+            attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
             attrs.insert(
                 "$policy".to_string(),
-                format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#),
-            );
+                serde_json::Value::from(format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#)),);
             pe.object_put("prw/ws", &alice, attrs, None).expect("object_put prw/ws");
         };
         put_ws(r#"["owner","sub:bob"]"#);
@@ -2254,6 +2255,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
@@ -2311,49 +2313,43 @@ mod tests {
         // it names — seeded directly into the shared store, mirroring
         // `llm.rs`'s own `llm_connector`/`secret_obj` test fixtures.
         let mut connector = BTreeMap::new();
-        connector.insert("$owner".to_string(), "alice".to_string());
+        connector.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         connector.insert(
             "$policy".to_string(),
-            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-        );
-        connector.insert("kind".to_string(), "llm".to_string());
-        connector.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+        connector.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+        connector.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
         connector.insert(
             "destination".to_string(),
-            format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port()),
-        );
-        connector.insert("secretRefs".to_string(), r#"["ws/1/secrets/key"]"#.to_string());
+            serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port())),);
+        connector.insert("secretRefs".to_string(), serde_json::Value::from(r#"["ws/1/secrets/key"]"#.to_string()));
         connector.insert(
             "models".to_string(),
-            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string()),);
         // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c
         // (rebased onto here) refuses a budget-less connector before it ever
         // reaches D7's worker check — a `budget` member (and its paired
         // `<budget>/state`, seeded below) is required so this test still
         // exercises D7, not `budget-unconfigured`. Same shape as
         // `http_tests.rs`'s `llm_connector_attrs`/`llm_budget_state_attrs`.
-        connector.insert("budget".to_string(), "ws/1/budget".to_string());
+        connector.insert("budget".to_string(), serde_json::Value::from("ws/1/budget".to_string()));
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
             .expect("seed connector");
         let mut secret = BTreeMap::new();
-        secret.insert("$owner".to_string(), "alice".to_string());
+        secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         secret.insert(
             "$policy".to_string(),
-            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-        );
-        secret.insert("connectors".to_string(), r#"["ws/1/connectors/anthropic"]"#.to_string());
+            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+        secret.insert("connectors".to_string(), serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()));
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
         let mut budget = BTreeMap::new();
-        budget.insert("$owner".to_string(), "alice".to_string());
+        budget.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         budget.insert(
             "$policy".to_string(),
-            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
         budget.insert(
             "totals".to_string(),
-            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
-        );
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
             .expect("seed budget state");
 
@@ -3005,6 +3001,7 @@ mod tests {
             paused: false,
             deployed_by: None,
             description: None,
+            schemas: Default::default(),
             stamp: Default::default(),
         }
     }

@@ -1290,7 +1290,7 @@ Multi-host addressing is `deploy_verb`'s convention verbatim: an optional `host`
 (enum-constrained, defaults to the first configured host) that only exists in multi-host mode,
 resolved by the same `resolve_host` with the same invalid-params-naming-valid-hosts refusal.
 Bearer propagation is the same `with_bearer` threading every host call gets. Success and problem
-shaping are byte-identical to the dynamic tools — the success path now shares one helper
+shaping are identical to the dynamic tools (apart from D29's declared-object-outputSchema check) — the success path now shares one helper
 (`tools::json_success_result`, the renamed M7 `data_read_result`) with `call_tool`'s dynamic arm
 and the data-plane reads, and a REST:ACT problem becomes the same `isError: true` tool error with
 the problem document as structured content (status included), per M0's posture. Annotations:
@@ -1401,7 +1401,7 @@ bound. An overrun is a **tool** error that says it timed out (`host::RequestTime
 an agent must tell "slow" from "broken".
 
 **Compact output.** `tools::json_success_result` emits exactly one `TextContent` holding the minified
-body, plus `structuredContent` (MCP's backwards-compatibility SHOULD for structured output). The
+body, plus `structuredContent` when that body is a JSON object (MCP's backwards-compatibility SHOULD for structured output; a string, array or number body carries none, D29). The
 pretty-printed copy was deleted: an agent paid for every duplicated byte. M0-M8's suites assert on
 `structuredContent`, so none needed a text-shape edit.
 
@@ -1707,6 +1707,46 @@ invocation tree, and then in its own words (restact#266), so a verb that merely 
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
 receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
 (never the verb's text, and no route).
+
+### D29 — verb-declared schemas: descriptor first, a wrapper for non-object input (ADR-0137 D8, restactd#808)
+
+A verb's own `inputSchema`/`outputSchema` (feature `verb-schemas`) is read from the discovery
+descriptor, which `tools/list` re-fetches every time, so it covers a verb deployed after the bridge
+started (the forge loop). Precedence is **per half**: the descriptor's schema, else the OpenAPI
+chain, else permissive. A declared half never consults the OpenAPI chain, even when it yields no
+MCP schema.
+
+- **Input.** A root whose `type` is exactly `"object"` is the tool's `inputSchema` verbatim (plus
+  the `__path` merge on a templated route). Anything else (`true`/`false`, another type, a `type`
+  array, no `type`) is wrapped as `{"type":"object","properties":{"input":S'},"required":["input"],
+  "additionalProperties":false}`, because MCP tool arguments are always an object. `S'` is `S` with
+  every `$ref` of the form `#...` prefixed by `/properties/input`. The host's profile (no `$id`, no
+  anchors, refs resolving to subschema positions) makes that mechanical; the bridge visits only
+  schema positions (same keyword table as the host), so `const`/`enum`/`default` data is untouched.
+- **Dispatch.** `CatalogEntry.wrapped_input` marks a wrapped tool. The body is `arguments.input`
+  (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
+  Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
+- **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
+  one gives none (wrapping would change the result shape clients read).
+- **`deploy_verb`.** Takes `input_schema`/`output_schema` (any JSON Schema value; the host
+  validates). They count as options (D23): on an existing route they force an options redeploy,
+  which needs `verb-private-default`. A host without `verb-schemas` is refused with a tool error
+  naming the token, nothing sent (D22). An options redeploy carries the descriptor's schemas
+  over as compact JSON; a given argument overrides its half.
+
+Schemas are advisory (the host does not enforce them) and the bridge does not validate bodies. A
+non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
+object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
+(`CatalogEntry.declared_output_schema`) is checked at call time (maintainer ruling, 2026-11-02): a body
+that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
+error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
+debugging, because strict clients reject such a result. An object body passes through unvalidated.
+An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
+`deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
+that half and the descriptor's is not carried over). A root `$schema` is stripped from a wrapped
+input schema (2020-12 allows it only at a resource root).
+Known limit: merging `__path` into an object-rooted recursive schema (`$ref: "#"`) on a templated
+route makes the nested nodes require `__path` too.
 
 ## `subscriptions/listen` (2026-07-28, restact#268)
 

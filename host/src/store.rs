@@ -21,6 +21,41 @@ use crate::policy::{
 };
 use crate::sync::LockExt;
 
+/// An object's attribute map: property name to typed JSON value (ADR-0136).
+pub type Attrs = BTreeMap<String, serde_json::Value>;
+
+/// String view of an attribute: a non-string member reads as absent, so every `$` reader fails
+/// closed on a typed value instead of coercing it (ADR-0136 D6).
+pub trait AttrsExt {
+    fn str_of(&self, key: &str) -> Option<&str>;
+}
+impl AttrsExt for Attrs {
+    fn str_of(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(serde_json::Value::as_str)
+    }
+}
+/// The owner a non-string `$owner` resolves to (ADR-0136 D6): it contains a control character, which
+/// no subject may carry, so it equals no caller and `Subject::Owner` matches nobody, anonymous included.
+pub const UNMATCHABLE_OWNER: &str = "\u{0}non-string-owner";
+
+/// A value as text for the text-only readers (`get`, the string shims): a string verbatim, anything
+/// else its canonical JSON (ADR-0136 D7).
+pub fn value_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => crate::canonical_json::canonical_json(other).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default(),
+    }
+}
+
+/// Bytes a value counts toward `MAX_OBJECT_BYTES`: a string's UTF-8 length, else its canonical JSON
+/// length (ADR-0136 D6).
+pub fn value_size(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::String(s) => s.len(),
+        other => crate::canonical_json::canonical_json(other).map(|b| b.len()).unwrap_or(usize::MAX),
+    }
+}
+
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -108,6 +143,11 @@ pub struct DeploymentRecord {
     // `wasm_exec/deploy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    // ADR-0137: declared input/output JSON Schemas; absent = none (legacy records reload as none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
     // Content hash of the SOURCE representation for a verb deployed from a source
     // language interpreted by a shared runtime (ADR-0024). `sha256` then points at
     // the shared runner component; this points at the stored source. `None` for an
@@ -450,7 +490,7 @@ pub struct PropertyDefRecord {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
+    pub default: Option<serde_json::Value>,
     /// Value inheritance (ADR-0031). Absent in older manifests → false, so
     /// behavior is unchanged unless the declaration opts in.
     #[serde(default)]
@@ -621,12 +661,43 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 /// [`object_policy_parseable`] first (`effective_object_policy_from` does, and denies).
 /// Defined here so both the data plane and the
 /// executor read `$policy` identically.
-pub fn object_policy_from_attrs(attrs: &BTreeMap<String, String>) -> ObjectPolicy {
+pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
     match attrs.get("$policy") {
-        Some(raw) => serde_json::from_str::<ObjectPolicyRecord>(raw)
+        Some(serde_json::Value::String(raw)) => serde_json::from_str::<ObjectPolicyRecord>(raw)
             .map(|r| r.to_policy())
             .unwrap_or_default(),
+        // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
+        Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
         None => ObjectPolicy::default(),
+    }
+}
+
+/// The ADR-0136 D4 equality filter: a string matches its literal byte for byte; any other value
+/// matches when the literal parses as JSON and the canonical forms are equal. The literal is
+/// parsed once per query, not per row.
+pub(crate) struct PredMatcher<'a> {
+    key: &'a str,
+    literal: &'a str,
+    /// Canonical form of the literal read as JSON, `None` when it is not valid JSON.
+    want: Option<Vec<u8>>,
+}
+
+impl<'a> PredMatcher<'a> {
+    pub(crate) fn new(key: &'a str, literal: &'a str) -> Self {
+        let want = serde_json::from_str::<serde_json::Value>(literal)
+            .ok()
+            .and_then(|p| crate::canonical_json::normalize_value(p).ok())
+            .and_then(|p| crate::canonical_json::canonical_json(&p).ok());
+        Self { key, literal, want }
+    }
+
+    pub(crate) fn matches(&self, attrs: &Attrs) -> bool {
+        use serde_json::Value;
+        match attrs.get(self.key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => s == self.literal,
+            Some(v) => self.want.as_deref().is_some_and(|w| crate::canonical_json::canonical_json(v).is_ok_and(|have| have == w)),
+        }
     }
 }
 
@@ -693,7 +764,7 @@ pub struct Query {
 #[derive(Clone, Debug)]
 pub struct QueryRow {
     pub path: String,
-    pub attrs: BTreeMap<String, String>,
+    pub attrs: Attrs,
 }
 
 /// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
@@ -706,11 +777,13 @@ pub struct QueryRow {
 #[non_exhaustive]
 pub struct QueryObject {
     pub path: String,
-    pub readable: BTreeMap<String, String>,
+    pub readable: Attrs,
     pub order_value: String,
+    /// D4 type rank of `order_value` (see [`order_key`]).
+    pub order_rank: u8,
 }
 
-/// An opaque keyset cursor: the `(order_value, path)` of the last row returned.
+/// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0136 D4).
 /// `order_value` is the row's `order_by` property value (or its path when
 /// `order_by` is `None`); `path` is the stable tiebreaker. `#[non_exhaustive]` (it's
 /// part of the 0.x embedding surface) — an embedder reconstructing a cursor from a
@@ -718,30 +791,69 @@ pub struct QueryObject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Cursor {
+    /// A string value verbatim; any other value its canonical JSON text (ADR-0136 D4).
     pub order_value: String,
     pub path: String,
+    /// D4 type rank of `order_value` (see [`order_key`]); `1` (string) unless built by the engine.
+    pub rank: u8,
 }
 
 impl Cursor {
     /// Build a keyset cursor from a persisted `(order_value, path)` (tests and
     /// store backends); page tokens are sealed, so callers thread the returned `next`.
     pub fn new(order_value: impl Into<String>, path: impl Into<String>) -> Self {
-        Self { order_value: order_value.into(), path: path.into() }
+        Self { order_value: order_value.into(), path: path.into(), rank: 1 }
+    }
+
+    /// A cursor whose order value has D4 type rank `rank` (see [`order_key`]).
+    pub fn with_rank(order_value: impl Into<String>, path: impl Into<String>, rank: u8) -> Self {
+        Self { order_value: order_value.into(), path: path.into(), rank }
     }
 }
 
+/// The D4 sort key of a value: `(rank, text)`. Rank 1 strings and absent (text is the string, or
+/// `""`), 2 numbers, 3 booleans, 4 arrays, 5 objects; `text` is the canonical JSON text for ranks 2-5.
+pub(crate) fn order_key(v: Option<&serde_json::Value>) -> (u8, String) {
+    use serde_json::Value;
+    match v {
+        None | Some(Value::Null) => (1, String::new()),
+        Some(Value::String(s)) => (1, s.clone()),
+        Some(Value::Number(_)) => (2, canon_text(v)),
+        Some(Value::Bool(_)) => (3, canon_text(v)),
+        Some(Value::Array(_)) => (4, canon_text(v)),
+        Some(Value::Object(_)) => (5, canon_text(v)),
+    }
+}
+
+fn canon_text(v: Option<&serde_json::Value>) -> String {
+    v.and_then(|v| crate::canonical_json::canonical_json(v).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default()
+}
+
+/// Total order over `(rank, text, path)` keys per D4: within a rank strings compare bytewise,
+/// numbers numerically, booleans `false < true`, containers tie; the path breaks every tie.
+pub(crate) fn cmp_keys(a: &(u8, String, String), b: &(u8, String, String)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
+        .then_with(|| match a.0 {
+            2 => {
+                let n = |s: &str| s.parse::<f64>().unwrap_or(f64::NAN);
+                n(&a.1).partial_cmp(&n(&b.1)).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            4 | 5 => std::cmp::Ordering::Equal,
+            _ => a.1.cmp(&b.1),
+        })
+        .then_with(|| a.2.cmp(&b.2))
+}
+
 impl Cursor {
-    /// The `(primary, path)` sort key of a row under `order_by`.
-    fn key_of(
-        order_by: Option<&str>,
-        path: &str,
-        attrs: &BTreeMap<String, String>,
-    ) -> (String, String) {
-        let primary = match order_by {
-            Some(col) => attrs.get(col).cloned().unwrap_or_default(),
-            None => path.to_string(),
+    /// The `(rank, primary, path)` sort key of a row under `order_by`.
+    pub(crate) fn key_of(order_by: Option<&str>, path: &str, attrs: &Attrs) -> (u8, String, String) {
+        let (rank, primary) = match order_by {
+            Some(col) => order_key(attrs.get(col)),
+            None => (1, path.to_string()),
         };
-        (primary, path.to_string())
+        (rank, primary, path.to_string())
     }
 }
 
@@ -752,19 +864,20 @@ impl Cursor {
 pub(crate) fn finish_query(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<QueryRow>, Option<Cursor>) {
     let ob = q.order_by.as_deref();
     rows.sort_by(|a, b| {
-        Cursor::key_of(ob, &a.path, &a.attrs).cmp(&Cursor::key_of(ob, &b.path, &b.attrs))
+        cmp_keys(&Cursor::key_of(ob, &a.path, &a.attrs), &Cursor::key_of(ob, &b.path, &b.attrs))
     });
     if q.descending {
         rows.reverse();
     }
     if let Some(cur) = &q.cursor {
-        let cur_key = (cur.order_value.clone(), cur.path.clone());
+        let cur_key = (cur.rank, cur.order_value.clone(), cur.path.clone());
         rows.retain(|r| {
             let k = Cursor::key_of(ob, &r.path, &r.attrs);
+            let o = cmp_keys(&k, &cur_key);
             if q.descending {
-                k < cur_key
+                o.is_lt()
             } else {
-                k > cur_key
+                o.is_gt()
             }
         });
     }
@@ -779,8 +892,8 @@ pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<Query
     if q.limit > 0 && rows.len() > q.limit {
         rows.truncate(q.limit);
         let next = rows.last().map(|r| {
-            let (ov, p) = Cursor::key_of(q.order_by.as_deref(), &r.path, &r.attrs);
-            Cursor { order_value: ov, path: p }
+            let (rank, ov, p) = Cursor::key_of(q.order_by.as_deref(), &r.path, &r.attrs);
+            Cursor { order_value: ov, path: p, rank }
         });
         (rows, next)
     } else {
@@ -854,7 +967,7 @@ fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
 fn query_path_ordered_resume(
     index: &BTreeSet<String>,
     q: &Query,
-    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     use std::ops::Bound;
     debug_assert!(cursor_in_scope(&q.prefix, q.cursor.as_ref()));
@@ -877,10 +990,11 @@ fn query_path_ordered_resume(
             None => return query_full_prefix_scan(index, q, get_attrs),
         };
         let cur_path = cur_path.as_str();
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
             let attrs = get_attrs(path)?;
-            if let Some((k, v)) = &q.predicate {
-                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }
@@ -894,13 +1008,14 @@ fn query_path_ordered_resume(
             Some(c) => Bound::Excluded(c.path.as_str()),
             None => Bound::Included(prefix),
         };
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((lower, Bound::Unbounded)) {
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
             let attrs = get_attrs(path)?;
-            if let Some((k, v)) = &q.predicate {
-                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }
@@ -922,18 +1037,19 @@ fn query_path_ordered_resume(
 fn query_full_prefix_scan(
     index: &BTreeSet<String>,
     q: &Query,
-    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     use std::ops::Bound;
     let prefix = q.prefix.as_str();
     let mut rows: Vec<QueryRow> = Vec::new();
+    let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
         let attrs = get_attrs(path)?;
-        if let Some((k, v)) = &q.predicate {
-            if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+        if let Some(p) = &pred {
+            if !p.matches(&attrs) {
                 continue;
             }
         }
@@ -949,7 +1065,7 @@ fn query_full_prefix_scan(
 fn query_over_index(
     index: &BTreeSet<String>,
     q: &Query,
-    get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+    get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
 ) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
     if q.order_by.is_none()
         && cursor_in_scope(&q.prefix, q.cursor.as_ref())
@@ -963,7 +1079,7 @@ fn query_over_index(
 
 /// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
 /// anonymous identity, or anyone but `owner`.
-pub(crate) fn probe_row_is_foreign(stored: Option<&String>, owner: Option<&str>) -> bool {
+pub(crate) fn probe_row_is_foreign(stored: Option<&str>, owner: Option<&str>) -> bool {
     match (owner, stored) {
         (None, _) | (_, None) => true,
         (Some(o), Some(s)) => s == "anonymous" || s != o,
@@ -987,7 +1103,7 @@ fn probe_over_index(
     prefix: &str,
     owner: Option<&str>,
     bound: usize,
-    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
 ) -> io::Result<Probe> {
     check_probe_prefix(prefix)?;
     let lo = format!("{prefix}/");
@@ -997,9 +1113,9 @@ fn probe_over_index(
             break;
         }
         let attrs = get_attrs(path)?;
-        let stored = attrs.get("$owner");
+        let stored = attrs.str_of("$owner");
         if probe_row_is_foreign(stored, owner) {
-            return Ok(Probe::Foreign { path: path.clone(), owner: stored.cloned() });
+            return Ok(Probe::Foreign { path: path.clone(), owner: stored.map(String::from) });
         }
         visited += 1;
     }
@@ -1042,8 +1158,8 @@ pub(crate) fn object_quota_error(owner: &str) -> io::Error {
 }
 
 /// The owner a stored row is charged to: its `$owner` attribute. A row without one is not counted.
-fn row_owner(attrs: &BTreeMap<String, String>) -> Option<&str> {
-    attrs.get("$owner").map(String::as_str)
+fn row_owner(attrs: &Attrs) -> Option<&str> {
+    attrs.str_of("$owner")
 }
 
 /// The net per-owner count change of a set of row writes, each given as (the old row's owner,
@@ -1216,9 +1332,9 @@ pub trait Store: Send + Sync {
     /// Empty if the object has no state yet. This is the per-object state that a
     /// core (`restact`-ABI) verb reads and mutates; keyed by the concrete path,
     /// so two entities under one `{id}` definition keep independent state.
-    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
+    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs>;
     /// Replace the attribute map for a concrete object path.
-    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
 
     /// Persist a SET of object writes as ONE unit where the backend can (ADR-0050 /
     /// review C1): the whole set commits together or not at all, and a concurrent
@@ -1229,7 +1345,7 @@ pub trait Store: Send + Sync {
     /// multi-key journal); both override it only to check the owners' caps over the whole set
     /// before any row is written. The PostgreSQL backend overrides it with a single transaction,
     /// so on PG the multi-key commit is genuinely atomic + isolated.
-    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut result = Ok(());
         for (key, attrs) in writes {
             if let Err(e) = self.put_attrs(key, attrs) {
@@ -1256,7 +1372,7 @@ pub trait Store: Send + Sync {
     fn owner_object_count(&self, owner: &str) -> io::Result<u64>;
     /// Reown only: write `attrs`, moving the count from the old `$owner` to the new one, never
     /// refused by the cap.
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()>;
     /// Rebuild the counts from the rows. Fs reads every state file; PostgreSQL rebuilds the table
     /// from its rows under an exclusive lock; Mem has nothing to repair and does nothing. The
     /// server calls it at boot for the filesystem store only, under the data-directory lock,
@@ -1315,13 +1431,14 @@ pub trait Store: Send + Sync {
     /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
+        let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in self.list_objects()? {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
             let attrs = self.get_attrs(&path)?;
-            if let Some((k, v)) = &q.predicate {
-                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+            if let Some(p) = &pred {
+                if !p.matches(&attrs) {
                     continue;
                 }
             }
@@ -1800,7 +1917,7 @@ impl GrantRecord {
 pub struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
-    attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    attrs: Mutex<HashMap<String, Attrs>>,
     /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
     /// to it is made, so a count and the rows it tallies move together.
     counts: Mutex<HashMap<String, u64>>,
@@ -1837,7 +1954,7 @@ impl MemStore {
     }
 
     /// The single-row write, with the cap enforced unless `enforce` is false (a reown).
-    fn put_counted(&self, object_path: &str, attrs: &BTreeMap<String, String>, enforce: bool) -> io::Result<()> {
+    fn put_counted(&self, object_path: &str, attrs: &Attrs, enforce: bool) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
         let old = rows.get(object_path).and_then(|a| row_owner(a)).map(str::to_string);
         let deltas = owner_deltas([(old.as_deref(), row_owner(attrs))]);
@@ -1995,20 +2112,20 @@ impl Store for MemStore {
     fn backend_tag(&self) -> &'static str {
         "mem"
     }
-    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
         #[cfg(test)]
         self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.attrs.lock_safe().get(object_path).cloned().unwrap_or_default())
     }
-    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_counted(object_path, attrs, true)
     }
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_counted(object_path, attrs, false)
     }
     /// The whole batch is checked, then written, under the rows lock: no row of a refused batch
     /// lands.
-    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
         // The owner each path holds as the batch is applied in order (a path may repeat).
         let mut seen: HashMap<&str, Option<String>> = HashMap::new();
@@ -2117,7 +2234,7 @@ impl Store for MemStore {
             .iter()
             .map(|(k, v)| (k.clone(), v.iter().map(|b| format!("{b:02x}")).collect()))
             .collect();
-        let state: BTreeMap<String, BTreeMap<String, String>> =
+        let state: BTreeMap<String, Attrs> =
             self.attrs.lock_safe().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let dump = serde_json::json!({
             "format": "restact-memstore-dump/1",
@@ -2562,7 +2679,7 @@ impl FsStore {
     /// The owner of the row now stored at `object_path`; a missing or unreadable file has none.
     fn stored_owner(&self, object_path: &str) -> Option<String> {
         let data = fs::read(self.state_path(object_path)).ok()?;
-        let attrs: BTreeMap<String, String> = serde_json::from_slice(&data).ok()?;
+        let attrs: Attrs = serde_json::from_slice(&data).ok()?;
         row_owner(&attrs).map(str::to_string)
     }
 
@@ -2601,7 +2718,7 @@ impl FsStore {
             }
             let attrs = fs::read(&path)
                 .ok()
-                .and_then(|data| serde_json::from_slice::<BTreeMap<String, String>>(&data).ok());
+                .and_then(|data| serde_json::from_slice::<Attrs>(&data).ok());
             match attrs {
                 Some(a) => {
                     if let Some(owner) = row_owner(&a) {
@@ -2662,7 +2779,7 @@ impl FsStore {
     /// would carry the new owner past the cap is refused before anything is written, unless
     /// `enforce` is false (a reown). Order under the index lock: counts, state file, index, so a
     /// crash leaves a count too high (fixed by a recount), never too low.
-    fn put_row(&self, object_path: &str, attrs: &BTreeMap<String, String>, enforce: bool) -> io::Result<()> {
+    fn put_row(&self, object_path: &str, attrs: &Attrs, enforce: bool) -> io::Result<()> {
         // Compact (not pretty): per-object attribute state is machine-only and
         // rewritten on every property write — avoid the pretty-printer's cost and
         // bytes (review M-perf4). The deployments manifest stays pretty.
@@ -2706,7 +2823,7 @@ impl FsStore {
     }
 
     /// The (old, new) owner of every write of a batch, applied in order (a path may repeat).
-    fn batch_moves<'a>(&self, writes: &'a [(String, BTreeMap<String, String>)]) -> Vec<(Option<String>, Option<&'a str>)> {
+    fn batch_moves<'a>(&self, writes: &'a [(String, Attrs)]) -> Vec<(Option<String>, Option<&'a str>)> {
         let mut seen: HashMap<&str, Option<String>> = HashMap::new();
         let mut moves = Vec::with_capacity(writes.len());
         for (key, attrs) in writes {
@@ -3013,7 +3130,7 @@ impl Store for FsStore {
     fn backend_tag(&self) -> &'static str {
         "fs"
     }
-    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
         #[cfg(test)]
         self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match fs::read(self.state_path(object_path)) {
@@ -3050,15 +3167,15 @@ impl Store for FsStore {
             Err(e) => Err(e),
         }
     }
-    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_row(object_path, attrs, true)
     }
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_row(object_path, attrs, false)
     }
     /// The whole batch is checked against the cap, under the index lock, before any row is
     /// written; per-key writes then proceed best-effort, as the trait default does.
-    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
@@ -3549,7 +3666,7 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
                     continue;
                 }
                 let bytes = fs::read(&path).map_err(|e| at("state file", &e))?;
-                let attrs: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| {
+                let attrs: Attrs = serde_json::from_slice(&bytes).map_err(|e| {
                     format!(
                         "{} is not a stored-object record (line {} column {})",
                         path.display(),
@@ -3557,7 +3674,7 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
                         e.column()
                     )
                 })?;
-                wanted.extend(attrs.get("$blob").cloned());
+                wanted.extend(attrs.str_of("$blob").map(String::from));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3756,9 +3873,9 @@ mod tests {
         let s = MemStore::new();
         assert!(s.get_attrs("counters/1").unwrap().is_empty());
         let mut a = BTreeMap::new();
-        a.insert("count".to_string(), "7".to_string());
+        a.insert("count".to_string(), serde_json::Value::from("7".to_string()));
         s.put_attrs("counters/1", &a).unwrap();
-        assert_eq!(s.get_attrs("counters/1").unwrap().get("count").map(String::as_str), Some("7"));
+        assert_eq!(s.get_attrs("counters/1").unwrap().str_of("count"), Some("7"));
         // distinct object path keeps independent state
         assert!(s.get_attrs("counters/2").unwrap().is_empty());
     }
@@ -3768,7 +3885,7 @@ mod tests {
         let s = MemStore::new();
         assert!(s.list_objects().unwrap().is_empty());
         let mut a = BTreeMap::new();
-        a.insert("count".to_string(), "1".to_string());
+        a.insert("count".to_string(), serde_json::Value::from("1".to_string()));
         s.put_attrs("counters/1", &a).unwrap();
         s.put_attrs("counters/2", &a).unwrap();
         // The store is pure persistence: it returns every key written, including
@@ -3785,8 +3902,8 @@ mod tests {
     fn seed_feed(s: &dyn Store) {
         let put = |path: &str, ts: &str, kind: &str| {
             let mut a = BTreeMap::new();
-            a.insert("ts".to_string(), ts.to_string());
-            a.insert("kind".to_string(), kind.to_string());
+            a.insert("ts".to_string(), serde_json::Value::from(ts.to_string()));
+            a.insert("kind".to_string(), serde_json::Value::from(kind.to_string()));
             s.put_attrs(path, &a).unwrap();
         };
         put("feed/alice/1", "2026-01-03", "note");
@@ -3886,7 +4003,7 @@ mod tests {
     fn seed_many(s: &dyn Store, prefix: &str, n: usize) {
         for i in 0..n {
             let mut a = BTreeMap::new();
-            a.insert("ord".to_string(), format!("{i:04}"));
+            a.insert("ord".to_string(), serde_json::Value::from(format!("{i:04}")));
             s.put_attrs(&format!("{prefix}{i:04}"), &a).unwrap();
         }
     }
@@ -4136,7 +4253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
 
         s.put_attrs("things/1", &a).unwrap();
         assert_eq!(s.list_objects().unwrap(), vec!["things/1".to_string()]); // warms the cache
@@ -4176,7 +4293,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = FsStore::open(dir.path()).unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         parent.put_attrs("things/1", &a).unwrap();
         assert_eq!(parent.list_objects().unwrap(), vec!["things/1".to_string()]); // warm
 
@@ -4218,7 +4335,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = FsStore::open(dir.path()).unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         parent.put_attrs("things/1", &a).unwrap();
         parent.put_attrs("things/2", &a).unwrap();
         assert_eq!(parent.list_objects().unwrap().len(), 2); // warm
@@ -4263,7 +4380,7 @@ mod tests {
     fn memstore_delete_attrs_prunes_data_and_index() {
         let s = MemStore::new();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         s.put_attrs("things/1", &a).unwrap();
         s.put_attrs("things/2", &a).unwrap();
         assert_eq!(s.list_objects().unwrap().len(), 2);
@@ -4280,7 +4397,7 @@ mod tests {
     fn fsstore_delete_attrs_prunes_file_index_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         {
             let s = FsStore::open(dir.path()).unwrap();
             s.put_attrs("things/1", &a).unwrap();
@@ -4302,7 +4419,7 @@ mod tests {
     fn fsstore_list_objects_persist_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         {
             let s = FsStore::open(dir.path()).unwrap();
             assert!(s.list_objects().unwrap().is_empty());
@@ -4335,7 +4452,7 @@ mod tests {
     fn fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         {
             let s = FsStore::open(dir.path()).unwrap();
             s.put_attrs("docs/intro", &a).unwrap();
@@ -4369,7 +4486,7 @@ mod tests {
     fn fsstore_put_after_index_damage_does_not_drop_the_other_objects() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), "v".into());
         let s = FsStore::open(dir.path()).unwrap();
         s.put_attrs("docs/intro", &a).unwrap();
         s.put_attrs("docs/other", &a).unwrap();
@@ -4394,7 +4511,7 @@ mod tests {
         let index = dir.path().join("objects.json");
         fs::create_dir(&index).unwrap();
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), "v".into());
         if let Ok(s) = FsStore::open(dir.path()) {
             assert!(s.list_objects().is_err(), "an unreadable index must not list as empty");
             assert!(s.put_attrs("docs/new", &a).is_err());
@@ -4440,6 +4557,8 @@ mod tests {
             granted_llm: true,
             produces: Some("text/html".to_string()),
             description: None,
+            input_schema: None,
+            output_schema: None,
             source_sha256: None,
             data_properties: vec![],
             runs_as_owner: false,
@@ -5264,9 +5383,9 @@ mod tests {
         let s = FsStore::open(dir.path()).unwrap();
         assert!(s.get_attrs("docs/1").unwrap().is_empty());
         let mut a = BTreeMap::new();
-        a.insert("k".to_string(), "v".to_string());
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         s.put_attrs("docs/1", &a).unwrap();
-        assert_eq!(s.get_attrs("docs/1").unwrap().get("k").map(String::as_str), Some("v"));
+        assert_eq!(s.get_attrs("docs/1").unwrap().str_of("k"), Some("v"));
         // A corrupt/truncated state file is an error, not silently "no data".
         let state_file = dir.path().join("state").join(format!("{}.json", sha256_hex(b"docs/1")));
         fs::write(&state_file, b"{ this is not json").unwrap();
@@ -5281,7 +5400,7 @@ mod tests {
             scope: "shared".to_string(),
             final_: true,
             ty: Some("string".to_string()),
-            default: Some("d".to_string()),
+            default: Some(serde_json::json!("d")),
             inherit: true,
             acl: AclRecord {
                 read: vec!["public".to_string()],
@@ -5351,12 +5470,12 @@ mod tests {
         assert!(!bad.all_tokens_valid());
 
         // object_policy_from_attrs: absent/empty → default; present → parsed.
-        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut attrs: Attrs = BTreeMap::new();
         assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
-        attrs.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
         assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Owner]);
         // Unparseable $policy fails safe to the default (never deny-all).
-        attrs.insert("$policy".to_string(), "{not json".to_string());
+        attrs.insert("$policy".to_string(), serde_json::Value::from("{not json".to_string()));
         assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
     }
 
@@ -5415,10 +5534,10 @@ mod tests {
         // read-back render must DROP Never, never surface the literal "never"
         // sentinel (which a client could not re-PUT). Here `read` corrupts away to
         // empty while the valid `write`/`delete` survive.
-        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut attrs: Attrs = BTreeMap::new();
         attrs.insert(
             "$policy".to_string(),
-            r#"{"read":["legacy-broken"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+            r#"{"read":["legacy-broken"],"write":["owner"],"delete":["owner"]}"#.into(),
         );
         let rendered = ObjectPolicyRecord::from_policy(&object_policy_from_attrs(&attrs));
         assert!(
@@ -5459,7 +5578,7 @@ mod tests {
         store.put_blob(&sha256_hex(bytes), bytes).unwrap();
         store.put_deployment(&sample_deployment("things:poke")).unwrap();
         let mut attrs = BTreeMap::new();
-        attrs.insert("name".to_string(), "stray".to_string());
+        attrs.insert("name".to_string(), serde_json::Value::from("stray".to_string()));
         store.put_attrs("things/1", &attrs).unwrap();
         store.put_registration(&sample_registration("sch-1")).unwrap();
 
@@ -5490,7 +5609,7 @@ mod tests {
             // in-memory caches.
             s.put_deployment(&sample_deployment("things:poke")).unwrap();
             let mut attrs = BTreeMap::new();
-            attrs.insert("k".to_string(), "v".to_string());
+            attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
             s.put_attrs("things/2", &attrs).unwrap();
             s.put_registration(&sample_registration("sub-1")).unwrap();
             s.wipe_all().unwrap();
@@ -5581,7 +5700,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         let mut attrs = BTreeMap::new();
-        attrs.insert("name".to_string(), "a coin".to_string());
+        attrs.insert("name".to_string(), serde_json::Value::from("a coin".to_string()));
         s.put_attrs("moo/thing/1", &attrs).unwrap();
         s.put_blob("aa", b"wasm-bytes").ok(); // content-addressed blob rides along
         s.put_deployment(&sample_deployment("things:poke")).unwrap();
@@ -5590,7 +5709,7 @@ mod tests {
         s.checkpoint(&dest).unwrap();
         let restored = FsStore::open(&dest).unwrap();
         assert_eq!(
-            restored.get_attrs("moo/thing/1").unwrap().get("name").map(String::as_str),
+            restored.get_attrs("moo/thing/1").unwrap().str_of("name"),
             Some("a coin")
         );
         assert_eq!(restored.deployments().unwrap().len(), 1, "manifest copied");
@@ -5617,7 +5736,7 @@ mod tests {
         // an FsStore story — the ADR records the asymmetry).
         let s = MemStore::new();
         let mut attrs = BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         s.put_attrs("things/1", &attrs).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("snap");
@@ -5789,9 +5908,9 @@ mod tests {
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
         let restricted = r#"{"read":["role:admin"],"write":["role:admin"],"delete":["role:admin"]}"#;
         let mut attrs = BTreeMap::new();
-        attrs.insert("$owner".to_string(), "alice".to_string());
-        attrs.insert("$policy".to_string(), restricted.to_string());
-        attrs.insert("body".to_string(), "x".repeat(32 * 1024));
+        attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        attrs.insert("$policy".to_string(), serde_json::Value::from(restricted.to_string()));
+        attrs.insert("body".to_string(), serde_json::Value::from("x".repeat(32 * 1024)));
         store.put_attrs("secrets/1", &attrs).unwrap();
 
         let bad = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5806,7 +5925,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for j in 0..40 {
                     let mut a = base.clone();
-                    a.insert("body".to_string(), format!("{i}-{j}").repeat(4096));
+                    a.insert("body".to_string(), serde_json::Value::from(format!("{i}-{j}").repeat(4096)));
                     if let Err(e) = s.put_attrs("secrets/1", &a) {
                         errs.lock_safe().push(format!("writer {i}: {e}"));
                     }
@@ -5994,7 +6113,7 @@ mod tests {
         store.put_registration(&sample_registration("sch-1")).unwrap();
         store.put_grant(&grant_fixture("g-1")).unwrap();
         let mut attrs = BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs("things/1", &attrs).unwrap();
         let Some(r) = with_unwritable_dir(&dir.path().join("blobs"), || store.wipe_all()) else {
             eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
@@ -6134,7 +6253,7 @@ mod tests {
         let store = FsStore::open(dir.path()).unwrap();
         store.page_token_key(&key_a()).unwrap();
         let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("k".to_string(), "v".to_string());
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
         store.put_attrs("things/1", &attrs).unwrap();
 
         let dest_root = tempfile::tempdir().unwrap();
@@ -6198,12 +6317,12 @@ pub(crate) mod objcount_scenarios {
     /// Two handles on ONE underlying store (the parent and a worker, or two nodes).
     pub(crate) type Pair<'a> = &'a dyn Fn(Option<u64>) -> (Arc<dyn Store>, Arc<dyn Store>);
 
-    fn owned(owner: &str) -> BTreeMap<String, String> {
-        BTreeMap::from([("$owner".to_string(), owner.to_string()), ("k".to_string(), "v".to_string())])
+    fn owned(owner: &str) -> Attrs {
+        BTreeMap::from([("$owner".to_string(), owner.into()), ("k".to_string(), "v".into())])
     }
 
-    fn ownerless() -> BTreeMap<String, String> {
-        BTreeMap::from([("k".to_string(), "v".to_string())])
+    fn ownerless() -> Attrs {
+        BTreeMap::from([("k".to_string(), "v".into())])
     }
 
     fn p(tag: &str, name: &str) -> String {
@@ -6587,7 +6706,7 @@ mod objcount_tests {
     fn objcount_batch_of_a_new_unowned_key_is_indexed() {
         let tmp = tempfile::tempdir().unwrap();
         let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
-        let unowned = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        let unowned = Attrs::from([("k".to_string(), "v".into())]);
         s.put_attrs_batch(&[("oc13/new".to_string(), unowned.clone())]).unwrap();
         assert!(s.list_objects().unwrap().contains(&"oc13/new".to_string()), "the new key is listed after the batch");
         // A reopen reads the index from disk: it was written, not only cached.
@@ -6604,7 +6723,7 @@ mod objcount_tests {
     fn objcount_index_write_failure_keeps_the_charge() {
         let tmp = tempfile::tempdir().unwrap();
         let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
-        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let owned = |o: &str| Attrs::from([("$owner".to_string(), o.into())]);
         s.put_attrs("oc12/a1", &owned("alice")).unwrap();
         // The index READ succeeds but the index WRITE fails (test fault flag).
         s.fail_index_write.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6624,7 +6743,7 @@ mod objcount_tests {
     fn objcount_damaged_index_refuses_a_new_path_before_any_write() {
         let tmp = tempfile::tempdir().unwrap();
         let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
-        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let owned = |o: &str| Attrs::from([("$owner".to_string(), o.into())]);
         s.put_attrs("oc13/a1", &owned("alice")).unwrap();
         assert_eq!(s.owner_object_count("alice").unwrap(), 1);
         let garbage: &[u8] = b"{ not json";
@@ -6644,7 +6763,7 @@ mod objcount_tests {
     #[test]
     fn objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let owned = |o: &str| Attrs::from([("$owner".to_string(), o.into())]);
         let h1 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
         h1.put_attrs("oc14/p", &owned("alice")).unwrap();
         let h2 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap(); // its hint holds oc14/p
@@ -6663,13 +6782,13 @@ mod objcount_tests {
     fn fs_with_rows(dir: &Path) -> FsStore {
         let s = FsStore::open_with_object_cap(dir, Some(10)).unwrap();
         let owned = |o: &str| {
-            BTreeMap::from([("$owner".to_string(), o.to_string()), ("k".to_string(), "v".to_string())])
+            Attrs::from([("$owner".to_string(), o.into()), ("k".to_string(), "v".into())])
         };
         for n in ["a1", "a2", "a3"] {
             s.put_attrs(&format!("oc7/{n}"), &owned("alice")).unwrap();
         }
         s.put_attrs("oc7/b1", &owned("bob")).unwrap();
-        s.put_attrs("oc7/plain", &BTreeMap::from([("k".to_string(), "v".to_string())])).unwrap();
+        s.put_attrs("oc7/plain", &Attrs::from([("k".to_string(), "v".into())])).unwrap();
         assert_eq!(s.owner_object_count("alice").unwrap(), 3, "the rows were counted as written");
         s
     }

@@ -169,7 +169,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d '{"name":"mine"}' localhost:8080/v1/mine
 ```
 
-For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are strings, so `{"a":1}` is refused with `400` and `property 'a' must be a string value`.
+For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are typed, so `{"a":1}` is stored as a number; a value outside the rules (a number beyond ±(2^53−1) such as `1e21`, nesting past 64 levels, a non-string `$owner`) is refused with `400` `invalid-input`.
 
 ### Recovering from `ancestor-claim`
 

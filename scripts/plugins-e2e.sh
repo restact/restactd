@@ -50,7 +50,7 @@ command -v jq >/dev/null 2>&1 || {
 
 say "build + start host (HS256 auth, strict object binding)"
 cargo build -p restactd -p restact || exit 1
-DATA_DIR="$(mktemp -d)"
+DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
     RESTACT_DATA_DIR="$DATA_DIR" \
@@ -313,7 +313,7 @@ else
 fi
 
 say "installer: copy, lock, check, modify, force, uninstall"
-TMPPROJ="$(mktemp -d)"
+TMPPROJ="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$TMPPROJ/.agents/skills"
   printf '%s\n' '{"version":1,"skills":{"ast-grep":{"sourceType":"github"}}}' \

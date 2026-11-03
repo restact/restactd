@@ -149,7 +149,7 @@ bash scripts/build-js-runner.sh   # needs cargo-component + wasm32-wasip2
 
 The js-runner build is the heavier, network-dependent step — it isn't part of `cargo build`/`cargo
 test` (see `.github/workflows/ci.yml`: the `suites` job builds it once via `make build-runners`
-before running `make mcp-black-box` alongside the rest of the black-box suites), so this is a
+before `scripts/ci/lanes.sh` runs the bridge suites (the `mcp` entry, `make mcp-black-box-run`) alongside the rest of the black-box suites), so this is a
 one-time local setup cost, not a per-push one.
 
 ## Configuration
@@ -249,7 +249,7 @@ The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`
   x-restact-annotated OpenAPI 3.1 document describing the host's verbs (see
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
   doc gets that operation's `requestBody`/200-response schema as its `inputSchema`/`outputSchema`,
-  instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
+  instead of the permissive `additionalProperties:true` fallback (a schema the verb itself declares, ADR-0137, wins per half; DESIGN.md D29) — enrich-only, never a source of
   truth for what verbs exist (discovery still decides that). A local file that can't be read or
   doesn't parse is a **startup error** (exit 2); a URL that fails to fetch only warns and the bridge
   runs unenriched (from this source — see below). A value whose scheme is `http` or `https`, in any
@@ -300,4 +300,4 @@ behavior. Record non-obvious design decisions the way the parent repos do.
 
 ## License
 
-TODO(#471): the licence is undecided.
+Licensed under the [Apache License, Version 2.0](../../../LICENSE), like the rest of restactd.

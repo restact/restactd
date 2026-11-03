@@ -57,7 +57,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
   bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
-  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
@@ -70,7 +70,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `$owner` — identical to `read_object`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
-  `kind`; a `function` may not mutate observable state — `object.set`/`set-at` and `event.publish`
+  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
   `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
@@ -141,6 +141,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal; the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
+  `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule
+  (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`)
+  that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the

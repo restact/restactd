@@ -27,6 +27,7 @@
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -380,6 +381,67 @@ fn as_text(v: Option<ObjectRef<'_>>) -> String {
     }
 }
 
+/// ADR-0136 D1: a stored `property-value` as the Python object a script expects. `text` is a
+/// `str`; `json` is parsed (int stays int, bool stays bool, object is a dict).
+fn pv_to_monty(v: object::PropertyValue) -> MontyObject {
+    fn conv(v: serde_json::Value) -> MontyObject {
+        use serde_json::Value as J;
+        match v {
+            J::Null => MontyObject::none(),
+            J::Bool(b) => MontyObject::bool(b),
+            J::Number(n) => n.as_i64().map(MontyObject::int).unwrap_or_else(|| MontyObject::float(n.as_f64().unwrap_or(f64::NAN))),
+            J::String(s) => MontyObject::string(s),
+            J::Array(a) => MontyObject::list(a.into_iter().map(conv)),
+            J::Object(o) => MontyObject::dict(o.into_iter().map(|(k, v)| (MontyObject::string(k), conv(v)))),
+        }
+    }
+    match v {
+        object::PropertyValue::Text(t) => MontyObject::string(t),
+        // The host stores canonical JSON it admitted; a text it cannot re-read is surfaced as the string.
+        object::PropertyValue::Json(j) => serde_json::from_str(&j).map(conv).unwrap_or_else(|_| MontyObject::string(j)),
+    }
+}
+
+fn opt_pv_to_obj(v: Option<object::PropertyValue>) -> MontyObject {
+    v.map(pv_to_monty).unwrap_or_else(MontyObject::none)
+}
+
+/// A script value leaving as a `property-value`: a `str` is `text`, anything else its JSON.
+/// `None` is not a value (the host would have no member to store); use `obj.remove`.
+fn monty_to_pv(r: ObjectRef<'_>) -> Result<object::PropertyValue, String> {
+    if let Some(t) = r.as_str() {
+        return Ok(object::PropertyValue::Text(t.to_string()));
+    }
+    if is_none(r) {
+        return Err("a property value must not be None (use obj.remove to delete a property)".to_string());
+    }
+    check_pv(r, 0, &mut { MAX_JSON_BYTES })?;
+    to_json(&r.to_owned()).map(object::PropertyValue::Json)
+}
+
+/// Refuse any node outside the stored-value mapping (nested None, bool, int, finite float, str,
+/// list, dict with str keys) so the output-only `$`-tags are never persisted.
+fn check_pv(r: ObjectRef<'_>, depth: usize, budget: &mut usize) -> Result<(), String> {
+    if depth >= MAX_JSON_DEPTH {
+        return Err("value is nested too deeply".to_string());
+    }
+    // Shared nodes make the walk exponential in the heap size; bound the visits.
+    *budget = budget.checked_sub(1).ok_or_else(|| "value is too large".to_string())?;
+    match unstable::node(r) {
+        MontyNode::None | MontyNode::Bool(_) | MontyNode::String(_) => Ok(()),
+        MontyNode::Int(i) if i.unsigned_abs() < 1u64 << 53 => Ok(()),
+        MontyNode::Float(f) if f.is_finite() => Ok(()),
+        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1, budget)),
+        MontyNode::Dict(_) => r.pairs().unwrap_or_default().into_iter().try_for_each(|(k, v)| {
+            if k.as_str().is_none() {
+                return Err("a property value's dict keys must be str".to_string());
+            }
+            check_pv(v, depth + 1, budget)
+        }),
+        _ => Err("a property value may only be bool, int (within ±(2^53-1)), finite float, str, list or dict with str keys".to_string()),
+    }
+}
+
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
@@ -593,7 +655,7 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
     let mut rows = Vec::with_capacity(p.objects.len());
     for row in p.objects {
         let props = MontyObject::dict(
-            row.properties.into_iter().map(|(k, v)| (MontyObject::string(k), MontyObject::string(v))),
+            row.properties.into_iter().map(|(k, v)| (MontyObject::string(k), pv_to_monty(v))),
         );
         rows.push(MontyObject::class_instance(
             host_class("QueryRow", QUERY_ROW_CLASS),
@@ -601,7 +663,7 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
             [
                 (MontyObject::string("path"), MontyObject::string(row.path)),
                 (MontyObject::string("properties"), props),
-                (MontyObject::string("order_value"), MontyObject::string(row.order_value)),
+                (MontyObject::string("order_value"), pv_to_monty(row.order_value)),
             ],
         ));
     }
@@ -709,27 +771,46 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
-/// `obj.set_at_if(path, name, value, expected=None)`: write iff the property currently
-/// reads `expected` (None: iff absent). A stale expectation raises `precondition-failed`.
-fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
-    let text = |i: usize, name: &str| -> Result<Option<String>, String> {
-        match arg_or_kw(args, i, name)? {
-            None => Ok(None),
-            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{name}` must be a string")),
+/// The arguments of `obj.set(name, value)` / `set_at(path, name, value)` /
+/// `set_at_if(path, name, value, expected=None)`, each given positionally or by keyword. The
+/// string parameters are strict; `value` is any non-None Python value; `expected` None or left
+/// out means "iff absent". A bad one is `invalid-input` (the host is never called).
+fn write_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
+    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(format!("`{method}` takes {}", names.join(", ")));
+    }
+    let get = |i: usize| -> Result<Option<ObjectRef<'_>>, String> {
+        match (args.arg(i), args.kwarg(names[i])) {
+            (Some(_), Some(_)) => Err(format!("`{}` was given twice", names[i])),
+            (a, k) => Ok(a.or(k)),
         }
     };
-    let read = || -> Result<(String, String, String, Option<String>), String> {
-        if args.args().len() > 4 || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| ["path", "name", "value", "expected"].contains(&n))) {
-            return Err("set_at_if takes path, name, value and expected".to_string());
-        }
-        let need = |i: usize, n: &str| text(i, n)?.ok_or_else(|| format!("`{n}` is required"));
-        Ok((need(0, "path")?, need(1, "name")?, need(2, "value")?, text(3, "expected")?))
+    let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
+    let mut strs = Vec::with_capacity(n_str);
+    for (i, n) in names.iter().enumerate().take(n_str) {
+        let v = get(i)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{n}` is required"))?;
+        strs.push(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?);
+    }
+    let value = monty_to_pv(get(n_str)?.ok_or("`value` is required")?)?;
+    let expected = match names.get(n_str + 1) {
+        Some(_) => get(n_str + 1)?.filter(|v| !is_none(*v)).map(monty_to_pv).transpose()?,
+        None => None,
     };
-    match read() {
-        Ok((path, name, value, expected)) => match object::set_at_if(&path, &name, &value, expected.as_deref()) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
+    Ok((strs, value, expected))
+}
+
+fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
+    let names: &[&str] = match method {
+        "set" => &["name", "value"],
+        "set_at" => &["path", "name", "value"],
+        _ => &["path", "name", "value", "expected"],
+    };
+    match write_args(method, args, names) {
+        Ok((s, v, e)) => unit_result(match method {
+            "set" => object::set(&s[0], &v),
+            "set_at" => object::set_at(&s[0], &s[1], &v),
+            _ => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+        }),
         Err(m) => invalid_input(m),
     }
 }
@@ -839,17 +920,20 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
-        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
+        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_pv_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_pv_to_obj(object::get_at(&p, &n)))),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
-        "set" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
+        "set" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
+        "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
+        "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
-        "set_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
+        "set_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
         "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
         "query" if on(OBJ_INSTANCE) => query_call(args),
-        "set_at_if" if on(OBJ_INSTANCE) => set_at_if_call(args),
+        "set_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
         "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
@@ -974,7 +1058,7 @@ bindings::export!(Component with_types_in bindings);
 #[cfg(test)]
 mod tests {
     use super::test_host::{call, take_calls, Call};
-    use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{check_pv, parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Run `call` as the body of a script that swallows nothing, and return what the host double
     /// recorded. A valid call returns normally.
@@ -1142,7 +1226,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -1188,6 +1272,8 @@ mod tests {
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
+            ("remove", "on(OBJ_INSTANCE)"),
+            ("remove_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),
@@ -1208,6 +1294,14 @@ mod tests {
     /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
     /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
     /// that its call log is empty, and the valid rows assert the exact call that reached it.
+    #[test]
+    fn check_pv_charges_one_budget_unit_per_node() {
+        let v = MontyObject::list((0..4).map(MontyObject::int));
+        assert!(check_pv(v.as_ref(), 0, &mut 5).is_ok());
+        let err = check_pv(v.as_ref(), 0, &mut 4).unwrap_err();
+        assert_eq!(err, "value is too large");
+    }
+
     #[test]
     fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
@@ -1241,11 +1335,8 @@ mod tests {
             ("set_at_if_no_args", "obj.set_at_if()"),
             ("set_at_if_one_arg", "obj.set_at_if('p')"),
             ("set_at_if_no_value", "obj.set_at_if('p', 'n')"),
-            ("set_at_if_value_int", "obj.set_at_if('p', 'n', 5)"),
             ("set_at_if_path_int", "obj.set_at_if(1, 'n', 'v')"),
             ("set_at_if_name_none", "obj.set_at_if('p', None, 'v')"),
-            ("set_at_if_expected_int", "obj.set_at_if('p', 'n', 'v', 5)"),
-            ("set_at_if_expected_list", "obj.set_at_if('p', 'n', 'v', ['x'])"),
             ("set_at_if_five_positionals", "obj.set_at_if('p', 'n', 'v', None, 'x')"),
             ("set_at_if_unknown_kwarg", "obj.set_at_if('p', 'n', 'v', bogus=1)"),
             ("set_at_if_wrong_kwarg_names", "obj.set_at_if('p', key='n', value='v')"),
@@ -1270,6 +1361,11 @@ mod tests {
             ("query_defaults", "obj.query()", call("object::query", &["", "<none>", "false", "<none>", "0", "<none>"])),
             ("query_kwargs", "obj.query(prefix='a/', order_by='n', descending=True, predicate={'key': 'k', 'value': 'v'}, limit=3, cursor={'order_value': 'x', 'path': 'a/b'})", call("object::query", &["a/", "n", "true", "k=v", "3", "x|a/b"])),
             ("query_positional", "obj.query('a/', None, False, None, 2)", call("object::query", &["a/", "<none>", "false", "<none>", "2", "<none>"])),
+            ("set_int", "obj.set('k', 5)", call("object::set", &["k", "json:5"])),
+            ("set_int_max_safe", "obj.set('k', 2**53-1)", call("object::set", &["k", "json:9007199254740991"])),
+            ("set_int_min_safe", "obj.set('k', -(2**53-1))", call("object::set", &["k", "json:-9007199254740991"])),
+            ("set_dict", "obj.set('k', {'a': [1, True]})", call("object::set", &["k", "json:{\"a\":[1,true]}"])),
+            ("set_at_if_int_value_dict_expected", "obj.set_at_if('p', 'n', 5, {'a': 1})", call("object::set_at_if", &["p", "n", "json:5", "json:{\"a\":1}"])),
             ("set_at_if_positional", "obj.set_at_if('p', 'n', 'v')", call("object::set_at_if", &["p", "n", "v", "<none>"])),
             ("set_at_if_expected", "obj.set_at_if('p', 'n', 'v', 'old')", call("object::set_at_if", &["p", "n", "v", "old"])),
             ("set_at_if_expected_none", "obj.set_at_if('p', 'n', 'v', None)", call("object::set_at_if", &["p", "n", "v", "<none>"])),
@@ -1306,14 +1402,25 @@ mod tests {
             ("get_bytes_at_two", "obj.get_bytes_at('p', 'x')"),
             ("set_one", "obj.set('k')"),
             ("set_none_args", "obj.set()"),
-            ("set_value_int", "obj.set('k', 5)"),
             ("set_value_none", "obj.set('k', None)"),
+            ("set_value_tuple", "obj.set('k', (1, 2))"),
+            ("set_value_int_key_dict", "obj.set('k', {1: 'a'})"),
+            ("set_at_if_expected_tuple", "obj.set_at_if('p', 'n', 'v', (1,))"),
+            ("set_value_inf", "obj.set('k', float('inf'))"),
+            ("set_value_list_int_key_dict", "obj.set('k', [{1: 'a'}])"),
+            ("set_value_bigint", "obj.set('k', 2**70)"),
+            ("set_value_int_past_safe", "obj.set('k', 2**53)"),
+            ("set_value_int_past_neg_safe", "obj.set('k', -2**53)"),
+            ("set_value_shared_blowup", "obj.set('k', (a := [1], [a := [a, a] for _ in range(26)], a)[2])"),
+            ("set_value_nan", "obj.set('k', float('nan'))"),
+            ("set_value_bytes_in_list", "obj.set('k', [b'x'])"),
+            ("set_at_value_none", "obj.set_at('p', 'n', None)"),
+            ("set_at_if_value_none", "obj.set_at_if('p', 'n', None)"),
             ("set_name_none", "obj.set(None, 'v')"),
             ("set_three", "obj.set('k', 'v', 'x')"),
             ("set_unknown_kwarg", "obj.set('k', 'v', bogus=1)"),
             ("set_at_two", "obj.set_at('p', 'n')"),
             ("set_at_none_args", "obj.set_at()"),
-            ("set_at_value_int", "obj.set_at('p', 'n', 5)"),
             ("set_at_path_none", "obj.set_at(None, 'n', 'v')"),
             ("set_at_name_int", "obj.set_at('p', 1, 'v')"),
             ("set_at_four", "obj.set_at('p', 'n', 'v', 'x')"),
@@ -1389,6 +1496,10 @@ mod tests {
             ("set_kwargs", "obj.set(name='k', value='v')", call("object::set", &["k", "v"])),
             ("set_at", "obj.set_at(path='p', name='n', value='v')", call("object::set_at", &["p", "n", "v"])),
             ("set_at_positional", "obj.set_at('p', 'n', 'v')", call("object::set_at", &["p", "n", "v"])),
+            ("remove", "obj.remove('k')", call("object::remove", &["k"])),
+            ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
+            ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
+            ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
             ("shape", "obj.shape()", call("object::shape", &[])),
             ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
             ("path", "obj.path()", call("object::path", &[])),

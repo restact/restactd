@@ -93,7 +93,7 @@ the registry's permanence rule) is part of the pending schema change.
 ### D2 — The connector record, extended
 
 [ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`; the reference host
-honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3) and its three birth
+honors only `pathPrefixes[0]` as a fixed prefix and does not read `limits`, per the limits note in D3; a `pathPrefixes` that is not a non-empty JSON array of strings is `egress-connector-invalid`, restactd#832) and its three birth
 rules (own explicit `$policy`; the use-grant is that policy's `read` list; `write`/`delete` are
 owner-only, so a write grant can never move the credential's slots or paths) are reused verbatim. A
 typed connector **MUST NOT carry `splice`**: the typed interface's registry row names the
@@ -108,7 +108,7 @@ used through a typed interface additionally carries (string values; JSON-encoded
 | `purity` | no | `"safe"` or `"effectful"`; **absent is `"effectful"`**. An author declaration the host *narrows*, never widens: an operation the host knows to be effectful (D4) is effectful whatever the member says. |
 | `meterTier` | no | `"0"`, `"1"` or `"2"` (D5); absent is `"0"`. |
 | `budget` | yes for `llm` | The object path of a **budget root** (D6) whose `<b>/state` has the same effective `$owner` as the connector object itself. |
-| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. |
+| `models` | no | JSON-encoded `{"default": "<id>", "allowed": ["<id>", …]}`. A request naming a model not in `allowed` (when present) is refused; a request naming none uses `default`; no `default` and no request model is refused. A `models` that is not a JSON object, a non-string `default`, an `allowed` that is not an array, or a non-string `allowed` entry is `egress-connector-invalid` (restactd#832). |
 | `pricing` | no | JSON-encoded per-million-token USD micros `{"inputPerMTok", "outputPerMTok", "cacheReadPerMTok"}`: the owner's statement of the counterparty's price list, used for Tier-2 reconciliation (D5). The host never knows true billing; every usd figure it records is a **vendor estimate** and is labeled so. |
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 
@@ -275,6 +275,12 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
 
+An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
+present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,
+or the caller's entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses the
+call at any tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
+(restactd#882).
+
 A top-level member this list does not name is neither read nor written by the host. A `state`
 carrying any of `periodStart`, `spentUsdMicros`, `calls` or `bySubject` **at the top level** (the
 pre-envelope spelling) is refused `budget-unconfigured` with the member named, never read past. A
@@ -355,7 +361,9 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
 
 1. **Reserve** (§8 item 1; the fold horizon's rationale is written once, at step 4). Read `state` as the owner; refuse `budget-unconfigured` if `totals` is
    absent, not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted: a
-   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger). Prune
+   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger), or if a
+   ceiling member is present but malformed (above), at every tier, or if the rollover arithmetic on
+   `periodSeconds` and `periodStart` overflows. Prune
    `foldedReservations`, **fold** expired reservations (below), and **roll** the period if due. Then
    two **independent** comparisons, either of which refuses `budget-exhausted` (429) naming the
    binding one. *Root*: `calls + 1 > ceilingCalls`, or at tier ≥ 1 `spent + reserved + estimate >

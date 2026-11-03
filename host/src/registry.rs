@@ -14,6 +14,14 @@ use crate::policy::{Policy, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
+/// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
+/// already validated at the management plane. `None` = none declared.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerbSchemas {
+    pub input: Option<Arc<serde_json::Value>>,
+    pub output: Option<Arc<serde_json::Value>>,
+}
+
 /// One segment of a verb's definition path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seg {
@@ -62,6 +70,8 @@ pub struct DeployedVerb {
     /// `None` for a native (host-registered) verb (that ADR carries no
     /// native-verb description surface).
     pub description: Option<String>,
+    /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
+    pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
     pub data_properties: Vec<PropertyDef>,
     /// Runs-as-owner (ADR-0044): the verb executes with its OWNER's authority
@@ -147,6 +157,8 @@ pub struct VerbInfo {
     /// `description`. `None` for a verb with none declared — the key is then
     /// OMITTED from the descriptor, never emitted as `null`/`""`.
     pub description: Option<String>,
+    /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
+    pub schemas: VerbSchemas,
     pub data_properties: Vec<PropertyDef>,
     /// Runs-as-owner (ADR-0044), surfaced in discovery as `runsAs: "owner"`.
     pub runs_as_owner: bool,
@@ -422,9 +434,9 @@ impl Registry {
         object_path: &str,
         name: &str,
     ) -> Option<(PropertyDef, String, String)> {
-        // `$`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
+        // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
-        if name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(name) {
             return None;
         }
         let concrete = split_segments(object_path);
@@ -449,7 +461,7 @@ impl Registry {
     /// Backs the query ordering gate (restact#261): whether the caller can read the
     /// column on EVERY row is decided from these, without a per-path probe.
     pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
-        if name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
         let r = self.inner.read_safe();
@@ -674,6 +686,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
@@ -718,6 +731,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
@@ -933,6 +947,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,

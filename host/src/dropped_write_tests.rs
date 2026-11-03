@@ -14,6 +14,7 @@
 //! worker process cannot see.
 
 use std::sync::Arc;
+use crate::store::AttrsExt;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -177,7 +178,7 @@ impl Fx {
             .count();
         let h = self.st.store.get_attrs(&self.hits()).unwrap_or_default();
         let key = format!("h_{}", path.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
-        (events, h.get(&key).and_then(|n| n.parse().ok()).unwrap_or(0))
+        (events, h.str_of(&key).and_then(|n| n.parse().ok()).unwrap_or(0))
     }
 
     async fn status_of(&self, path: &str) -> StatusCode {
