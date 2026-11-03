@@ -1097,6 +1097,20 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   failure both warn to stderr and fall through to conventional probing — the two cases aren't
   distinguished in the log line, since both leave the bridge in the identical "try the next step"
   state and a human reading stderr doesn't need finer detail to act on it.
+- **The host's document is per caller.** The host lists a verb only to a caller who may read or
+  invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
+  document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
+  missing every verb a caller alone can see. When a request has a bearer, the host has no operator
+  override, and the advertised URL has the host's own origin (scheme, host and port),
+  `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
+  The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
+  of the target host, `tools/list` and calls alike, so a call sees the same `outputSchema`
+  `tools/list` advertised. A cross-origin advertised URL, the conventional probe and any
+  `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
+  belongs to. A failed per-caller fetch logs one stderr line and falls back to the shared
+  document; it never fails the call. There is no per-bearer cache: the fetch costs one request
+  per catalog build, and a cache keyed by a bearer hash with `If-None-Match` revalidation is a
+  later optimization.
 
 ## M7 — data-plane built-in tools + spec-first server instructions (landed, 2026-07-06)
 

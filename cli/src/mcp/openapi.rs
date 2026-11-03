@@ -538,9 +538,22 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// `HostClient` so this can't regress by hand-rolling a bare client), and `read_capped_body` bounds the body actually buffered in
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
+    fetch_and_parse_as(url, None).await
+}
+
+/// `fetch_and_parse`, optionally with a bearer. Only the caller-specific fetch of the host's own
+/// same-origin document passes one (`fetch_for_caller`); every other fetch is bearer-free.
+async fn fetch_and_parse_as(
+    url: &str,
+    bearer: Option<&str>,
+) -> anyhow::Result<(Value, String, DocFormat)> {
     let client = restact::host::http_client_for(Some(url), restact::host::REQUEST_TIMEOUT)?;
+    let mut request = client.get(url);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
     // A reqwest error prints the request URL, query and all; the URL may carry a credential.
-    let response = client.get(url).send().await.map_err(reqwest::Error::without_url)?;
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("HTTP {status}");
@@ -621,6 +634,47 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
             eprintln!(
                 "restact mcp: fetching discovery-advertised OpenAPI document {} failed: \
                  {} — falling back to conventional probing",
+                redact_url(&url),
+                sanitize_line(&err.to_string())
+            );
+            None
+        }
+    }
+}
+
+/// Whether `url` has the same origin (scheme, host and port) as `base`.
+fn same_origin(url: &str, base: &str) -> bool {
+    match (reqwest::Url::parse(url), reqwest::Url::parse(base)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// The caller's own view of the host's document. Since the host lists a verb only to a caller
+/// who may read or invoke it, its advertised `/openapi.json` differs per caller, and the shared
+/// anonymous copy lacks every verb the caller alone can see. When `bearer` is set and the
+/// advertised URL is on the host's own origin, fetch it WITH that bearer, for this request
+/// only: the result is returned to the caller and never stored. A cross-origin advertisement,
+/// an unadvertised document and an operator override (which the caller of this function never
+/// asks about) get no bearer: `None`, and the shared document applies. A failed fetch logs one
+/// line and is `None` too, so it never fails the call.
+pub async fn fetch_for_caller(
+    host_name: &str,
+    host_base_url: &str,
+    discovery_doc: &DiscoveryDoc,
+    bearer: &str,
+) -> Option<SchemaIndex> {
+    let reference = discovery_doc.service.openapi.as_deref()?;
+    let url = join_against_discovery_url(host_base_url, reference)?;
+    if !same_origin(&url, host_base_url) {
+        return None;
+    }
+    match fetch_and_parse_as(&url, Some(bearer)).await {
+        Ok((doc, _raw, _format)) => Some(SchemaIndex::build(&doc)),
+        Err(err) => {
+            eprintln!(
+                "restact mcp: host '{host_name}': fetching the caller's OpenAPI document {} \
+                 failed: {} - using the shared document",
                 redact_url(&url),
                 sanitize_line(&err.to_string())
             );

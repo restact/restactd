@@ -486,14 +486,36 @@ impl BridgeServer {
             }
         }
 
+        // The host's document is per caller, like its discovery: with a bearer, the same-origin
+        // advertised document is fetched as that caller, on every catalog build (`tools/list`
+        // and calls alike, so a call sees the schema `tools/list` advertised), and is never put
+        // in the shared `docs`. An operator override stays bearer-free and wins.
+        let mut personal: Vec<Option<crate::mcp::openapi::SchemaIndex>> = Vec::new();
+        for (idx, discovery_doc) in &fetched {
+            let effective = self.hosts[*idx].with_bearer(bearer);
+            let mine = match effective.bearer() {
+                Some(token) if !self.openapi_env_configured[*idx] => {
+                    crate::mcp::openapi::fetch_for_caller(
+                        self.host_names[*idx].as_str(),
+                        self.hosts[*idx].base_url(),
+                        discovery_doc,
+                        token,
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            personal.push(mine);
+        }
         let docs = self.docs.read().await;
         let host_discoveries: Vec<HostDiscovery> = fetched
             .iter()
-            .map(|(idx, doc)| HostDiscovery {
+            .zip(&personal)
+            .map(|((idx, doc), mine)| HostDiscovery {
                 host: *idx,
                 name: self.host_names[*idx].as_str(),
                 doc,
-                schemas: docs[*idx].as_ref().map(|d| &d.schemas),
+                schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
         Ok(tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates()))
@@ -3412,6 +3434,120 @@ mod tests {
         // `tools/list` still fails when a host is down: a partial catalog that looks
         // complete is worse than a visible failure (DESIGN.md, multi-host discovery).
         assert!(server.refresh_catalog(None).await.is_err());
+    }
+
+    // --- The host's OpenAPI document is per caller (ADR-0139) ------------------------------
+
+    const GREETING_OPENAPI: &str = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{
+        "/v1/demo:greet":{"get":{"x-restact-verb":{"name":"greet","kind":"function"},"responses":{"200":{"description":"ok","content":{
+            "application/json":{"schema":{"type":"object","properties":{"greeting":{"type":"string"}},
+                                          "required":["greeting"]}}}}}}}}}"#;
+
+    /// A host that lists `demo:greet` and serves `/openapi.json` with the schema only to a
+    /// request carrying `Authorization`; an anonymous request gets a document with no paths.
+    async fn per_caller_openapi_host(
+        advertised: &'static str,
+    ) -> restact::testing::MockHost {
+        restact::testing::mock_router(move |req| match req.path.as_str() {
+            "/.well-known/restact" => restact::testing::json_reply(
+                200,
+                &serde_json::json!({"service": {"openapi": advertised}, "verbs": [
+                    {"route": "demo:greet", "verb": {"name": "greet", "kind": "function"}}]}),
+            ),
+            "/openapi.json" if req.header("authorization").is_some() => (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                GREETING_OPENAPI.as_bytes().to_vec(),
+            ),
+            "/openapi.json" => (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec(),
+            ),
+            _ => restact::testing::problem_reply(404, "no"),
+        })
+        .await
+    }
+
+    /// A server whose host has NO operator OpenAPI override, so the host's own document applies.
+    fn server_without_override(client: HostClient) -> BridgeServer {
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![false],
+        )
+    }
+
+    fn greet_output_schema(catalog: &tools::Catalog) -> Option<serde_json::Value> {
+        catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "demo__greet")
+            .and_then(|t| t.output_schema.as_ref())
+            .map(|s| serde_json::Value::Object((**s).clone()))
+    }
+
+    /// With a bearer, the same-origin advertised document is fetched AS THAT CALLER and
+    /// enriches the catalog; the anonymous view is not enriched; and nothing per-caller is
+    /// ever written to the shared document. A call (`refresh_catalog_for`, no lazy retry) sees
+    /// the same `outputSchema` that `tools/list` advertised.
+    #[tokio::test]
+    async fn the_callers_own_openapi_document_enriches_the_catalog_and_is_never_shared() {
+        let host = per_caller_openapi_host("/openapi.json").await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let server = server_without_override(client);
+
+        let listed = server.refresh_catalog(Some("owner")).await.unwrap();
+        let called = server.refresh_catalog_for(Some("owner"), &[0], false).await.unwrap();
+        let listed_schema = greet_output_schema(&listed);
+        assert!(listed_schema.is_some(), "the owner's tools/list is enriched");
+        assert_eq!(listed_schema, greet_output_schema(&called), "a call agrees with tools/list");
+
+        // The shared document holds only the anonymous view: it is never the owner's.
+        let anonymous = server.refresh_catalog(None).await.unwrap();
+        assert_eq!(greet_output_schema(&anonymous), None);
+        let fetches: Vec<_> = host
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == "/openapi.json")
+            .collect();
+        assert!(
+            fetches.iter().any(|r| r.header("authorization") == Some("Bearer owner")),
+            "the same-origin fetch carries the caller's bearer"
+        );
+        assert!(
+            fetches.iter().any(|r| r.header("authorization").is_none()),
+            "the shared anonymous fetch carries none"
+        );
+        let shared = server.docs.read().await;
+        assert!(
+            shared[0].as_ref().is_none_or(|d| !d.raw.contains("greeting")),
+            "nothing per-caller is stored in the shared document"
+        );
+    }
+
+    /// A cross-origin advertised document never receives a bearer, and an operator override
+    /// (here a configured-env flag) is never replaced by the caller's own fetch.
+    #[tokio::test]
+    async fn a_cross_origin_advertised_document_gets_no_bearer() {
+        let other = per_caller_openapi_host("/openapi.json").await;
+        let other_url: &'static str =
+            Box::leak(format!("{}/openapi.json", other.url).into_boxed_str());
+        let host = per_caller_openapi_host(other_url).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let server = server_without_override(client);
+
+        let catalog = server.refresh_catalog(Some("owner")).await.unwrap();
+        // The cross-origin document is fetched bearer-free (the shared, anonymous path).
+        assert_eq!(greet_output_schema(&catalog), None);
+        for r in other.requests().into_iter().filter(|r| r.path == "/openapi.json") {
+            assert_eq!(r.header("authorization"), None, "no bearer crosses origins");
+        }
     }
 
     /// A dynamic tool's host comes from its `<host>--` name prefix, so a call fetches that
