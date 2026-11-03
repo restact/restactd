@@ -49,10 +49,12 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty and that the commit is on `main`.
-2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners.
+2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
 4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
 5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
+
+The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and `restactd-docs-vVERSION.tar.gz.sha256`. The tarball unpacks to one directory, `restactd-docs-vVERSION/`, holding the built site. The restact.org site repository vendors it: `pnpm sync:docs vVERSION` downloads both files from the release, checks the hash and unpacks the site under `/docs`.
 
 Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 

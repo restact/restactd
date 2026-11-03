@@ -1,4 +1,4 @@
-# restact-mcp — design notes
+# `restact mcp` design notes
 
 A REST:ACT host already **is** an agent tool-server — its discovery document lists callable
 verbs, its verb kinds already distinguish side-effect-free reads from mutating actions, and its

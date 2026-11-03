@@ -63,6 +63,8 @@ for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   want "the downloads name restact-conformance-v0.1.0-$t.tar.gz" "restact-conformance-v0.1.0-$t.tar.gz"
 done
 want  "the downloads name the runners tarball" "restactd-runners-v0.1.0.tar.gz"
+want  "the downloads name the docs tarball" "restactd-docs-v0.1.0.tar.gz"
+if printf '%s\n' "$OUT" | grep -F 'restactd-docs-v0.1.0.tar.gz' | grep -q 'restact\.org/docs'; then ok "the docs tarball row says it is the documentation site as static files for restact.org/docs"; else bad "the docs tarball row says it is for restact.org/docs"; fi
 want  "the downloads name checksums.txt" "checksums.txt"
 hasre 'postgres' && ok "the notes say which flavour carries PostgreSQL" || bad "the notes never say which flavour carries PostgreSQL"
 want  "the verification line: sha256sum -c" "sha256sum -c"
