@@ -1,5 +1,5 @@
 // check-site-build: the post-build validator (missing pages, build-log errors, thin pages).
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +10,16 @@ import { slugPath } from './sync-content.mjs';
 import { checkSiteBuild } from './check-site-build.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), 'check-site-build.mjs');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'csb-'));
+// Every temp dir is removed after the file's tests, passing or failing.
+const tmpDirs = [];
+const tmp = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'csb-'));
+  tmpDirs.push(d);
+  return d;
+};
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
 const page = (dist, slug, text = 'x') => {
   const f = path.join(dist, ...slugPath('', slug).split('/').filter(Boolean), 'index.html');
   fs.mkdirSync(path.dirname(f), { recursive: true });

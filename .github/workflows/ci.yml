@@ -31,8 +31,8 @@
 #                              (conformance, mcp) and both runners' native tests.
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
-#                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
-#                              --test-threads pins; `make host-tests` locally), then every black-box suite listed in
+#                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the
+#                              integration binaries concurrently under cargo-nextest; `make host-tests` locally), then every black-box suite listed in
 #                              scripts/ci/lanes.txt, run by scripts/ci/lanes.sh (`make suites` locally) with RESTACT_REQUIRE_JS/PY=1
 #                              (a missing runner FAILS instead of skipping) on both executor backends, plus the
 #                              `restact mcp` bridge suites (only when `mcp` is true). RESTACT_LANES (repo variable
@@ -495,6 +495,12 @@ jobs:
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: cargo-component@0.21.1
+      # cargo-nextest runs restactd's integration binaries concurrently (scripts/ci/host-tests.sh, #874);
+      # the pin is mise.toml's (scripts/ci/test-bootstrap.sh fails on a mismatch).
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-nextest@0.9.148
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
@@ -512,7 +518,9 @@ jobs:
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
       # restactd's whole suite, once, with every artifact above built and required (restact#366).
-      # scripts/ci/thread-pins.sh (shared by host-tests.sh and otel-tests.sh) owns the --test-threads pins; a unit failure stops the suites
+      # The lib/bin/doc tests run under cargo test and every integration binary under cargo-nextest (one
+      # process per test, binaries overlapping; .config/nextest.toml, whose serial/four/fixed-port groups
+      # host-tests.sh checks against scripts/ci/thread-pins.sh). A unit failure stops the suites
       # behind it. `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         run: scripts/ci/host-tests.sh

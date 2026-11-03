@@ -24,10 +24,13 @@ PRIVATE_FILES=(
 # Private repository names, matched as whole hyphenated words (one array; extend here).
 PRIVATE_REPOS=(
   'agent-config'
+  'stackumi/stackumi'
+  'stackumi#[0-9]+'   # the same repository's issues, written short
 )
 
 SCOPE=(host cli conformance scripts sdk examples wit docs spec/decisions)
-EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh')
+EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh'
+  ':(exclude)spec/decisions/board')  # #919 deletes spec/decisions/board/ and drops this exclude with it
 
 cd "$(git rev-parse --show-toplevel)" || exit 2
 

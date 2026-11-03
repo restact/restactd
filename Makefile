@@ -29,7 +29,7 @@ SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component and wasm-tools at their pins, and the gate tools (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component and wasm-tools at their pins, and the gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
 	./scripts/bootstrap.sh
 
 ##@ Build
@@ -83,7 +83,7 @@ test-members: ## Unit tests for the workspace members other than restactd (CI's 
 	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
-host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's host-tests job; ~10 min warm, scripts/ci/host-tests.sh)
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (the host-tests step of CI's suites job; ~10 min warm, scripts/ci/host-tests.sh)
 	scripts/ci/host-tests.sh
 
 .PHONY: test-runners

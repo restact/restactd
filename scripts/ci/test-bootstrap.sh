@@ -20,19 +20,23 @@ bash -n "$B" && ok "bootstrap.sh parses" || bad "bootstrap.sh does not parse"
 code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space:]]*>&2)?[[:space:]]*\$)" "$1"; }
 
 # The gate tools, as the script must install and check them, and as mise.toml must pin them.
-want="actionlint cargo-deny gitleaks node shellcheck zizmor"
+want="actionlint cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
+# The exact mise.toml key of a tool (a backend key like "aqua:o/r/name" stays whole), as `mise install` must be given it.
+mise_key() { sed -n "s/^\(\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\}\) = .*/\1/p" "$M" | head -n 1; }
+want_install=""
+for t in $want; do want_install="$want_install $(mise_key "$t")"; done
 # `mise install …` line: the real one, not an echo hint.
 installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sorted)
-[ "$installed" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh runs mise install for: $installed" \
-  || bad "bootstrap.sh 'mise install' installs '$installed', want '$(echo "$want" | sorted)'"
+[ "$installed" = "$(echo "$want_install" | sorted)" ] && ok "bootstrap.sh runs mise install for mise.toml's keys: $installed" \
+  || bad "bootstrap.sh 'mise install' installs '$installed', want mise.toml's keys '$(echo "$want_install" | sorted)'"
 # `for t in …; do` check loop.
 checked=$(code "$B" | sed -n 's/^[[:space:]]*for t in \(.*\); do[[:space:]]*$/\1/p' | head -n 1 | sorted)
 [ "$checked" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh checks: $checked" \
   || bad "bootstrap.sh checks '$checked' in its tool loop, want '$(echo "$want" | sorted)'"
 for t in $want; do
-  grep -qE "^$t = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
+  grep -qE "^\"?([a-z]+:[a-z/-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
 # Python gates: every real pip install line installs the pinned requirements file, which names both packages.
@@ -46,8 +50,11 @@ pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirement
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
 
 # Versions: mise.toml must equal the CI pin.
-mise_ver() { sed -n "s/^$1 = \"\\([0-9.]*\\)\".*/\\1/p" "$M" | head -n 1; }
+mise_ver() { sed -n "s/^\"\{0,1\}\([a-z]*:[a-z/-]*\/\)\{0,1\}$1\"\{0,1\} = \"\([0-9.]*\)\".*/\2/p" "$M" | head -n 1; }
 ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
+ci_nx=$(ci_pin cargo-nextest)
+[ -n "$ci_nx" ] && [ "$(mise_ver cargo-nextest)" = "$ci_nx" ] \
+  && ok "cargo-nextest: mise.toml matches CI ($ci_nx)" || bad "cargo-nextest: mise.toml '$(mise_ver cargo-nextest)' vs CI '$ci_nx'"
 ci_deny=$(ci_pin cargo-deny)
 [ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
   && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"
@@ -177,6 +184,16 @@ else
   grep -qF 'CARGO_COMPONENT_VERSION="$(ci_cargo_component_pin)"' "$B" \
     && ok "bootstrap.sh installs the cargo-component version it reads from ci.yml" \
     || bad "bootstrap.sh does not set CARGO_COMPONENT_VERSION from ci_cargo_component_pin"
+fi
+
+# Mutation: the bare `cargo-nextest` install word (not in mise's registry) must fail the install-keys check.
+if [ -z "${RESTACT_TEST_BOOTSTRAP_MUTANT:-}" ]; then
+  mut=$(mktemp -d "${TMPDIR:-/tmp}/test-bootstrap.XXXXXX")
+  sed 's#"aqua:nextest-rs/nextest/cargo-nextest"#cargo-nextest#' "$B" > "$mut/bootstrap.sh"
+  if RESTACT_TEST_BOOTSTRAP_MUTANT=1 RESTACT_TEST_BOOTSTRAP="$mut/bootstrap.sh" bash scripts/ci/test-bootstrap.sh >"$mut/out" 2>&1; then
+    bad "a bootstrap.sh installing the bare cargo-nextest name passed this test"
+  else ok "a bootstrap.sh installing the bare cargo-nextest name fails this test"; fi
+  rm -rf "$mut"
 fi
 
 exit $fail
