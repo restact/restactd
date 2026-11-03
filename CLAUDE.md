@@ -2,7 +2,7 @@
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
-The specification (draft, concepts, presentation verbs, registries) is the separate repo
+The specification (the core draft and its Objects, Events, Delegation, Connectors and Presentation extension drafts, concepts, presentation verbs, registries) is the separate repo
 stackumi/restact (named restact-specs until 2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
 agent files write it as `restact-specs/<file>`.
