@@ -454,7 +454,19 @@ run_deploy_round() {
 
 run_withhold_round() {
   say "ADR-0108 task 8b — a withhold carries across an options redeploy; a function turned action gains llm only"
-  start_host "$HOSTENV" || exit 1
+  # restactd#932: a script verb lists llm only when granted AND the host has a connector, so this
+  # round runs with mediated egress configured (ADR-0094 D8 interlock: allowlist + secrets mount +
+  # connector prefix). Nothing is ever sent: no verb calls out, the host only has to advertise
+  # llm-connector. Without it "grant held" and "grant withheld" would both show no llm.
+  EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
+  printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
+  start_host "$HOSTENV" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || exit 1
+  if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector")' >/dev/null 2>&1; then
+    ok "withhold round host advertises llm-connector (the cells below can tell held from withheld)"
+  else
+    bad "withhold round host does not advertise llm-connector; its llm cells are vacuous"
+  fi
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
     "$BASE/v1/modules?verb=demo:wh&kind=action&lang=text/javascript&compose=deny&llm=deny")
@@ -487,6 +499,7 @@ run_withhold_round() {
   fi
   mcp_stop
   stop_host
+  rm -rf "$EG_DIR"
 }
 
 run_etag_round() {
