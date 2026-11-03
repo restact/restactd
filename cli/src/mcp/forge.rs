@@ -1159,17 +1159,18 @@ mod tests {
         }
     }
 
-    /// A probe that cannot be answered at all is a failure to report, never a create.
+    /// A probe that fails at transport level is a failure to report, never a create. The host
+    /// would accept a POST here, so a create would succeed: only the mapping keeps it unsent.
     #[tokio::test]
     async fn a_failed_probe_is_surfaced_not_turned_into_a_create() {
-        // Only discovery is served; the listener is gone for the OPTIONS probe.
-        let (url, _handle) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            DISCOVERY_EMPTY.as_bytes(),
-        )])
+        let host = restact::testing::mock_router(|req| match req.method.as_str() {
+            "GET" => restact::testing::json_reply(200, &json!({"service": {}, "verbs": []})),
+            // A header line with no colon: the response cannot be parsed.
+            "OPTIONS" => (200, "not a header line\r\n".to_string(), Vec::new()),
+            _ => (201, "content-type: application/json\r\n".to_string(), b"{}".to_vec()),
+        })
         .await;
-        let host = HostClient::new(&url, None).unwrap();
+        let client = HostClient::new(&host.url, None).unwrap();
         let args = DeployArgs {
             object: "demo".to_string(),
             verb: "shout".to_string(),
@@ -1179,10 +1180,13 @@ mod tests {
             ..Default::default()
         };
         // Either a tool error or a protocol error is a surfaced failure; a create is neither.
-        if let Ok((result, changed)) = deploy_impl(&host.with_bearer(None), args, "default", false).await {
+        if let Ok((result, changed)) = deploy_impl(&client.with_bearer(None), args, "default", false).await {
             assert!(!changed);
             assert_eq!(result.is_error, Some(true));
         }
+        let seen = host.requests();
+        assert!(seen.iter().any(|r| r.method == "OPTIONS"), "{seen:?}");
+        assert!(seen.iter().all(|r| r.method != "POST" && r.method != "PUT"), "{seen:?}");
     }
 
     /// The probe never carries a credential, not even the env-configured bearer.

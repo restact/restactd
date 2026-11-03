@@ -1291,6 +1291,12 @@ or an ancestor, as the host's resolution walks) is a create, as before; only an 
 route is probed. The residual: an ancestor the caller cannot see still sends a child deploy to
 `PUT :code`, and the host decides. The host's exact 412 on a create-only `POST` stays the backstop.
 
+The second residual: an exact verb the caller cannot see, under a covering definition the caller
+can (say a hidden `ws/m1:rowCreate` override beside a visible `ws/{id}:rowCreate`), is still treated
+as a create, because the probe cannot tell the two cases apart. On a host with
+`verb-conditional-requests` the create-only `POST` gets a 412 and nothing is overwritten. On a
+filtering host without it, a writer's plain `POST` could replace that verb.
+
 ### D20 — ungated by design: invocation is not a write knob
 
 `invoke_verb` is present regardless of `RESTACT_MCP_ALLOW_DEPLOY` and `RESTACT_MCP_ALLOW_DATA_WRITES`

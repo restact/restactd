@@ -3939,7 +3939,7 @@ mod tests {
     }
 
     /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
-    /// after the (header-free) discovery, with no second request.
+    /// after the (header-free) discovery and the route probe, with no write sent.
     #[tokio::test]
     async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
         let (url, handle) = mock_sequence(vec![
