@@ -19,7 +19,7 @@ bash -n "$B" && ok "bootstrap.sh parses" || bad "bootstrap.sh does not parse"
 code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space:]]*>&2)?[[:space:]]*\$)" "$1"; }
 
 # The gate tools, as the script must install and check them, and as mise.toml must pin them.
-want="actionlint cargo-deny gitleaks node shellcheck zizmor"
+want="actionlint cargo-deny cargo-nextest gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
 # `mise install …` line: the real one, not an echo hint.
@@ -47,6 +47,9 @@ if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap
 # Versions: mise.toml must equal the CI pin.
 mise_ver() { sed -n "s/^$1 = \"\\([0-9.]*\\)\".*/\\1/p" "$M" | head -n 1; }
 ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
+ci_nx=$(ci_pin cargo-nextest)
+[ -n "$ci_nx" ] && [ "$(mise_ver cargo-nextest)" = "$ci_nx" ] \
+  && ok "cargo-nextest: mise.toml matches CI ($ci_nx)" || bad "cargo-nextest: mise.toml '$(mise_ver cargo-nextest)' vs CI '$ci_nx'"
 ci_deny=$(ci_pin cargo-deny)
 [ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
   && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"

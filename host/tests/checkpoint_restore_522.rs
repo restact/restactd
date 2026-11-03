@@ -1015,7 +1015,7 @@ type Tree = BTreeMap<String, Option<Vec<u8>>>;
 fn base_store() -> &'static Path {
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     BASE.get_or_init(|| {
-        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("t3b-base-store");
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("t3b-base-store-{}", std::process::id())); // per process: nextest runs each test in its own
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();

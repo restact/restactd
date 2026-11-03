@@ -36,6 +36,9 @@ gitleaks = "8.30.1"
 # script fails if any of them differs.
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
+# cargo-nextest runs restactd's integration binaries in parallel (scripts/ci/host-tests.sh, #874). Pinned
+# to the version the ci.yml `suites` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
+cargo-nextest = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"
 

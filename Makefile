@@ -29,7 +29,7 @@ SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, and the gate tools (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, and the gate tools (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema)
 	./scripts/bootstrap.sh
 
 ##@ Build
