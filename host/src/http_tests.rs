@@ -1122,7 +1122,6 @@ async fn put_code_and_policy_refuse_over_long_concrete_route() {
     let other = desc_component_b();
     let st = fresh_state();
     deploy_demo(&st, "verb=w/{id}:p&kind=action", &component).await;
-    let (_, before) = get(&st, "/.well-known/restact").await;
 
     let id_over = "i".repeat(1021); // "w/" + 1021 + ":p" = 1025 bytes
     let id_at = "i".repeat(1020); // 1024 bytes
@@ -1141,7 +1140,6 @@ async fn put_code_and_policy_refuse_over_long_concrete_route() {
     }
     let (_, after) = get(&st, "/.well-known/restact").await;
     assert!(!after.contains(&id_over), "a refused write must not reach discovery");
-    let _ = &before;
 }
 
 /// #862 (Nathan, 2026-11-02): the bound counts the longer of the request route and its
