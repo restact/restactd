@@ -657,6 +657,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
 }
 
 #[cfg(test)]
+#[path = "discovery_visibility_tests.rs"]
+mod visibility_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::http_tests::fresh_state;
 

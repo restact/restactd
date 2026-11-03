@@ -16100,8 +16100,8 @@ fn alice_bob() -> (String, String) {
 }
 
 /// D1 — a fresh upload without `exec` is born owner-only for read, execute and
-/// write; another principal and the anonymous caller are refused everywhere
-/// except discovery, which still lists the verb.
+/// write; another principal and the anonymous caller are refused everywhere,
+/// and discovery lists the verb to its owner only (ADR-0139).
 #[tokio::test]
 async fn born_private_fresh_upload_is_owner_only() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -16129,13 +16129,20 @@ async fn born_private_fresh_upload_is_owner_only() {
     let (s, _) = get_as(&st, "/v1/bp:fresh/meta", &alice).await;
     assert_eq!(s, StatusCode::OK);
 
-    // Discovery is unchanged: the verb is listed to every caller.
+    // ADR-0139: discovery lists only the verbs a caller may read or invoke, or owns. A
+    // born-private verb is listed to its owner and to nobody else.
+    let listed = |body: &str| {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["verbs"].as_array().unwrap().iter().any(|e| e["route"] == "bp:fresh")
+    };
     let (_, body) = get(&st, "/.well-known/restact").await;
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert!(
-        v["verbs"].as_array().unwrap().iter().any(|e| e["route"] == "bp:fresh"),
-        "a born-private verb is still listed in discovery"
-    );
+    assert!(!listed(&body), "a born-private verb is not listed to the anonymous caller");
+    let (s, body) = get_as(&st, "/.well-known/restact", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(!listed(&body), "a born-private verb is not listed to another user");
+    let (s, body) = get_as(&st, "/.well-known/restact", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(listed(&body), "a born-private verb is listed to its owner");
 }
 
 /// D2 — `exec=public` is the explicit opt-in to public execution; read and
