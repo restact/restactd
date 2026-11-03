@@ -274,7 +274,7 @@ Content-Type: application/wasm        (or another advertised source language)
 
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
-1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. Absent or empty
+1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.) Absent or empty
 → none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
 `/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
@@ -382,7 +382,9 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
-methods. The conventional (RECOMMENDED, not required) names:
+methods. The conventional (RECOMMENDED, not required) names are below.
+
+`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback are not length-checked.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
