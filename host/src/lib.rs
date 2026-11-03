@@ -211,6 +211,10 @@ mod ancestry_guard_tests;
 mod secret_slot_path_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
+/// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
+#[cfg(test)]
+mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
@@ -4666,6 +4670,7 @@ async fn handle_v1_inner(
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
+                        let resp = accessor_undeployed_to_not_found(resp, &route);
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
@@ -4963,6 +4968,16 @@ fn collect_request_headers(
             v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
         })
         .collect()
+}
+
+/// ADR-0138 A3: the accessor resolved at the dispatch pre-check and was undeployed before the call
+/// ran. The bare path named no verb, so the caller gets the data plane's `404 not-found`, never
+/// `verb-not-deployed`.
+fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
+    if resp.extensions().get::<http_util::VerbNotDeployedMarker>().is_some() {
+        return problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), route);
+    }
+    resp
 }
 
 /// The representation accessors a bare-object HTTP method may dispatch to, in
@@ -5394,5 +5409,60 @@ mod bind_address_tests {
         assert!(e.contains("RESTACT_BIND=localhost:80") && e.contains("2 addresses"), "{e}");
         assert!(e.contains("127.0.0.1:80") && e.contains("[::1]:80"), "{e}");
         assert!(e.contains("IP literal"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod accessor_undeployed_tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    async fn body_of(resp: Response) -> Vec<u8> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body").to_vec()
+    }
+
+    #[tokio::test]
+    async fn an_absent_accessor_becomes_the_data_planes_not_found() {
+        let marked = http_util::invoke_error_to_problem("r", wasm_exec::InvokeError::VerbNotDeployed);
+        assert_eq!(marked.status(), StatusCode::NOT_FOUND);
+        let out = accessor_undeployed_to_not_found(marked, "p/o");
+        assert_eq!(out.status(), StatusCode::NOT_FOUND);
+        let v: serde_json::Value = serde_json::from_slice(&body_of(out).await).expect("json");
+        assert_eq!((v["restact_code"].as_str(), v["detail"].as_str()), (Some("not-found"), Some("not found")), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_deployed_accessors_own_not_found_is_untouched_byte_for_byte() {
+        for body in [
+            // Its own `not-found`, and a body that merely mentions the absent-route code.
+            http_util::invoke_error_to_problem("r", wasm_exec::InvokeError::Guest { code: "not-found".into(), message: "mine".into() }),
+            http_util::problem(StatusCode::NOT_FOUND, "not-found", "restact_code verb-not-deployed".into(), "r"),
+        ] {
+            // Rebuild from the original parts so the response extensions (the marker) survive.
+            let (parts, b) = body.into_parts();
+            let bytes_in = axum::body::to_bytes(b, usize::MAX).await.expect("body").to_vec();
+            let rebuilt = Response::from_parts(parts, Body::from(bytes_in.clone()));
+            let out = accessor_undeployed_to_not_found(rebuilt, "p/o");
+            assert_eq!(out.status(), StatusCode::NOT_FOUND);
+            assert_eq!(body_of(out).await, bytes_in);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_passes_through() {
+        let out = accessor_undeployed_to_not_found(Response::new(Body::from("hello")), "p/o");
+        assert_eq!(out.status(), StatusCode::OK);
+        assert_eq!(body_of(out).await, b"hello");
+    }
+
+    /// The race this guards (an accessor undeployed between the dispatch pre-check and the call)
+    /// is not driven through the router: that would need a full delegating `Executor` whose
+    /// `resolve_kind` claims an undeployed accessor. The route is untested end to end; this pins
+    /// only that the call site is the response of the bare-path accessor arm.
+    #[test]
+    fn the_bare_path_arm_applies_the_conversion() {
+        let src = include_str!("lib.rs");
+        // Two occurrences: the call site, and this literal.
+        assert_eq!(src.matches("let resp = accessor_undeployed_to_not_found(resp, &route);").count(), 2);
     }
 }

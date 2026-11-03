@@ -1987,12 +1987,12 @@ impl HostState {
         // host function run at all), so that length IS the new frame's
         // depth — 1 for a direct child of the root, etc. Resolution mirrors
         // what `invoke_core` is about to do internally; a `None` here (an
-        // undeployed target) leaves this composed call unspanned — nothing
+        // undeployed or unaddressable target) leaves this composed call unspanned — nothing
         // downstream depends on this span existing, and `invoke_core` will
-        // itself return `NotFound`.
+        // itself return `VerbNotDeployed` or `NotFound`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
-        let resolved = self.ctx.registry.resolve_def_route(vobject_path, vverb);
+        let resolved = resolve_route_def(&self.ctx.registry, vobject_path, vverb).ok();
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
@@ -3336,7 +3336,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
             "shared request compute budget exhausted".into(),
         ),
         InvokeError::Composition(m) => ie("composition-cycle", m),
-        InvokeError::NotFound => ie("not-found", "sub-verb not deployed".into()),
+        // An object or an unaddressable composed target (ADR-0138 D2.4).
+        InvokeError::NotFound => ie("not-found", "not found".into()),
+        InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
         InvokeError::Guest { code, message } => ie(&code, message),
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
@@ -3496,10 +3498,7 @@ fn instantiate_and_call(
             .map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &payload) {
             Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(g)) => Err(InvokeError::Guest {
-                code: g.code,
-                message: g.message,
-            }),
+            Ok(Err(g)) => Err(guest_error(g.code, g.message)),
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
@@ -3516,10 +3515,88 @@ struct CallerCtx {
     kind: Option<VerbKind>,
 }
 
+/// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
+/// (a `.`/`..` or `@` segment; the empty root path stays valid), `VerbNotDeployed` when no
+/// definition resolves, else the definition, its definition path and its rendered route pattern.
+pub(crate) fn resolve_route_def(
+    registry: &Registry,
+    object_path: &str,
+    verb: &str,
+) -> std::result::Result<(Arc<DeployedVerb>, String, String), InvokeError> {
+    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+        return Err(InvokeError::NotFound);
+    }
+    registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
+}
+
+/// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single
+/// interior hyphens), at most 64 bytes.
+fn is_restact_code_token(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && !code.starts_with('-')
+        && !code.ends_with('-')
+        && !code.contains("--")
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The frame boundary for a code a guest or native verb returns, checked before any other
+/// judgement of the code. A code outside the token grammar (an SOH-suffixed forgery of a reserved
+/// code, say) becomes the ordinary application-error code `invalid-input`, which is also what a
+/// non-honoured reserved code becomes; the message is kept.
+pub(crate) fn guest_error(code: String, message: String) -> InvokeError {
+    if is_restact_code_token(&code) {
+        InvokeError::Guest { code, message }
+    } else {
+        InvokeError::Guest { code: "invalid-input".to_string(), message }
+    }
+}
+
+/// True when `code`, or its first SOH-separated field, is the reserved absent-route code.
+pub(crate) fn is_not_deployed_code(code: &str) -> bool {
+    code.split('\u{1}').next() == Some("verb-not-deployed")
+}
+
+/// The D3 rewrite (ADR-0138): an error from a verb that RAN never carries `verb-not-deployed`,
+/// whatever its shape, so no verb can tell its caller that the route it was invoked on is empty.
+/// The message is kept.
+fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
+    match e {
+        InvokeError::VerbNotDeployed => InvokeError::Guest { code: "not-found".into(), message: "no verb deployed".into() },
+        InvokeError::Guest { code, message } if is_not_deployed_code(&code) => InvokeError::Guest { code: "not-found".into(), message },
+        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
+        InvokeError::Refused { code, detail } if is_not_deployed_code(&code) => InvokeError::Refused { code: "not-found".into(), detail },
+        other => other,
+    }
+}
+
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
-/// Used for both the request root and every composed sub-invocation.
+/// Used for both the request root and every composed sub-invocation. Returns
+/// `VerbNotDeployed` exactly when `route` itself does not resolve (D3).
 #[allow(clippy::too_many_arguments)]
 fn invoke_core(
+    ctx: &ExecCtx,
+    route: &str,
+    input: Vec<u8>,
+    pool: &Arc<AtomicU64>,
+    llm_calls: &Arc<AtomicU32>,
+    delegation_refusal: &DelegationRefusal,
+    call_stack: &Arc<Mutex<Vec<String>>>,
+    principal: &Principal,
+    invoker: &Principal,
+    actor: &Option<String>,
+    caller: CallerCtx,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    let (object_path, verb) = split_route(route);
+    let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
+    invoke_core_resolved(
+        ctx, route, input, pool, llm_calls, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
+    )
+    .map_err(rewrite_not_deployed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_core_resolved(
     ctx: &ExecCtx,
     route: &str,
     input: Vec<u8>,
@@ -3546,24 +3623,15 @@ fn invoke_core(
     // except that a switch into STAMPED code takes the stamp's actor (D6 c).
     actor: &Option<String>,
     caller: CallerCtx,
+    // Resolved by `invoke_core` (the ancestor walk, draft §Resolution): the DEFINITION, its
+    // definition path (the pattern, e.g. `counters/{id}`, which a `shared` data property's single
+    // value is stored against) and the route rendered from the registry entry's OWN verb field.
+    // The concrete `route` is the call-stack identity, so two distinct target objects sharing one
+    // `{id}` definition are not a cycle.
+    resolved: (Arc<DeployedVerb>, String, String),
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    // Resolve the verb by walking up the object-path hierarchy (draft
-    // §Resolution). The concrete `route` is the call-stack identity, so two
-    // distinct target objects sharing one `{id}` definition are not a cycle.
-    let (object_path, verb) = split_route(route);
-    // A concrete object part that is not addressable (a `.`/`..` or `@` segment) names nothing;
-    // the empty root path stays valid.
-    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
-        return Err(InvokeError::NotFound);
-    }
-    // resolve_def_route yields the DEFINITION path (the pattern, e.g.
-    // `counters/{id}` — the object a `shared` data property's single value
-    // is stored against) AND the full route, rendered from the registry
-    // entry's OWN verb field, never re-spliced from `verb` below.
-    let (dv, def_path, route_pattern) = ctx
-        .registry
-        .resolve_def_route(object_path, verb)
-        .ok_or(InvokeError::NotFound)?;
+    let (object_path, _verb) = split_route(route);
+    let (dv, def_path, route_pattern) = resolved;
 
     // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
@@ -4064,7 +4132,7 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
-    result.map_err(|g| InvokeError::Guest { code: g.code, message: g.message })
+    result.map_err(|g| guest_error(g.code, g.message))
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -4294,11 +4362,7 @@ impl WasmtimeExecutor {
         // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
         // `route`, rendered from the registry entry's own verb field, never
         // re-spliced from the local `verb` token.
-        let (dv, _def_path, route_pattern) = self
-            .ctx
-            .registry
-            .resolve_def_route(object_path, verb)
-            .ok_or(InvokeError::NotFound)?;
+        let (dv, _def_path, route_pattern) = resolve_route_def(&self.ctx.registry, object_path, verb)?;
         // ADR-0100 D4: the "verb arm" `restact.policy` span — the
         // request-root execute-policy decision, D4's tree parent of the root
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
@@ -4404,9 +4468,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
         let (object_path, verb) = split_route(route);
-        let dv = match self.ctx.registry.resolve(object_path, verb) {
-            Some(d) => d,
-            None => return (Err(InvokeError::NotFound), 0),
+        let dv = match resolve_route_def(&self.ctx.registry, object_path, verb) {
+            Ok((d, _, _)) => d,
+            Err(e) => return (Err(e), 0),
         };
         if let Some(req) = required {
             if dv.kind != req {
@@ -5157,5 +5221,69 @@ mod script_blob_read_tests {
             assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
+    }
+}
+
+#[cfg(test)]
+mod frame_boundary_tests {
+    use super::*;
+
+    const FORGED: [&str; 3] = ["verb-not-deployed\u{1}x", "delegation-bound\u{1}x", "verb-unlinkable\u{1}x"];
+
+    fn code_of(e: &InvokeError) -> String {
+        match e {
+            InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. } | InvokeError::Refused { code, .. } => code.clone(),
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    #[test]
+    fn the_boundary_replaces_a_code_outside_the_token_grammar_and_keeps_the_message() {
+        for bad in FORGED.iter().copied().chain(["", "Upper", "a b", "a--b", "-a", "a-", "x\n", "caf\u{e9}", "under_score", &"a".repeat(65)]) {
+            let e = guest_error(bad.to_string(), "MSG".into());
+            match e {
+                InvokeError::Guest { code, message } => {
+                    assert_eq!(code, "invalid-input", "{bad:?}");
+                    assert_eq!(message, "MSG");
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundary_passes_a_well_formed_code() {
+        for ok in ["not-found", "verb-not-deployed", "delegation-bound", "verb-unlinkable", "x", "a1-b2", "bad"] {
+            assert_eq!(code_of(&guest_error(ok.to_string(), "m".into())), ok);
+        }
+    }
+
+    #[test]
+    fn rewrite_not_deployed_compares_the_first_soh_field_in_every_arm() {
+        let c = "verb-not-deployed\u{1}x".to_string();
+        let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
+        assert_eq!(code_of(&g), "not-found");
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
+        let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        let k = rewrite_not_deployed(InvokeError::Guest { code: "other\u{1}x".into(), message: "m".into() });
+        assert_eq!(code_of(&k), "other\u{1}x");
+    }
+
+    #[test]
+    fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
+        // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
+        for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
+            let e = guest_error(c.to_string(), "m".into());
+            let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
+        }
     }
 }

@@ -67,6 +67,7 @@ owner-only, `403` for others).
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
+| `verb-not-deployed` | a route that resolves to no verb answers `404 verb-not-deployed`; a verb that ran never passes that code up (its caller gets `not-found`) |
 | `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
 | `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
 | `verb-reference-deployment` | `POST /v1/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |

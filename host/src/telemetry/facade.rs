@@ -266,7 +266,8 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::Trap(_))
         | Err(InvokeError::Unavailable(_))
         | Err(InvokeError::Refused { .. })
-        | Err(InvokeError::NotFound) => InvokeOutcome::VerbError,
+        | Err(InvokeError::NotFound)
+        | Err(InvokeError::VerbNotDeployed) => InvokeOutcome::VerbError,
     }
 }
 
