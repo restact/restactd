@@ -344,6 +344,10 @@ jobs:
         run: make check-unsafe
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # restact-sdk, js-runner and py-runner are workspace-excluded, so the workspace clippy above skips them.
+      # Native legs (no wasm target); the runners' cargo test steps are further down (restact#858).
+      - name: clippy + tests (restact-sdk with object,json) and clippy (js-runner, py-runner)
+        run: make clippy-guests
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
       # default workspace clippy above does NOT compile it (ADR-0087 D2, review-
       # B6-c7b.md m-7). It needs no external service (unlike `postgres`, gated

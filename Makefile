@@ -109,6 +109,13 @@ clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings ar
 clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
 	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
 
+.PHONY: clippy-guests
+clippy-guests: ## Clippy (native, warnings are errors) on the workspace-excluded restact-sdk (object,json) and both runner TCBs, + the SDK unit tests (restact#858)
+	cargo clippy --manifest-path $(SDK_MANIFEST) --features object,json --all-targets -- -D warnings
+	cargo test --manifest-path $(SDK_MANIFEST) --features object,json
+	cargo clippy --manifest-path $(JS_MANIFEST) --all-targets -- -D warnings
+	cargo clippy --manifest-path $(PY_MANIFEST) --all-targets -- -D warnings
+
 # ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
 # surface — the default `clippy`/`test` above never compile it. `test-otel`'s
 # process-level pins spawn the host against an in-repo stub collector and
@@ -338,7 +345,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
