@@ -14,6 +14,7 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
+use restact::host::RouteProbe;
 use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
@@ -607,7 +608,25 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         let route = drop_empty_segments(&a.route);
         match resolve_route_kind(&entries, 0, &route) {
             RouteKind::Kind(kind) => Some(kind),
-            RouteKind::NoMatch => None,
+            // Not in this caller's discovery. A listing shows only what the caller may read or
+            // invoke (ADR-0139), so absence says nothing about whether the verb is deployed:
+            // ask the host, with no credential. A deployed route is invoked with the caller's
+            // token, so the host's own 401/403 answers a caller who may not use it.
+            RouteKind::NoMatch => match cx.client.route_probe(&path).await? {
+                RouteProbe::Deployed { kind: Some(kind) } => Some(kind),
+                RouteProbe::NotDeployed => {
+                    let mut e = CliError::new(
+                        restact::exit::FAILED,
+                        format!(
+                            "no verb is deployed at {} (the host answered 404 to OPTIONS)",
+                            sanitize_line(&a.route)
+                        ),
+                    );
+                    e.status = Some(404);
+                    return Err(e);
+                }
+                _ => None,
+            },
             conflict => {
                 let why = conflict.conflict_message(&route).unwrap_or_default();
                 return Err(CliError::usage(why));
