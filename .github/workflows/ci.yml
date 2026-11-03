@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test and `make check-lanes` (the suite-lane manifest), `make otel-tests-test`. Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest) and `make otel-tests-test` (the otel job's test selection). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),

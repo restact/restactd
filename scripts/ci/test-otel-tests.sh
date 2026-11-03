@@ -10,22 +10,29 @@ bad() { echo "  FAIL: $1"; fail=1; }
 
 T="$(mktemp -d "${TMPDIR:-/tmp}/test-otel-tests.XXXXXX")" || exit 2
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/support" "$T/dirbin"
+mkdir -p "$T/support" "$T/common" "$T/dirbin"
 echo 'fn a() { let _ = "feature = \"otel\""; }' > "$T/direct.rs"
 echo 'fn b() {}' > "$T/plain.rs"
+echo 'fn u() { let _ = "OTEL_EXPORTER_OTLP_ENDPOINT"; }' > "$T/upper.rs"
 echo 'fn c() { otel(); }' > "$T/support/helper.rs"
 echo 'mod helper; fn d() {}' > "$T/viahelper.rs"
-echo 'fn e() { OtelThing; otel_x(); }' > "$T/dirbin/main.rs"
+echo 'fn x() { otel(); }' > "$T/common/shared.rs"
+echo 'mod shared; fn y() {}' > "$T/viashared.rs"
+echo 'fn e() { OtelThing; }' > "$T/dirbin/main.rs"
+echo 'fn f() { otel(); }' > "$T/dirbin/extra.rs"
+echo 'fn g() {}' > "$T/adr0100_named.rs"
+echo 'fn h() { otel(); }' > "$T/support/orphan.rs"
 
 got="$(TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration | tr '\n' ' ')"
-[ "$got" = "dirbin direct viahelper " ] && ok "selects direct, dir-module and support-helper users, not plain" || bad "synthetic tree selected '$got'"
+want="adr0100_named dirbin direct upper viahelper viashared "
+[ "$got" = "$want" ] && ok "selects direct, OTEL-only, adr0100_*, dir-module and helper users; not plain or an unused helper" || bad "synthetic tree selected '$got', want '$want'"
 
-# the real tree: non-empty, and every file that mentions otel is covered by a selected binary
+# the real tree: every adr0100_* binary is selected (their stderr pins must run under the feature)
 real="$(scripts/ci/otel-tests.sh --list-integration)"
 [ -n "$real" ] && ok "real tree selects binaries" || bad "real tree selected nothing"
-for f in $(rg -l otel host/tests | rg -v '/support/'); do
-  n="$(basename "$f" .rs)"; [ "$n" = main ] && n="$(basename "$(dirname "$f")")"
-  case $'\n'"$real"$'\n' in *$'\n'"$n"$'\n'*) ;; *) bad "$f mentions otel but $n is not selected" ;; esac
+for f in host/tests/adr0100_*.rs; do
+  n="$(basename "$f" .rs)"
+  case $'\n'"$real"$'\n' in *$'\n'"$n"$'\n'*) ;; *) bad "$n is not selected" ;; esac
 done
 
 if [ "$fail" -eq 0 ]; then echo "test-otel-tests: all ok"; else echo "test-otel-tests: FAILED"; fi

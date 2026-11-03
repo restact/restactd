@@ -18,11 +18,8 @@ cd "$(dirname "$0")/../.."
 
 export RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_SDK=1
 
-SERIAL=(adr0109_delegation_nosign adr0100_guestlog_accesslog adr0109_delegation_frames_worker adr0109_actor_native)
-FOUR=(adr0100_b6_c7b_final_sites adr0100_b6_c7a_secrets_bootstrap adr0100_b6_sec_log_hygiene
-      adr0100_b6_c1_registrations_events adr0100_b6_c2_store_pg adr0100_b6_c5_wasm_guest
-      adr0100_b6_c6_lib_boot adr0100_b6_c34_mgmt_invoke_egress_llm adr0100_span_stderr_unchanged
-      adr0100_telemetry_boot)
+# shellcheck source=scripts/ci/thread-pins.sh
+. scripts/ci/thread-pins.sh
 
 flags() { local t; for t in "$@"; do printf -- '--test\n%s\n' "$t"; done; }
 

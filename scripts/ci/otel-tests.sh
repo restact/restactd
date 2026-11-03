@@ -2,33 +2,45 @@
 # The `otel` job's test selection (restact#873): run only what `--features otel` adds or changes.
 # Every other test is already run without the feature by host-tests.sh, and clippy --features otel
 # --all-targets compiles every target under it, so a full `cargo test --features otel` re-ran ~2700
-# tests for ~20 new ones.
+# tests for ~20 new ones. Uses grep, not rg: the CI runner image has no ripgrep.
 #
 #   lib tests   the set that exists with the feature and not without it, computed at run time from
-#               two `--lib -- --list` runs (never a committed list, so it cannot go stale: a new
-#               otel-only test is picked up by construction). An empty diff FAILS, since that means
-#               the feature no longer gates any test (or the listing broke).
-#   integration every host/tests binary whose source mentions `otel` (the same signal the CI path
-#               gate uses), or that pulls in a tests/support/<mod>.rs helper which does.
-#               A selected name that is not a cargo test target FAILS.
+#               two `--lib -- --list` runs (never a committed list, so it cannot go stale), plus the
+#               `telemetry::` and `spans_tests::` modules whole (dual-build tests that behave
+#               differently under the feature). An empty diff FAILS: the feature then gates no test,
+#               or the listing broke.
+#   integration every host/tests binary whose source mentions otel (case-insensitive: OTEL_* env
+#               names count) and every adr0100_* binary by name, as scripts/ci/classify-jobs.sh
+#               does; plus the binaries that use a helper module (a file in a dir with no main.rs,
+#               e.g. support/ or common/) that mentions otel. A selected name that is not a cargo
+#               test target FAILS. Binaries pinned in thread-pins.sh keep their thread count.
 #
 # Usage: otel-tests.sh [--list-integration]   (the flag prints the selected binaries, builds nothing)
 # TESTS_DIR overrides host/tests (used by the self-test, scripts/ci/test-otel-tests.sh).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tests="${TESTS_DIR:-host/tests}"
+# shellcheck source=scripts/ci/thread-pins.sh
+. scripts/ci/thread-pins.sh
 
-# Binary names (file stem or dir name) of the integration tests that mention otel, one per line.
+to_bin() { sed -E "s#^$tests/([^/]+)(\.rs|/.*)\$#\1#"; }
+# A dir under $tests with no main.rs holds shared helper modules, not a test binary.
+is_helper() { [ -d "$tests/$1" ] && [ ! -f "$tests/$1/main.rs" ]; }
+
+# Binary names (file stem or dir name) of the integration tests to run, one per line.
 select_integration() {
-  local f m out=""
+  local f b m out=""
   while IFS= read -r f; do
-    case "$f" in
-      "$tests"/support/*)
-        m="$(basename "$f" .rs)"
-        out+=$'\n'"$(rg -l -w -e "$m" "$tests" | sed -E "s#^$tests/([^/]+)(\.rs|/.*)\$#\1#" | { rg -v '^support$' || true; })" ;;
-      *) out+=$'\n'"$(printf '%s\n' "$f" | sed -E "s#^$tests/([^/]+)(\.rs|/.*)\$#\1#")" ;;
-    esac
-  done < <(rg -l otel "$tests" || true)
+    b="$(printf '%s\n' "$f" | to_bin)"
+    if is_helper "$b"; then
+      m="$(basename "$f" .rs)"
+      # the top-level binaries that name the helper module
+      out+=$'\n'"$({ grep -rlwI --include='*.rs' -e "$m" "$tests" || true; } | to_bin | while IFS= read -r u; do is_helper "$u" || echo "$u"; done)"
+    else
+      out+=$'\n'"$b"
+    fi
+  done < <(grep -rliI --include='*.rs' otel "$tests" || true)
+  for f in "$tests"/adr0100_*.rs; do [ -e "$f" ] && out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"; done
   printf '%s\n' "$out" | sed '/^$/d' | sort -u
 }
 
@@ -45,15 +57,18 @@ for p in json.load(sys.stdin)["packages"]:
             if "test" in t["kind"]:
                 print(t["name"])
 ')
-flags=()
+rest=(); ser=(); four=()
 for b in $bins; do
   case $'\n'"$targets"$'\n' in
-    *$'\n'"$b"$'\n'*) flags+=(--test "$b") ;;
-    *) echo "otel-tests: $b mentions otel but is not a cargo test target" >&2; exit 2 ;;
+    *$'\n'"$b"$'\n'*) ;;
+    *) echo "otel-tests: $b is selected but is not a cargo test target" >&2; exit 2 ;;
   esac
+  case " ${SERIAL[*]} " in *" $b "*) ser+=(--test "$b"); continue ;; esac
+  case " ${FOUR[*]} " in *" $b "*) four+=(--test "$b"); continue ;; esac
+  rest+=(--test "$b")
 done
 
-list() { cargo test -p restactd "$@" --lib -- --list 2>/dev/null | sed -n 's/: test$//p' | sort; }
+list() { cargo test -p restactd "$@" --lib -- --list | sed -n 's/: test$//p' | sort; }
 off=$(list)
 on=$(list --features otel)
 only=$(comm -13 <(printf '%s\n' "$off") <(printf '%s\n' "$on"))
@@ -64,6 +79,8 @@ echo "otel integration binaries: $(echo "$bins" | wc -l | tr -d ' ')"
 rc=0
 run() { echo "==> $*"; "$@" || rc=$?; }
 # shellcheck disable=SC2086  # $only is one test path per line, none with spaces
-run cargo test -p restactd --features otel --no-fail-fast --lib -- --exact $only
-run cargo test -p restactd --features otel --no-fail-fast "${flags[@]}"
+run cargo test -p restactd --features otel --no-fail-fast --lib -- telemetry:: spans_tests:: $only
+[ "${#rest[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${rest[@]}"
+[ "${#ser[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${ser[@]}" -- --test-threads=1
+[ "${#four[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${four[@]}" -- --test-threads=4
 exit "$rc"
