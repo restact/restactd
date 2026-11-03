@@ -69,7 +69,7 @@ for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true t
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # Common set: everything runs.
 for p in .github/workflows/ci.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Makefile Cargo.toml Cargo.lock \
-         host/Cargo.toml rust-toolchain.toml mise.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
+         host/Cargo.toml rust-toolchain.toml mise.toml .config/nextest.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
 t "$T" docs/x/a.md Cargo.lock                     # one trigger among skippable paths
 t "$T" '"docs/design/caf\303\251.md"'             # git-quoted path: conservative
 t "$T" host/src/http_util.rs '"a\"b.rs"'
