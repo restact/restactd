@@ -13,8 +13,9 @@ Report a security problem privately, not in a public issue. See [`SECURITY.md`](
 [Development setup](../development.md) lists the toolchain, the `make` targets and the test suites. The short version:
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/<you>/restactd   # your fork
 cd restactd
+git remote add upstream https://github.com/stackumi/restactd
 ./scripts/bootstrap.sh     # Rust toolchain, wasm target, cargo-component and friends
 make build-all             # host, example verbs, and both scripting-tier runners
 make run                   # serves http://127.0.0.1:8080
@@ -47,7 +48,7 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites, which `make suites` runs, and the otel, PostgreSQL and plugin end-to-end jobs.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites (`make suites`) and the otel, PostgreSQL and plugin end-to-end jobs (`make ci-otel`, `make postgres-test`, `make plugins-e2e`).
 
 ## Rules that protect compatibility
 
