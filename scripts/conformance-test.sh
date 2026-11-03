@@ -104,6 +104,46 @@ if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && [ ! -f "$PYRUNNER" ]; then
   echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable"; exit 2
 fi
 
+# One conformance run against the host `run_against` started: every fixture and token the suite
+# takes, plus any arguments (e.g. `--profile core`).
+conf() {
+  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+    RESTACT_FIX_COUNTER="$FIX_COUNTER" \
+    RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
+    RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${CONF_REQUIRE:-}" \
+    RESTACT_TOKEN_OPERATOR="$OPERATOR" \
+    RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
+    RESTACT_CONFORMANCE_TOKEN="$ALICE" \
+    RESTACT_BASE_URL="http://127.0.0.1:$PORT" \
+    ./target/debug/restact-conformance "$@" || RC=1
+}
+
+# `--profile core` must run only core checks, and say which it ran. The printed label is
+# `<document> §<section>`, so a core run has `core §` on every result line and no extension's
+# checks (events, delegation, objects, connectors, presentation) anywhere in the list.
+assert_core_profile() {
+  local out n bad
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-profile.XXXXXX")"
+  conf --profile core >"$out" 2>&1 || { echo "FAIL ($1): --profile core exited non-zero"; cat "$out"; RC=1; }
+  sed -i 's/\x1b\[[0-9;]*m//g' "$out"
+  n="$(grep -cE '^ +(PASS|FAIL|SKIP|WARN) ' "$out")"
+  bad="$(grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -v ' core §' || true)"
+  if [ "$n" -lt 10 ]; then echo "FAIL ($1): --profile core listed only $n checks (want the core's own, at least 10)"; RC=1; fi
+  if [ -n "$bad" ]; then echo "FAIL ($1): --profile core ran checks not defined by the core:"; echo "$bad"; RC=1; fi
+  grep -qE '^ +(PASS|FAIL|SKIP|WARN) CORE/DISC-01 ' "$out" || { echo "FAIL ($1): --profile core did not list CORE/DISC-01"; RC=1; }
+  for ext in OPT/EVENT- AUTHZ/DELEG- OPT/ADMIN-REOWN OPT/OBJLIST OPT/OBJBIND; do
+    if grep -qE "^ +(PASS|FAIL|SKIP|WARN) $ext" "$out"; then echo "FAIL ($1): --profile core listed an extension check ($ext*)"; RC=1; fi
+  done
+  rm -f "$out"
+}
+
+# An unknown profile is a usage error (exit 2) that names the value, before any host is contacted.
+bogus="$(./target/debug/restact-conformance --profile bogus-profile 2>&1 >/dev/null)"; brc=$?
+if [ "$brc" -ne 2 ] || ! printf '%s' "$bogus" | grep -q 'bogus-profile'; then
+  echo "FAIL: --profile bogus-profile must exit 2 naming the value (exit $brc): $bogus"; exit 1
+fi
+
 # Run the SAME suite against each Executor backend to prove identical observable
 # behavior (the conformance README's goal).
 RC=0
@@ -130,16 +170,13 @@ run_against() {
     echo "host ($label) did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null
     kill "$HOST" 2>/dev/null; exit 2
   fi
-  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
-    RESTACT_FIX_COUNTER="$FIX_COUNTER" \
-    RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
-    RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${CONF_REQUIRE:-}" \
-    RESTACT_TOKEN_OPERATOR="$OPERATOR" \
-    RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
-    RESTACT_CONFORMANCE_TOKEN="$ALICE" \
-    RESTACT_BASE_URL="http://127.0.0.1:$PORT" \
-    ./target/debug/restact-conformance || RC=1
+  conf
+  # The core profile (restact#811): the same host, only the checks whose defining document is the
+  # core. Every result line is labelled `core §...`, none names an extension check, and the run
+  # passes. Skipped on the coupled-binding legs, which pin RESTACT_CONFORMANCE_ONLY.
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ]; then
+    assert_core_profile "$label"
+  fi
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
 }
 
