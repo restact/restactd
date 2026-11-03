@@ -220,32 +220,48 @@ fn totals_object(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, Invo
     v.as_object().cloned().ok_or_else(|| unconfigured("`totals` is not a JSON object"))
 }
 
-/// Parses `totals` and validates its SHAPE once for every reader (#886): absent / non-JSON /
-/// non-object refuse; the root accrual members and each entry's host-read decimal members may
-/// be absent (zero on first touch) but, when present, must be decimal-integer strings;
+/// Parses `totals` and validates its SHAPE once for every accrual reader (#886): absent /
+/// non-JSON / non-object refuse; `periodStart`/`nextLedgerSeq` must be usable decimal strings;
+/// the other root accrual members and each entry's host-read decimal members may be absent
+/// (zero on first touch) but, when present, must be decimal-integer strings;
 /// `bySubject`/`openReservations`/`foldedReservations` may be absent but, when present, must be
-/// objects of objects. Every entry is checked (one corrupt entry is a corrupt envelope).
-/// Unknown members are left untouched. Refusal is `budget-unconfigured`.
-fn parse_totals(attrs: &crate::store::Attrs) -> Result<Map<String, Value>, InvokeError> {
+/// objects of objects (reservation groups keyed by canonical decimal seq; an open entry's
+/// `principal` must be a string). Every entry is checked (one corrupt entry is a corrupt
+/// envelope). Unknown members are left untouched. Refusal is `budget-unconfigured`; a
+/// `bySubject` key (another principal's subject) is never printed.
+fn parse_totals(attrs: &crate::store::Attrs, path: &str) -> Result<Map<String, Value>, InvokeError> {
     let env = totals_object(attrs)?;
-    let bad = |what: String| unconfigured(format!("`totals` is malformed: {what}"));
-    let check = |m: &Map<String, Value>, keys: &[&str], at: &str| -> Result<(), InvokeError> {
+    let bad = |what: &dyn std::fmt::Display| unconfigured(format!("the budget at {path:?}: `totals` is malformed: {what}"));
+    let check = |m: &Map<String, Value>, keys: &[&str], at: &dyn Fn() -> String| -> Result<(), InvokeError> {
         for k in keys {
-            dec_member(m.get(*k)).map_err(|()| bad(format!("{at}`{k}` is not a decimal-integer string")))?;
+            dec_member(m.get(*k)).map_err(|()| bad(&format_args!("{}`{k}` is not a decimal-integer string", at())))?;
         }
         Ok(())
     };
-    check(&env, &["calls", "reservedUsdMicros", "spentUsdMicros", "lastPeriodSpentUsdMicros"], "")?;
+    for k in ["periodStart", "nextLedgerSeq"] {
+        if json_dec(&env, k).is_none() {
+            return Err(bad(&format_args!("`{k}` is missing or not a usable decimal-integer string")));
+        }
+    }
+    check(&env, &["calls", "reservedUsdMicros", "spentUsdMicros", "lastPeriodSpentUsdMicros"], &String::new)?;
     for (group, keys) in [
         ("bySubject", &["calls", "reservedUsdMicros", "spentUsdMicros"][..]),
         ("openReservations", &["usdMicros", "reservedAt"][..]),
         ("foldedReservations", &["banked", "foldedAt"][..]),
     ] {
         let Some(g) = env.get(group) else { continue };
-        let g = g.as_object().ok_or_else(|| bad(format!("`{group}` is not a JSON object")))?;
+        let g = g.as_object().ok_or_else(|| bad(&format_args!("`{group}` is not a JSON object")))?;
+        let keyed = group != "bySubject";
         for (name, e) in g {
-            let e = e.as_object().ok_or_else(|| bad(format!("`{group}` entry {name:?} is not a JSON object")))?;
-            check(e, keys, &format!("`{group}` entry {name:?} "))?;
+            let label = || if keyed { format!("`{group}` entry {name:?} ") } else { format!("a `{group}` entry ") };
+            if keyed && parse_dec(name).is_none_or(|n| n.to_string() != *name) {
+                return Err(bad(&format_args!("`{group}` key {name:?} is not a canonical decimal seq")));
+            }
+            let e = e.as_object().ok_or_else(|| bad(&format_args!("{}is not a JSON object", label())))?;
+            check(e, keys, &label)?;
+            if group == "openReservations" && !e.get("principal").is_some_and(Value::is_string) {
+                return Err(bad(&format_args!("{}`principal` is not a string", label())));
+            }
         }
     }
     Ok(env)
@@ -452,7 +468,7 @@ pub(crate) fn reserve(
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
         let ceiling_calls = attr_dec(&attrs, &budget.state_path, "ceilingCalls")?;
@@ -706,7 +722,7 @@ fn reconcile_totals(
             .read_object(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
 
         let seq_key = reservation.seq.to_string();
@@ -1054,7 +1070,7 @@ fn release_reservation(
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
 
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs)?;
+        let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
         let seq_key = seq.to_string();
         let still_open = env
@@ -1374,7 +1390,7 @@ mod tests {
 
     fn read_totals(exec: &WasmtimeExecutor, root: &str, owner: &str) -> Map<String, Value> {
         let attrs = exec.object_get(&format!("{root}/state"), &owner_p(owner)).expect("state readable");
-        parse_totals(&attrs).expect("totals parses")
+        parse_totals(&attrs, "t").expect("totals parses")
     }
 
     fn refused_code(e: &InvokeError) -> &str {
@@ -2224,6 +2240,12 @@ mod tests {
             ("other principal's entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "bySubject": {"carol": {"spentUsdMicros": 5}}, "openReservations": open})),
             ("open entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"principal": "bob", "usdMicros": 10, "reservedAt": "1000"}}})),
             ("folded entry malformed", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": open, "foldedReservations": {"9": {"banked": 4, "foldedAt": "999"}}})),
+            ("open entry without principal", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"usdMicros": "10", "reservedAt": "1000"}}})),
+            ("open entry principal not a string", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"1": {"principal": 5, "usdMicros": "10", "reservedAt": "1000"}}})),
+            ("periodStart corrupted after resolve", json!({"periodStart": 0, "nextLedgerSeq": "2", "openReservations": open})),
+            ("nextLedgerSeq missing after resolve", json!({"periodStart": "0", "openReservations": open})),
+            ("open seq key non-canonical", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": {"007": {"principal": "bob", "usdMicros": "10", "reservedAt": "1000"}}})),
+            ("folded seq key not a number", json!({"periodStart": "0", "nextLedgerSeq": "2", "openReservations": open, "foldedReservations": {"x": {"banked": "4", "foldedAt": "999"}}})),
         ];
         for (label, corrupt) in cases {
             let (res, before, after) = reconcile_over(corrupt);
@@ -2232,6 +2254,39 @@ mod tests {
                 other => panic!("{label}: expected budget-unconfigured, got {other:?}"),
             }
             assert_eq!(before, after, "{label}: reconcile must not rewrite a malformed totals (the embedder's value survives)");
+        }
+    }
+
+    #[test]
+    fn release_over_a_malformed_envelope_writes_no_totals_but_marks_the_row_first() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let corrupt = json!({"periodStart": "0", "nextLedgerSeq": "2", "spentUsdMicros": 5}).to_string();
+        let mut attrs = e.object_get("ws/b/state", &owner_p("alice")).expect("state");
+        attrs.insert("totals".to_string(), Value::from(corrupt.clone()));
+        e.object_put("ws/b/state", &owner_p("alice"), attrs, None).expect("embedder write");
+        match release(e.ctx(), &b, &r, WALL, 1_500, FOLD_AFTER) {
+            Err(InvokeError::Refused { code, .. }) => assert_eq!(code, BUDGET_UNCONFIGURED),
+            other => panic!("expected budget-unconfigured, got {other:?}"),
+        }
+        let after = e.object_get("ws/b/state", &owner_p("alice")).expect("state").str_of("totals").unwrap().to_string();
+        assert_eq!(after, corrupt, "release must not rewrite a malformed totals");
+        let row = e.object_get(&format!("ws/b/ledger/{}", r.seq), &owner_p("alice")).expect("row");
+        assert!(row.contains_key("releasedAt"), "row-first order: the row is marked released");
+    }
+
+    #[test]
+    fn a_malformed_bysubject_detail_never_names_a_principal() {
+        let t = json!({"periodStart": "0", "nextLedgerSeq": "1", "bySubject": {"carol-secret": {"spentUsdMicros": 5}}});
+        let (r, _, _) = reserve_totals(t);
+        match r {
+            Err(InvokeError::Refused { detail, .. }) => {
+                assert!(!detail.contains("carol-secret"), "{detail}");
+                assert!(detail.contains("ws/b/state"), "{detail}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
         }
     }
 
@@ -2481,7 +2536,7 @@ mod tests {
                 while !stop2.load(Ordering::Relaxed) {
                     if let Some(attrs) = e2.object_get("ws/b/state", &p) {
                         let etag = object_etag(&attrs);
-                        let mut env = parse_totals(&attrs).expect("totals parses");
+                        let mut env = parse_totals(&attrs, "t").expect("totals parses");
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
                         let mut incoming = BTreeMap::new();
@@ -2997,7 +3052,7 @@ mod tests {
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         let attrs = exec.object_get("ws/b/state", p).expect("state readable");
         let etag = object_etag(&attrs);
-        let mut env = parse_totals(&attrs).expect("totals parses");
+        let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let mut incoming = BTreeMap::new();
@@ -3022,7 +3077,7 @@ mod tests {
     fn set_at_if_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         let attrs = exec.object_get("ws/b/state", p).expect("state readable");
         let prev_raw = attrs.str_of("totals").map(String::from).expect("totals present");
-        let mut env = parse_totals(&attrs).expect("totals parses");
+        let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let next_raw = serialize_totals(&env)?;
