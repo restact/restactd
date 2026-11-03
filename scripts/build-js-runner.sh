@@ -31,6 +31,6 @@ cd "$ROOT/examples/js-runner"
 # so it is at least VISIBLE in every build log, not silently unpinned.
 cargo component --version
 rustc --version
-cargo component build --release --target wasm32-wasip2
+cargo component build --locked --release --target wasm32-wasip2
 echo "built: examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 echo "(set RESTACT_JS_RUNNER_WASM to override the bootstrap path)"
