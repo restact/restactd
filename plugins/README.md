@@ -81,10 +81,18 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    `restact-<tag>-<target>.tar.gz` from that GitHub Release into
    `${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact/<tag>/`, verify it
    against the pinned sha256, and unpack — a cache hit skips the download
-   entirely. The tarball unpacks to `restact-<tag>-<target>/` and the script execs its `bin/restact`; a flat layout falls through to step 3. The repo is private, so the download is authenticated:
-   `gh release download` when `gh` is on PATH, else the GitHub API asset
-   endpoint with `GITHUB_TOKEN`/`GH_TOKEN` (never echoed); with neither, it
-   goes straight to step 3.
+   entirely. The tarball unpacks to `restact-<tag>-<target>/` and the script execs its `bin/restact`; a flat layout falls through to step 3. The download tries an unauthenticated `curl` of the public release URL first, then
+   `gh release download` when `gh` is on PATH, then the GitHub API asset
+   endpoint with `GITHUB_TOKEN`/`GH_TOKEN` (never echoed). Those two only help when the release is not
+   publicly reachable, for example on a network that blocks unauthenticated
+   github.com downloads, or in a copy whose `REPO` points at a private
+   repository; with none of those working, it goes to step 3.
+   `RESTACT_MCP_RELEASE_BASE_URL` (default
+   `https://github.com/stackumi/restactd/releases/download`) overrides the base
+   the first attempt fetches `<base>/<tag>/<asset>` from; curl accepts
+   `file://`, which `scripts/plugins-e2e.sh` uses for a local fixture. The
+   pinned sha256 gates whatever any path fetched, so the override cannot
+   run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed
    download/sha-verify falls back to `cargo install --git
    https://github.com/stackumi/restactd` (pinned to the release tag when
