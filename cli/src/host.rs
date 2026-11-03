@@ -259,6 +259,11 @@ impl HostClient {
         })
     }
 
+    /// The whole-request deadline this client was built with.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// `GET {base}/.well-known/restact` — the discovery manifest this client builds
     /// everything else it does from.
     /// Every caller (production and test) goes through `with_bearer`/`HostCall` (see

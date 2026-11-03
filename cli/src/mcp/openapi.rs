@@ -538,7 +538,7 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// `HostClient` so this can't regress by hand-rolling a bare client), and `read_capped_body` bounds the body actually buffered in
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
-    fetch_and_parse_as(url, None).await
+    fetch_and_parse_as(url, None, restact::host::REQUEST_TIMEOUT).await
 }
 
 /// `fetch_and_parse`, optionally with a bearer. Only the caller-specific fetch of the host's own
@@ -546,8 +546,9 @@ async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)
 async fn fetch_and_parse_as(
     url: &str,
     bearer: Option<&str>,
+    timeout: std::time::Duration,
 ) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = restact::host::http_client_for(Some(url), restact::host::REQUEST_TIMEOUT)?;
+    let client = restact::host::http_client_for(Some(url), timeout)?;
     let mut request = client.get(url);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
@@ -656,28 +657,33 @@ fn same_origin(url: &str, base: &str) -> bool {
 /// advertised URL is on the host's own origin, fetch it WITH that bearer, for this request
 /// only: the result is returned to the caller and never stored. A cross-origin advertisement,
 /// an unadvertised document and an operator override (which the caller of this function never
-/// asks about) get no bearer: `None`, and the shared document applies. A failed fetch logs one
-/// line and is `None` too, so it never fails the call.
+/// asks about) get no bearer: `None`, and the shared document applies. A failed fetch is `None`
+/// too, so it never fails the call; it logs one line per host (`logged` is that host's flag),
+/// not one per call. `timeout` is the bridge's configured request timeout.
 pub async fn fetch_for_caller(
     host_name: &str,
     host_base_url: &str,
     discovery_doc: &DiscoveryDoc,
     bearer: &str,
+    timeout: std::time::Duration,
+    logged: &std::sync::atomic::AtomicBool,
 ) -> Option<SchemaIndex> {
     let reference = discovery_doc.service.openapi.as_deref()?;
     let url = join_against_discovery_url(host_base_url, reference)?;
     if !same_origin(&url, host_base_url) {
         return None;
     }
-    match fetch_and_parse_as(&url, Some(bearer)).await {
+    match fetch_and_parse_as(&url, Some(bearer), timeout).await {
         Ok((doc, _raw, _format)) => Some(SchemaIndex::build(&doc)),
         Err(err) => {
-            eprintln!(
-                "restact mcp: host '{host_name}': fetching the caller's OpenAPI document {} \
-                 failed: {} - using the shared document",
-                redact_url(&url),
-                sanitize_line(&err.to_string())
-            );
+            if !logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "restact mcp: host '{host_name}': fetching the caller's OpenAPI document {} \
+                     failed: {} - using the shared document (logged once per host)",
+                    redact_url(&url),
+                    sanitize_line(&err.to_string())
+                );
+            }
             None
         }
     }
@@ -769,6 +775,42 @@ mod tests {
 
     const YAML_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.yaml");
     const JSON_FIXTURE: &str = include_str!("../../tests/fixtures/m5.openapi.json");
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_effective_port() {
+        let base = "https://host.example";
+        let cases: &[(&str, &str, bool)] = &[
+            ("https://host.example/openapi.json", base, true),
+            // The default port, spelled or not.
+            ("https://host.example:443/openapi.json", base, true),
+            ("https://host.example/openapi.json", "https://host.example:443", true),
+            ("https://host.example:8443/openapi.json", base, false),
+            ("http://host.example:80/x", "http://host.example", true),
+            // Host case does not matter.
+            ("https://HOST.Example/openapi.json", base, true),
+            // Userinfo is not part of the origin, and is never a different host.
+            ("https://user:pw@host.example/openapi.json", base, true),
+            ("https://host.example@evil.example/openapi.json", base, false),
+            // A trailing dot is a different host name.
+            ("https://host.example./openapi.json", base, false),
+            // The scheme is part of the origin.
+            ("http://host.example/openapi.json", base, false),
+            ("http://host.example:443/openapi.json", "https://host.example", false),
+            // An IPv6 literal.
+            ("http://[::1]:8080/openapi.json", "http://[::1]:8080", true),
+            ("http://[::1]:9090/openapi.json", "http://[::1]:8080", false),
+            ("http://[::1]:8080/openapi.json", "http://127.0.0.1:8080", false),
+            // A scheme-relative reference is not an absolute URL: never the same origin.
+            ("//other/x", base, false),
+            ("//host.example/x", base, false),
+            // An unparseable base or URL.
+            ("https://host.example/x", "not a url", false),
+            ("not a url", base, false),
+        ];
+        for (url, base, want) in cases {
+            assert_eq!(same_origin(url, base), *want, "same_origin({url:?}, {base:?})");
+        }
+    }
 
     fn parsed_fixture() -> Value {
         parse_document(YAML_FIXTURE).unwrap()

@@ -93,6 +93,14 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
 const CACHE_TTL_MS: u64 = 0;
 const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 
+/// Which OpenAPI documents a catalog build needs; see `refresh_catalog_for`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogDocs {
+    ListAll,
+    Callee,
+    None,
+}
+
 pub struct BridgeServer {
     hosts: Vec<HostClient>,
     // Parallel to `hosts` (same index) — every configured host's name, in
@@ -138,6 +146,9 @@ pub struct BridgeServer {
     // doc comment); a host WITHOUT one keeps getting another chance on every
     // `tools/list` until something resolves.
     openapi_env_configured: Vec<bool>,
+    // Parallel to `hosts`: whether the per-caller OpenAPI fetch's failure was already logged
+    // for that host, so a host whose document is slow or broken logs once, not per call.
+    openapi_fallback_logged: Vec<std::sync::atomic::AtomicBool>,
     // M9 (D22): the opt-in gates beyond `allow_deploy`/`allow_data_writes`. All default
     // closed; `with_opt_in` opens them. Consulted in layer one (`refresh_catalog`'s
     // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
@@ -168,6 +179,7 @@ impl BridgeServer {
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
     ) -> BridgeServer {
+        let hosts_len = hosts.len();
         BridgeServer {
             hosts,
             host_names,
@@ -176,6 +188,7 @@ impl BridgeServer {
             allow_data_writes,
             page_size,
             docs: tokio::sync::RwLock::new(docs),
+            openapi_fallback_logged: (0..hosts_len).map(|_| Default::default()).collect(),
             openapi_env_configured,
             allow_verb_admin: false,
             allow_registrations: false,
@@ -444,18 +457,24 @@ impl BridgeServer {
     /// would hand one caller's private tools to another.
     async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<Catalog, McpError> {
         let all: Vec<usize> = (0..self.hosts.len()).collect();
-        self.refresh_catalog_for(bearer, &all, true).await
+        self.refresh_catalog_for(bearer, &all, CatalogDocs::ListAll).await
     }
 
     /// `refresh_catalog` restricted to `targets`: a call fetches only the host it addresses,
     /// so another host being down or slow cannot fail it. `lazy_openapi` is true for
     /// `tools/list` alone, the one path that retries an unresolved OpenAPI document.
+    ///
+    /// `docs` says which OpenAPI documents the catalog needs: `ListAll` (`tools/list`) retries
+    /// an unresolved shared document and fetches the caller's own; `Callee` (a dynamic call)
+    /// fetches only the caller's own; `None` (`invoke_verb`, which shapes its result without
+    /// any schema) fetches neither.
     async fn refresh_catalog_for(
         &self,
         bearer: Option<&str>,
         targets: &[usize],
-        lazy_openapi: bool,
+        docs_needed: CatalogDocs,
     ) -> Result<Catalog, McpError> {
+        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
         let mut fetched = Vec::with_capacity(targets.len());
         for &idx in targets {
             let Some(host) = self.hosts.get(idx) else {
@@ -494,12 +513,16 @@ impl BridgeServer {
         for (idx, discovery_doc) in &fetched {
             let effective = self.hosts[*idx].with_bearer(bearer);
             let mine = match effective.bearer() {
-                Some(token) if !self.openapi_env_configured[*idx] => {
+                Some(token)
+                    if docs_needed != CatalogDocs::None && !self.openapi_env_configured[*idx] =>
+                {
                     crate::mcp::openapi::fetch_for_caller(
                         self.host_names[*idx].as_str(),
                         self.hosts[*idx].base_url(),
                         discovery_doc,
                         token,
+                        self.hosts[*idx].timeout(),
+                        &self.openapi_fallback_logged[*idx],
                     )
                     .await
                 }
@@ -1103,7 +1126,7 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = self.refresh_catalog_for(bearer, &[host_idx], false).await?;
+        let catalog = self.refresh_catalog_for(bearer, &[host_idx], CatalogDocs::None).await?;
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
@@ -1463,7 +1486,7 @@ impl ServerHandler for BridgeServer {
         // Only the host the tool name addresses is fetched: another host being down or slow
         // cannot fail this call.
         let targets = self.hosts_for_tool_name(name);
-        let catalog = self.refresh_catalog_for(bearer, &targets, false).await?;
+        let catalog = self.refresh_catalog_for(bearer, &targets, CatalogDocs::Callee).await?;
         let Some(entry) = catalog.by_name.get(name).cloned() else {
             return Err(McpError::invalid_params(
                 format!(
@@ -3503,7 +3526,7 @@ mod tests {
         let server = server_without_override(client);
 
         let listed = server.refresh_catalog(Some("owner")).await.unwrap();
-        let called = server.refresh_catalog_for(Some("owner"), &[0], false).await.unwrap();
+        let called = server.refresh_catalog_for(Some("owner"), &[0], CatalogDocs::Callee).await.unwrap();
         let listed_schema = greet_output_schema(&listed);
         assert!(listed_schema.is_some(), "the owner's tools/list is enriched");
         assert_eq!(listed_schema, greet_output_schema(&called), "a call agrees with tools/list");
