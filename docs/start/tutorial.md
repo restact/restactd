@@ -2,7 +2,7 @@
 
 You will build a link shelf: a shared collection of bookmarks that two users add to, click through and search. Along the way you store object data, write verbs that act on it, query a collection, turn on authentication so callers cannot overwrite each other, and react to new links with a lifecycle hook. Plan on about 30 minutes.
 
-You need a running restactd with the JavaScript runner (see [Install](install.md)), `curl` and `openssl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
+You need a running restactd with the JavaScript runner (see [Install](install.md)) and `curl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
 
 ## 1. Start a host with authentication
 
@@ -24,23 +24,12 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. For development, a short script mints tokens with the same secret:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. The `--manifest-path` points cargo back at the repository:
 
 ```sh
-cat > token.sh <<'EOF'
-#!/usr/bin/env bash
-# usage: ./token.sh <subject>   prints an HS256 bearer token valid for one hour
-set -euo pipefail
-SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)
-s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
-printf '%s.%s.%s\n' "$h" "$p" "$s"
-EOF
-chmod +x token.sh
-ALICE=$(./token.sh alice)
-BOB=$(./token.sh bob)
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
+BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
 
 The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open, or run the last two lines again in a new one.
