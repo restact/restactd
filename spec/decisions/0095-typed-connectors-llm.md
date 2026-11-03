@@ -275,6 +275,12 @@ Top-level members (owner-written through the ordinary data plane; **never** writ
 | `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. Each entry is an object so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only. |
 | `totals` | JSON-encoded, the **accrual envelope**, the one member the host writes. |
 
+An absent `ceilingUsdMicros`, `ceilingCalls`, `periodSeconds` or `subCeilings` means no such bound. A
+present one that is not a decimal-integer string (for `subCeilings`: not a string holding a JSON object,
+or the caller's entry not an object or its `ceilingUsdMicros` not a decimal-integer string) refuses the
+call at any tier with `budget-unconfigured` before anything is reserved; it never reads as "no ceiling"
+(restactd#882).
+
 A top-level member this list does not name is neither read nor written by the host. A `state`
 carrying any of `periodStart`, `spentUsdMicros`, `calls` or `bySubject` **at the top level** (the
 pre-envelope spelling) is refused `budget-unconfigured` with the member named, never read past. A
@@ -355,7 +361,9 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
 
 1. **Reserve** (§8 item 1; the fold horizon's rationale is written once, at step 4). Read `state` as the owner; refuse `budget-unconfigured` if `totals` is
    absent, not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted: a
-   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger). Prune
+   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger), or if a
+   ceiling member is present but malformed (above), at every tier, or if the rollover arithmetic on
+   `periodSeconds` and `periodStart` overflows. Prune
    `foldedReservations`, **fold** expired reservations (below), and **roll** the period if due. Then
    two **independent** comparisons, either of which refuses `budget-exhausted` (429) naming the
    binding one. *Root*: `calls + 1 > ceilingCalls`, or at tier ≥ 1 `spent + reserved + estimate >
