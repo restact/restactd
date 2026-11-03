@@ -32,5 +32,11 @@ cd "$ROOT/examples/js-runner"
 cargo component --version
 rustc --version
 cargo component build --release --target wasm32-wasip2
-echo "built: examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
+WASM="target/wasm32-wasip2/release/js_runner.wasm"
+echo "built: examples/js-runner/$WASM"
+# Printed so two CI runs (cache hit vs cold) can be compared; a missing file fails the build.
+if command -v shasum >/dev/null 2>&1; then
+  sum="$(shasum -a 256 "$WASM")"
+  echo "sha256: ${sum%% *}"
+fi
 echo "(set RESTACT_JS_RUNNER_WASM to override the bootstrap path)"
