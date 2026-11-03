@@ -192,7 +192,7 @@ check-old-name-selftest: ## Contract test for check-old-name: the retired restac
 	./scripts/check-old-name-selftest.sh
 
 .PHONY: check-internal-refs check-internal-refs-selftest
-check-internal-refs: ## Fail if code under host/ cli/ conformance/ scripts/ sdk/ examples/ references .superpowers/, review-*.md, downstream task ids or private downstream files (restact#472)
+check-internal-refs: ## Fail if host/ cli/ conformance/ scripts/ sdk/ examples/ wit/ docs/ spec/decisions/ reference .superpowers/, review-*.md, downstream task ids, private downstream files or private repositories (restact#472)
 	./scripts/check-internal-refs.sh
 
 check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fires on a planted fixture, the ADR-0022 name is exempt, a clean fixture passes
