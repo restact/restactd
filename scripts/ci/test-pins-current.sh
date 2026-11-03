@@ -22,7 +22,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/check-pins-current.sh"
 fx="$(cd "$here/../fixtures/pins" && pwd)"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-pins-current.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
