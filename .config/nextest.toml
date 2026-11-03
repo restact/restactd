@@ -5,8 +5,9 @@
 
 [profile.ci]
 fail-fast = false
-# Three at once: most tests spawn a real host and the CI pod has 6 CPUs.
-test-threads = 3
+# One per CPU, as cargo test ran each binary. The first ready run's 3 left the
+# 804 integration tests at 303 s, slower than the old sequential run's ~250 s.
+test-threads = "num-cpus"
 # Warn at 120 s; kill after 600 s. The slowest whole binary is audit_ancestry_392 at ~68 s, so no
 # single test comes near it; the cap only stops a hung test from eating the job's 6 h.
 slow-timeout = { period = "120s", terminate-after = 5 }
@@ -18,7 +19,6 @@ path = "junit.xml"
 # Cargo's --test-threads=1: tests that read process-level stderr or re-exec the binary never overlap.
 serial = { max-threads = 1 }
 # Cargo's --test-threads=4: the ADR-0100 B.6 binaries (each test boots its own host on port 0).
-# (Inert while the profile's test-threads is 3; kept so it stays honest if that is raised.)
 four = { max-threads = 4 }
 # Tests that bind fixed ports (boot_refusals_568_555 uses 9300-9303) and relied on an in-process mutex.
 fixed-port = { max-threads = 1 }
