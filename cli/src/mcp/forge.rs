@@ -247,8 +247,17 @@ pub async fn deploy_impl(
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
-    let route_exists = existing.is_some();
     let create_only = host.if_none_match_set();
+    // Discovery lists a verb only to a caller who may read or invoke it, so a write grantee
+    // who cannot see a verb is told it is absent. An unauthenticated `OPTIONS` on the route
+    // confirms a deployed one (ADR-0139); any other answer leaves it a create, which asks the
+    // host for create-only whenever it can, so a verb that does exist is never replaced.
+    let route_exists = existing.is_some()
+        || (!create_only
+            && matches!(
+                host.route_probe(&route).await,
+                Ok(restact::host::RouteProbe::Deployed { .. })
+            ));
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc
         .service
@@ -910,6 +919,7 @@ mod tests {
         "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]
     }"#;
     const DISCOVERY_EMPTY: &str = r#"{"service": {}, "verbs": []}"#;
+    const OPTIONS_404: &[u8] = br#"{"status":404}"#;
 
     #[tokio::test]
     async fn existing_route_redeploys_via_put() {
@@ -953,6 +963,11 @@ mod tests {
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
             ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -974,15 +989,93 @@ mod tests {
         assert!(changed);
 
         let captured = handle.await.unwrap();
-        assert_eq!(captured[1].method, "POST");
-        assert!(captured[1].path.starts_with("/v1/modules?"));
-        assert!(captured[1].path.contains("verb=demo%3Ashout"));
-        assert!(captured[1].path.contains("kind=action"));
-        assert!(captured[1].path.contains("lang=text%2Fjavascript"));
-        assert!(captured[1]
+        assert_eq!(captured[2].method, "POST");
+        assert!(captured[2].path.starts_with("/v1/modules?"));
+        assert!(captured[2].path.contains("verb=demo%3Ashout"));
+        assert!(captured[2].path.contains("kind=action"));
+        assert!(captured[2].path.contains("lang=text%2Fjavascript"));
+        assert!(captured[2]
             .path
             .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
-        assert!(captured[1].path.contains("produces=text%2Fplain"));
+        assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    // --- A verb the caller cannot see (ADR-0139) --------------------------------------
+
+    /// Discovery lists a verb only to a caller who may read or invoke it, so a write grantee
+    /// who cannot see one is not told it is absent: an unauthenticated `OPTIONS` confirms the
+    /// route, and a plain redeploy goes to `PUT :code` as it did when every verb was listed.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_redeploys_via_put() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "allow: GET, OPTIONS\r\n".to_string(), b""),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+
+        let (_result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].method, "PUT");
+        assert_eq!(captured[2].path, "/v1/demo:shout/code");
+    }
+
+    /// An options redeploy of an unlisted, deployed route goes through `read_descriptor`,
+    /// which refuses a caller who cannot read the verb: nothing is replaced.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_with_options_needs_read() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {"features": ["verb-private-default"]}, "verbs": []}"#,
+            ),
+            (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status":403,"detail":"read denied"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            produces: Some("text/plain".to_string()),
+            ..Default::default()
+        };
+
+        let (result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 3, "no write was sent");
+        assert_eq!(captured[2].path, "/v1/demo:shout/meta");
     }
 
     // --- Success content --------------------------------------------------------------
@@ -994,6 +1087,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -1040,6 +1138,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 422,
@@ -1158,6 +1261,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1189,6 +1297,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1216,6 +1329,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 403,
@@ -1249,6 +1367,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 503,
@@ -1339,6 +1462,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 200,
                 "content-type: application/json\r\n".to_string(),
                 host_body,
@@ -1379,6 +1507,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])

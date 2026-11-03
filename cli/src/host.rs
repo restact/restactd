@@ -204,6 +204,23 @@ pub enum Invocation {
     Problem(Problem),
 }
 
+/// What an unauthenticated `OPTIONS /v1/<route>` says about a verb route. Discovery lists a
+/// verb only to a caller who may read or invoke it, so a route missing from a caller's
+/// listing may still be deployed; `OPTIONS` is the one probe that confirms a route by name
+/// without a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteProbe {
+    /// `200`/`204`: a verb is deployed there. `kind` comes from `Allow` (`GET` is a
+    /// function, `POST` an action) and is `None` when `Allow` is absent or names neither
+    /// (or both), so the caller must not guess a method.
+    Deployed { kind: Option<VerbKind> },
+    /// `404`: nothing is deployed at the route.
+    NotDeployed,
+    /// Any other answer (`405`, `501`, a transport failure's absence of a status): the host
+    /// does not offer this probe, so nothing is known.
+    Unknown,
+}
+
 /// The outcome of a bounded source read (`HostClient::verb_get_code`).
 pub enum CodeReply {
     Text {
@@ -511,6 +528,39 @@ impl HostClient {
         })
     }
 
+    /// `OPTIONS {base}/v1/<route>` sent WITHOUT a credential (a credential is never needed to
+    /// confirm a route, and a refused one would turn a probe into an authentication test).
+    pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
+        let url = self.verb_url(route, None)?;
+        let response = self
+            .client
+            .request(reqwest::Method::OPTIONS, &url)
+            .send()
+            .await
+            .map_err(|err| self.classify(err))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(RouteProbe::NotDeployed);
+        }
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::NO_CONTENT {
+            return Ok(RouteProbe::Unknown);
+        }
+        let allow = response
+            .headers()
+            .get_all(reqwest::header::ALLOW)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        let has = |m: &str| allow.split(',').any(|t| t.trim().eq_ignore_ascii_case(m));
+        let kind = match (has("GET"), has("POST")) {
+            (true, false) => Some(VerbKind::Function),
+            (false, true) => Some(VerbKind::Action),
+            _ => None,
+        };
+        Ok(RouteProbe::Deployed { kind })
+    }
+
     /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
     /// `policy`), JSON-parsed like every other host read.
     async fn verb_get(
@@ -796,6 +846,11 @@ impl HostCall<'_> {
         input: Option<&Value>,
     ) -> anyhow::Result<Invocation> {
         self.host.invoke(route, kind, input, &self.ctx()).await
+    }
+
+    /// See [`RouteProbe`]: an unauthenticated `OPTIONS` on the route.
+    pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
+        self.host.route_probe(route).await
     }
 
     pub async fn read_object(&self, path_and_query: &str) -> anyhow::Result<Invocation> {

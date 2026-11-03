@@ -23,7 +23,7 @@ use crate::mcp::resources;
 use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
 use restact::discovery::VerbKind;
-use restact::host::{self, HostClient, Invocation, RequestOptions};
+use restact::host::{self, HostClient, Invocation, RequestOptions, RouteProbe};
 use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
@@ -443,8 +443,24 @@ impl BridgeServer {
     /// only what the caller may read or invoke), so a catalog shared across requests
     /// would hand one caller's private tools to another.
     async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<Catalog, McpError> {
-        let mut fetched = Vec::with_capacity(self.hosts.len());
-        for (idx, host) in self.hosts.iter().enumerate() {
+        let all: Vec<usize> = (0..self.hosts.len()).collect();
+        self.refresh_catalog_for(bearer, &all, true).await
+    }
+
+    /// `refresh_catalog` restricted to `targets`: a call fetches only the host it addresses,
+    /// so another host being down or slow cannot fail it. `lazy_openapi` is true for
+    /// `tools/list` alone, the one path that retries an unresolved OpenAPI document.
+    async fn refresh_catalog_for(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+        lazy_openapi: bool,
+    ) -> Result<Catalog, McpError> {
+        let mut fetched = Vec::with_capacity(targets.len());
+        for &idx in targets {
+            let Some(host) = self.hosts.get(idx) else {
+                continue;
+            };
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
                 McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
             })?;
@@ -452,7 +468,7 @@ impl BridgeServer {
         }
 
         for (idx, discovery_doc) in &fetched {
-            if self.openapi_env_configured[*idx] {
+            if !lazy_openapi || self.openapi_env_configured[*idx] {
                 continue;
             }
             let already_resolved = self.docs.read().await[*idx].is_some();
@@ -481,6 +497,21 @@ impl BridgeServer {
             })
             .collect();
         Ok(tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates()))
+    }
+
+    /// The hosts a dynamic tool name can belong to: the one whose `<name>--` prefix it
+    /// carries (more than one when a host name is itself a prefix of another's), or the
+    /// only host in single-host mode. Empty when no host owns the name.
+    fn hosts_for_tool_name(&self, tool: &str) -> Vec<usize> {
+        if !self.multi_host() {
+            return (0..self.hosts.len()).collect();
+        }
+        self.host_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| tool.starts_with(&format!("{name}--")))
+            .map(|(idx, _)| idx)
+            .collect()
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
@@ -1017,14 +1048,15 @@ impl BridgeServer {
     /// — an MCP client whose cached `tools/list` predates a `deploy_verb` and will
     /// never show the new dynamic tool (see DESIGN.md's M8 section).
     ///
-    /// Kind resolution mirrors `call_tool`'s own stale-catalog policy: the current
-    /// catalog snapshot first (no per-call discovery tax on the common path), then ONE
-    /// `refresh_catalog` retry — so a verb deployed seconds ago, by this session or
-    /// any other channel, resolves without a session restart — and only then a clean
-    /// `invalid_params` naming the route and the discovery state. Never a blind HTTP
-    /// call with a guessed method: a route discovery doesn't list has no
-    /// authoritative kind, and guessing GET-vs-POST would invent protocol behavior
-    /// the bridge exists to relay, not define.
+    /// Kind resolution reads this caller's own discovery, fetched for this call (only the
+    /// target host's). A route it lists resolves its kind there. Discovery lists a verb only
+    /// to a caller who may read or invoke it, so a route it omits may still be deployed: the
+    /// bridge then sends `OPTIONS` WITHOUT a credential, and `Allow` names the kind (`GET` a
+    /// function, `POST` an action). The call goes out with the caller's bearer, so a caller
+    /// who may not invoke the verb gets the host's own 401/403, relayed as a tool error. Only
+    /// an `OPTIONS` 404 is reported as not deployed; any other answer (a host that does not
+    /// offer `OPTIONS`, or no usable `Allow`) is a neutral refusal. Never a blind HTTP call
+    /// with a guessed method.
     async fn call_invoke_verb_impl(
         &self,
         arguments: Option<rmcp::model::JsonObject>,
@@ -1049,7 +1081,7 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = self.refresh_catalog(bearer).await?;
+        let catalog = self.refresh_catalog_for(bearer, &[host_idx], false).await?;
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
@@ -1061,23 +1093,39 @@ impl BridgeServer {
         }
         let kind = match found {
             RouteKind::Kind(kind) => kind,
-            _ => {
-                return Err(McpError::invalid_params(
-                    format!(
-                        "unknown route '{}' on host '{}': not present in the host's \
-                         discovery document (/.well-known/restact) even after \
-                         re-discovery, and it doesn't match any wildcard-templated \
-                         route discovery advertises there either (a template like \
-                         \"ws/{{id}}:rowCreate\" matches a concrete route such as \
-                         \"ws/m11fixture:rowCreate\" — pass the CONCRETE route, never \
-                         the literal template) — check the spelling \
-                         (\"<object>:<verb>\", matching discovery's segment shape), or \
-                         deploy it first",
-                        args.route, self.host_names[host_idx]
-                    ),
-                    None,
-                ));
-            }
+            // Not in this caller's listing. Discovery lists a verb only to a caller who may
+            // read or invoke it, so absence from it says nothing about whether the verb is
+            // deployed (ADR-0139): ask the host, unauthenticated, whether the route exists.
+            _ => match host.route_probe(&args.route).await {
+                Ok(RouteProbe::Deployed { kind: Some(kind) }) => kind,
+                Ok(RouteProbe::NotDeployed) => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "unknown route '{}' on host '{}': no verb is deployed there (the \
+                             host answered 404 to OPTIONS), and it doesn't match any \
+                             wildcard-templated route either (a template like \
+                             \"ws/{{id}}:rowCreate\" matches a concrete route such as \
+                             \"ws/m11fixture:rowCreate\" - pass the CONCRETE route, never \
+                             the literal template) - check the spelling \
+                             (\"<object>:<verb>\", matching discovery's segment shape)",
+                            args.route, self.host_names[host_idx]
+                        ),
+                        None,
+                    ));
+                }
+                Ok(_) => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "route '{}' is not listed for this caller on host '{}'; it may not \
+                             exist, or you may not be allowed to read or invoke it. Nothing was \
+                             sent",
+                            args.route, self.host_names[host_idx]
+                        ),
+                        None,
+                    ));
+                }
+                Err(err) => return tools::host_failure(err),
+            },
         };
 
         let input = args.input.map(serde_json::Value::Object);
@@ -1222,8 +1270,8 @@ impl ServerHandler for BridgeServer {
              is MISSING from your tool list (tool lists are often cached at connect \
              time), call it anyway with the always-present invoke_verb tool, passing \
              its route (e.g. \"tasks:addTask\") and optional input: invoke_verb \
-             re-reads discovery on an unknown route, so it reaches verbs your cached \
-             list has never heard of; \
+             reaches verbs your cached list has never heard of, and a verb you may \
+             not read or invoke answers with the host's own 401 or 403; \
              4) read {} before writing or deploying a verb, for the input/output \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -1390,10 +1438,17 @@ impl ServerHandler for BridgeServer {
 
         // The caller's own discovery, fetched for this call: the host decides per
         // caller which verbs exist, so nothing is carried between requests.
-        let catalog = self.refresh_catalog(bearer).await?;
+        // Only the host the tool name addresses is fetched: another host being down or slow
+        // cannot fail this call.
+        let targets = self.hosts_for_tool_name(name);
+        let catalog = self.refresh_catalog_for(bearer, &targets, false).await?;
         let Some(entry) = catalog.by_name.get(name).cloned() else {
             return Err(McpError::invalid_params(
-                format!("unknown tool: {name}"),
+                format!(
+                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
+                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
+                     the route)"
+                ),
                 None,
             ));
         };
@@ -1497,6 +1552,8 @@ mod tests {
     }
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
+    /// The body of the unauthenticated `OPTIONS` probe's 404 ("nothing deployed there").
+    const OPTIONS_404: &[u8] = br#"{"status":404}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
         br#"{"service": {"features": ["object-listing"]}, "verbs": []}"#;
     const DISCOVERY_DATA_PLANE: &[u8] =
@@ -2018,6 +2075,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -2691,6 +2753,11 @@ mod tests {
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
             ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -2723,6 +2790,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -2762,6 +2834,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -3001,15 +3078,19 @@ mod tests {
     /// straight to sending the literal `{id}` text).
     #[tokio::test]
     async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
-        // A cold catalog (nothing has listed tools this session) needs exactly ONE
-        // discovery fetch — `call_invoke_verb_impl`'s single refresh-and-retry — before
-        // giving up, matching `invoke_verb_unknown_route_after_refresh_...`'s own
-        // `mock_once` shape above.
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_WS_ROWCREATE_TEMPLATE,
-        )
+        // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_WS_ROWCREATE_TEMPLATE,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+        ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
@@ -3031,10 +3112,9 @@ mod tests {
         );
     }
 
-    /// A route already in the current catalog snapshot is invoked WITHOUT a fresh
-    /// discovery fetch — the refresh is a miss-path fallback, not a per-call tax. Two
-    /// queued responses total: the explicit `refresh_catalog` below, then the
-    /// invocation; a third request would hit a dead listener and fail the call.
+    /// A route already in this caller's discovery is invoked with no further probe:
+    /// discovery, then the invocation, two requests in all (the route is listed, so the
+    /// `OPTIONS` probe is never sent).
     #[tokio::test]
     async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
         let (url, handle) = mock_sequence(vec![
@@ -3082,9 +3162,9 @@ mod tests {
                 DISCOVERY_NO_FEATURES,
             ),
             (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "HI!"}"#,
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
         ])
         .await;
@@ -3099,17 +3179,90 @@ mod tests {
         assert!(err.message.contains("unknown route"), "{}", err.message);
     }
 
-    /// A route the host's discovery doesn't list even after re-discovery is a clean
-    /// `invalid_params` naming the route and the discovery state — never a blind HTTP
-    /// call with a guessed method, never a panic.
+    /// A route the caller's discovery doesn't list, which the host says nothing is deployed
+    /// at (`OPTIONS` 404), is a clean `invalid_params` naming the route - never a blind HTTP
+    /// call with a guessed method, never a panic. The probe carries no credential.
     #[tokio::test]
-    async fn invoke_verb_unknown_route_after_refresh_is_invalid_params_naming_route_and_discovery()
-    {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
+    async fn invoke_verb_options_404_is_not_deployed() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server
+            .call_invoke_verb_impl(invoke_args("demo:missing", None), Some("bob"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("demo:missing"), "{}", err.message);
+        assert!(err.message.contains("no verb is deployed"), "{}", err.message);
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].path, "/v1/demo:missing");
+        assert_eq!(captured[1].header("authorization"), None, "the probe carries no credential");
+    }
+
+    /// Not listed, but `OPTIONS` says a POST route exists: the call goes out with the
+    /// caller's bearer, and the host's 401 comes back as the tool error - the verb exists
+    /// and the caller may not see it (ADR-0139), which is never "not deployed".
+    #[tokio::test]
+    async fn invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
+            (
+                401,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status":401,"detail":"authentication required"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:private", None), Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("401"), "{text}");
+        assert!(!text.contains("not deployed"), "{text}");
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].method, "POST");
+        assert_eq!(captured[2].path, "/v1/demo:private");
+        assert_eq!(captured[2].header("authorization"), Some("Bearer bob"));
+    }
+
+    /// A host that does not answer `OPTIONS` (405) leaves nothing known: the refusal is
+    /// neutral, says nothing was sent, and never tells the caller to deploy the verb.
+    #[tokio::test]
+    async fn invoke_verb_options_405_is_a_neutral_refusal() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (405, String::new(), b""),
+        ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
@@ -3119,16 +3272,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("demo:missing"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("discovery"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("not listed for this caller"), "{}", err.message);
+        assert!(err.message.contains("may not exist"), "{}", err.message);
+        assert!(!err.message.contains("deploy it"), "{}", err.message);
+        assert_eq!(handle.await.unwrap().len(), 2, "nothing was sent after the probe");
     }
 
     /// A REST:ACT problem response surfaces exactly as it would from the route's own
@@ -3225,17 +3372,15 @@ mod tests {
     }
 
     /// Multi-host: the optional `host` argument routes the invocation exactly the way
-    /// `deploy_verb`'s does. Alpha still answers ONE discovery (refresh_catalog fans
-    /// out to every host) but must never see the invocation itself.
+    /// `deploy_verb`'s does, and only the target host's discovery is fetched: alpha is
+    /// unreachable here and the call to beta does not notice.
     #[tokio::test]
     async fn multi_host_invoke_verb_explicit_host_arg_routes_there() {
-        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
-        let (url_a, handle_a) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            discovery_empty,
-        )])
-        .await;
+        // A port nothing listens on: any request to alpha fails to connect.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
         let (url_b, handle_b) = mock_sequence(vec![
             (
                 200,
@@ -3249,7 +3394,7 @@ mod tests {
             ),
         ])
         .await;
-        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_a = HostClient::new(&dead, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
 
@@ -3262,9 +3407,23 @@ mod tests {
             .unwrap();
         assert_ne!(result.is_error, Some(true));
 
-        handle_a.await.unwrap();
         let captured_b = handle_b.await.unwrap();
         assert_eq!(captured_b[1].path, "/v1/demo:shout");
+        // `tools/list` still fails when a host is down: a partial catalog that looks
+        // complete is worse than a visible failure (DESIGN.md, multi-host discovery).
+        assert!(server.refresh_catalog(None).await.is_err());
+    }
+
+    /// A dynamic tool's host comes from its `<host>--` name prefix, so a call fetches that
+    /// host alone; a name no host owns fetches nothing.
+    #[test]
+    fn a_dynamic_tool_name_selects_the_host_it_is_prefixed_with() {
+        let host_a = HostClient::new("http://127.0.0.1:9", None).unwrap();
+        let host_b = HostClient::new("http://127.0.0.1:9", None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+        assert_eq!(server.hosts_for_tool_name("beta--demo__shout"), vec![1]);
+        assert_eq!(server.hosts_for_tool_name("alpha--demo__shout"), vec![0]);
+        assert!(server.hosts_for_tool_name("demo__shout").is_empty());
     }
 
     #[tokio::test]
@@ -4467,11 +4626,12 @@ mod m9_verb_admin_tests {
             .collect()
     }
 
-    /// Every request except the discovery fetch.
+    /// Every request except the discovery fetch and the unauthenticated `OPTIONS` probe
+    /// (which sends nothing the host acts on).
     fn non_discovery(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
-            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY) && r.method != "OPTIONS")
             .collect()
     }
 
@@ -5218,6 +5378,31 @@ mod m9_verb_admin_tests {
                 assert_eq!(world.lock().unwrap().verbs[ROUTE].sha, "sha-v2");
             }
         }
+    }
+
+    /// A route absent from the caller's discovery that an unauthenticated `OPTIONS` says is
+    /// deployed is addressed anyway: the verb's own routes decide with the caller's bearer
+    /// (ADR-0139), so a caller who cannot see a verb still gets the host's answer.
+    #[tokio::test]
+    async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
+        let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
+            ("OPTIONS", "/v1/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
+            ("GET", "/v1/demo:shout/meta") => problem_reply(403, "read denied"),
+            _ => problem_reply(404, "no"),
+        })
+        .await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            Some("bob"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let seen = sent(&host);
+        assert!(seen.iter().any(|r| r == "GET /v1/demo:shout/meta"), "{seen:?}");
     }
 
     /// A verb name carrying a facet or query ("shout/policy") must not be addressed.
@@ -7612,6 +7797,10 @@ mod verb_conditional_tests {
                                                   "sourceMediaType": "text/javascript"}}]}),
                 );
             }
+            // The unauthenticated route probe: nothing is deployed at a route discovery omits.
+            if req.method == "OPTIONS" {
+                return problem_reply(404, "no verb deployed");
+            }
             if req.header("if-match") == Some("\"stale\"") {
                 return problem_reply(412, "precondition failed");
             }
@@ -7711,7 +7900,7 @@ mod verb_conditional_tests {
     fn writes(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
-            .filter(|r| r.method != "GET")
+            .filter(|r| r.method != "GET" && r.method != "OPTIONS")
             .collect()
     }
 

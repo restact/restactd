@@ -91,8 +91,8 @@ fn success(text: String, structured: Value) -> CallToolResult {
 }
 
 /// Validate `object` + `verb` and resolve them to the route discovery names. An alias
-/// spelling resolves to the discovery route; a route discovery does not list is
-/// `invalid_params` (the discovery fetch is the only request made).
+/// spelling resolves to the discovery route; a route that is neither listed nor deployed is
+/// `invalid_params` (discovery, then an unauthenticated `OPTIONS`, are the only requests made).
 async fn resolve_route(
     host: &HostClient,
     bearer: Option<&str>,
@@ -104,7 +104,7 @@ async fn resolve_route(
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
-    resolve_in(&doc, &route).map(Ok)
+    resolve_in(host, bearer, &doc, &route).await.map(Ok)
 }
 
 /// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
@@ -123,26 +123,45 @@ async fn resolve_route_conditional(
     let conditional = doc
         .service
         .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    resolve_in(&doc, &route).map(|r| Ok((r, conditional)))
+    resolve_in(host, bearer, &doc, &route)
+        .await
+        .map(|r| Ok((r, conditional)))
 }
 
-fn resolve_in(doc: &DiscoveryDoc, route: &str) -> Result<String, McpError> {
+/// The route discovery names for `route`, else the builder's own route when an
+/// unauthenticated `OPTIONS` confirms a verb is deployed there: discovery lists a verb only
+/// to a caller who may read or invoke it (ADR-0139), and the admin routes carry their own
+/// authorization, so a caller who cannot see a verb still reaches the host's 401/403 or its
+/// answer. Only a route that is neither listed nor deployed is refused.
+async fn resolve_in(
+    host: &HostClient,
+    bearer: Option<&str>,
+    doc: &DiscoveryDoc,
+    route: &str,
+) -> Result<String, McpError> {
     let wanted = canonical_route(route);
-    let entry = doc
+    let Some(entry) = doc
         .verbs
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted)
-        .ok_or_else(|| {
-            McpError::invalid_params(
-                format!(
-                    "unknown route '{route}': not in the host's discovery document \
-                     (/.well-known/restact), so nothing was sent. Check the spelling \
-                     (\"<object>:<verb>\", matching discovery's segment shape; a wildcard \
-                     route is addressed by its template, e.g. \"ws/{{id}}:rowCreate\")"
-                ),
-                None,
-            )
-        })?;
+    else {
+        let deployed = matches!(
+            host.with_bearer(bearer).route_probe(route).await,
+            Ok(restact::host::RouteProbe::Deployed { .. })
+        );
+        if deployed {
+            return Ok(route.to_string());
+        }
+        return Err(McpError::invalid_params(
+            format!(
+                "unknown route '{route}': not listed for this caller and not deployed there as \
+                 far as the host says (/.well-known/restact, OPTIONS), so nothing was sent. \
+                 Check the spelling (\"<object>:<verb>\", matching discovery's segment shape; \
+                 a wildcard route is addressed by its template, e.g. \"ws/{{id}}:rowCreate\")"
+            ),
+            None,
+        ));
+    };
     // Defence in depth: discovery text is the host's, but the builder never trusts a string
     // it has not checked.
     crate::mcp::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;

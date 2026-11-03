@@ -335,7 +335,7 @@ run_http_auth_round() {
   deploy_js "demo:secret" function "" "$WIZ_JWT" "$secret_js"
   if [ "$RC" = 201 ]; then ok "seed demo:secret as wiz (201)"; else bad "seed demo:secret as wiz ($RC): $BODY"; fi
 
-  req PUT "$BASE/v1/demo:secret/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/v1/demo:secret/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then
     ok "restrict demo:secret execute to sub:wiz ($RC)"
   else
@@ -368,25 +368,37 @@ run_http_auth_round() {
     bad "tools/call demo__secret with wiz bearer ($BODY)"
   fi
 
+  # ADR-0139: the host lists a verb only to a caller who may read or invoke it, so the anonymous and
+  # rival callers have no demo__secret tool. The denial cells below call invoke_verb with the route,
+  # which reaches the host's own execute gate (401 for anonymous, 403 for an authenticated
+  # non-matching identity) instead of an "unknown tool" error from the bridge.
   # -- assert 6: no header -> anonymous fallback, NOT an env bearer that was never set --
-  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '401|unauthorized'; then
-    ok "tools/call demo__secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
+    ok "invoke_verb demo:secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
   else
-    bad "tools/call demo__secret without bearer should be denied 401 ($BODY)"
+    bad "invoke_verb demo:secret without bearer should be denied 401 ($BODY)"
   fi
 
   # -- assert 7 (recommended by the brief): a DIFFERENT identity's bearer on the SAME session,
   # denied distinctly (403, authenticated-but-non-matching per ADR-0017 — same convention
   # m0-bridge.sh's auth round comment cites) — proves auth really is resolved per REQUEST, not
   # bound to the session the way Mcp-Session-Id might naively suggest.
-  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "$RIVAL_JWT" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "$RIVAL_JWT" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "tools/call demo__secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
+    ok "invoke_verb demo:secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
   else
-    bad "tools/call demo__secret with rival bearer should be 403 ($BODY)"
+    bad "invoke_verb demo:secret with rival bearer should be 403 ($BODY)"
+  fi
+
+  # -- assert 7a: a non-viewer's tools/list omits the tool (ADR-0139), while the owner's lists it.
+  http_post "$url" '{"jsonrpc":"2.0","id":30,"method":"tools/list","params":{}}' "$RIVAL_JWT" "$HTTP_SID"
+  if is_2xx && printf '%s' "$(http_json)" | jq -e '[.result.tools[].name] | index("demo__secret") == null' >/dev/null 2>&1; then
+    ok "tools/list WITH the rival bearer omits demo__secret (a non-viewer is not listed the verb)"
+  else
+    bad "tools/list with rival bearer should omit demo__secret ($BODY)"
   fi
 
   # -- assert 7b/7c: header OVERRIDES a CONFIGURED env bearer, not just "fills in when env is
@@ -425,12 +437,12 @@ run_http_auth_round() {
   # -- assert 7c (pairs with 7b; the inverse drops out naturally with the bridge already up on
   # this env): no header -> the CONFIGURED env bearer (rival) is actually used, and denied,
   # confirming the env fallback is live rather than silently ignored in both directions.
-  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "tools/call demo__secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
+    ok "invoke_verb demo:secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
   else
-    bad "tools/call demo__secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
+    bad "invoke_verb demo:secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
   fi
 
   stop_http_bridge
@@ -559,12 +571,12 @@ run_multihost_bearer_round() {
   is_2xx || bad "create mh object on host B as wiz ($RC): $BODY"
   deploy_js "mh:thing" function "" "$WIZ_JWT" "$mh_a_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host A as wiz (201)"; else bad "seed mh:thing host A as wiz ($RC): $BODY"; fi
-  req PUT "$BASE/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host A ($RC)"; else bad "PUT mh:thing/policy host A ($RC): $BODY"; fi
 
   deploy_js_at "$BASE2" "mh:thing" function "" "$WIZ_JWT" "$mh_b_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B as wiz (201)"; else bad "seed mh:thing host B as wiz ($RC): $BODY"; fi
-  req PUT "$BASE2/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
+  req PUT "$BASE2/v1/mh:thing/policy" '{"read":"sub:wiz","execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host B ($RC)"; else bad "PUT mh:thing/policy host B ($RC): $BODY"; fi
 
   # No global RESTACT_MCP_BEARER: only alpha gets an env bearer, via the per-host override.
@@ -579,12 +591,15 @@ run_multihost_bearer_round() {
   fi
 
   # -- assert 12b: the alpha-only override does NOT leak to beta (no global RESTACT_MCP_BEARER) --
-  mcp_req tools/call '{"name":"beta--mh__thing","arguments":{}}'
+  # ADR-0139: anonymous has no beta--mh__thing tool (the host lists a verb only to a caller who may
+  # read or invoke it), so the denial is read off invoke_verb with the route, which reaches the
+  # host's own execute gate.
+  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"mh:thing","host":"beta"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "beta--mh__thing denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
+    ok "invoke_verb mh:thing on beta denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
   else
-    bad "beta--mh__thing should be denied anonymous ($BODY)"
+    bad "invoke_verb mh:thing on beta should be denied anonymous ($BODY)"
   fi
 
   mcp_stop

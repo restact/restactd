@@ -1263,16 +1263,26 @@ problem (`_` is ambiguous) this tool exists to route around. `input` is an optio
 sent as the request body — the same body shape the dynamic tool's own `arguments` become, so the
 verb cannot tell which surface called it.
 
-### D19 — kind resolution: the caller's own discovery, then refuse — never guess
+### D19 — kind resolution: the caller's own discovery, then the host's word — never guess
 
-The method is derived from the verb's kind, and the kind comes from discovery — the same
-authority everything else trusts. Resolution (`bridge::call_invoke_verb_impl`): one discovery fetch
-with the caller's bearer (a route forged seconds ago, by this session or any other channel entirely,
-resolves without a session restart), then `Catalog::resolve_route_kind`, then a clean
-`invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
-HTTP call with a guessed method: a route discovery doesn't list has no authoritative kind, and
-"try GET, then POST on 405" would both invent protocol behavior the bridge exists to relay and
-turn a typo into a potentially side-effecting POST.
+The method is derived from the verb's kind. Resolution (`bridge::call_invoke_verb_impl`): one
+discovery fetch of the target host with the caller's bearer (a route forged seconds ago, by this
+session or any other channel entirely, resolves without a session restart), then
+`Catalog::resolve_route_kind`. A route the listing carries has its kind there.
+
+A route the listing omits says nothing about whether the verb is deployed: the host lists a verb
+only to a caller who may read or invoke it (ADR-0139), and a client must not infer from absence
+that none is deployed. The bridge then sends `OPTIONS /v1/<route>` WITHOUT a credential. An
+`Allow` with `GET` is a function and with `POST` an action, and the call goes out with the
+caller's bearer, so a caller who may not invoke the verb gets the host's own 401 or 403 as a tool
+error. Only an `OPTIONS` 404 is reported as not deployed. Any other answer (405, 501, or no usable
+`Allow`, as from a host that does not offer the probe) is a neutral refusal: the route is not
+listed for this caller, it may not exist, or the caller may not be allowed to read or invoke it,
+and nothing was sent. Deliberately NEVER a blind HTTP call with a guessed method: "try GET, then
+POST on 405" would both invent protocol behavior the bridge exists to relay and turn a typo into a
+potentially side-effecting POST. `deploy_verb` and the verb admin tools use the same probe to
+treat an unlisted route as existing when `OPTIONS` says so, so a write grantee who cannot see a
+verb still redeploys it and reads its facets under the host's own checks.
 
 ### D20 — ungated by design: invocation is not a write knob
 
@@ -1329,10 +1339,10 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   unknown-route refusal (with one wasted re-discovery), not a correction. Deliberate: the
   catalog, built from discovery, is the only source of truth for the reverse mapping (M0), and
   guessing is exactly what D19 rules out.
-- **The unknown-route path costs one full multi-host refresh.** `refresh_catalog` re-discovers
-  EVERY configured host (it is the same call `tools/list` makes), not just the one the route
-  targets — acceptable because the miss path is rare and the code reuse keeps one refresh
-  semantics, but a many-host deployment with a chatty mistyping agent would feel it.
+- **The unknown-route path costs one `OPTIONS`.** A call fetches only the target host's
+  discovery (the host named by `invoke_verb`'s `host`, or a dynamic tool's `<host>--` prefix), so
+  another host being down or slow cannot fail it; a route the listing omits adds the one
+  unauthenticated probe. `tools/list` still fetches every host and fails if one is unreachable.
 - **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
   can sit under the same route, and two equally specific wildcard templates can match one concrete
   route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns
