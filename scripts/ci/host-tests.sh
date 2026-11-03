@@ -6,7 +6,7 @@
 # runner/example is a failure, never a skip.
 #
 #   * --no-fail-fast: every binary runs, so one red test does not hide the rest.
-#   * Thread pins are preserved. A binary pinned below is excluded from the main run and
+#   * Thread pins are preserved. A binary pinned in scripts/ci/thread-pins.sh is excluded from the main run and
 #     run once, in its own invocation, with its pin:
 #       --test-threads=1  each test spawns a real host and reads process-level stderr or
 #                         re-execs the test binary; serial keeps the shared runner quiet.

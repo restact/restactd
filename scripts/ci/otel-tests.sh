@@ -24,30 +24,43 @@ tests="${TESTS_DIR:-host/tests}"
 . scripts/ci/thread-pins.sh
 
 to_bin() { sed -E "s#^$tests/([^/]+)(\.rs|/.*)\$#\1#"; }
-# A dir under $tests with no main.rs holds shared helper modules, not a test binary.
-is_helper() { [ -d "$tests/$1" ] && [ ! -f "$tests/$1/main.rs" ]; }
+# A file in a dir under $tests that has no main.rs is a shared helper module, not a test binary.
+is_helper() {
+  local rel="${1#"$tests"/}" d
+  case "$rel" in */*) d="${rel%%/*}"; [ ! -f "$tests/$d/main.rs" ] ;; *) return 1 ;; esac
+}
+# grep that fails only on an error (exit 2+), not on no match (exit 1).
+g() { grep "$@" || [ $? -eq 1 ]; }
 
 # Binary names (file stem or dir name) of the integration tests to run, one per line.
 select_integration() {
-  local f b m out=""
+  local f u m files users out=""
+  [ -d "$tests" ] || { echo "otel-tests: $tests is not a directory" >&2; return 2; }  # BSD grep exits 1 for a missing dir
+  files=$(g -rliI --include='*.rs' otel "$tests") || return 2
   while IFS= read -r f; do
-    b="$(printf '%s\n' "$f" | to_bin)"
-    if is_helper "$b"; then
+    [ -n "$f" ] || continue
+    if is_helper "$f"; then
       m="$(basename "$f" .rs)"
       # the top-level binaries that name the helper module
-      out+=$'\n'"$({ grep -rlwI --include='*.rs' -e "$m" "$tests" || true; } | to_bin | while IFS= read -r u; do is_helper "$u" || echo "$u"; done)"
+      users=$(g -rlwIF --include='*.rs' -e "$m" "$tests") || return 2
+      while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        is_helper "$u" || out+=$'\n'"$(printf '%s\n' "$u" | to_bin)"
+      done <<< "$users"
     else
-      out+=$'\n'"$b"
+      out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"
     fi
-  done < <(grep -rliI --include='*.rs' otel "$tests" || true)
-  for f in "$tests"/adr0100_*.rs; do [ -e "$f" ] && out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"; done
+  done <<< "$files"
+  for f in "$tests"/adr0100_*.rs "$tests"/adr0100_*/main.rs; do
+    [ -e "$f" ] && out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"
+  done
   printf '%s\n' "$out" | sed '/^$/d' | sort -u
 }
 
-if [ "${1:-}" = --list-integration ]; then select_integration; exit 0; fi
+if [ "${1:-}" = --list-integration ]; then select_integration || exit 2; exit 0; fi
 
 export RESTACT_REQUIRE_JS=1
-bins=$(select_integration)
+bins=$(select_integration) || { echo "otel-tests: selecting the integration binaries failed" >&2; exit 2; }
 [ -n "$bins" ] || { echo "otel-tests: no $tests file mentions otel; the selection is broken" >&2; exit 2; }
 targets=$(cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, sys
