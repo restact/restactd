@@ -61,7 +61,7 @@ Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or
 
 If the lock file itself cannot be opened (wrong permissions, or a directory or symlink where the file should be), the host exits 1 with `fatal: cannot open RESTACT_DATA_DIR=<dir>`. It does not serve unlocked. Only a filesystem whose `flock` fails makes the host warn that the lock is not held, and then serve; under `RESTACT_ISOLATION=process` the cross-process lock probe refuses that filesystem and the host exits 1.
 
-A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore` to complete or roll it back.
+A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
 
 ### Refuses to start over an authentication setting
 
@@ -70,6 +70,7 @@ A set-but-unusable authentication setting stops the host before it serves, and t
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
 - `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
+- `RESTACT_JWT_SECRET` is shorter than 32 bytes. The message reads `RESTACT_JWT_SECRET is too short`. Generate a secret with `openssl rand -base64 32`.
 - `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
 - Any of these variables holds a value that is not valid UTF-8.
 
@@ -289,7 +290,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | Status | `restact_code` | Body `detail` | Meaning and fix |
 |---|---|---|---|
 | `429` | `cpu-budget` | `CPU budget exhausted` | The verb used its fuel. It was deployed with a low `fuel=`, or the verb needs more. Redeploy with a higher `fuel=`, up to `RESTACT_MAX_VERB_FUEL`. A composed call tree shares one budget (`shared request compute budget exhausted`). |
-| `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up their `RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL` or `RESTACT_QUOTA_STORAGE_BYTES`. Without `RESTACT_QUOTA_WINDOW_SECS` the cap is a lifetime total and the tenant stays blocked until the host restarts or the state is reset. Set a window so caps reset. |
+| `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes and the object count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`) are never windowed; delete objects or blobs to free budget. |
 | `408` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). The same code covers `RESTACT_REQUEST_TIMEOUT_MS` and a request body that arrives too slowly. |
 | `507` | `memory-limit` | `memory limit exceeded` | The verb needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
