@@ -209,7 +209,7 @@ jobs:
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
           set -euo pipefail
-          tmp="$(mktemp -d)"
+          tmp="$(mktemp -d "${TMPDIR:-/tmp}/actionlint.XXXXXX")"
           tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
           curl -fsSL -o "$tmp/$tarball" \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
@@ -298,6 +298,8 @@ jobs:
         run: make check-seeded-docs check-seeded-docs-selftest
       - name: no internal pointers in the public tree (+ self-test)
         run: make check-internal-refs check-internal-refs-selftest
+      - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
+        run: make check-mktemp check-mktemp-selftest check-tmp-leaks
       - name: image scripts contract static check
         run: make image-check-test
       # Last on purpose: an ADR typo must never hide the guard results above.
@@ -916,7 +918,7 @@ jobs:
           GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
           set -euo pipefail
-          tmp="$(mktemp -d)"
+          tmp="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks.XXXXXX")"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSL -o "$tmp/$tarball" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"

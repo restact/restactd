@@ -210,6 +210,16 @@ check-internal-refs: ## Fail if host/ cli/ conformance/ scripts/ sdk/ examples/ 
 check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fires on a planted fixture, the ADR-0022 name is exempt, a clean fixture passes
 	./scripts/check-internal-refs-selftest.sh
 
+.PHONY: check-mktemp check-mktemp-selftest check-tmp-leaks
+check-mktemp: ## Fail on a bare mktemp in a tracked script, Makefile or workflow: give it a ${TMPDIR:-/tmp}/<name>.XXXXXX template
+	./scripts/check-mktemp.sh
+
+check-mktemp-selftest: ## Selftest of check-mktemp: each bare form fires; a template, -p, a comment and a prose mention do not
+	./scripts/check-mktemp-selftest.sh
+
+check-tmp-leaks: ## Run the tests that make temp dirs, each with an empty TMPDIR of its own, and fail if one leaves anything there
+	./scripts/check-tmp-leaks.sh
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -280,7 +290,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
