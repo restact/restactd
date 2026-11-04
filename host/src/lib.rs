@@ -4193,7 +4193,7 @@ fn sse_subscribe(
         if state.auth_configured() && principal.is_anonymous() {
             return problem(
                 StatusCode::UNAUTHORIZED,
-                "unauthenticated",
+                "unauthorized",
                 format!("authentication required to subscribe to '{topic}'"),
                 topic,
             );
