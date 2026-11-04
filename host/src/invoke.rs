@@ -594,6 +594,8 @@ fn produced_response_with_read_set(
     override_ct: Option<&str>,
     read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
+    #[cfg(test)]
+    crate::http_tests::after_run_seam(route);
     // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
     // the deploy-time `produces`.
     let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
