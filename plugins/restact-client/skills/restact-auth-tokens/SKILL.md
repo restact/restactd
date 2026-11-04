@@ -83,7 +83,7 @@ mode a server runs.
    `GET /v1/<obj>:<verb>/policy` (shows the owner), or
    `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
    identity, or having the owner widen the policy.
-4. `403` with `restact_code: disallowed-import` or an undeclared-call message
+4. `403` with `restact_code: disallowed-import` or `not-declared` (an undeclared call)
    is not an auth problem — see the `restact-publish-verbs` skill.
 
 ## Setting policies

@@ -10,7 +10,7 @@ GET  /v1/animals/dogs/fido:noise      run the function "noise" on it
 POST /v1/animals/dogs/fido:feed       run the action "feed" on it
 ```
 
-The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` holds its owner and access policy, and `/meta` its descriptor: the kind, limits and declared capabilities.
+The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` holds its owner and access policy, and `/meta` its descriptor: the kind, limits and declared capabilities. `/props` holds its declared data properties, `/history` its earlier versions, and a `POST` to `/rollback` reactivates one.
 
 ## Functions and actions
 

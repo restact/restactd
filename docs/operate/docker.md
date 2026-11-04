@@ -120,7 +120,7 @@ docker run --rm -it --pid=container:<container> --network=container:<container> 
   busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
 ```
 
-For a shell inside the image itself, `make docker-build-debug` builds a local-only variant, `restactd:dev-debug` by default, on the distroless `debug-nonroot` base, which adds busybox. It is never published; use it on a workstation only:
+For a shell inside the image itself, `make docker-build-debug` builds a local-only variant, `$(IMAGE):dev-debug` (`restactd:dev-debug` with this page's `IMAGE=restactd`), on the distroless `debug-nonroot` base, which adds busybox. It is never published; use it on a workstation only:
 
 ```sh
 docker run --rm -it --entrypoint sh restactd:dev-debug

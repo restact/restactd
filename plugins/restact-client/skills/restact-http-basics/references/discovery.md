@@ -98,5 +98,5 @@ a bug — calling it anyway typically yields `501`, `415`, or `404`.
 vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
 — useful to confirm a server is well-formed before debugging your own requests.
 
-Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` lists allowed methods and
-accepted source languages; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.
+Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
+method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.
