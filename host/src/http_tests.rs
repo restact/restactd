@@ -15153,8 +15153,11 @@ fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
     let backend = TestSecretsBackend::new();
     exec.set_secrets_backend(backend.clone());
+    // Share the executor's bus, so a test can read what the host published on a mount topic.
+    let bus = exec.event_bus();
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
     (st, backend)
 }
 
@@ -24907,6 +24910,14 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
             "{name}: {}: a refused DELETE must not purge the secret",
             String::from_utf8_lossy(val)
         );
+        // restact#983: the onDelete boundary is recorded only for a delete that is not refused.
+        let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+        assert!(
+            replay.iter().all(|e| e.name != "onDelete"),
+            "{name}: {}: a refused DELETE must not publish an onDelete: {:?}",
+            String::from_utf8_lossy(val),
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
     }
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
 }
@@ -24918,6 +24929,9 @@ async fn secrets_mount_delete_without_a_header_still_204s() {
     let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
     assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
     assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+    // Positive control for the refusal test above: a real delete does record its boundary.
+    let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+    assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
 }
 
 /// Negative: a caller with no delete authority gets 403 for a malformed header, and
