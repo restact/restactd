@@ -103,7 +103,7 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -116,7 +116,17 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true, false)
+    }
+
+    /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
+    /// host takes when the pool cannot be reserved at startup (restact#1041).
+    #[cfg(test)]
+    pub fn new_on_demand(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
     }
 
     fn build(
@@ -127,6 +137,7 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -181,6 +192,10 @@ impl WasmtimeExecutor {
         // that the pool can't reserve falls back to on-demand below.
         pool.max_memory_size(max_verb_memory_bytes());
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        #[cfg(test)]
+        if on_demand {
+            config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+        }
         let engine = match Engine::new(&config) {
             Ok(e) => e,
             #[cfg(test)]
