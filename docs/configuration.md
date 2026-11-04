@@ -94,7 +94,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). An invalid header name refuses boot. Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | Optional. JWKS cache TTL in seconds. A value that is not a whole number (empty included) refuses boot. |
-| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the `owner`/`public` policy. **Absent → anonymous-only** (see warning below); set but empty, blank, not valid Unicode or shorter than 32 bytes (the HS256 hash size; counted in bytes) refuses boot. Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. A subject containing a control character (NUL, newline, tab, DEL, C1) is refused `401` on every ordinary path, HS256 included, so that every store treats a subject alike. Idempotency replay and async-operation ownership are honored only for an authenticated caller: anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored and its operation ids carry an unguessable random suffix. `restactd token mint` reads it too, with the same checks, to sign tokens. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the `owner`/`public` policy. **Absent → anonymous-only** (see warning below); set but empty, blank, not valid Unicode or shorter than 32 bytes (the HS256 hash size; counted in bytes) refuses boot. Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. A subject containing a control character (NUL, newline, tab, DEL, C1) is refused `401` on every ordinary path, HS256 included, so that every store treats a subject alike. Anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored on every host. With auth configured an anonymous caller also owns no async operations, schedules or subscriptions: `Prefer: respond-async` is ignored (the action runs synchronously), it lists none, gets `404` on `GET /operations/{id}` and on a registration item, and `401` on `DELETE /operations/{id}`. On a host with no auth configured anonymous operations still work. Every operation id carries an unguessable random suffix. `restactd token mint` reads it too, with the same checks, to sign tokens. |
 
 > **OIDC/JWKS verification** cryptographically verifies a forwarded RS256/ES256
 > JWT against the issuer's published keys — the production alternative to trusting a header
@@ -280,8 +280,10 @@ credential into a request to an allowlisted destination.
 | `RESTACT_SECRETS_TOKEN_FILE` | *(unset)* | Path to a file holding the OpenBao token. Required when `RESTACT_SECRETS_URL` selects OpenBao; the token is never read from an inline variable. |
 
 The numeric variables fall back to their default when the value does not parse. The three
-`RESTACT_QUOTA_EGRESS_*` tallies reset together when `RESTACT_QUOTA_WINDOW_SECS` expires, and they
-are kept in-process per node (never in PostgreSQL), so on a cluster each cap is effectively N×.
+`RESTACT_QUOTA_EGRESS_*` tallies are charged to the principal who made the request (for a
+lifecycle hook, schedule or subscription, its registrant), also when an `llm` completion runs in a
+verb deployed with `runs_as=owner`. They reset together when `RESTACT_QUOTA_WINDOW_SECS` expires
+and are kept in-process per node (never in PostgreSQL), so on a cluster each cap is effectively N×.
 
 ### Observability
 
@@ -581,8 +583,9 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 > Declared properties follow their `acl`/`final`; the reserved `@`/`$` namespaces are unaddressable;
 > shared properties aren't writable via the data plane; per-object size + `RESTACT_QUOTA_CALLS` bound
 > growth. Verbs that emit `text/html` (e.g. `render-html`) render
-> attacker-controlled data: the host sends `nosniff` + a strict CSP, but don't serve such output
-> same-origin with privileged cookies.
+> attacker-controlled data. Every verb response carries `nosniff` + a strict CSP, and a
+> script-capable non-HTML type (`image/svg+xml`, `application/xhtml+xml`, any XML type) is also served
+> as an attachment; still, don't serve such output same-origin with privileged cookies.
 
 ### Log hygiene
 

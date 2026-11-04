@@ -34,17 +34,6 @@ pub(crate) fn refuse_repeated_member(
     crate::strict_json::repeat_refusal(body, path)
 }
 
-/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
-/// A served blob of such a type is forced to download rather than render inline, to
-/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
-fn is_script_capable_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    matches!(
-        base.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
-    ) || base.ends_with("+xml")
-}
-
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
 /// the caller may read); `PUT` merges a JSON object of string-valued properties,
@@ -197,17 +186,15 @@ pub(crate) fn data_plane_op(
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
                     // object policy is public-read; the site + API are same-origin).
-                    // Harden EXACTLY like the verb output path (invoke.rs): a restrictive
-                    // CSP neutralizes inline script in an HTML/SVG blob, and a
-                    // script-capable type is forced to download (`Content-Disposition:
-                    // attachment`). Images still display inline.
+                    // Same CSP const and classifier as the verb output path (invoke.rs), but
+                    // stricter on HTML: every script-capable type, text/html included, is an
+                    // attachment here (a verb's text/html stays inline under the CSP for the
+                    // docs pages and render-html). Images still display inline.
                     resp.headers_mut().insert(
                         "content-security-policy",
-                        HeaderValue::from_static(
-                            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
-                        ),
+                        HeaderValue::from_static(crate::http_util::STRICT_CSP),
                     );
-                    if is_script_capable_media_type(&ct) {
+                    if crate::http_util::is_script_capable_media_type(&ct) {
                         resp.headers_mut().insert(
                             axum::http::header::CONTENT_DISPOSITION,
                             HeaderValue::from_static("attachment"),

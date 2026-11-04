@@ -618,6 +618,65 @@ disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
 oapi_lists "open: openapi lists the born-private verb" dpriv:op
 stop_host; disc_data_rm
 
+# ---- anonymous callers and async operations (#980) ------------------------
+# With auth configured every anonymous caller shares one owner namespace, so an anonymous
+# async operation would be listable/pollable/cancellable by all of them. Rules: anonymous
+# `Prefer: respond-async` is ignored (sync 200, no Location, no operation); anonymous
+# GET /operations is empty; anonymous GET /operations/{id} is 404; anonymous DELETE is 401
+# before the id is looked up. An authenticated caller's flow and an auth-less host are unchanged.
+start_host_env() { # start_host_env <VAR=val ...> -- HS256 host, implicit binding
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+    ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
+  return 1
+}
+anonops_block() { # anonops_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  say "Anonymous callers and async operations, auth configured ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] alice deploys anonops:run (public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=anonops:run&exec=public&$WALL"
+  # Rule 1: anonymous respond-async runs synchronously. Capture status, Location and body.
+  local hdr; hdr="$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | tr -d '\r')"
+  case "$(printf '%s' "$hdr" | head -1)" in *" 200"*) ok "[$lbl] anonymous respond-async runs sync (200)";; *) bad "[$lbl] anonymous respond-async wanted 200, got: $(printf '%s' "$hdr" | head -1)";; esac
+  printf '%s' "$hdr" | grep -qi '^location:' && bad "[$lbl] anonymous respond-async returned a Location" || ok "[$lbl] anonymous respond-async has no Location"
+  body "[$lbl] anonymous respond-async body is the sync result" 'hi' -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run"
+  # Rule 2: nothing anonymous exists to list.
+  local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
+  # alice's real operation is the realistic leak target.
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)"
+  [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
+  code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
+  body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"
+  l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous list stays empty beside alice's op" || bad "[$lbl] anonymous list leaked: '$l'"
+  # Rule 3: anonymous GET is 404 (real and made-up id).
+  code "[$lbl] anonymous GET of alice's op id -> 404" 404 "$B/operations/$opid"
+  code "[$lbl] anonymous GET of a made-up id -> 404" 404 "$B/operations/op-9999-nope"
+  # Rule 4: anonymous DELETE is 401 for a real and a made-up id alike, and cancels nothing.
+  code "[$lbl] anonymous DELETE of alice's op id -> 401" 401 -X DELETE "$B/operations/$opid"
+  code "[$lbl] anonymous DELETE of a made-up id -> 401" 401 -X DELETE "$B/operations/op-9999-nope"
+  code "[$lbl] alice's op survives the anonymous DELETE" 200 "${AH[@]}" "$B/operations/$opid"
+  code "[$lbl] bob cannot cancel alice's op (owner scope)" 404 "${BH[@]}" -X DELETE "$B/operations/$opid"
+  code "[$lbl] alice cancels her own op" 200 "${AH[@]}" -X DELETE "$B/operations/$opid"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "Anonymous respond-async on a host with NO auth stays accepted ($lbl)"
+  local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
+  env RESTACT_DATA_DIR="$OPEN" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local up=0
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
+  [ "$up" = 1 ] || { echo "open host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=anonops:run&exec=public&$WALL"
+  code "[$lbl] open: anonymous respond-async -> 202" 202 -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run"
+  stop_host; rm -rf "$OPEN"
+}
+anonops_block "in-process"
+anonops_block "process isolation" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
