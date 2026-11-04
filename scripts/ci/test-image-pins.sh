@@ -9,6 +9,8 @@
 #   Every external image ref must be `name:tag@sha256:<64 hex>` (tag AND digest). Exempt: `scratch`, a
 #   FROM naming an earlier stage, a ref containing `$` (a variable), and a line carrying the marker
 #   `# image-pin: local` (an image built earlier in the same job).
+#   One name:tag carries one digest everywhere. With a .github/dependabot.yml, every ref must also equal (tag
+#   AND digest) a ref in a file Dependabot's docker or docker-compose entries watch (restact#1077).
 #   Exit 0 when clean; exit 1 otherwise, printing `file:line: <ref>` per violation.
 # The last row runs the guard on the real tree: it fails until Dockerfile, compose files and scripts pin.
 set -u
@@ -137,6 +139,49 @@ mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-com
 verdict fail "same name:tag, two digests in two files" "postgres:16"
 mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
 verdict pass "same name:tag, same digest in two files" ""
+
+# Tracked images (restact#1077): with a .github/dependabot.yml, every image ref must carry a tag and
+# digest that a Dependabot-watched file (a docker or docker-compose entry's directory) also carries.
+DG3="sha256:$(printf 'c%.0s' $(seq 64))"
+dbot() { # D, then the docker entry's directories as a YAML flow list
+  mkdir -p "$D/.github/image-pins"
+  printf 'version: 2\nupdates:\n  - package-ecosystem: "docker"\n    directories: %s\n  - package-ecosystem: "docker-compose"\n    directory: "/"\n' "$2" > "$1/.github/dependabot.yml"
+}
+mk; dbot "$D" '["/", "/.github/image-pins"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/.github/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict pass "tracked: a script copy matches the tracker" ""
+mk; dbot "$D" '["/", "/.github/image-pins"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/.github/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG3" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: a copy with the tracker's tag but another digest" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/", "/.github/image-pins"]'
+printf 'FROM moby/buildkit:v0.35.0@%s AS buildkit\n' "$DG3" > "$D/.github/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: the tracker's tag bumped, a copy left on the old tag" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/"]'
+printf 'services:\n  s:\n    image: postgres:17@%s\n' "$DG3" > "$D/docker-compose.postgres.yml"
+mkdir -p "$D/.github/workflows"; printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16@%s\n' "$DG" > "$D/.github/workflows/ci.yml"; run "$D"
+verdict fail "tracked: compose tag bumped, a workflow services copy left behind" "postgres:16"
+mk; dbot "$D" '["/"]'
+printf 'SKOPEO=x\ndocker run --rm quay.io/skopeo/stable:v1.22.3@%s copy a b\n' "$DG" > "$D/scripts/push.sh"; run "$D"
+verdict fail "tracked: an image no Dependabot-watched file carries" "quay.io/skopeo/stable:v1.22.3"
+mk; dbot "$D" '["/"]'
+printf 'FROM moby/buildkit:v0.34.1@%s AS buildkit\n' "$DG" > "$D/.github/image-pins/Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/stage.sh"; run "$D"
+verdict fail "tracked: a tracker in a directory dependabot.yml does not list watches nothing" "moby/buildkit:v0.34.1"
+mk; dbot "$D" '["/"]'
+printf 'FROM gcr.io/distroless/cc:nonroot@%s AS a\nFROM gcr.io/distroless/cc:debug-nonroot@%s AS b\n' "$DG" "$DG3" > "$D/Dockerfile"
+printf 'docker pull gcr.io/distroless/cc:debug-nonroot@%s\n' "$DG3" > "$D/scripts/pull.sh"; run "$D"
+verdict pass "tracked: two tracked tags of one image, a copy of either" ""
+mk; printf 'docker pull quay.io/skopeo/stable:v1.22.3@%s\n' "$DG" > "$D/scripts/pull.sh"; run "$D"
+verdict pass "no dependabot.yml: the tracking rule is off" ""
+mk; dbot "$D" '["/", "/.github/image-pins"]'
+printf 'FROM quay.io/skopeo/stable:v1.22.3@%s AS skopeo\n' "$DG" > "$D/.github/image-pins/Dockerfile"
+printf 'SKOPEO=quay.io/skopeo/stable:v1.22.2@%s\n' "$DG3" > "$D/scripts/push.sh"; run "$D"
+verdict fail "tracked: a pin held in an ordinary variable is checked too" "quay.io/skopeo/stable:v1.22.2"
+mk; printf 'SKOPEO=quay.io/skopeo/stable@%s\n' "$DG" > "$D/scripts/push.sh"; run "$D"
+verdict fail "a digest-only ref in an ordinary variable has no tag" "quay.io/skopeo/stable@"
 
 # The real tree.
 run "$root"

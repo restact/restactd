@@ -6,9 +6,14 @@
 # `COPY|ADD --from=` or `--mount ...from=` unless it names a stage), docker-compose*.yml /
 # compose*.yml (image:), .github/workflows/*.yml and .github/actions/*/action.yml (image:,
 # container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
-# image argument of `docker run`/`docker pull`, `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit image of a
-# `--driver-opt image=` / `driver-opts: image=`). A
+# image argument of `docker run`/`docker pull`, `*_IMAGE ?=`/`:=`/`=` assignments, the BuildKit image of a
+# `--driver-opt image=` / `driver-opts: image=`, and any other `name[:tag]@sha256:<digest>` token). A
 # `${VAR:-default}` ref is checked by its default. One name:tag must carry one digest everywhere.
+# Tracking (restact#1077): when ROOT has .github/dependabot.yml, every ref must equal, tag AND digest, a
+# ref in a file Dependabot watches: a Dockerfile in a `docker` entry's directory or a compose file in a
+# `docker-compose` entry's directory. An image pinned only where Dependabot cannot look (a script, the
+# Makefile, a workflow) gets a FROM line in .github/image-pins/Dockerfile, the never-built tracker, so a
+# Dependabot bump of the tracker fails every copy left on the old tag or digest until it is updated.
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
 # resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
 # scripts/ci/test-image-pins.sh (the self-test's own probes).
@@ -19,6 +24,7 @@ exec python3 -I - "$root" <<'PY'
 import os, re, sys
 
 root = sys.argv[1]
+refs = []  # (rel, line, name:tag@digest) of every pinned ref
 SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", ".venv"}
 PIN = re.compile(r"^[^@\s]+:[A-Za-z0-9_][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}$")
 MARK = "image-pin: local"
@@ -44,6 +50,7 @@ def check(rel, n, ref):
         return
     nametag, dg = ref.split("@", 1)
     digests.setdefault(nametag, {}).setdefault(dg, f"{rel}:{n}")
+    refs.append((rel, n, ref))
 
 def logical_lines(text):
     """(first physical line number, joined text) with backslash continuations folded."""
@@ -113,6 +120,11 @@ def shellish(rel, text):
         s = line.strip()
         if s.startswith("#") or MARK in line:
             continue
+        # Any digest-pinned ref on the line, whatever holds it (`SKOPEO=quay.io/...@sha256:...`), so a pin in an
+        # ordinary variable is held to the tracking rule too; the forms below also catch unpinned refs.
+        for m in re.finditer(r"(?<![\w./:@-])[\w./-]+(?::[\w.-]+)?@sha256:[0-9a-f]{64}", line):
+            if not re.search(r"(?:_IMAGE\s*[?:]?=\s*|image=|docker\s+(?:run|create|pull)\b[^\n]*?)\S*" + re.escape(m.group(0)), line):
+                check(rel, n, m.group(0))
         m = re.match(r"\s*[A-Za-z0-9_]*_IMAGE\s*[?:]?=\s*(\S+)", line)
         if m:
             check(rel, n, m.group(1)); continue
@@ -162,6 +174,40 @@ for d, dirs, files in os.walk(root):
 for nametag, ds in sorted(digests.items()):
     if len(ds) > 1:
         bad.append(f"{nametag}: {len(ds)} different digests (" + ", ".join(f"{w} {d[:19]}" for d, w in ds.items()) + ")")
+
+def watched():
+    """The files Dependabot's docker and docker-compose entries read (each entry's directories, not recursive)."""
+    path = os.path.join(root, ".github", "dependabot.yml")
+    if not os.path.isfile(path):
+        return None
+    import fnmatch, yaml
+    dirs = {"docker": [], "docker-compose": []}
+    for u in (yaml.safe_load(open(path, encoding="utf-8")) or {}).get("updates") or []:
+        eco = u.get("package-ecosystem")
+        if eco in dirs:
+            ds = u.get("directories") or [u.get("directory", "/")]
+            dirs[eco] += [os.path.normpath(d.strip("/") or ".") for d in ds]
+    def hit(rel, eco):
+        d, f = os.path.split(rel)
+        d = d or "."
+        if not any(fnmatch.fnmatchcase(d, g) for g in dirs[eco]):
+            return False
+        if eco == "docker":
+            return f.startswith("Dockerfile") or f.endswith(".Dockerfile")
+        return re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f) is not None
+    return lambda rel: hit(rel, "docker") or hit(rel, "docker-compose")
+
+is_watched = watched()
+if is_watched is not None:
+    tracked = {ref: rel for rel, _, ref in refs if is_watched(rel)}
+    for rel, n, ref in dict.fromkeys(refs):  # a workflow line is read as compose and as shell: once each
+        if ref in tracked:
+            continue
+        name = ref.split("@", 1)[0].rsplit(":", 1)[0]
+        others = sorted({t.split("@", 1)[0] for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
+        why = (f"Dependabot tracks {', '.join(others)}; update this copy" if others
+               else "no file Dependabot watches carries it; add a FROM line to .github/image-pins/Dockerfile")
+        bad.append(f"{rel}:{n}: {ref.split('@', 1)[0]} is not a tracked pin ({why})")
 
 if bad:
     print("\n".join(bad))
