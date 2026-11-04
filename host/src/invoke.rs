@@ -597,14 +597,11 @@ fn produced_response_with_read_set(
     // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
     // the deploy-time `produces`.
     let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
-    // Classify the CHOSEN string (lossy for non-ASCII bytes), never a re-parse of the header:
-    // a value `to_str()` refuses must not read as "no type" to the hardening.
+    // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
+    // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
-        Ok(hv) => {
-            let s = String::from_utf8_lossy(hv.as_bytes()).into_owned();
-            (hv, s)
-        }
+        Ok(hv) => (hv, chosen),
         Err(_) => (
             HeaderValue::from_static("application/octet-stream"),
             "application/octet-stream".to_string(),

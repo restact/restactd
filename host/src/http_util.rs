@@ -358,7 +358,8 @@ pub(crate) fn media_base(ct: &str) -> String {
 pub(crate) const STRICT_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
 
-/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
+/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
+/// `multipart/x-mixed-replace` stream whose parts can be any of them)?
 /// A served body of such a type is forced to download rather than render inline, to
 /// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
 pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
@@ -371,6 +372,7 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
             | "application/xml"
             | "text/xml"
             | "text/xsl"
+            | "multipart/x-mixed-replace"
     ) || base.ends_with("+xml")
 }
 
@@ -422,6 +424,7 @@ mod tests {
             "application/xml",
             "text/xml",
             "text/xsl",
+            "Multipart/X-Mixed-Replace; boundary=b",
             "application/atom+xml",
             "IMAGE/SVG+XML; charset=utf-8",
         ] {

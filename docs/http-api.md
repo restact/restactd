@@ -167,7 +167,7 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
-  **script-capable** type (`text/html`, `image/svg+xml`, any `*+xml`) is additionally served
+  **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
   Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
