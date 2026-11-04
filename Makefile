@@ -311,9 +311,12 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
+
+sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest Dependabot tracks (after a Dependabot image PR), then check
+	bash scripts/ci/check-image-pins.sh --fix
 
 check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh

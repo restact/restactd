@@ -217,6 +217,31 @@ verdict pass "docs: a digest-only ref or a URL is prose, not a copy" ""
 mk; mkdir -p "$D/.github"; printf 'version: 2\nupdates:\n  - "docker"\n' > "$D/.github/dependabot.yml"; run "$D"
 verdict fail "tracked: a malformed dependabot.yml fails with a message" "dependabot.yml"
 
+# --fix (restact#1077): rewrite every stale copy from the ref Dependabot bumps, then re-check.
+sum_() { (cd "$1" && find . -type f ! -path './.github/dependabot.yml' -exec sha256sum {} + | sort | sha256sum); }
+fix() { OUT="$("$guard" --fix "$1" 2>&1)"; RC=$?; }
+mk; trk "$D"; mkdir -p "$D/.github/workflows" "$D/docs"
+printf 'services:\n  pg:\n    image: postgres:17@%s\n' "$DG3" > "$D/docker-compose.postgres.yml"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\nB="${B:-moby/buildkit:v0.34.1@%s}"\ndocker run --rm postgres:16@%s\n' "$DG" "$DG" "$DG" > "$D/scripts/s.sh"
+printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16@%s\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:v0.34.1@%s\n' "$DG" "$DG" > "$D/.github/workflows/ci.yml"
+printf 'X_IMAGE ?= moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/Makefile"
+printf 'Run `docker run postgres:16@%s`.\n' "$DG" > "$D/docs/x.md"
+run "$D"; verdict fail "fix: before, the stale copies fail" "postgres:16"
+fix "$D"; verdict pass "fix: a tag-and-digest bump is synced to every copy" ""
+grep -rqF 'v0.34.1' "$D" && bad "fix: an old buildkit tag is left: $(grep -rlF v0.34.1 "$D" | tr '\n' ' ')" || ok "fix: no old buildkit tag is left"
+grep -qF "\${B:-moby/buildkit:v0.35.0@$DG3}" "$D/scripts/s.sh" && ok "fix: a \${VAR:-default} keeps its shape" || bad "fix: \${VAR:-default} rewritten wrongly: $(sed -n 2p "$D/scripts/s.sh")"
+run "$D"; verdict pass "fix: the guard is green afterwards" ""
+h1="$(sum_ "$D")"; fix "$D"; h2="$(sum_ "$D")"
+[ "$RC" -eq 0 ] && [ "$h1" = "$h2" ] && ok "fix: a second run changes nothing" || bad "fix: not idempotent (rc=$RC)"
+mk; trk "$D"; printf 'BUILDKIT_IMAGE=moby/buildkit:v0.35.0@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict pass "fix: a copy on the tracked tag with another digest gets the tracked digest" ""
+mk; dbot "$D" '["/"]'
+printf 'FROM gcr.io/distroless/cc:nonroot@%s AS a\nFROM gcr.io/distroless/cc:debug-nonroot@%s AS b\n' "$DG" "$DG3" > "$D/Dockerfile"
+printf 'docker pull gcr.io/distroless/cc:latest@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict fail "fix: a copy whose tag matches none of several tracked tags is left for a person" "gcr.io/distroless/cc:latest"
+mk; dbot "$D" '["/"]'; printf 'docker pull quay.io/skopeo/stable:v1.22.3@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+verdict fail "fix: an untracked image is left for a person" "quay.io/skopeo/stable:v1.22.3"
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \

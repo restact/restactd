@@ -19,13 +19,20 @@
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
 # resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
 # scripts/ci/test-image-pins.sh (the self-test's own probes).
-# Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
+# Usage: check-image-pins.sh [--fix] [ROOT]. Exit 1 with `file:line: <ref>` per violation.
+# --fix (`make sync-image-pins`) first rewrites every copy that is not a tracked pin to the tracked ref of the same
+# image: the one with its tag if it has a tracked tag (a new digest), else the image's only tracked ref (a Dependabot
+# bump of tag and digest). A copy with no such ref (an untracked image, or a tag matching none of several tracked
+# tags) is left for a person. Then it checks as usual, so its exit status is the guard's.
 set -u
+fix=0
+if [ "${1:-}" = --fix ]; then fix=1; shift; fi
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
-exec python3 -I - "$root" <<'PY'
+py="$(cat <<'PY'
 import os, re, sys
 
 root = sys.argv[1]
+FIX = sys.argv[2] == "1"
 refs = []  # (rel, line, name:tag@digest) of every pinned ref
 sources = []  # (rel, text) of every Dockerfile and compose file, for the tracking rule
 SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", ".venv"}
@@ -224,6 +231,7 @@ def watched():
     return lambda rel: hit(rel, "docker") or hit(rel, "docker-compose")
 
 is_watched = watched()
+fixes = {}  # rel -> {stale ref: tracked ref}, for --fix
 if is_watched is not None:
     # What Dependabot actually bumps: a literal FROM (after any --flags) or a literal compose `image:`.
     BUMPED = re.compile(r"^\s*(?:FROM\s+(?:--\S+\s+)*|image:\s*[\"']?)([^\s\"'$]+@sha256:[0-9a-f]{64})(?=[\s\"']|$)", re.I)
@@ -234,9 +242,31 @@ if is_watched is not None:
             continue
         name = ref.split("@", 1)[0].rsplit(":", 1)[0]
         others = sorted({t.split("@", 1)[0] for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
-        why = (f"Dependabot tracks {', '.join(others)}; update this copy" if others
+        why = (f"Dependabot tracks {', '.join(others)}; `make sync-image-pins` updates the copies" if others
                else "no file Dependabot watches carries it; add a FROM line to .github/image-pins/Dockerfile")
         bad.append(f"{rel}:{n}: {ref.split('@', 1)[0]} is not a tracked pin ({why})")
+        same = [t for t in tracked if t.split("@", 1)[0] == ref.split("@", 1)[0]]
+        cands = sorted({t for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
+        new = same[0] if same else (cands[0] if len(cands) == 1 else None)
+        if new:
+            fixes.setdefault(rel, {})[ref] = new
+
+if FIX:
+    for rel, subs in sorted(fixes.items()):
+        path = os.path.join(root, rel)
+        text = old = open(path, encoding="utf-8").read()
+        for ref, new in subs.items():
+            # A whole ref only: not the tail of a longer name, though `${VAR:-` / `${VAR-` may precede it.
+            def whole(m):
+                c = m.string[m.start() - 1] if m.start() else " "
+                ok = not re.match(r"[\w./-]", c) or (c == "-" and re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-$", m.string[:m.start()]))
+                return new if ok else m.group(0)
+            text = re.sub(re.escape(ref) + r"(?![\w.-])", whole, text)
+            print(f"sync-image-pins: {rel}: {ref.split('@', 1)[0]} -> {new.split('@', 1)[0]}@{new.split('@', 1)[1][:19]}")
+        if text != old:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+    sys.exit(0)
 
 bad = list(dict.fromkeys(bad))  # several scanners can read one ref on one line
 if bad:
@@ -245,3 +275,6 @@ if bad:
     sys.exit(1)
 print("check-image-pins: ok")
 PY
+)"
+if [ "$fix" = 1 ]; then python3 -I -c "$py" "$root" 1 || exit; fi
+exec python3 -I -c "$py" "$root" 0
