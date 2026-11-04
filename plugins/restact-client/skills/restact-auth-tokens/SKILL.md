@@ -46,7 +46,7 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --git https://github.com/stackumi/restactd restactd`.
+it with `cargo install --locked --git https://github.com/stackumi/restactd restactd`.
 
 ```sh
 export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
