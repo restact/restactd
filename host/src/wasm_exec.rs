@@ -1819,13 +1819,16 @@ pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 /// each against the cap on its own would let one invocation hold N times the verb's `memory_bytes`.
 /// Each frame (a compose callee included) has its own store, so the bound is per frame, like fuel's
 /// per-frame wall; across a compose tree the total is bounded by depth x cap.
+///
+/// The tally only ever grows, and `memory_grow_failed` / `table_grow_failed` are deliberately not
+/// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
+/// delta, a memory past its own maximum), so backing out "the last approved grow" would let a guest
+/// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
+/// an approved grow fails only past the guest's own declared maximum.
 #[derive(Default)]
 struct LimitTally {
     mem: usize,
-    /// The growth the last approved `memory_growing` added, backed out if the grow then fails.
-    mem_pending: usize,
     tables: usize,
-    tables_pending: usize,
 }
 
 impl wasmtime::ResourceLimiter for HostState {
@@ -1843,15 +1846,8 @@ impl wasmtime::ResourceLimiter for HostState {
             Ok(false)
         } else {
             self.tally.mem += delta;
-            self.tally.mem_pending = delta;
             Ok(true)
         }
-    }
-    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
-        // Approved but not performed (e.g. past the memory's own declared maximum): release it.
-        self.tally.mem = self.tally.mem.saturating_sub(self.tally.mem_pending);
-        self.tally.mem_pending = 0;
-        Ok(())
     }
     fn table_growing(
         &mut self,
@@ -1868,14 +1864,8 @@ impl wasmtime::ResourceLimiter for HostState {
             Ok(false)
         } else {
             self.tally.tables += delta;
-            self.tally.tables_pending = delta;
             Ok(true)
         }
-    }
-    fn table_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
-        self.tally.tables = self.tally.tables.saturating_sub(self.tally.tables_pending);
-        self.tally.tables_pending = 0;
-        Ok(())
     }
 }
 

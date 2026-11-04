@@ -14,12 +14,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store};
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
-use crate::auth::Principal;
 
 const MIB: usize = 1024 * 1024;
 
@@ -218,4 +218,50 @@ fn table_verb(n: usize, grow: usize) -> Vec<u8> {
 fn many_tables_each_under_the_cap_but_together_over_it_are_refused() {
     assert_oom("tables", &table_verb(3, 59_999), 64 * MIB);
     assert_ok("tables-within", &table_verb(1, 59_999), 64 * MIB);
+}
+
+/// Attacker cell: a table64 table grown by ~60k, then drained with a growth of -1 (an i64 delta that
+/// overflows, so the grow FAILS). wasmtime reports such a failure to the limiter with no preceding
+/// approval, so a limiter that backs out "the last approved grow" would forget the 60k and let the
+/// next table grow too. The tally must only ever grow.
+fn table64_drain_verb(n: usize, grow: u64) -> Vec<u8> {
+    let mut wat = String::from(
+        r#"(component
+  (core module $tab
+    (table (export "t") i64 1 funcref)
+    (func (export "grow") (param i64) (result i64) ref.null func local.get 0 table.grow))
+"#,
+    );
+    for i in 0..n {
+        wat += &format!("  (core instance $m{i} (instantiate $tab))\n");
+    }
+    wat += "  (core module $drv\n";
+    for i in 0..n {
+        wat += &format!("    (import \"m{i}\" \"grow\" (func $g{i} (param i64) (result i64)))\n");
+    }
+    wat += r#"    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32)
+"#;
+    for i in 0..n {
+        wat += &format!(
+            "      (if (i64.eq (call $g{i} (i64.const {grow})) (i64.const -1)) (then unreachable))\n      (drop (call $g{i} (i64.const -1)))\n"
+        );
+    }
+    wat += "      i32.const 0))\n  (core instance $d (instantiate $drv\n";
+    for i in 0..n {
+        wat += &format!("    (with \"m{i}\" (instance $m{i}))\n");
+    }
+    wat += r#"  ))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $d "invoke") (memory (core memory $d "memory")) (realloc (core func $d "realloc")))))"#;
+    wat::parse_str(&wat).expect("fixture is valid WAT")
+}
+
+#[test]
+fn a_failed_grow_never_gives_back_committed_table_elements() {
+    assert_oom("table64-drain", &table64_drain_verb(3, 59_999), 64 * MIB);
 }
