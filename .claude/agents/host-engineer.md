@@ -38,7 +38,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   unsupported, and keep a host that never enables it byte-identical to one built before.
 - **Fail closed** on auth, policy, quota and egress errors, unless an ADR records otherwise (the
   PostgreSQL quota read is the documented fail-open exception).
-- **This codebase is NOT rustfmt-formatted** — never run `cargo fmt`; `rustfmt.toml` makes it a no-op here, and with that config bypassed it would rewrite every file.
+- **Run `cargo fmt` before you commit** (in the workspace, and with `--manifest-path` for an excluded crate under `sdk/` or `examples/`); `make fmt-check` (a static gate) fails on unformatted code.
   clippy with `-D warnings` is the enforced style gate (and `unwrap`/`expect`/`panic` are denied
   outside `#[cfg(test)]`).
 - **Same-PR surface rule:** if you change the HTTP surface, update the affected

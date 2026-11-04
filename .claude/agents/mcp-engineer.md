@@ -24,7 +24,7 @@ surface, conventions) and overrides anything here that disagrees.
 - **Every route or object path put in a URL goes through the one route builder** (`cli/src/mcp/route.rs`, over the shared `cli/src/route.rs`);
   a refused route is never encoded.
 - Gated tools are checked at call time as well as in `tools/list`; new gates default closed.
-- Not rustfmt-formatted (workspace rule) — never run `cargo fmt` (`rustfmt.toml` disables it).
+- Run `cargo fmt` before you commit; `make fmt-check` (a static gate) fails on unformatted code.
 
 ## Definition of done
 
