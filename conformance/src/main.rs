@@ -35,6 +35,8 @@ struct Record {
     id: &'static str,
     draft: &'static str,
     outcome: Outcome,
+    /// Wall time of the check closure, in milliseconds (0 for a check that did not run).
+    ms: u128,
 }
 
 struct Runner {
@@ -71,18 +73,21 @@ impl Runner {
         if !Self::selected(id) {
             return;
         }
+        let started = std::time::Instant::now();
         let outcome = match f(&self.c) {
             Ok(None) => Outcome::Pass,
             Ok(Some(why)) => Outcome::Skip(why),
             Err(e) => Self::failed(e),
         };
-        self.records.push(Record { id, draft, outcome });
+        let ms = started.elapsed().as_millis();
+        self.records.push(Record { id, draft, outcome, ms });
     }
 
     fn run(&mut self, id: &'static str, draft: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
         if !Self::selected(id) {
             return;
         }
+        let started = std::time::Instant::now();
         let outcome = match level {
             Level::Optional(tok) if !self.features.contains(tok) => {
                 // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
@@ -103,7 +108,8 @@ impl Runner {
                 Err(e) => Self::failed(e),
             },
         };
-        self.records.push(Record { id, draft, outcome });
+        let ms = started.elapsed().as_millis();
+        self.records.push(Record { id, draft, outcome, ms });
     }
 
     /// Record `id` as not run because feature `tok` is not advertised: a SKIP, or a FAIL when the
@@ -118,21 +124,21 @@ impl Runner {
         } else {
             Outcome::Skip(format!("feature '{tok}' not advertised"))
         };
-        self.records.push(Record { id, draft, outcome });
+        self.records.push(Record { id, draft, outcome, ms: 0 });
     }
 
     fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         if !Self::selected(id) {
             return;
         }
-        self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()) });
+        self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()), ms: 0 });
     }
 
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         if !Self::selected(id) {
             return;
         }
-        self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
+        self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()), ms: 0 });
     }
 }
 
@@ -6961,6 +6967,7 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 fn report_and_exit(records: &[Record]) {
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
+    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1");
     println!();
     for rec in records {
         let (tag, detail) = match &rec.outcome {
@@ -6981,9 +6988,18 @@ fn report_and_exit(records: &[Record]) {
                 ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
             }
         };
-        println!("  {tag} {:<13} {:<22}{detail}", rec.id, rec.draft);
+        let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
+        println!("  {tag} {:<13} {:<22}{detail}{took}", rec.id, rec.draft);
     }
     println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if timing {
+        let mut slow: Vec<&Record> = records.iter().collect();
+        slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
+        println!("\nslowest 10 checks:");
+        for rec in slow.iter().take(10) {
+            println!("{:>6} ms  {}", rec.ms, rec.id);
+        }
+    }
     // A runner bug, not a server verdict: reported after the table so the results are not lost.
     let mut seen = std::collections::BTreeSet::new();
     for rec in records {
