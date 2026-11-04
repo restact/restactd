@@ -5,9 +5,11 @@ It reads the server's discovery document, so it works with restactd or with any 
 implements the protocol. An agent connected through it can call verbs, read and write object data,
 and, when you allow it, write a new verb, deploy it and call it in the same session.
 
-The bridge is a plain HTTP client of the server. It holds no authority of its own: every request
-carries the bearer token you give it, or the one each MCP client sends, so an agent can do exactly
-what that user can do. Anything the agent deploys runs inside the server's sandbox, with the same
+The bridge is a plain HTTP client of the server. Its only authority is what you configure: a token
+and, optionally, a file root. Over stdio that serves the one client that started it; a listener
+shares it with every local process, so a listener refuses to start with either unless you
+acknowledge it (see [Transport](#transport)). Every request carries the bearer token you give it,
+or the one each HTTP client sends, so an agent can do exactly what that user can do. Anything the agent deploys runs inside the server's sandbox, with the same
 capability grants, metering, quotas and policy checks as a verb deployed any other way.
 
 restactd also has a smaller MCP endpoint built in (`RESTACT_MCP=1`), with four read and invoke
@@ -55,7 +57,8 @@ To register it with Claude Code by hand, add it to the project's `.mcp.json`:
 ```
 
 To serve several clients over the network instead, set `RESTACT_MCP_LISTEN` (see
-[Transport](#transport)). A client can then send its own `Authorization` header and act as itself.
+[Transport](#transport)). A client can then send its own `Authorization` header and act as itself. A listener is reachable
+by every user and process on the machine, loopback included.
 
 ## What the agent gets
 
@@ -136,7 +139,8 @@ Unset keeps the default; an empty value is an error.
 ### Authentication
 
 - `RESTACT_MCP_BEARER`: the token sent to the server. Unset means anonymous, and the server's own
-  settings decide what an anonymous caller may do.
+  settings decide what an anonymous caller may do. Under `RESTACT_MCP_LISTEN` it is the identity of
+  every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
 - Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for that
@@ -160,10 +164,23 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
     can reach the port, so the bridge refuses to start unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1`
     or `true`. With it, the bridge starts and prints one warning on stderr. Loopback means an
     address in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback, and hostnames are refused.
+  - A listener, loopback included, is reachable by every local user and process. A request with no
+    `Authorization` header of its own falls back to the bridge's token, and `put_blob` and
+    `get_blob` act as the bridge's user under `RESTACT_MCP_FILE_ROOT`. So `RESTACT_MCP_LISTEN` with
+    `RESTACT_MCP_FILE_ROOT`, or with a fallback token (`RESTACT_MCP_BEARER`, a
+    `RESTACT_MCP_BEARER_<NAME>`), refuses to start, naming the variables,
+    unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` is `1`, `true`, `on` or `yes`. It takes the same
+    values as the other switches, and any other value, an empty one included, exits 2. It is
+    separate from `RESTACT_MCP_ALLOW_NONLOOPBACK`, which a non-loopback address still needs. A
+    listener with neither part needs nothing: each client sends its own token. Stdio is unchanged.
   - A `restact` context supplies the URL only. Neither its stored token nor `RESTACT_TOKEN` becomes
     the default identity; only `RESTACT_MCP_BEARER` does.
   - The bridge needs a chosen server here (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a
     context), since otherwise each client's header would go to the unchosen default.
+
+- `RESTACT_MCP_ALLOW_SHARED_LISTENER`: acknowledges that a listening bridge shares its fallback
+  token and its file root with every local user and process. Unset (or `0`/`false`/`off`/`no`)
+  keeps the refusal described above.
 
 ### Tools and limits
 
@@ -176,10 +193,13 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
 - A tool that a setting hides is refused if a client calls it anyway.
-- `RESTACT_MCP_FILE_ROOT`: a directory. `put_blob` reads files from it and `get_blob` writes files
+- `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
+  `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
+  the two tools. `put_blob` reads files from it and `get_blob` writes files
   to it. A path with `..` in it, an absolute path, or one that leaves the root through a symbolic link is
   refused.
-  Unset leaves both tools out.
+  Unset leaves both tools out. Point it at a dedicated directory, not `$HOME`: `put_blob` reads any
+  regular file under it and `get_blob` can replace one.
 - `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves. Default
   26214400 (25 MiB).
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
