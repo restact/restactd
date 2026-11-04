@@ -690,6 +690,8 @@ DELETE /operations/{id}      # cancel
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
 absent from the listing). The listing is unpaginated by design — the table is bounded and
 owner-filtered (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
+`status` `200` ([Errors](reference/errors.md)).
 
 On a host with authentication configured an anonymous caller has no operations: its
 `Prefer: respond-async` is ignored (the action runs synchronously), `GET /operations` is empty,
