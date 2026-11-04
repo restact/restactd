@@ -1326,6 +1326,17 @@ impl Executor for ProcessExecutor {
         // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit(&label, charged_fuel);
+        // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
+        // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
+        // the worker measured.
+        let result = match result {
+            Err(InvokeError::Remote { status: 408, .. })
+                if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
+            {
+                Err(InvokeError::Timeout)
+            }
+            other => other,
+        };
         if let Some(span) = &span {
             // Record the WORKER's own native
             // classification when it sent one — computed in-process, on the

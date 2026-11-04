@@ -875,6 +875,9 @@ fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
 
 /// Per-`Store` host state.
 struct HostState {
+    /// restact#976: this frame's wall-clock limit, armed by `instantiate_and_call`. A WASI clock
+    /// subscription is cut to it so a guest cannot park inside a host call past its limit.
+    wall: WallGuard,
     // WASI (capability-denied) + memory limiter bookkeeping.
     wasi: WasiCtx,
     table: ResourceTable,
@@ -3435,6 +3438,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     use wasmtime::component::HasSelf;
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+    clamp_monotonic_clock(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3511,9 +3515,12 @@ fn instantiate_and_call(
     pre: &VerbPre,
     state: HostState,
     deadline: u64,
+    tick_ms: u64,
     fuel: u64,
     payload: Vec<u8>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
+    let mut state = state;
+    state.wall.arm(deadline, tick_ms);
     let mut store = Store::new(engine, state);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
@@ -3530,7 +3537,81 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
+    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
+    // deadline and may return before the next epoch check. Past the limit it timed out, whatever it
+    // returned.
+    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
     (r, store)
+}
+
+/// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
+/// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
+/// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
+/// never produces an unbounded wait.
+#[derive(Default)]
+struct WallGuard {
+    deadline: Option<std::time::Instant>,
+    slack: std::time::Duration,
+    clamped: bool,
+}
+
+impl WallGuard {
+    fn arm(&mut self, ticks: u64, tick_ms: u64) {
+        let tick = std::time::Duration::from_millis(tick_ms.max(1));
+        let wall = tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
+        self.deadline = std::time::Instant::now().checked_add(wall);
+        self.slack = tick;
+    }
+
+    /// The longest a subscription may wait, from now, given the guest asked for `want`.
+    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+        let Some(deadline) = self.deadline else { return want };
+        let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
+        if want > cap {
+            self.clamped = true;
+            cap
+        } else {
+            want
+        }
+    }
+
+    fn expired_in_host_call(&self) -> bool {
+        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+/// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
+/// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
+fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::Resource;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::clocks::WasiClocksView as _;
+    use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as _;
+    use wasmtime_wasi::p2::DynPollable;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    inst.func_wrap(
+        "subscribe-duration",
+        |mut c: StoreContextMut<'_, HostState>, (ns,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let ns = u64::try_from(st.wall.clamp(std::time::Duration::from_nanos(ns)).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    inst.func_wrap(
+        "subscribe-instant",
+        |mut c: StoreContextMut<'_, HostState>, (when,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let now = st.clocks().now()?;
+            let want = std::time::Duration::from_nanos(when.saturating_sub(now));
+            let ns = u64::try_from(st.wall.clamp(want).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
 }
 
 /// What a calling frame contributes to a sub-invocation: its effective (attenuated)
@@ -3863,6 +3944,7 @@ fn invoke_core_resolved(
                 None
             };
             let state = HostState {
+                wall: WallGuard::default(),
                 wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
@@ -3905,7 +3987,7 @@ fn invoke_core_resolved(
                     return (Err(InvokeError::Timeout), store);
                 }
                 let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
-                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() {
@@ -4110,6 +4192,7 @@ fn invoke_native(
         None
     };
     let state = HostState {
+        wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: dv.limits.memory_bytes,
@@ -4874,6 +4957,7 @@ mod llm_call_site_tests {
     /// `llm_calls` counter at zero, the caller-supplied kind/grant.
     fn frame(exec: &Arc<WasmtimeExecutor>, kind: VerbKind, effective_llm: bool) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
@@ -5035,6 +5119,7 @@ mod script_blob_read_tests {
         bound: Option<&str>,
     ) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
