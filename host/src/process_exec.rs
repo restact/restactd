@@ -335,6 +335,11 @@ impl ProcessExecutor {
     /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
     fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
+        // Test builds only (restact#1030): the lib test binary mutates its own environment in
+        // parallel, so a test-spawned worker inherits no RESTACT_*/OTEL_* variable it is not
+        // handed explicitly below.
+        #[cfg(test)]
+        crate::test_support::scrub_inherited_env(&mut cmd);
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
