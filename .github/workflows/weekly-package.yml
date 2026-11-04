@@ -1,10 +1,11 @@
 # Weekly, informational: would `cargo publish` succeed for every crate we publish (restact#529)?
 #
-# CI's lint-test packages the four workspace crates on every PR, but offline and with --no-verify
+# CI's lint-test packages the four workspace crates on each heavy run, but offline and with --no-verify
 # (`make package-check`), so it never builds a .crate from its own contents or resolves against the
 # live crates.io index; `make sdk-package-check` dry-runs restact-sdk. This workflow runs the
 # verifying, online form once a week, so a publish-breaking change (a file the build needs left out
-# of a package, a dependency yanked or missing from the index) shows up long before release day.
+# of a package, a dependency requirement the crates.io index cannot satisfy) shows up long before
+# release day. A yanked version already in Cargo.lock is only a cargo warning (--locked keeps it).
 # Nothing is published or uploaded, and the job needs no token beyond a read-only checkout.
 #
 # Public repository only, on a GitHub-hosted runner: the job is skipped in the private archive
