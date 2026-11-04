@@ -241,6 +241,7 @@ pub(crate) fn data_plane_op(
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
                 ObjectRepr::Fault => store_fault_problem(object_path),
+                ObjectRepr::Integrity => blob_integrity_problem(object_path),
             }
         }
         Method::PUT => {
@@ -735,6 +736,15 @@ pub(crate) fn meta_op(
 /// object, `204 No Content` when it replaced one. No body, no `Location`.
 fn put_success(was_created: bool) -> Response {
     empty_response(if was_created { StatusCode::CREATED } else { StatusCode::NO_CONTENT })
+}
+
+/// restact#999: the `500` a binary read answers for a `$blob` reference whose bytes are missing
+/// or corrupt. A fixed message: the sha and the store error are in the log only.
+pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
+    invoke_error_to_problem(
+        object_path,
+        InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()),
+    )
 }
 
 /// restact#205: the `503` a read answers when the object store failed (never a `404`).
