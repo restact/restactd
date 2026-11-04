@@ -356,9 +356,12 @@ pub(crate) fn media_base(ct: &str) -> String {
 }
 
 /// The strict Content-Security-Policy on every served verb output and stored blob: no script,
-/// no framing, no navigation, inline style and remote images only.
-pub(crate) const STRICT_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+/// no plugins, no frames loaded, no form submission, inline style and remote images only.
+/// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
+/// the host's own origin may frame the response (the built-in site's docs page frames
+/// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
 /// `multipart/x-mixed-replace` stream whose parts can be any of them)?
