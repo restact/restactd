@@ -105,7 +105,7 @@ content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src 
 etag: "10410a90…"
 ```
 
-The body is byte-identical to what you stored. The `ETag` is a hash of the content, so `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, any `+xml`) are served as downloads instead of rendering inline. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
+The body is byte-identical to what you stored. The `ETag` is a hash of the content, so `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
 An object holds either a binary value or JSON properties; a JSON content type (`application/json`, `application/*+json`) is the property form. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb.
 
@@ -144,7 +144,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 {"objects":[{"path":"lib/n3","properties":2}]}
 ```
 
-The listing covers the whole store. To work on one subtree, use `obj.query` from a verb, below.
+To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). From inside a verb, use `obj.query`, below.
 
 ## Let a verb act on its object
 

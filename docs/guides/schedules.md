@@ -77,7 +77,7 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"createdAt":1792341641,"id":"sub-0-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
+{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
 ```
 
 Change the widget and read the counter again:
@@ -97,10 +97,10 @@ The action's input is a JSON document describing why it ran. A schedule sends:
 {"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
 ```
 
-A subscription sends the event that fired it. `data` is the event body as a JSON string:
+A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
 
 ```json
-{"data":"{\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-u_sTOzSjmkubkLBvnUsnoQ","topic":"widget/7"}
+{"data":"{\"$publisher\":{\"kind\":\"host\"},\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","topic":"widget/7"}
 ```
 
 ## What just happened
