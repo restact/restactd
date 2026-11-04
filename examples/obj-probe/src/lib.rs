@@ -16,6 +16,7 @@
 //! The `call` form lets a test compose two object-mutating verbs to prove the
 //! component data path never deadlocks (no store lock is held across a nested
 //! invocation).
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 

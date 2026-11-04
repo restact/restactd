@@ -29,6 +29,7 @@
 //! `caller.invoker()` (ADR-0084): unlike every other `caller.*` binding, it is
 //! NOT ambient — the host returns `null` unless this verb was deployed with
 //! the `?invoker=1` grant.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
