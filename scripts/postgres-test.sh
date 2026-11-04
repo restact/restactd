@@ -327,6 +327,23 @@ else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $ne
 # op_list on B is owner-scoped (alice sees the op, bob doesn't); op_cancel on B routes to
 # the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
 # in-process owner-scoping unit tests, which only the integration suite can exercise.
+# 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
+# every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
+# before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
+# paths too, cross-node. Runs against alice's live op from test 4.
+if [ -n "$opid" ]; then
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
+  ag=$(code_of "$B/operations/$opid")
+  [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
+  adr=$(code_of -X DELETE "$B/operations/$opid"); adf=$(code_of -X DELETE "$B/operations/op-9999-nope")
+  { [ "$adr" = "401" ] && [ "$adf" = "401" ]; } && ok "anonymous op_cancel on B -> 401 for a real and a made-up id" || bad "anonymous op_cancel on B: real=$adr made-up=$adf (want 401/401)"
+  # An anonymous respond-async must not create a shared-store operation (never 202, no Location).
+  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" "$A/v1/counters/anon:increment" | tr -d '\r')
+  printf '%s' "$anon_h" | head -1 | grep -q ' 202' && bad "anonymous respond-async on A was accepted (202): an anonymous operation exists" || ok "anonymous respond-async on A is not accepted as an async operation"
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
+fi
 if [ -n "$opid" ]; then
   la=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('operations',[]) if o.get('name','').endswith('$opid')))" 2>/dev/null || echo 0)
   lb=$(curl -sf -m 10 -H "Authorization: Bearer $BOB" "$B/operations" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('operations',[])))" 2>/dev/null || echo 0)
