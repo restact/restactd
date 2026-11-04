@@ -18,10 +18,11 @@
 #     PARSED YAML (not lines), so a value on the next line, an anchor and a quoted key are read correctly:
 #     `image:`, a scalar `container:`, and `uses: docker://`. A file that does not parse is an error.
 #   workflows, composite actions (any depth, and every local `uses: ./x` target), scripts/**/*.sh,
-#     plugins/**/*.sh and the Makefile: the image argument of `docker [global options] [container|image]
+#     plugins/**/*.sh and any Makefile: the image argument of `docker [global options] [container|image]
 #     run|create|pull` (value-taking options skipped), `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit
 #     image of a `--driver-opt image=` / `driver-opts: image=`. An `image:`/`container:` line that no parsed
 #     key accounts for (a compose file written by a `run:` heredoc) is checked by its text.
+#   A folded (`>-`) or quoted `run:` is also scanned as YAML parses it, so its lines join as the shell sees them.
 # Outside a Dockerfile a `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default.
 # One name:tag must carry one digest everywhere; `docker.io/library/x:t` and `library/x:t` are `x:t`.
 # Needs PyYAML (scripts/ci/requirements.txt), found in the user site too (`python3 -E -P`, Python 3.11+).
@@ -31,9 +32,13 @@
 # Accepted residuals (deliberate obfuscation a line scanner cannot see): `echo "docker pull x:1" | sh`, ANSI-C
 # quoting (`$'...'`), and `d=docker; $d pull x:1`, `${DOCKER:-docker} run x:1` and `"docker" run x:1`.
 # Also accepted: a scalar variable before the image (`$FLAGS`, `$(FLAGS)`, `${{ matrix.f }}`) is exempt like the image
-# itself; `RUST_IMAGE="$(docker pull -q rust:1)"` and `export PG_IMAGE=postgres:16` (only a bare `*_IMAGE` assignment
-# is checked); a comment ending in `\` folds the next line (right for make, not for sh). Refused though pinned:
-# `--env-file <(env) img@digest` (fails closed).
+# itself; a line that starts with a `*_IMAGE` assignment is checked only as that assignment, so its `docker` words
+# are not scanned (`TEST_IMAGE="$1" docker pull x:1`, `RUST_IMAGE="$(docker pull -q rust:1)"`), and only a bare
+# `NAME=`/`?=`/`:=` assignment is checked (`export`, `local`, `readonly` and `declare` are not); a redirection
+# between `docker` and its subcommand (`docker 2>/dev/null pull x:1`); an attached empty quote on a value option
+# (`-e"` then a newline); a comment ending in `\` folds the next line (right for make, not for sh). Refused though
+# pinned (fails closed): `--env-file <(env) img@digest`, and `-v ${{ github.workspace }}:/w` before the image (use
+# an `env:` variable).
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"

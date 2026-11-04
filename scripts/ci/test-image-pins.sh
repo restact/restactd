@@ -414,7 +414,12 @@ wf_ fail 'plain multi-line run:'      "postgres:16" "$(printf 'jobs:\n  j:\n    
 wf_ pass 'run: >- with a pinned image' "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >-\n          docker run --rm\n          postgres:16@%s true' "$DG")"
 wf_ pass 'run: >- carrying the marker' "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >-\n          docker run --rm # image-pin: local\n          postgres:16 true')"
 # A backtick closes a substitution: the old rstrip(")") reported `postgres:16@dg` with its backtick.
-script_ pass 'X=`docker create <pinned>` (backtick after the image)' "" "X=\`docker create postgres:16@\$DG\`"
+script_ pass 'X=`docker create <pinned>` (backtick after the image)' "" "X=\`docker create postgres:16@$DG\`"
+wf_ fail "single-quoted run: with '' escapes" "postgres:16" "$(printf "jobs:\n  j:\n    steps:\n      - run: 'docker run --rm -e ''MSG=hi \$USER'' postgres:16 true'")"
+wf_ pass 'plain multi-line run: whose last line carries the marker' "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker build -t restactd:ci . &&\n          docker run --rm restactd:ci true # image-pin: local')"
+mk; mkdir -p "$D/.github/workflows" "$D/tools/act"; printf 'name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: >-\n        docker run --rm\n        postgres:16 true\n' > "$D/tools/act/action.yml"
+printf 'jobs:\n  j:\n    steps:\n      - uses: ./tools/act\n' > "$D/.github/workflows/ci.yml"; run "$D"
+verdict fail "a folded run: in a local action reached by uses: ./tools/act" "postgres:16"
 
 # The real tree.
 run "$root"
