@@ -188,9 +188,6 @@ pub trait Executor: Send + Sync {
     /// from `route` for an inherited verb; MIN-10). `None` if no verb resolves.
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
 
-    /// The resolved verb's declared output media type (`produces`; ADR-0023).
-    fn resolve_produces(&self, route: &str) -> Option<String>;
-
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
 

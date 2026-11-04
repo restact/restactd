@@ -326,7 +326,7 @@ impl Host {
         };
         let errlog = dir.join("host.stderr");
         let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-        let mut cmd = std::process::Command::new(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        let mut cmd = crate::test_support::host_command(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
         cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
             .env("RESTACT_DATA_DIR", dir)
             .env("RESTACT_JS_RUNNER_WASM", js)

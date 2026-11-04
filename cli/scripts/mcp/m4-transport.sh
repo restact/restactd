@@ -412,7 +412,7 @@ run_http_auth_round() {
   # Authorization genuinely overrides the configured env bearer, mirroring the bearer resolution
   # order in DESIGN.md (header, step 1, beats RESTACT_MCP_BEARER, step 3).
   stop_http_bridge
-  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT" RESTACT_MCP_ALLOW_SHARED_LISTENER=1; then
     bad "HTTP bridge (configured env bearer=rival) failed to start on 127.0.0.1:$HTTP_PORT (override-precedence asserts skipped)"
     stop_http_bridge
     stop_host

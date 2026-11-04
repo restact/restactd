@@ -1371,6 +1371,10 @@ mod tests {
         addr: std::net::SocketAddr,
         seen: Arc<Mutex<Vec<String>>>,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Set by `Drop` before its wake-up connect (restact#1033).
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
+        _keep_bound: std::net::TcpListener,
     }
 
     impl Listener {
@@ -1390,10 +1394,16 @@ mod tests {
             let addr = listener.local_addr().expect("addr");
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
+                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 // A single `read()` can return only the headers when ureq
                 // writes the headers and body as two separate syscalls — a
                 // real race under loopback, not a hypothetical: it flaked a
@@ -1442,6 +1452,8 @@ mod tests {
                 addr,
                 seen,
                 handle: Some(handle),
+                stop,
+                _keep_bound: keep_bound,
             }
         }
 
@@ -1456,12 +1468,37 @@ mod tests {
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
+            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
+            // then connect (the port is still ours via `_keep_bound`).
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
         }
+    }
+
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = Listener::start(ok_reply("{}"));
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {

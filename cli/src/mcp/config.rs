@@ -117,6 +117,9 @@ pub struct Config {
     // `RESTACT_MCP_FILE_ROOT`: the directory `put_blob`/`get_blob` are confined to. Unset
     // or empty => those tools are absent.
     pub file_root: Option<std::path::PathBuf>,
+    // The names (never values) of the parts a listener shares with every local process, set only
+    // when `RESTACT_MCP_ALLOW_SHARED_LISTENER` acknowledged it; startup prints one warning.
+    pub shared_listener: Vec<String>,
     // `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends (default 25 MiB,
     // `blobs::DEFAULT_MAX_BLOB_BYTES`).
     pub max_blob_bytes: usize,
@@ -137,6 +140,10 @@ pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
 
 /// The `RESTACT_MCP_LISTEN` acknowledgement variable (a strict switch: `1` or `true`).
 pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
+
+/// Acknowledges that a listening bridge shares its file root and fallback bearer with every
+/// local user and process (a strict switch, `parse_switch`).
+pub const ALLOW_SHARED_LISTENER_VAR: &str = "RESTACT_MCP_ALLOW_SHARED_LISTENER";
 
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
@@ -267,6 +274,10 @@ impl Config {
             None => false,
             Some(raw) => parse_ack(ALLOW_NONLOOPBACK_VAR, &raw).map_err(anyhow::Error::msg)?,
         };
+        let allow_shared_listener = match get(ALLOW_SHARED_LISTENER_VAR) {
+            None => false,
+            Some(raw) => parse_switch(ALLOW_SHARED_LISTENER_VAR, &raw).map_err(anyhow::Error::msg)?,
+        };
         let listen = match get("RESTACT_MCP_LISTEN") {
             None => None,
             Some(raw) if raw.trim().is_empty() => None,
@@ -296,6 +307,59 @@ impl Config {
             );
         }
 
+        // A listener, loopback included, is reachable by every local user and process, and a
+        // request without its own `Authorization` falls back to the bridge's bearer while the
+        // file root gates reads and overwrites as the bridge's uid. Refuse to share either unless
+        // the operator says so; stdio and a listener with neither part are unchanged.
+        let mut shared_listener: Vec<String> = Vec::new();
+        if listen.is_some() {
+            let mut files: Vec<String> = Vec::new();
+            let mut bearers: Vec<String> = Vec::new();
+            if file_root.is_some() {
+                files.push("RESTACT_MCP_FILE_ROOT".to_string());
+            }
+            if get("RESTACT_MCP_BEARER").is_some() && bearer.is_some() {
+                bearers.push("RESTACT_MCP_BEARER".to_string());
+            }
+            for h in &hosts {
+                let key = format!("RESTACT_MCP_BEARER_{}", h.name.to_ascii_uppercase());
+                if multi_host && h.bearer.is_some() && get(&key).is_some() {
+                    bearers.push(key);
+                }
+            }
+            // Backstop: `target::resolve_default` withholds the context token under LISTEN, so
+            // this clause only guards a future change there.
+            if bearer.is_some() && get("RESTACT_MCP_BEARER").is_none() {
+                bearers.push("the selected context's token".to_string());
+            }
+            // Backstop: any other bearer a host ends up holding (a future source) still counts.
+            if bearers.is_empty() && hosts.iter().any(|h| h.bearer.is_some()) {
+                bearers.push("a fallback bearer".to_string());
+            }
+            let mut what = Vec::new();
+            if !files.is_empty() {
+                what.push("its file root");
+            }
+            if !bearers.is_empty() {
+                what.push("its fallback bearer");
+            }
+            shared_listener.extend(files);
+            shared_listener.extend(bearers);
+            if !shared_listener.is_empty() && !allow_shared_listener {
+                anyhow::bail!(
+                    "RESTACT_MCP_LISTEN with {}: a listener, loopback included, is reachable by \
+                     every local user and process, and each would act with the bridge's own \
+                     authority ({}). Set {ALLOW_SHARED_LISTENER_VAR} to 1 or true to \
+                     acknowledge that, or drop the variable(s)",
+                    shared_listener.join(", "),
+                    what.join(" and ")
+                );
+            }
+            if !allow_shared_listener {
+                shared_listener.clear();
+            }
+        }
+
         Ok(Config {
             explicit_target,
             hosts,
@@ -311,6 +375,7 @@ impl Config {
             max_blob_bytes,
             request_timeout_secs,
             max_source_bytes,
+            shared_listener,
         })
     }
 }
@@ -954,6 +1019,266 @@ mod tests {
             None
         );
         assert_eq!(listen_result("   ", false).unwrap(), None);
+    }
+
+    // --- A listening bridge shares its local authority with every local process -------------
+    //
+    // `RESTACT_MCP_LISTEN` (loopback included) is reachable by every local user and process, and
+    // a request without its own `Authorization` falls back to the bridge's bearer, while
+    // `RESTACT_MCP_FILE_ROOT` gates file reads and overwrites as the bridge's uid. So LISTEN with
+    // either part refuses to start unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` acknowledges it (a
+    // strict switch like the other `ALLOW_*` ones). LISTEN with neither part, and stdio, are
+    // unchanged.
+
+    const SHARED: &str = "RESTACT_MCP_ALLOW_SHARED_LISTENER";
+    const LISTEN_LOOPBACK: (&str, &str) = ("RESTACT_MCP_LISTEN", "127.0.0.1:9310");
+
+    type SharedCase = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        Option<ContextDefault>,
+    );
+
+    fn shared_cfg(
+        extra: &[(&str, &str)],
+        default: Option<ContextDefault>,
+    ) -> anyhow::Result<Config> {
+        let mut pairs: Vec<(String, String)> = vec![(
+            LISTEN_LOOPBACK.0.to_string(),
+            LISTEN_LOOPBACK.1.to_string(),
+        )];
+        pairs.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        Config::from_vars_with_default(&vars_owned(pairs), default)
+    }
+
+    /// Each way a listener can share its authority: (name, env, context default).
+    fn shared_parts() -> Vec<SharedCase> {
+        vec![
+            (
+                "file root",
+                vec![
+                    ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+                    ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+                ],
+                None,
+            ),
+            (
+                "global bearer",
+                vec![
+                    ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+                    ("RESTACT_MCP_BEARER", "tok"),
+                ],
+                None,
+            ),
+            (
+                "per-host bearer",
+                vec![
+                    ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"),
+                    ("RESTACT_MCP_BEARER_ALPHA", "tok"),
+                ],
+                None,
+            ),
+            (
+                "context default bearer",
+                vec![],
+                ctx("http://127.0.0.1:8080", Some("tok")),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_listener_that_shares_its_authority_refuses_without_the_acknowledgement() {
+        for (name, extra, default) in shared_parts() {
+            let err = shared_cfg(&extra, default)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: LISTEN must refuse to start"));
+            let msg = err.to_string();
+            assert!(msg.contains("RESTACT_MCP_LISTEN"), "{name}: {msg}");
+            assert!(msg.contains(SHARED), "{name}: must name the acknowledgement: {msg}");
+            assert!(msg.contains("local"), "{name}: must say who can reach it: {msg}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_variable_that_caused_it() {
+        let cases: [(usize, &str); 4] = [
+            (0, "RESTACT_MCP_FILE_ROOT"),
+            (1, "RESTACT_MCP_BEARER"),
+            (2, "RESTACT_MCP_BEARER_ALPHA"),
+            (3, "context"),
+        ];
+        for (i, wanted) in cases {
+            let (name, extra, default) = shared_parts().swap_remove(i);
+            let msg = shared_cfg(&extra, default).expect_err(name).to_string();
+            assert!(msg.contains(wanted), "{name}: wanted {wanted:?} in {msg}");
+        }
+    }
+
+    #[test]
+    fn a_shared_listener_starts_with_the_acknowledgement() {
+        for value in ["1", "true", "on", "yes", "TRUE", "On", "YES"] {
+            for (name, mut extra, default) in shared_parts() {
+                extra.push((SHARED, value));
+                let cfg = shared_cfg(&extra, default)
+                    .unwrap_or_else(|e| panic!("{name} with {SHARED}={value}: {e}"));
+                assert_eq!(cfg.listen, Some("127.0.0.1:9310".parse().unwrap()), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_false_acknowledgement_does_not_lift_the_refusal() {
+        for value in ["0", "false", "off", "no", "FALSE"] {
+            for (name, mut extra, default) in shared_parts() {
+                extra.push((SHARED, value));
+                let err = shared_cfg(&extra, default)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} with {SHARED}={value} must still refuse"));
+                assert!(err.to_string().contains("RESTACT_MCP_LISTEN"), "{name}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_shared_listener_acknowledgement_is_a_config_error_naming_the_variable() {
+        // Strict like the other ALLOW_* switches: empty and unknown values are errors, with or
+        // without a listener, and the value is never echoed.
+        for value in ["", "  ", "2", "maybe", "garbage"] {
+            for listening in [false, true] {
+                let mut pairs: Vec<(String, String)> = vec![
+                    ("RESTACT_MCP_HOST_URL".to_string(), "http://127.0.0.1:8080".to_string()),
+                    (SHARED.to_string(), value.to_string()),
+                ];
+                if listening {
+                    pairs.push((LISTEN_LOOPBACK.0.to_string(), LISTEN_LOOPBACK.1.to_string()));
+                }
+                let err = Config::from_vars(&vars_owned(pairs))
+                    .err()
+                    .unwrap_or_else(|| panic!("{value:?} (listening {listening}) must be an error"));
+                let msg = err.to_string();
+                assert!(msg.contains(SHARED), "{value:?}: {msg}");
+                assert!(!msg.contains("garbage") && !msg.contains("maybe"), "never echo the value: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_listener_acknowledgement_is_independent_of_the_nonloopback_one() {
+        // It does not open an off-loopback listener...
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (SHARED, "1"),
+        ]))
+        .expect_err("off loopback still needs its own acknowledgement")
+        .to_string();
+        assert!(err.contains(ACK), "{err}");
+        // ...and the other acknowledgement does not accept a shared authority.
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (ACK, "1"),
+        ]))
+        .expect_err("the non-loopback acknowledgement does not cover a shared file root")
+        .to_string();
+        assert!(err.contains(SHARED), "{err}");
+        // Both together start it.
+        assert!(Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (ACK, "1"),
+            (SHARED, "1"),
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_listener_with_neither_part_starts_without_the_acknowledgement() {
+        let cfg = shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080")], None).unwrap();
+        assert_eq!(cfg.listen, Some("127.0.0.1:9310".parse().unwrap()));
+        // A context with no token, and a blank file root, share nothing.
+        assert!(shared_cfg(&[], ctx("http://127.0.0.1:8080", None)).is_ok());
+        assert!(shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "  ")],
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn hosts_with_only_the_global_bearer_refuse() {
+        let msg = shared_cfg(
+            &[
+                ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"),
+                ("RESTACT_MCP_BEARER", "tok"),
+            ],
+            None,
+        )
+        .expect_err("global bearer over HOSTS must refuse")
+        .to_string();
+        assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+    }
+
+    #[test]
+    fn a_set_but_empty_bearer_still_refuses() {
+        let msg = shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "")],
+            None,
+        )
+        .expect_err("an empty bearer is still sent")
+        .to_string();
+        assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+    }
+
+    #[test]
+    fn the_refusal_never_echoes_a_bearer_and_names_only_the_present_part() {
+        let msg = shared_cfg(
+            &[
+                ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+                ("RESTACT_MCP_BEARER", "s3cret-value"),
+            ],
+            None,
+        )
+        .expect_err("refuses")
+        .to_string();
+        assert!(!msg.contains("s3cret-value"), "{msg}");
+        assert!(!msg.contains("FILE_ROOT") && !msg.contains("file root"), "{msg}");
+        let msg = shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/f")],
+            None,
+        )
+        .expect_err("refuses")
+        .to_string();
+        assert!(!msg.contains("fallback bearer"), "{msg}");
+    }
+
+    #[test]
+    fn an_acknowledged_listener_records_the_shared_parts() {
+        let cfg = shared_cfg(
+            &[
+                ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+                ("RESTACT_MCP_FILE_ROOT", "/srv/f"),
+                (SHARED, "1"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.shared_listener, vec!["RESTACT_MCP_FILE_ROOT".to_string()]);
+    }
+
+    #[test]
+    fn stdio_with_a_file_root_and_a_bearer_starts() {
+        let cfg = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            ("RESTACT_MCP_BEARER", "tok"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.listen, None);
+        assert!(cfg.file_root.is_some());
     }
 
     // --- M5: RESTACT_MCP_OPENAPI / RESTACT_MCP_OPENAPI_<NAME> ----------------------------

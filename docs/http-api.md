@@ -557,7 +557,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
+| `408` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
@@ -672,7 +672,7 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 ### Idempotency
 
 For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same authenticated caller on
-the same route replays the first result, whatever the body. While the first request is still running,
+the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
 
