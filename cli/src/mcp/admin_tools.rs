@@ -183,11 +183,13 @@ pub(crate) fn check_get_blob_args(
     arguments: Option<&JsonObject>,
     gates: &Gates,
 ) -> Result<(), McpError> {
-    let overwrite = arguments
-        .and_then(|a| a.get("overwrite"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if overwrite && !gates.allow_data_writes {
+    // Anything but an absent, null or `false` overwrite counts as asking for it, so the gate
+    // never depends on how strictly the arguments are typed later.
+    let asked = !matches!(
+        arguments.and_then(|a| a.get("overwrite")),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    );
+    if asked && !gates.allow_data_writes {
         return Err(McpError::invalid_params(
             "get_blob argument 'overwrite' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false",
             None,
@@ -633,6 +635,19 @@ mod get_blob_overwrite_gate_tests {
             err.message
         );
         assert!(err.message.contains("overwrite"), "{}", err.message);
+    }
+
+    #[test]
+    fn non_boolean_overwrite_is_refused_with_data_writes_off() {
+        for v in [json!("true"), json!(1)] {
+            let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": v}));
+            let err = check_get_blob_args(Some(&a), &gates(false))
+                .expect_err("a present non-false overwrite must be refused");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "{}", err.message);
+        }
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": null}));
+        assert!(check_get_blob_args(Some(&a), &gates(false)).is_ok());
     }
 
     #[test]

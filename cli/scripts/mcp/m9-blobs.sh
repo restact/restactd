@@ -260,7 +260,7 @@ run_overwrite_gate_round() {
   printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "204" ] \
     && ok "seeded art/seed on the host" || bad "could not seed art/seed on the host"
-  mode_of() { stat -c '%a' "$1"; }
+  mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=false
   mcp_req tools/list '{}'

@@ -7127,9 +7127,9 @@ mod m9_blob_tests {
             "mode unchanged"
         );
         assert!(
-            data_requests(&host).is_empty(),
+            host.requests().is_empty(),
             "refused before anything reached the host: {:?}",
-            data_requests(&host).iter().map(|r| &r.path).collect::<Vec<_>>()
+            host.requests().iter().map(|r| &r.path).collect::<Vec<_>>()
         );
     }
 
