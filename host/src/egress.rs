@@ -5738,12 +5738,13 @@ mod tests {
 
     #[test]
     fn a_refused_connection_is_labelled_connection_failed() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            l.local_addr().expect("addr").port()
-        };
+        // Hold the reservation through setup and free it just before the dial, so the port is
+        // closed when dialled and no other test was handed it meanwhile (restact#1045).
+        let reserved = crate::test_support::ReservedPort::bind();
+        let port = reserved.addr().port();
         let (st, cfg) = loopback_call(port);
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        drop(reserved);
         let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
         assert!(e.to_string().contains("ConnectionFailed"), "{e}");
     }

@@ -599,15 +599,21 @@ mod tests {
     // (a closed local port), bypassing that front door entirely, so the
     // redaction itself stays guarded. -----------------------------------
 
+    /// The module's test-side HTTP agent. ureq 3 reads `*_PROXY` by default, so go direct
+    /// (restact#1045).
+    fn test_agent() -> ureq::Agent {
+        ureq::Agent::config_builder().proxy(None).timeout_connect(Some(Duration::from_secs(2))).build().into()
+    }
+
     #[test]
     fn map_ureq_err_transport_arm_never_leaks_userinfo_query_or_fragment() {
-        let closed = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-            l.local_addr().expect("local_addr").port()
-        };
+        // Held until just before the dial so the port is closed when dialled, not handed to another test.
+        let reserved = crate::test_support::ReservedPort::bind();
+        let closed = reserved.addr().port();
         let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
         let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(2))).build().into();
+        let agent = test_agent();
+        drop(reserved);
         let err = agent.get(&dial_url).call().expect_err("a closed port must fail to connect");
         let io_err = map_ureq_err(err, &base_url);
         let msg = io_err.to_string();

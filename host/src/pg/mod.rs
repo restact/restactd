@@ -803,7 +803,8 @@ pub(crate) mod tests {
     /// always allowed; the loopback opt-out permits + defaults to `prefer`.
     #[test]
     fn connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret() {
-        let _g = ENV_LOCK.lock().expect("env lock");
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
         for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
             let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };

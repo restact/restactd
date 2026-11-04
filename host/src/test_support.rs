@@ -4,6 +4,7 @@
 //! tests spawn the `restactd` binary as a child. A child inherits the parent's environment at
 //! spawn time, so a spawned host must never see configuration it was not given explicitly.
 
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::Command;
 
 use crate::telemetry::OPENTELEMETRY_ENV_PREFIX;
@@ -25,6 +26,22 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_DEMO",
     "RESTACT_REQUIRE_SDK",
 ];
+
+/// A reserved `127.0.0.1` port: the listener stays bound while this value is alive, so no other
+/// test can be handed the port, and the address is free again on drop. Hold it until just before
+/// the port is used (a child binds it, a dial expects a refusal) and drop it then; always use the
+/// exact IPv4 [`addr`](Self::addr), never `localhost`, which may resolve to `::1` (restact#1045).
+pub(crate) struct ReservedPort(TcpListener);
+
+impl ReservedPort {
+    pub(crate) fn bind() -> Self {
+        Self(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve an ephemeral loopback port"))
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.0.local_addr().expect("reserved port address")
+    }
+}
 
 /// Proxy variables a spawned host's HTTP client would honour.
 const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];

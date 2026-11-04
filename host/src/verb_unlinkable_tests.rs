@@ -320,10 +320,8 @@ impl Drop for Host {
 
 impl Host {
     fn start(dir: &std::path::Path, isolated: bool, secret: Option<&str>) -> Host {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let reserved = crate::test_support::ReservedPort::bind();
+        let port = reserved.addr().port();
         let errlog = dir.join("host.stderr");
         let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let mut cmd = crate::test_support::host_command(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
@@ -344,6 +342,8 @@ impl Host {
         if let Some(sec) = secret {
             cmd.env("RESTACT_JWT_SECRET", sec);
         }
+        // The child must bind the port itself, so the reservation is held until the last moment.
+        drop(reserved);
         let child = cmd.spawn().expect("spawn restactd");
         let mut host = Host { child, port, errlog };
         // Boot compiles the JS runner in an unoptimised host: ~2.4 s idle, ~28 s on four saturated
