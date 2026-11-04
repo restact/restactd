@@ -3715,7 +3715,7 @@ async fn pg_lp_listing_is_byte_ordered() {
     ];
     for (url_tail, _) in &rows {
         let s = put_json_as(&st, &format!("/v1/{tag}/{url_tail}"), &alice, br#"{"k":"v"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {url_tail}");
+        assert_eq!(s, StatusCode::CREATED, "seed {url_tail}");
     }
     let want: Vec<String> = rows.iter().map(|(_, p)| p.clone()).collect();
     let mut sorted = want.clone();
@@ -26586,7 +26586,7 @@ mod gap_669 {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         assert_eq!(
             put_json_as(&st, "/v1/room/g1", &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         let mut bob_stream = sse_open_as(&st, "room/g1", &bob).await;
         let mut alice_stream = sse_open_as(&st, "room/g1", &alice).await;
@@ -26613,7 +26613,7 @@ mod gap_669 {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         for p in ["room/g2", "room/g2ok"] {
-            assert_eq!(put_json_as(&st, &format!("/v1/{p}"), &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+            assert_eq!(put_json_as(&st, &format!("/v1/{p}"), &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         }
         let mut gone = sse_open_as(&st, "room/g2", &alice).await;
         let mut ok = sse_open_as(&st, "room/g2ok", &alice).await;
