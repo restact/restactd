@@ -4,7 +4,7 @@
 //! tests spawn the `restactd` binary as a child. A child inherits the parent's environment at
 //! spawn time, so a spawned host must never see configuration it was not given explicitly.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::process::Command;
 
 use crate::telemetry::OPENTELEMETRY_ENV_PREFIX;
@@ -27,24 +27,8 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
-/// A reserved `127.0.0.1` port: the listener stays bound while this value is alive, so no other
-/// test can be handed the port, and the address is free again on drop. Hold it until just before
-/// the port is used (a child binds it, a dial expects a refusal) and drop it then; always use the
-/// exact IPv4 [`addr`](Self::addr), never `localhost`, which may resolve to `::1` (restact#1045).
-pub(crate) struct ReservedPort(TcpListener);
-
-impl ReservedPort {
-    pub(crate) fn bind() -> Self {
-        Self(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve an ephemeral loopback port"))
-    }
-
-    pub(crate) fn addr(&self) -> SocketAddr {
-        self.0.local_addr().expect("reserved port address")
-    }
-}
-
 /// A port that refuses connections and stays reserved while the guard lives: one socket that is
-/// bound but never `listen()`ed, so the kernel answers a connect with RST and no bind (std or
+/// bound but never `listen()`ed, so on Linux the kernel answers a connect with RST and no bind (std or
 /// `:0`) can take the port. It is dual-stack (`[::]:0`) so `127.0.0.1`, `::1` and therefore
 /// `localhost` are all held; where AF_INET6 is unavailable it holds IPv4 loopback only. Keep it
 /// in a named binding THROUGH the dial (restact#605, restact#1045).
@@ -186,43 +170,5 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.iter().any(|(k, v)| *k == "RESTACT_PG_ALLOW_PLAINTEXT" && v.is_none()));
         assert!(envs.iter().all(|(k, _)| !FORWARD.iter().any(|f| *k == *f)));
-    }
-
-    // --- restact#1045 gap 1: a port reservation that stays bound -------------------------------
-
-    #[test]
-    fn a_held_port_reservation_refuses_a_second_bind_on_the_same_addr() {
-        let reserved = ReservedPort::bind();
-        let addr = reserved.addr();
-        assert!(
-            std::net::TcpListener::bind(addr).is_err(),
-            "{addr} must stay bound while the reservation is held"
-        );
-    }
-
-    #[test]
-    fn a_port_reservation_is_the_exact_ipv4_loopback_addr() {
-        let reserved = ReservedPort::bind();
-        let addr = reserved.addr();
-        assert_eq!(addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        assert_ne!(addr.port(), 0, "the OS-assigned port, not the 0 request");
-    }
-
-    #[test]
-    fn two_live_port_reservations_never_share_a_port() {
-        let a = ReservedPort::bind();
-        let b = ReservedPort::bind();
-        assert_ne!(a.addr().port(), b.addr().port());
-    }
-
-    #[test]
-    fn dropping_a_port_reservation_frees_the_addr() {
-        let addr = {
-            let reserved = ReservedPort::bind();
-            reserved.addr()
-        };
-        // The port is free again once the reservation is gone (a refused-connection test
-        // drops it deliberately and dials this exact addr).
-        std::net::TcpListener::bind(addr).expect("the port is free after the reservation drops");
     }
 }
