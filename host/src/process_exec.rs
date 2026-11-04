@@ -336,7 +336,7 @@ impl ProcessExecutor {
     fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
         // Test builds only (restact#1030): the lib test binary mutates its own environment in
-        // parallel, so a test-spawned worker inherits no RESTACT_*/OTEL_* variable it is not
+        // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
         // handed explicitly below.
         #[cfg(test)]
         crate::test_support::scrub_inherited_env(&mut cmd);
