@@ -631,6 +631,7 @@ impl WasmtimeExecutor {
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
+            wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
@@ -658,7 +659,7 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload);
+        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
         // Fuel actually burned (a trap that left none reports the whole budget).
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         (r, consumed)
