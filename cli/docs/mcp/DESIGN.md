@@ -111,8 +111,19 @@ unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolRes
 stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
 is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
 for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
-unreachable, a malformed response, a timeout) is different in kind — that becomes an MCP internal
+unreachable, a malformed response) is different in kind — that becomes an MCP internal
 error, because it isn't the host telling the agent no, it's the bridge failing to ask.
+
+The same holds for the discovery fetch a tool call makes first. An HTTP answer from discovery (any
+status) inside a tool call is a tool error, never a protocol error: `list_objects` with a prefix,
+any tool given request options, `host_features`, the admin, registration and blob tools,
+`deploy_verb`, `invoke_verb` and a discovered-verb tool alike. A problem body comes back as the
+problem; anything else as the usual `HTTP <status>` problem line. The client core reports the answer
+as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
+decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
+TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`. A request
+deadline overrun is a tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since
+the host is slow rather than the bridge broken.
 
 ### Request-flow trace
 
@@ -1745,12 +1756,14 @@ revealed.
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
 
-A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says the permission
-this session acts under does not allow this and to ask the user, with the host's detail appended (omitted
-when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
+A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says a delegation
+refused the call and that the host's detail says which one, with that detail appended (the line
+notes it when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
 place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
-another code, keeps the generic rendering. The wording is deliberately not "you may not": the
-refusal is the delegated session's ceiling, not a verdict on the user.
+another code, keeps the generic rendering. The wording is deliberately neutral, neither "you may not"
+nor "ask the user": a delegation refused the call, and which one (a read-only grant, a paused stamp
+whose owner re-saving it ends the pause) is the host's detail to give.
+
 The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
 invocation tree, and then in its own words, so a verb that merely throws the code in
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
