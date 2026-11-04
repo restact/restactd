@@ -1541,18 +1541,23 @@ mod tests {
         with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
             let mut c = conn(&url).await;
             let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}")).collect();
-            let saved = std::env::var_os("RESTACT_PG_EVENT_LOG_CAP");
             {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
-            }
-            crate::pg::prune_tick(&mut c, i64::MAX).await;
-            {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                match saved {
-                    Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
-                    None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                // Set, run and restore under one hold of the lock, so no other pg test connects
+                // while the variable is set. The guard is synchronous, so the await is driven
+                // with `block_in_place` rather than held across.
+                struct Restore(Option<std::ffi::OsString>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        match self.0.take() {
+                            Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
+                            None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                        }
+                    }
                 }
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _restore = Restore(std::env::var_os("RESTACT_PG_EVENT_LOG_CAP"));
+                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX)));
             }
             assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
             let l = ledger(&mut c).await;
