@@ -23,7 +23,7 @@
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest) and `make otel-tests-test` (the otel job's test selection). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection) and `make check-c4` (the C4 model against the source tree). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -304,6 +304,9 @@ jobs:
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: image scripts contract static check
         run: make image-check-test
+      # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
+      - name: C4 model matches the source tree
+        run: make check-c4
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check

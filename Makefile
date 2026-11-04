@@ -371,6 +371,10 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
+# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
+# extends the list do not conflict.
+STATIC_GATES += check-c4
+
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
 
@@ -678,7 +682,7 @@ c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/worksp
 	node docs-site/scripts/gen-c4.mjs --out $(C4_DSL)
 
 .PHONY: check-c4
-check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (no Docker; not in make ci)
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (Node only, no Docker; one of the static gates)
 	node docs-site/scripts/gen-c4.mjs --check
 
 .PHONY: c4-validate
