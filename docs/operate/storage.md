@@ -34,7 +34,7 @@ The text in that file only names the holder; the lock decides. Process-isolation
 
 ### PostgreSQL
 
-PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same. Data a file store already holds keeps loading.
+PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same.
 
 The PostgreSQL backend is optional and compiled in with a Cargo feature. Build the binary or image with it:
 
