@@ -4883,44 +4883,35 @@ mod llm_call_site_tests {
     /// tests assert on connection COUNT, never request content (that's
     /// `llm.rs`'s own suite's job). Replies immediately so a mutated
     /// (guard-deleted) run doesn't hang waiting for a response.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct CountingListener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         count: Arc<AtomicUsize>,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect (restact#1033).
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
-        _keep_bound: std::net::TcpListener,
+    }
+
+    impl std::ops::Deref for CountingListener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl CountingListener {
         fn start() -> Self {
-            use std::net::ToSocketAddrs as _;
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                if stop_w.load(Ordering::SeqCst) {
-                    return;
-                }
                 count_w.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle), stop, _keep_bound: keep_bound }
+            Self { server, count }
         }
 
         fn port(&self) -> u16 {
@@ -4929,18 +4920,6 @@ mod llm_call_site_tests {
 
         fn connections(&self) -> usize {
             self.count.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for CountingListener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
-            // then connect (the port is still ours via `_keep_bound`).
-            self.stop.store(true, Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
         }
     }
 
