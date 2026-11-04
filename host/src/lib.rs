@@ -233,6 +233,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
+#[cfg(test)]
+mod verb_quota_tests;
 #[cfg(test)]
 mod source_validate_budget_tests;
 #[cfg(test)]

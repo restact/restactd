@@ -4385,6 +4385,10 @@ impl WasmtimeExecutor {
         self.ctx.atomic_invocation = on;
     }
 
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restact#988); `None` is no cap.
+    // STUB (restact#988): ignores the cap, so every deploy is admitted.
+    pub fn set_verb_cap(&mut self, _cap: Option<u64>) {}
+
     /// Override prefix-policy inheritance (ADR-0062). Production derives it from
     /// `RESTACT_POLICY_INHERITANCE` in `new()`; this test-only seam flips the
     /// resolver without touching process-global env (which would race parallel

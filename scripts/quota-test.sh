@@ -488,6 +488,77 @@ say "Per-principal in-flight cap: junk values refuse boot"
 pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
 pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
 
+# --- Per-owner deployed-verb cap (restactd#988) -------------------------------------------
+# RESTACT_QUOTA_VERBS=2 caps the verbs one owner has deployed. A deploy that CREATES a route past
+# the cap is 429 quota (a detail naming verbs, no Retry-After) and stores nothing; a replace, a
+# rollback, a policy write and a delete are never refused; bob has his own count; a junk value
+# stops the host and names the variable. Deploys run in the parent, so both backends are proven.
+# Every refusal cell also asserts the route stayed absent (404), so a refusal that never fires
+# cannot pass as a vacuous no-op.
+vq_refused() { # vq_refused <desc> <curl-args...>: 429, code quota, verbs in the detail, no Retry-After
+  local d="$1"; shift
+  local r; r="$(curl -gsi "$@" | tr -d '\r')"
+  case "$r" in HTTP/*" 429"*) ok "$d (HTTP 429)" ;; *) bad "$d - wanted 429, got: $(printf '%s' "$r" | head -1)"; return ;; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "$d: code quota" ;; *) bad "$d: no quota code in: $(printf '%s' "$r" | tail -1)" ;; esac
+  case "$r" in *verb*) ok "$d: the detail names verbs" ;; *) bad "$d: detail does not name verbs" ;; esac
+  printf '%s' "$r" | grep -qi '^retry-after:' && bad "$d: must carry no Retry-After" || ok "$d: no Retry-After"
+}
+
+verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" JSJ='Content-Type: text/javascript'
+  local SRC1='function invoke(i){ return "one"; }' SRC2='function invoke(i){ return "two"; }'
+  local M='kind=action&exec=public&lang=text/javascript'
+  VQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-verbs.XXXXXX")"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$VQ_DATA"; return 1; }
+  grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
+
+  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a2&kind=action&exec=public"
+  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
+  code "[$p] the refused create stored nothing" 404 -H "$A" "$B/v1/vq:a3/code"
+  vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a4&kind=action&exec=public"
+  code "[$p] ... nor the wasm one" 404 -H "$A" "$B/v1/vq:a4/code"
+  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/v1/modules?verb=vq:a5&$M&$WALL"
+
+  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/v1/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/vq:a1/code"
+  local pol; pol="$(curl -gs -H "$A" "$B/v1/vq:a1/policy")"
+  code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/v1/vq:a1/policy"
+  code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/v1/vq:a1"
+
+  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b1&$M&$WALL"
+  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b2&$M&$WALL"
+  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b3&$M&$WALL"
+
+  code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/v1/vq:a1/code"
+  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
+  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a6&$M&$WALL"
+
+  # The count is rebuilt from the stored records: still at the cap after a restart.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a7&$M&$WALL"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$VQ_DATA"
+}
+
+say "Per-owner verb cap: in-process backend"
+verbs_matrix "verbs-inproc"
+say "Per-owner verb cap: process isolation"
+verbs_matrix "verbs-iso" RESTACT_ISOLATION=process
+say "Per-owner verb cap: junk values refuse boot"
+pi_junk RESTACT_QUOTA_VERBS junk
+pi_junk RESTACT_QUOTA_VERBS -1
+pi_junk RESTACT_QUOTA_VERBS 10k
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

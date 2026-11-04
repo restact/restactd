@@ -93,6 +93,19 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
     }
 }
 
+/// Parse a `RESTACT_QUOTA_VERBS` value (restact#988): the same rules as [`parse_object_cap`]; the
+/// refusal names `RESTACT_QUOTA_VERBS`.
+// STUB (restact#988): to be implemented; parses everything to "no cap" until then.
+pub(crate) fn parse_verb_cap(_raw: Option<&str>) -> Result<Option<u64>, String> {
+    Ok(None)
+}
+
+/// The ONE reader of `RESTACT_QUOTA_VERBS` for the server: the boot refusal for an unusable value.
+// STUB (restact#988).
+pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
+    parse_verb_cap(std::env::var("RESTACT_QUOTA_VERBS").ok().as_deref())
+}
+
 /// The text a parent hands a worker for a resolved cap.
 pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
