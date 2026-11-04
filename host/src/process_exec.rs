@@ -2515,6 +2515,48 @@ mod tests {
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
     }
 
+    #[test]
+    fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
+        // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
+        // today only by the worker kill. The verb's own wall limit must end it first, with the
+        // usual wall-limit error. The worker timeout is set far above the wall limit so the
+        // kill path cannot satisfy this.
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
+                    return;
+                }
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 300, ..Limits::default() };
+        pe.deploy("pw:sleep", &probe, o).expect("deploy");
+        pe.set_worker_timeout_ms(10_000);
+        let t = std::time::Instant::now();
+        let err = pe
+            .invoke("pw:sleep", Some(VerbKind::Action), &Principal::anonymous(), b"sleep:max".to_vec())
+            .expect_err("a forever sleep must not succeed");
+        let took = t.elapsed();
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "ended after {took:?}: bounded by the 10 s worker kill, not the 300 ms verb wall limit"
+        );
+    }
+
     // ═════════════════════════════════════════════════════════════════════
     // ADR-0100 B.5 — `restact.worker.exit` under `RESTACT_ISOLATION=process`
     // (`ok`|`timeout`|`killed`|`decode-failed`, D4's closed enum). Every
