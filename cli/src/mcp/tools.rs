@@ -681,6 +681,52 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
     ))
 }
 
+/// The protocol-error text for a discovery failure that stays a protocol error (`tools/list`,
+/// resources: a listing is not a tool call), built from the typed error's fields so
+/// "discovery failed" is said once. `host_idx` names the host in a multi-host catalog build.
+pub(crate) fn discovery_failed_text(err: &anyhow::Error, host_idx: Option<usize>) -> String {
+    let detail = match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => format!("HTTP {} body={}", failure.status, failure.body_text()),
+        None => host_err_text(err),
+    };
+    match host_idx {
+        Some(idx) => format!("discovery failed for host {idx}: {detail}"),
+        None => format!("discovery failed: {detail}"),
+    }
+}
+
+/// A discovery failure inside a TOOL call that has an answer for the caller: a deadline overrun,
+/// or any HTTP answer from the host (a problem body as a problem tool error, anything else as
+/// the usual `HTTP <status>` problem line). `Err` hands back a failure with no HTTP answer
+/// (refused, DNS, TLS), which stays a protocol error. Decided by type, never by message text.
+pub(crate) fn discovery_tool_error(err: anyhow::Error) -> Result<CallToolResult, anyhow::Error> {
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        return host_failure(err).map_err(|e| anyhow::anyhow!(e.message.to_string()));
+    }
+    match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => Ok(restact::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        )
+        .into_tool_error()),
+        None => Err(err),
+    }
+}
+
+/// A discovery fetch made by a tool call: the document, or the tool error to return.
+pub(crate) fn discovery_for_tool(
+    outcome: anyhow::Result<DiscoveryDoc>,
+) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
+    match outcome {
+        Ok(doc) => Ok(Ok(doc)),
+        Err(err) => match discovery_tool_error(err) {
+            Ok(result) => Ok(Err(result)),
+            Err(err) => Err(McpError::internal_error(discovery_failed_text(&err, None), None)),
+        },
+    }
+}
+
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
 /// `required`, with `additionalProperties: false` — shared by `deploy_verb_tool`/
 /// `delete_verb_tool` below, unlike a discovered verb's maximally permissive

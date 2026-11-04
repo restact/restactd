@@ -23,7 +23,7 @@ use crate::mcp::resources;
 use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
 use restact::discovery::VerbKind;
-use restact::host::{self, HostClient, Invocation, RequestOptions, RouteProbe};
+use restact::host::{HostClient, Invocation, RequestOptions, RouteProbe};
 use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
@@ -313,43 +313,14 @@ impl BridgeServer {
         })
     }
 
-    /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
-    /// error))` that says it timed out, anything else stays the protocol error.
+    /// `discover_or_error` for a TOOL call: a deadline overrun or any HTTP answer from
+    /// discovery comes back as `Ok(Err(tool error))` (see `tools::discovery_tool_error`);
+    /// only a failure with no HTTP answer stays the protocol error.
     pub(crate) async fn discover_for_tool(
         host: &HostClient,
         bearer: Option<&str>,
     ) -> Result<Result<restact::discovery::DiscoveryDoc, CallToolResult>, McpError> {
-        match host.with_bearer(bearer).discover().await {
-            Ok(doc) => Ok(Ok(doc)),
-            Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
-                match tools::host_failure(err) {
-                    Ok(result) => Ok(Err(result)),
-                    Err(e) => Err(e),
-                }
-            }
-            // An HTTP answer from discovery (any status) is a tool error: a problem body as
-            // a problem, anything else as a plain line naming the status. No answer at all
-            // (refused, DNS, TLS) stays the protocol error.
-            Err(err) => match err.downcast_ref::<host::DiscoveryHttpFailure>() {
-                Some(failure) => {
-                    let body = failure.body.as_bytes();
-                    let problem = restact::problem::Problem::from_http(
-                        failure.status.as_u16(),
-                        failure.content_type.as_deref(),
-                        body,
-                    );
-                    if failure.content_type.as_deref().is_some_and(|c| c.contains("problem+json")) {
-                        Ok(Err(problem.into_tool_error()))
-                    } else {
-                        let line = format!("{}", failure);
-                        let mut result = CallToolResult::structured_error(problem.raw);
-                        result.content = vec![rmcp::model::ContentBlock::text(line)];
-                        Ok(Err(result))
-                    }
-                }
-                None => Err(McpError::internal_error(discovery_failed_text(&err), None)),
-            },
-        }
+        tools::discovery_for_tool(host.with_bearer(bearer).discover().await)
     }
 
     /// `Some(tool error)` when `options` name a feature this host does not advertise —
@@ -492,17 +463,56 @@ impl BridgeServer {
         targets: &[usize],
         docs_needed: CatalogDocs,
     ) -> Result<Catalog, McpError> {
-        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
+        let fetched = self.fetch_discoveries(bearer, targets).await.map_err(|(idx, err)| {
+            McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None)
+        })?;
+        Ok(self.build_catalog(bearer, fetched, docs_needed).await)
+    }
+
+    /// `refresh_catalog_for` for a TOOL call: an HTTP answer from discovery (or a deadline
+    /// overrun) is `Ok(Err(tool error))`; a failure with no HTTP answer stays a protocol error.
+    async fn refresh_catalog_for_tool(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+        docs_needed: CatalogDocs,
+    ) -> Result<Result<Catalog, CallToolResult>, McpError> {
+        match self.fetch_discoveries(bearer, targets).await {
+            Ok(fetched) => Ok(Ok(self.build_catalog(bearer, fetched, docs_needed).await)),
+            Err((idx, err)) => match tools::discovery_tool_error(err) {
+                Ok(result) => Ok(Err(result)),
+                Err(err) => Err(McpError::internal_error(
+                    tools::discovery_failed_text(&err, Some(idx)),
+                    None,
+                )),
+            },
+        }
+    }
+
+    /// Each target host's discovery as this caller; the first failure comes back with its host.
+    async fn fetch_discoveries(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+    ) -> Result<Vec<(usize, restact::discovery::DiscoveryDoc)>, (usize, anyhow::Error)> {
         let mut fetched = Vec::with_capacity(targets.len());
         for &idx in targets {
             let Some(host) = self.hosts.get(idx) else {
                 continue;
             };
-            let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(discovery_failed_text_for(&err, Some(idx)), None)
-            })?;
+            let doc = host.with_bearer(bearer).discover().await.map_err(|err| (idx, err))?;
             fetched.push((idx, doc));
         }
+        Ok(fetched)
+    }
+
+    async fn build_catalog(
+        &self,
+        bearer: Option<&str>,
+        fetched: Vec<(usize, restact::discovery::DiscoveryDoc)>,
+        docs_needed: CatalogDocs,
+    ) -> Catalog {
+        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
 
         for (idx, discovery_doc) in &fetched {
             if !lazy_openapi || self.openapi_env_configured[*idx] {
@@ -559,7 +569,7 @@ impl BridgeServer {
                 schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
-        Ok(tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates()))
+        tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
     }
 
     /// The hosts a dynamic tool name can belong to: the one whose `<name>--` prefix it
@@ -589,7 +599,7 @@ impl BridgeServer {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(discovery_failed_text(&err), None))
+            .map_err(|err| McpError::internal_error(tools::discovery_failed_text(&err, None), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -1147,7 +1157,13 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = self.refresh_catalog_for(bearer, &[host_idx], CatalogDocs::None).await?;
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None)
+            .await?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
@@ -1232,7 +1248,13 @@ impl BridgeServer {
         // Only the host the tool name addresses is fetched: another host being down or slow
         // cannot fail this call.
         let targets = self.hosts_for_tool_name(name);
-        let catalog = self.refresh_catalog_for(bearer, &targets, CatalogDocs::Callee).await?;
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &targets, CatalogDocs::Callee)
+            .await?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
         let Some(entry) = catalog.by_name.get(name).cloned() else {
             return Err(McpError::invalid_params(
                 format!(
@@ -9053,20 +9075,5 @@ mod discovery_http_failure_tests {
             let err = result.expect_err(label);
             assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
         }
-    }
-}
-
-/// The protocol-error text for a discovery failure, with "discovery failed" said once even
-/// when the error's own text already starts with it (an HTTP answer's does).
-fn discovery_failed_text(err: &anyhow::Error) -> String {
-    discovery_failed_text_for(err, None)
-}
-
-fn discovery_failed_text_for(err: &anyhow::Error, host_idx: Option<usize>) -> String {
-    let text = tools::host_err_text(err);
-    match host_idx {
-        Some(idx) => format!("discovery failed for host {idx}: {}", text.strip_prefix("discovery failed: ").unwrap_or(&text)),
-        None if text.starts_with("discovery failed") => text,
-        None => format!("discovery failed: {text}"),
     }
 }
