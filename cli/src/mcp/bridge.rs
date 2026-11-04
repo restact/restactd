@@ -1270,8 +1270,8 @@ impl BridgeServer {
     }
 
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
-    /// `call_tool` once every reserved built-in name has been ruled out and `entry` has
-    /// been resolved from the catalog (or a refresh-and-retry). Split out from
+    /// `call_discovered_verb_impl` (reached from `call_tool` once every reserved built-in name
+    /// has been ruled out) has resolved `entry` from the caller's catalog. Split out from
     /// `call_tool` itself so it's unit-testable without a full `RequestContext`/`Peer`
     /// (unlike the reserved-name dispatch above — see `call_builtin_tool_impl`'s and
     /// `call_invoke_verb_impl`'s doc comments for the same reasoning): invoking a verb
@@ -4337,6 +4337,32 @@ mod tests {
             "{}",
             error_text(&result)
         );
+        hold.abort();
+    }
+
+    /// The deadline overrun is a tool error on `invoke_verb` and a discovered-verb tool too,
+    /// not only `host_features`.
+    #[tokio::test]
+    async fn discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let route = serde_json::json!({"route": "demo:shout"});
+        let route = route.as_object().cloned();
+        let invoked = server.call_invoke_verb_impl(route, None).await.unwrap();
+        assert_eq!(invoked.is_error, Some(true));
+        assert!(error_text(&invoked).contains("timed out"), "{}", error_text(&invoked));
+        let called = server.call_discovered_verb_impl("demo--shout", None, None).await.unwrap();
+        assert_eq!(called.is_error, Some(true));
+        assert!(error_text(&called).contains("timed out"), "{}", error_text(&called));
         hold.abort();
     }
 

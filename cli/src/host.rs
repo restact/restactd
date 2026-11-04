@@ -1281,6 +1281,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
+        // Over the cap: the kept bytes stop at the cap and the message stays short.
+        let huge = "x".repeat(DISCOVERY_FAILURE_BODY_CAP + 6 * 1024);
+        let (url, _handle) = mock_once(
+            500,
+            "content-type: text/plain\r\n",
+            Box::leak(huge.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.body.len(), DISCOVERY_FAILURE_BODY_CAP);
+        assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+
+        // Past the display limit but under the cap: parsed whole, code kept.
+        let problem = format!(
+            r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#,
+            "y".repeat(10 * 1024)
+        );
+        let (url, _handle) = mock_once(
+            401,
+            "content-type: application/problem+json\r\n",
+            Box::leak(problem.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().unwrap();
+        let parsed = crate::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        );
+        assert_eq!(parsed.restact_code.as_deref(), Some("unauthenticated"));
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+    }
+
+    #[tokio::test]
     async fn discover_failure_message_truncates_a_huge_body_to_the_synthesized_detail_limit() {
         // A non-2xx, non-JSON discovery response (some misbehaving intermediary's huge
         // error page) must not get relayed whole into the `anyhow::Error` message —

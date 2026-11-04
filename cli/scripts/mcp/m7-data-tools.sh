@@ -5,7 +5,8 @@
 # spec resource, because the bridge exposed no data-plane tools of its own and nothing steered a
 # cold-start agent to the spec. This suite deploys no JS verbs, so (like m1-resources.sh) it does
 # NOT require the js-runner. The discovery-failure round (#460) stages a failing discovery with a
-# tiny python3 stub server, so python3 is required (exit 2 without it).
+# tiny python3 stub server, so python3 is required (exit 2 without it). The stub listens on
+# M7_STUB_PORT (default 18197; set it to a free port when running suites side by side).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -412,7 +413,7 @@ M7_STUB_PORT="${M7_STUB_PORT:-18197}"
 # start_discovery_stub <status> <problem|plain>: /healthz 200, /.well-known/restact -> <status>.
 # Every request path is logged to $STUB_LOG, so "discovery was asked" is asserted, not assumed.
 start_discovery_stub() {
-  python3 - "$M7_STUB_PORT" "$STUB_LOG" "$1" "$2" <<'PY' >/dev/null 2>&1 &
+  python3 -I - "$M7_STUB_PORT" "$STUB_LOG" "$1" "$2" <<'PY' >/dev/null 2>&1 &
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 LOG, STATUS, KIND = sys.argv[2], int(sys.argv[3]), sys.argv[4]

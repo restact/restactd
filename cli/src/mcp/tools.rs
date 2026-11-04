@@ -648,21 +648,24 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
+fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
+    let detail = host_err_text(err);
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "request timed out",
+        "detail": detail,
+    }));
+    result.content = vec![ContentBlock::text(format!("Host request timed out: {detail}"))];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
-        let detail = host_err_text(&err);
-        let mut result = CallToolResult::structured_error(json!({
-            "title": "request timed out",
-            "detail": detail,
-        }));
-        result.content = vec![ContentBlock::text(format!(
-            "Host request timed out: {detail}"
-        ))];
-        return Ok(result);
+        return Ok(timeout_tool_error(&err));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -701,7 +704,7 @@ pub(crate) fn discovery_failed_text(err: &anyhow::Error, host_idx: Option<usize>
 /// (refused, DNS, TLS), which stays a protocol error. Decided by type, never by message text.
 pub(crate) fn discovery_tool_error(err: anyhow::Error) -> Result<CallToolResult, anyhow::Error> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
-        return host_failure(err).map_err(|e| anyhow::anyhow!(e.message.to_string()));
+        return Ok(timeout_tool_error(&err));
     }
     match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
         Some(failure) => Ok(restact::problem::Problem::from_http(
