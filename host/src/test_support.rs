@@ -6,9 +6,12 @@
 
 use std::process::Command;
 
+use crate::telemetry::OPENTELEMETRY_ENV_PREFIX;
+
 /// `RESTACT_*` variables a spawned host legitimately receives from the test environment (CI
 /// legs set them): the PostgreSQL backend, the runner / example artifact paths and the
-/// "require the artifact" switches. Everything else under `RESTACT_*` and `OTEL_*` is removed.
+/// "require the artifact" switches. Everything else under `RESTACT_*` and the OpenTelemetry
+/// prefix ([`OPENTELEMETRY_ENV_PREFIX`]) is removed.
 const FORWARD: &[&str] = &[
     "RESTACT_DATABASE_URL",
     "RESTACT_TEST_REQUIRE_PG",
@@ -27,18 +30,19 @@ const FORWARD: &[&str] = &[
 /// Proxy variables a spawned host's HTTP client would honour.
 const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 
-/// The subset of `inherited` names to strip: every `RESTACT_*` / `OTEL_*` / proxy name that is
-/// not forwarded. Pure, so the selection is testable on synthetic names.
+/// The subset of `inherited` names to strip: every `RESTACT_*`, OpenTelemetry or proxy name that
+/// is not forwarded. Pure, so the selection is testable on synthetic names.
 fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     inherited
-        .filter(|k| ((k.starts_with("RESTACT_") || k.starts_with("OTEL_")) && !FORWARD.contains(k)) || PROXY.contains(k))
+        .filter(|k| ((k.starts_with("RESTACT_") || k.starts_with(OPENTELEMETRY_ENV_PREFIX)) && !FORWARD.contains(k)) || PROXY.contains(k))
         .collect()
 }
 
-/// Remove every inherited `RESTACT_*`, `OTEL_*` and proxy variable that is not in [`FORWARD`]
+/// Remove every inherited `RESTACT_*`, OpenTelemetry and proxy variable that is not in [`FORWARD`]
 /// from `cmd`. A `Command` captures the parent's environment at `spawn()`, so this strips what
 /// is present when it is called (a variable a parallel test sets later is still inherited);
-/// nothing in the lib tests mutates a variable a child reads. Call it BEFORE setting the
+/// the lib tests mutate only variables a child does not act on (the egress proxy test sets the
+/// proxy variables, and no lib-test child makes an outbound HTTP call). Call it BEFORE setting the
 /// variables the test means the child to see.
 pub(crate) fn scrub_inherited_env(cmd: &mut Command) {
     let inherited: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
@@ -63,11 +67,13 @@ mod tests {
 
     #[test]
     fn keys_to_scrub_strips_restact_otel_and_proxy_but_keeps_forwarded_and_unrelated() {
+        let otel_x = format!("{OPENTELEMETRY_ENV_PREFIX}X_1030");
+        let otel_endpoint = format!("{OPENTELEMETRY_ENV_PREFIX}EXPORTER_OTLP_ENDPOINT");
         let names = [
             "RESTACT_X_1030",
             "RESTACT_SECRETS_URL",
-            "OTEL_X_1030",
-            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            otel_x.as_str(),
+            otel_endpoint.as_str(),
             "HTTP_PROXY",
             "https_proxy",
             "ALL_PROXY",
@@ -81,7 +87,7 @@ mod tests {
         let got = keys_to_scrub(names.iter().copied());
         assert_eq!(
             got,
-            ["RESTACT_X_1030", "RESTACT_SECRETS_URL", "OTEL_X_1030", "OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP_PROXY", "https_proxy", "ALL_PROXY"]
+            ["RESTACT_X_1030", "RESTACT_SECRETS_URL", otel_x.as_str(), otel_endpoint.as_str(), "HTTP_PROXY", "https_proxy", "ALL_PROXY"]
         );
     }
 
