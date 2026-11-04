@@ -23,7 +23,7 @@ use crate::mcp::resources;
 use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
 use restact::discovery::VerbKind;
-use restact::host::{self, HostClient, Invocation, RequestOptions, RouteProbe};
+use restact::host::{HostClient, Invocation, RequestOptions, RouteProbe};
 use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
@@ -313,25 +313,14 @@ impl BridgeServer {
         })
     }
 
-    /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
-    /// error))` that says it timed out, anything else stays the protocol error.
+    /// `discover_or_error` for a TOOL call: a deadline overrun or any HTTP answer from
+    /// discovery comes back as `Ok(Err(tool error))` (see `tools::discovery_tool_error`);
+    /// only a failure with no HTTP answer stays the protocol error.
     pub(crate) async fn discover_for_tool(
         host: &HostClient,
         bearer: Option<&str>,
     ) -> Result<Result<restact::discovery::DiscoveryDoc, CallToolResult>, McpError> {
-        match host.with_bearer(bearer).discover().await {
-            Ok(doc) => Ok(Ok(doc)),
-            Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
-                match tools::host_failure(err) {
-                    Ok(result) => Ok(Err(result)),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(err) => Err(McpError::internal_error(
-                format!("discovery failed: {}", tools::host_err_text(&err)),
-                None,
-            )),
-        }
+        tools::discovery_for_tool(host.with_bearer(bearer).discover().await)
     }
 
     /// `Some(tool error)` when `options` name a feature this host does not advertise —
@@ -474,17 +463,56 @@ impl BridgeServer {
         targets: &[usize],
         docs_needed: CatalogDocs,
     ) -> Result<Catalog, McpError> {
-        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
+        let fetched = self.fetch_discoveries(bearer, targets).await.map_err(|(idx, err)| {
+            McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None)
+        })?;
+        Ok(self.build_catalog(bearer, fetched, docs_needed).await)
+    }
+
+    /// `refresh_catalog_for` for a TOOL call: an HTTP answer from discovery (or a deadline
+    /// overrun) is `Ok(Err(tool error))`; a failure with no HTTP answer stays a protocol error.
+    async fn refresh_catalog_for_tool(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+        docs_needed: CatalogDocs,
+    ) -> Result<Result<Catalog, CallToolResult>, McpError> {
+        match self.fetch_discoveries(bearer, targets).await {
+            Ok(fetched) => Ok(Ok(self.build_catalog(bearer, fetched, docs_needed).await)),
+            Err((idx, err)) => match tools::discovery_tool_error(err) {
+                Ok(result) => Ok(Err(result)),
+                Err(err) => Err(McpError::internal_error(
+                    tools::discovery_failed_text(&err, Some(idx)),
+                    None,
+                )),
+            },
+        }
+    }
+
+    /// Each target host's discovery as this caller; the first failure comes back with its host.
+    async fn fetch_discoveries(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+    ) -> Result<Vec<(usize, restact::discovery::DiscoveryDoc)>, (usize, anyhow::Error)> {
         let mut fetched = Vec::with_capacity(targets.len());
         for &idx in targets {
             let Some(host) = self.hosts.get(idx) else {
                 continue;
             };
-            let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
-            })?;
+            let doc = host.with_bearer(bearer).discover().await.map_err(|err| (idx, err))?;
             fetched.push((idx, doc));
         }
+        Ok(fetched)
+    }
+
+    async fn build_catalog(
+        &self,
+        bearer: Option<&str>,
+        fetched: Vec<(usize, restact::discovery::DiscoveryDoc)>,
+        docs_needed: CatalogDocs,
+    ) -> Catalog {
+        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
 
         for (idx, discovery_doc) in &fetched {
             if !lazy_openapi || self.openapi_env_configured[*idx] {
@@ -541,7 +569,7 @@ impl BridgeServer {
                 schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
-        Ok(tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates()))
+        tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
     }
 
     /// The hosts a dynamic tool name can belong to: the one whose `<name>--` prefix it
@@ -571,7 +599,7 @@ impl BridgeServer {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(format!("discovery failed: {}", tools::host_err_text(&err)), None))
+            .map_err(|err| McpError::internal_error(tools::discovery_failed_text(&err, None), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -1129,7 +1157,13 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = self.refresh_catalog_for(bearer, &[host_idx], CatalogDocs::None).await?;
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None)
+            .await?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
@@ -1200,9 +1234,44 @@ impl BridgeServer {
         }
     }
 
+    /// A call to a discovered-verb tool: the caller's own discovery picks the entry, then the
+    /// verb is invoked. Split out of `call_tool` (which needs a `RequestContext`) so it is
+    /// testable.
+    async fn call_discovered_verb_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        // The caller's own discovery, fetched for this call: the host decides per
+        // caller which verbs exist, so nothing is carried between requests.
+        // Only the host the tool name addresses is fetched: another host being down or slow
+        // cannot fail this call.
+        let targets = self.hosts_for_tool_name(name);
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &targets, CatalogDocs::Callee)
+            .await?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
+        let Some(entry) = catalog.by_name.get(name).cloned() else {
+            return Err(McpError::invalid_params(
+                format!(
+                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
+                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
+                     the route)"
+                ),
+                None,
+            ));
+        };
+
+        self.call_dynamic_verb_impl(&entry, arguments, bearer).await
+    }
+
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
-    /// `call_tool` once every reserved built-in name has been ruled out and `entry` has
-    /// been resolved from the catalog (or a refresh-and-retry). Split out from
+    /// `call_discovered_verb_impl` (reached from `call_tool` once every reserved built-in name
+    /// has been ruled out) has resolved `entry` from the caller's catalog. Split out from
     /// `call_tool` itself so it's unit-testable without a full `RequestContext`/`Peer`
     /// (unlike the reserved-name dispatch above — see `call_builtin_tool_impl`'s and
     /// `call_invoke_verb_impl`'s doc comments for the same reasoning): invoking a verb
@@ -1484,24 +1553,7 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        // The caller's own discovery, fetched for this call: the host decides per
-        // caller which verbs exist, so nothing is carried between requests.
-        // Only the host the tool name addresses is fetched: another host being down or slow
-        // cannot fail this call.
-        let targets = self.hosts_for_tool_name(name);
-        let catalog = self.refresh_catalog_for(bearer, &targets, CatalogDocs::Callee).await?;
-        let Some(entry) = catalog.by_name.get(name).cloned() else {
-            return Err(McpError::invalid_params(
-                format!(
-                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
-                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
-                     the route)"
-                ),
-                None,
-            ));
-        };
-
-        self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
+        self.call_discovered_verb_impl(name, params.arguments, bearer)
             .await
             .map(Into::into)
     }
@@ -4285,6 +4337,32 @@ mod tests {
             "{}",
             error_text(&result)
         );
+        hold.abort();
+    }
+
+    /// The deadline overrun is a tool error on `invoke_verb` and a discovered-verb tool too,
+    /// not only `host_features`.
+    #[tokio::test]
+    async fn discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let route = serde_json::json!({"route": "demo:shout"});
+        let route = route.as_object().cloned();
+        let invoked = server.call_invoke_verb_impl(route, None).await.unwrap();
+        assert_eq!(invoked.is_error, Some(true));
+        assert!(error_text(&invoked).contains("timed out"), "{}", error_text(&invoked));
+        let called = server.call_discovered_verb_impl("demo--shout", None, None).await.unwrap();
+        assert_eq!(called.is_error, Some(true));
+        assert!(error_text(&called).contains("timed out"), "{}", error_text(&called));
         hold.abort();
     }
 
@@ -8504,9 +8582,9 @@ mod m10_provenance_tests {
     use restact::testing::{bounded, json_reply, mock_router, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
-    /// What the bridge must say for a bound-delegation refusal, never "you may not".
-    const BOUND_WORDING: &str =
-        "the permission this session acts under does not allow this; ask the user";
+    /// What the bridge must say for a bound-delegation refusal (neutral: a delegation
+    /// refused; the host's detail says which), never "you may not" or "ask the user".
+    const BOUND_WORDING: &str = "a delegation refused this call";
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
@@ -8654,7 +8732,7 @@ mod m10_provenance_tests {
             text(&result)
         );
         assert!(
-            !text(&result).to_lowercase().contains("ask the user"),
+            !text(&result).contains("a delegation refused this call"),
             "a plain 403 is not a delegation refusal: {}",
             text(&result)
         );
@@ -8695,10 +8773,10 @@ mod m10_provenance_tests {
         }
     }
 
-    /// A `delegation-bound` 403 is the permission the session acts under, not the
-    /// user's own: the tool error must say so, on every tool that can meet it.
+    /// A `delegation-bound` 403 is a delegation's refusal, not the user's own: the
+    /// tool error must say so, on every tool that can meet it.
     #[tokio::test]
-    async fn a_delegation_bound_403_becomes_the_ask_the_user_tool_error() {
+    async fn a_delegation_bound_403_becomes_the_neutral_delegation_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
         for (tool, a) in [
@@ -8712,6 +8790,7 @@ mod m10_provenance_tests {
             let said = text(&result).to_lowercase();
             assert!(said.contains(BOUND_WORDING), "{tool}: {said}");
             assert!(!said.contains("you may not"), "{tool}: never 'you may not': {said}");
+            assert!(!said.contains("ask the user"), "{tool}: neutral wording: {said}");
             let structured = result.structured_content.clone().unwrap_or(Value::Null);
             assert_eq!(
                 structured["restact_code"],
@@ -8771,7 +8850,7 @@ mod m10_provenance_tests {
         .await
         .unwrap();
         assert_eq!(result.is_error, Some(true));
-        assert!(!text(&result).to_lowercase().contains("ask the user"), "{}", text(&result));
+        assert!(!text(&result).contains("a delegation refused this call"), "{}", text(&result));
     }
 
     // --- stamps pass through verbatim (green by design: pins the pass-through) ---------------
@@ -8836,5 +8915,191 @@ mod m10_provenance_tests {
         let body = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(body["history"][0]["deployedVia"], json!("bob"), "{body}");
         assert!(body["history"][1].get("deployedVia").is_none(), "{body}");
+    }
+}
+
+/// stackumi/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
+/// host sent) is a TOOL error, never a JSON-RPC -32603; a failure with no HTTP answer (a
+/// refused connection) keeps the protocol error. Written BEFORE the fix (TDD).
+#[cfg(test)]
+mod discovery_http_failure_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, mock_router, MockHost, Reply};
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A host whose discovery answers `reply` and which answers any other route 200 `{}`.
+    async fn host_with_discovery(reply: Reply) -> MockHost {
+        mock_router(move |req| {
+            if req.path == "/.well-known/restact" {
+                reply.clone()
+            } else {
+                restact::testing::json_reply(200, &json!({}))
+            }
+        })
+        .await
+    }
+
+    fn problem_401() -> Reply {
+        (
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            json!({"status": 401, "restact_code": "unauthenticated",
+                   "detail": "a bearer token is required here"})
+            .to_string()
+            .into_bytes(),
+        )
+    }
+
+    fn plain(status: u16, body: &str) -> Reply {
+        (status, "content-type: text/plain\r\n".to_string(), body.as_bytes().to_vec())
+    }
+
+    /// Every `discover_for_tool` user the issue names, as (label, run) over a server.
+    async fn run_all(srv: &BridgeServer) -> Vec<(&'static str, Result<CallToolResult, McpError>)> {
+        vec![
+            (
+                "list_objects{prefix}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::LIST_OBJECTS_TOOL_NAME,
+                    args(json!({"prefix": "notes/"})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "put_object{if_match}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::PUT_OBJECT_TOOL_NAME,
+                    args(json!({"path": "notes/a", "value": {"k": "v"}, "if_match": "\"e\""})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "host_features",
+                bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await,
+            ),
+            (
+                "deploy_verb",
+                bounded(srv.call_builtin_tool_impl(
+                    tools::DEPLOY_VERB_TOOL_NAME,
+                    args(json!({"object": "demo", "verb": "shout", "kind": "function",
+                                "source": "return 1;"})),
+                    None,
+                ))
+                .await
+                .map(|(result, _changed)| result),
+            ),
+            (
+                "invoke_verb",
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
+                    .await,
+            ),
+            (
+                "discovered-verb tool",
+                bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_problem_answer_from_discovery_is_a_problem_tool_error() {
+        let host = host_with_discovery(problem_401()).await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let result = result.unwrap_or_else(|e| panic!("{label}: protocol error {e:?}"));
+            assert_eq!(result.is_error, Some(true), "{label}");
+            let said = text(&result);
+            assert!(said.contains("a bearer token is required here"), "{label}: {said}");
+            let sc = result.structured_content.clone().unwrap_or(Value::Null);
+            assert_eq!(sc["restact_code"], json!("unauthenticated"), "{label}: {sc}");
+        }
+        // positive control: the intercept fired (discovery was asked every time)
+        assert!(
+            host.requests().iter().any(|r| r.path == "/.well-known/restact"),
+            "discovery must have been requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status() {
+        for status in [500u16, 503] {
+            let host = host_with_discovery(plain(status, "upstream melted")).await;
+            let srv = server(&host.url);
+            for (label, result) in run_all(&srv).await {
+                let result =
+                    result.unwrap_or_else(|e| panic!("{status} {label}: protocol error {e:?}"));
+                assert_eq!(result.is_error, Some(true), "{status} {label}");
+                let said = text(&result);
+                assert!(said.contains(&status.to_string()), "{status} {label}: {said}");
+            }
+            assert!(host.requests().iter().any(|r| r.path == "/.well-known/restact"));
+        }
+    }
+
+    /// A problem body past the display limit keeps its `restact_code` (parsed from the raw
+    /// bytes, truncated only for display).
+    #[tokio::test]
+    async fn a_large_problem_body_from_discovery_keeps_its_code() {
+        let big = json!({"status": 401, "detail": "x".repeat(4000),
+                         "restact_code": "unauthenticated"});
+        let host = host_with_discovery((
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            big.to_string().into_bytes(),
+        ))
+        .await;
+        let srv = server(&host.url);
+        let result = srv
+            .call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, args(json!({"prefix": "notes/"})), None)
+            .await
+            .unwrap();
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["restact_code"], json!("unauthenticated"), "{sc}");
+    }
+
+    /// No HTTP answer at all (nothing listening) keeps today's protocol error.
+    #[tokio::test]
+    async fn a_refused_discovery_connection_stays_a_protocol_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let srv = server(&url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
+        }
     }
 }

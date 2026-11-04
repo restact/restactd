@@ -18,7 +18,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
      --data '{"title":"Hello","kind":"note"}' localhost:8080/v1/notes/n1
    ```
 
-   The response is `204`. Creating the object needs no earlier step.
+   The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
 
 2. Read it.
 
@@ -101,7 +101,7 @@ content-type: image/png
 cache-control: private, max-age=3600
 vary: authorization
 x-content-type-options: nosniff
-content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'
+content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
 etag: "10410a90…"
 ```
 

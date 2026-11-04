@@ -264,7 +264,7 @@ impl W {
                 Some(json!({"seed": "1"})),
             )
             .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "setup {name}: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "setup {name}: {}", r.text);
     }
 
     /// An action invocation (`POST`).
@@ -728,7 +728,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &cm, "saw").await,
@@ -777,7 +777,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &hm, "saw").await,
@@ -806,7 +806,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &hm, "saw").await,
@@ -837,7 +837,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &cm, "saw").await,
@@ -860,7 +860,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &hm, "saw").await,
@@ -889,7 +889,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &hm, "saw").await,
@@ -946,7 +946,7 @@ async fn elevated_door(w: &W) {
         )
         .await
         .status,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         w.text(&at, &hm, "saw").await,
@@ -1062,7 +1062,7 @@ async fn site_hook(w: &W) {
                 )
                 .await
                 .status,
-                StatusCode::NO_CONTENT
+                StatusCode::CREATED
             )
         }
     };
@@ -2039,7 +2039,7 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
             )
             .await
             .status,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         assert_eq!(
             w.text(&at, &hm, "saw").await,
@@ -2264,7 +2264,7 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
             let (w, ct) = (&w, ct.clone());
             async move { w.req("PUT", &format!("/v1/{obj}"), Some(&ct), Some(json!({"k": "1"}))).await }
         };
-        assert_eq!(put(format!("{hk}/a")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(put(format!("{hk}/a")).await.status, StatusCode::CREATED, "[{n}]");
         assert_eq!(w.text(&ct, &hm, "saw").await, "", "[{n}] precondition: a paused hook does not fire");
 
         // The delegated code act: bob, under carol's grant, redeploys the hook's code.
@@ -2281,12 +2281,12 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
             Some(bob.as_str()),
             "[{n}] and stamped it: the resumed hook is bound by the grant that resumed it"
         );
-        assert_eq!(put(format!("{hk}/b")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(put(format!("{hk}/b")).await.status, StatusCode::CREATED, "[{n}]");
         assert_eq!(w.text(&ct, &hm, "saw").await, format!("{hk}/b"), "[{n}] the resumed hook fires");
 
         // The grant ends: the stamp pauses the hook again.
         w.kill(&ct, &g).await;
-        assert_eq!(put(format!("{hk}/c")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(put(format!("{hk}/c")).await.status, StatusCode::CREATED, "[{n}]");
         assert_eq!(
             w.text(&ct, &hm, "saw").await,
             format!("{hk}/b"),
@@ -2501,7 +2501,7 @@ async fn deleg_a_hooks_own_writes_carry_the_actor() {
         let r = w
             .req("PUT", &format!("/v1/{p}/a"), Some(&dt), Some(json!({"v": "1"})))
             .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let r = w
             .req("DELETE", &format!("/v1/{p}/a"), Some(&dt), None)
             .await;
@@ -2636,7 +2636,7 @@ async fn deleg_stamp_is_set_by_a_deployment() {
             )
             .await
             .status,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         assert_eq!(
             w.text(&at, &cm, "saw").await,
@@ -2652,7 +2652,7 @@ async fn deleg_stamp_is_set_by_a_deployment() {
             )
             .await
             .status,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         assert_eq!(
             w.text(&at, &hm, "saw").await,

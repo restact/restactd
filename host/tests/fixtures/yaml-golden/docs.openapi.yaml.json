@@ -460,8 +460,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "400": {
             "$ref": "#/components/responses/Problem"

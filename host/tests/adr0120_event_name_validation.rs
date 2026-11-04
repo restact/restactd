@@ -35,7 +35,7 @@ fn start(isolation: bool) -> Option<HostProc> {
         env.push(("RESTACT_ISOLATION", "process"));
     }
     let host = HostProc::start(&env);
-    assert_eq!(c7a_host::status_of(http().put(&format!("{}/v1/{TOPIC}", host.base)).header("Content-Type", "application/json").send(r#"{"k":"v"}"#)), 204);
+    assert_eq!(c7a_host::status_of(http().put(&format!("{}/v1/{TOPIC}", host.base)).header("Content-Type", "application/json").send(r#"{"k":"v"}"#)), 201);
     assert_eq!(host.deploy_js("evt408:pub", "action", VERB), 201);
     Some(host)
 }

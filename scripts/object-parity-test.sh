@@ -87,7 +87,7 @@ matrix() {
 
   say "[$p] (1) call-time prop: check agrees with the commit"
   deploy "$A" "dd:decl" action 'function invoke(i){ return "d"; }' "$P448"
-  code "[$p] alice seeds dd/1" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/dd/1"
+  code "[$p] alice seeds dd/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/dd/1"
   code "[$p] alice seeds dd/1 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/v1/dd/1"
   deploy "$A" 'dd/{id}:two' action "$TWO" "$P448"
   # One invocation only: its editor write lands, so a second would legitimately admit doc.
@@ -95,16 +95,16 @@ matrix() {
   case "$R" in *editor:ok*) ok "[$p] bob may set editor";; *) bad "[$p] bob may set editor — got '$R'";; esac
   case "$R" in *doc:refused*) ok "[$p] the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
   body  "[$p] doc did not land" '"doc":"orig"' "${AH[@]}" "$B/v1/dd/1"
-  code "[$p] alice seeds dd/3" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"write":["public"]}}' "$B/v1/dd/3"
+  code "[$p] alice seeds dd/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"write":["public"]}}' "$B/v1/dd/3"
   code "[$p] alice seeds dd/3 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/v1/dd/3"
   body  "[$p] control: the stored editor sets doc" 'doc:ok' "${AH[@]}" -X POST --data solo "$B/v1/dd/3:two"
   body  "[$p] control: and it landed" 'by-alice' "${AH[@]}" "$B/v1/dd/3"
 
   say "[$p] (2) bound get inherits a member only another verb declares"
   deploy "$A" "ih:decl" action 'function invoke(i){ return "d"; }' "$P451"
-  code "[$p] alice seeds the holder ih" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"sec":"S3CRET","pub":"OPEN"}' "$B/v1/ih"
+  code "[$p] alice seeds the holder ih" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"sec":"S3CRET","pub":"OPEN"}' "$B/v1/ih"
   deploy "$A" 'ih/{id}:rd' action "$RD" '[{"name":"unrelated"}]'
-  code "[$p] alice seeds the child ih/7" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/ih/7"
+  code "[$p] alice seeds the child ih/7" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/ih/7"
   body  "[$p] vacuity: the data plane shows bob the public inherited value" 'OPEN' "${BH[@]}" "$B/v1/ih/7"
   body  "[$p] bob's bound get inherits the public member (existing child)" 'OPEN' "${BH[@]}" -X POST "$B/v1/ih/7:rd"
   body  "[$p] bob's bound get inherits the public member (absent child)"   'OPEN' "${BH[@]}" -X POST "$B/v1/ih/8:rd"
@@ -115,9 +115,9 @@ matrix() {
   case "$p" in isolation/*) return;; esac
   say "[$p] (3) the read set names the holder of an inherited value"
   deploy "$A" "rs:decl" action 'function invoke(i){ return "d"; }' "$PPUB"
-  code "[$p] rs holds FAR"        204 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"FAR"}'  "$B/v1/rs"
-  code "[$p] rs/m holds NEAR"     204 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"NEAR"}' "$B/v1/rs/m"
-  code "[$p] rs/m/c holds no pub" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}'      "$B/v1/rs/m/c"
+  code "[$p] rs holds FAR"        201 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"FAR"}'  "$B/v1/rs"
+  code "[$p] rs/m holds NEAR"     201 "${AH[@]}" -X PUT "${J[@]}" --data '{"pub":"NEAR"}' "$B/v1/rs/m"
+  code "[$p] rs/m/c holds no pub" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}'      "$B/v1/rs/m/c"
   deploy "$A" 'rs/m/c:view' function "$VIEW" "$PPUB" "&produces=$UIJSON"
   local hdrs rs
   hdrs="$(curl -gs -D - -o /dev/null "${AH[@]}" "$B/v1/rs/m/c:view")"
@@ -169,7 +169,7 @@ typed_matrix() {
   say "[$p] (4) typed property values: the Rust probe"
   probe_build
   code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
-  code "[$p] alice seeds tp/1 with typed members" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/v1/tp/1"
+  code "[$p] alice seeds tp/1 with typed members" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/v1/tp/1"
   pr() { curl -gs "${AH[@]}" -X POST --data-binary "$1" "$B/v1/tp/1:probe"; }
   prcode() { local d="$1" w="$2" in="$3"; code "$d" "$w" "${AH[@]}" -X POST --data-binary "$in" "$B/v1/tp/1:probe"; }
   exp1() { local d="$1" w="$2" in="$3" g; g="$(pr "$in")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
@@ -205,7 +205,7 @@ typed_matrix() {
 
   say "[$p] (4) typed property values: the JavaScript tier"
   code "[$p] deploy ty/{id}:js" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$TJ" "$B/v1/modules?verb=ty/{id}:js&kind=action&exec=public&lang=text/javascript&$WALL"
-  code "[$p] alice seeds ty/1" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"abc","sn":"5","o":{"a":[1]},"b":true,"z":{"z":1,"a":2}}' "$B/v1/ty/1"
+  code "[$p] alice seeds ty/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"abc","sn":"5","o":{"a":[1]},"b":true,"z":{"z":1,"a":2}}' "$B/v1/ty/1"
   js() { curl -gs "${AH[@]}" -X POST --data "$1" "$B/v1/ty/1:js"; }
   jbody()  { local d="$1" w="$2" in="$3" g; g="$(js "$in")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
   jcode()  { code "$1" "$2" "${AH[@]}" -X POST --data "$3" "$B/v1/ty/1:js"; }
@@ -243,7 +243,7 @@ typed_matrix() {
   # `set-at` takes the buffered path. Controls: other control characters and the six-character text
   # \u0000 (backslash, u, 0000) are NOT refused.
   say "[$p] (5) U+0000 refused at the verb tier (#863)"
-  code "[$p] alice seeds tp/2 (a foreign object)" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/tp/2"
+  code "[$p] alice seeds tp/2 (a foreign object)" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/tp/2"
   # A raw 0x00 byte cannot live in a bash string: printf pipes it to curl.
   pnul() { local d="$1" in="$2" out; out="$(printf "$in" | curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data-binary @- "$B/v1/tp/1:probe")"
     case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '$out'";; esac;; *) bad "$d — wanted 422, got '$out'";; esac; }

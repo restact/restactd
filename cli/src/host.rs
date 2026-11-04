@@ -174,6 +174,37 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
+/// The most body bytes `DiscoveryHttpFailure` keeps: enough for any real problem document,
+/// small enough that a proxy's error page cannot balloon an error.
+const DISCOVERY_FAILURE_BODY_CAP: usize = 64 * 1024;
+
+/// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
+/// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
+/// a problem tool error. `body` is the raw response, capped at `DISCOVERY_FAILURE_BODY_CAP`
+/// bytes so a problem document can be parsed whole; only the display text is cut to
+/// `SYNTHESIZED_DETAIL_LIMIT` characters.
+#[derive(Debug)]
+pub struct DiscoveryHttpFailure {
+    pub status: reqwest::StatusCode,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl DiscoveryHttpFailure {
+    /// The body as text, cut to `SYNTHESIZED_DETAIL_LIMIT` characters for a message.
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect()
+    }
+}
+
+impl std::fmt::Display for DiscoveryHttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery failed: HTTP {} body={}", self.status, self.body_text())
+    }
+}
+
+impl std::error::Error for DiscoveryHttpFailure {}
+
 #[derive(Clone)]
 pub struct HostClient {
     base_url: String,
@@ -298,17 +329,17 @@ impl HostClient {
         }
         let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if !status.is_success() {
-            // Truncated to the same limit `problem::Problem::synthesize` uses for a
-            // non-problem+json error body — a misbehaving/non-conformant host
-            // returning a huge error page (some proxy's default 500 HTML, say)
-            // shouldn't get relayed whole into this `anyhow::Error`'s message.
-            let body: String = String::from_utf8_lossy(&bytes)
-                .chars()
-                .take(SYNTHESIZED_DETAIL_LIMIT)
-                .collect();
-            anyhow::bail!("discovery failed: HTTP {status} body={body}");
+            // The raw body, size-capped: a problem document must parse whole (a long
+            // `detail` must not cost it its `restact_code`); only the message text is cut.
+            let body = bytes[..bytes.len().min(DISCOVERY_FAILURE_BODY_CAP)].to_vec();
+            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
@@ -1247,6 +1278,44 @@ mod tests {
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
+        // Over the cap: the kept bytes stop at the cap and the message stays short.
+        let huge = "x".repeat(DISCOVERY_FAILURE_BODY_CAP + 6 * 1024);
+        let (url, _handle) = mock_once(
+            500,
+            "content-type: text/plain\r\n",
+            Box::leak(huge.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.body.len(), DISCOVERY_FAILURE_BODY_CAP);
+        assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+
+        // Past the display limit but under the cap: parsed whole, code kept.
+        let problem = format!(
+            r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#,
+            "y".repeat(10 * 1024)
+        );
+        let (url, _handle) = mock_once(
+            401,
+            "content-type: application/problem+json\r\n",
+            Box::leak(problem.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().unwrap();
+        let parsed = crate::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        );
+        assert_eq!(parsed.restact_code.as_deref(), Some("unauthenticated"));
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
     }
 
     #[tokio::test]

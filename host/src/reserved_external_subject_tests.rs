@@ -199,7 +199,7 @@ async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
             crate::grants_tests::SECRET,
         );
         let made = stock(&st, "PUT", "/v1/rxs/x", Some(&token("agent:ws:slug")), &[], Some(json!({"k": "v"}))).await;
-        assert_eq!(made.status, StatusCode::NO_CONTENT, "[{n}] hs256 create: {}", made.text);
+        assert_eq!(made.status, StatusCode::CREATED, "[{n}] hs256 create: {}", made.text);
         let r = stock(&st, "GET", "/v1/rxs/x", Some(&sub), &[], None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] sub-token read: {}", r.text);
     }
