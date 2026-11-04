@@ -3,9 +3,9 @@
 A REST:ACT host already **is** an agent tool-server — its discovery document lists callable
 verbs, its verb kinds already distinguish side-effect-free reads from mutating actions, and its
 capability model already confines what a caller (or a caller's own freshly-deployed code) may do.
-restact-mcp adds no authority of its own: it is a **pure HTTP client** that translates MCP's
+restact-mcp adds no authority beyond what is configured (a token, a file root): it is a **pure HTTP client** that translates MCP's
 discovery/invocation surface onto the standard's own discovery/invocation surface, embedding
-nothing and granting nothing. Its whole authority is the bearer token it forwards — runs-as-caller
+nothing and granting nothing. Its whole authority is the bearer token it forwards and, when configured, its file root — runs-as-caller
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
 This file records the decisions behind that translation, grouped by the milestone that added them.
@@ -587,6 +587,14 @@ non-loopback should treat an env bearer as "default identity for anyone who can 
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
 verbatim and never mints, validates, or exchanges tokens itself.
 
+Loopback is no boundary either: every local user and process can connect to a listener. So
+`RESTACT_MCP_LISTEN` together with `RESTACT_MCP_FILE_ROOT` or a fallback bearer (`RESTACT_MCP_BEARER`
+or a `RESTACT_MCP_BEARER_<NAME>`) refuses to start unless `RESTACT_MCP_ALLOW_SHARED_LISTENER`
+acknowledges it, and an acknowledged start prints one `restact mcp: warning:` line naming the shared
+parts. This was chosen over a transport secret or a 0600 Unix socket for now: it adds no new
+credential to manage and leaves the per-client `Authorization` flow as it was. A listener with
+neither part, and stdio, are unchanged.
+
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
 `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely
@@ -680,7 +688,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
   authorizes (or rejects) whatever bearer arrives, the same as it always has.
 - **No axum middleware / pre-validated auth state.** The bridge reads the raw `Authorization` header
   verbatim and forwards it; it does not parse, validate, or cache anything about it (consistent with
-  "the bridge holds no authority of its own" — CLAUDE.md). An operator wanting request-level
+  that the bridge holds no authority beyond its configured token and file root). An operator wanting request-level
   authentication *of the MCP transport itself* (as opposed to the REST:ACT bearer it forwards) would
   need to add that at the axum layer themselves; restact-mcp doesn't opinion it.
 - **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
@@ -1399,10 +1407,11 @@ default open with their M2/M7 meaning:
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
+| `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 
 With a gate closed the tool is absent from `tools/list`, a gated argument is absent from the schema,
 and a call that names either anyway is `invalid_params`. The refusal is checked at call time too
-(`admin_tools::refusal`, `admin_tools::check_deploy_args`): a client that cached an older list, or
+(`admin_tools::refusal`, `admin_tools::check_deploy_args`, `admin_tools::check_get_blob_args`; `overwrite: false` stays accepted): a client that cached an older list, or
 guessed a name, gets the same answer. The registration tools additionally need the host's own
 feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list a tool the host
 cannot serve. `RESTACT_MCP_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
@@ -1649,7 +1658,10 @@ component (`""`, `.`). Then the disk is consulted:
 - **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
   (never created), and the target may never be a symlink (live, dangling, or pointing inside the
   root: a write never travels through a link), a directory or any non-regular file. An existing
-  file needs `overwrite: true`.
+  file needs `overwrite: true`, which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`: with it off,
+  `get_blob` stays listed and writes new files, `tools/list` omits `overwrite`, and `overwrite: true`
+  is `invalid_params` at call time (`check_get_blob_args`). A replaced file is written 0600; its
+  original mode (an exec bit) is not carried over.
 - **Landing.** The bytes go to a temp file in the target's directory (`O_EXCL|O_NOFOLLOW`, mode
   0600), the parent is re-verified, then the temp file is renamed into place (`overwrite`) or
   hard-linked (no `overwrite`, so a file that appeared since the check is never replaced). An
