@@ -1059,6 +1059,7 @@ mod tests {
             created_at_unix: 1_700_000_000,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         }
     }
 
@@ -1186,6 +1187,7 @@ mod tests {
                 created_at_unix: 1_700_000_000,
                 last_fired_unix: 1_700_000_000,
                 grant: None,
+                outcome: Default::default(),
             };
             pg.store.put_registration(&sched).expect("put schedule");
             let before: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")

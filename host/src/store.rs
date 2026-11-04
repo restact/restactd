@@ -1471,6 +1471,19 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Persist one firing's outcome (restact#1002) for `rec`, whose `outcome` already has it
+    /// applied. A store shared by several nodes overrides this to update only the outcome
+    /// columns, atomically and guarded by `started_at`, and never inserts a row; the default
+    /// rewrites the record.
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        _started_at: u64,
+        _outcome: &str,
+        _code: Option<&str>,
+    ) -> io::Result<()> {
+        self.put_registration(rec)
+    }
     /// All registration records, sorted by id (to rebuild the in-memory
     /// registries on startup).
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
@@ -1670,6 +1683,64 @@ pub struct RegistrationRecord {
     /// action). Absent for an ordinary registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The last firing outcome (restact#1002). Host-written only; a caller can never set it.
+    #[serde(default, skip_serializing_if = "RegOutcome::is_empty")]
+    pub outcome: RegOutcome,
+}
+
+/// What a registration's last firing did: the host-written, read-only record behind
+/// `lastOutcome` / `lastError` / `consecutiveFailures`. Holds the reserved code only, never a
+/// message. `at` is the start (claim) time of the newest firing applied, so a firing that finishes
+/// out of order never overwrites a newer one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegOutcome {
+    /// `"ok"`, `"error"` or `"skipped"`; `None` until the first firing is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// The reserved code of the last `error` or `skipped` outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Start time (unix seconds) of the firing behind `error_code`.
+    #[serde(default)]
+    pub error_at: u64,
+    /// Consecutive `error` outcomes; `ok` resets it and `skipped` leaves it.
+    #[serde(default)]
+    pub consecutive_failures: u64,
+    /// Start time (unix seconds) of the newest firing applied.
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl RegOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Apply one firing's outcome. Returns whether the PERSISTED record must change: the first
+    /// firing, any non-`ok`, and the first `ok` after a non-`ok` (an `ok` streak writes nothing).
+    /// A firing older than the newest applied one is ignored entirely. The start time always
+    /// advances in memory, so a later stale firing is still refused after an unwritten `ok`.
+    pub fn apply(&mut self, started_at: u64, outcome: &str, code: Option<&str>) -> bool {
+        if self.last.is_some() && started_at < self.at {
+            return false;
+        }
+        let write = match outcome {
+            "ok" => self.last.as_deref() != Some("ok"),
+            _ => true,
+        };
+        self.at = started_at;
+        match outcome {
+            "ok" => self.consecutive_failures = 0,
+            "error" => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
+            _ => {}
+        }
+        if outcome != "ok" {
+            self.error_code = code.map(str::to_string);
+            self.error_at = started_at;
+        }
+        self.last = Some(outcome.to_string());
+        write
+    }
 }
 
 /// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
@@ -5594,6 +5665,7 @@ mod tests {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         }
     }
 

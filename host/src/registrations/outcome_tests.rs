@@ -138,7 +138,10 @@ impl Fx {
     /// A wasm action at `route` whose `invoke` executes `unreachable` (a real trap) or returns ok.
     fn wasm_target(&self, route: &str, trap: bool) {
         let body = if trap { "unreachable" } else { "i32.const 0" };
+        // `realloc` hands out room at 1024, so the input the host copies in never lands on the result
+        // record at 0 (which has to stay zero for `invoke` to return `ok(empty)`).
         let wat = crate::link_at_deploy_tests::INVOKE_EXPORT
+            .replace(r#"(param i32 i32 i32 i32) (result i32) i32.const 0)"#, r#"(param i32 i32 i32 i32) (result i32) i32.const 1024)"#)
             .replace(r#"(func (export "invoke") (param i32 i32) (result i32) i32.const 0)"#, &format!(r#"(func (export "invoke") (param i32 i32) (result i32) {body})"#));
         let bytes = wat::parse_str(format!("(component {wat})")).expect("fixture is valid WAT");
         let opts = DeployOptions {
@@ -411,7 +414,7 @@ async fn a_read_gate_refusal_leaves_the_record_and_the_file_byte_identical() {
 
 #[tokio::test]
 async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_route() {
-    let mut fx = Fx::new();
+    let fx = Fx::new();
     let t = fx.target("post", false);
     for kind in ["schedule", "subscription"] {
         let mut body = json!({

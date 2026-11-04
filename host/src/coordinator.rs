@@ -671,6 +671,7 @@ mod tests {
             created_at_unix: 1,
             last_fired_unix: 100,
             grant: None,
+            outcome: Default::default(),
         };
         assert!(
             c.claim_schedule(&rec, 40).unwrap(),

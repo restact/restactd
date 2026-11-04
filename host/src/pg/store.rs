@@ -757,7 +757,13 @@ impl Store for PgStore {
         // seconds / intervals are small positive values).
         let interval = rec.interval_seconds.map(|i| i as i64);
         let last_fired = rec.last_fired_unix as i64;
-        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let mut record = serde_json::to_value(rec).map_err(to_io)?;
+        // The outcome lives in its own columns (migration 0012), written only by
+        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
+        // neither stale nor reset it.
+        if let Some(m) = record.as_object_mut() {
+            m.remove("outcome");
+        }
         self.backend.block(async move {
             // A subscription's cursor starts at the log head in the same transaction as the registration, so
             // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
@@ -796,19 +802,57 @@ impl Store for PgStore {
         })
     }
 
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        started_at: u64,
+        outcome: &str,
+        code: Option<&str>,
+    ) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let (id, outcome, code) = (rec.id.clone(), outcome.to_string(), code.map(str::to_string));
+        let at = started_at as i64;
+        self.backend.block(async move {
+            // One atomic statement from the node that won the claim: the streak is counted from
+            // the row (not this node's copy), an outcome older than the newest applied is
+            // refused by the WHERE, and a row deleted meanwhile matches nothing (no insert). An
+            // `ok` keeps the last error, as the in-memory record does.
+            sqlx::query(
+                "UPDATE registrations SET \
+                   consecutive_failures = CASE $2::text WHEN 'ok' THEN 0 \
+                     WHEN 'error' THEN consecutive_failures + 1 ELSE consecutive_failures END, \
+                   last_error_code = CASE WHEN $2::text = 'ok' THEN last_error_code ELSE $3::text END, \
+                   last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
+                   last_outcome = $2::text, last_outcome_at = $4::bigint \
+                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint)",
+            )
+            .bind(&id)
+            .bind(&outcome)
+            .bind(&code)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // Read the denormalized `last_fired_unix` column alongside the jsonb and let
             // it OVERRIDE the value embedded in the record: `claim_schedule` advances only
             // the column (review P-M6), so the column is authoritative on reload.
-            let rows: Vec<(serde_json::Value, i64)> =
-                sqlx::query_as("SELECT record, last_fired_unix FROM registrations ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
+            type Row = (serde_json::Value, i64, Option<String>, Option<String>, i64, i64, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT record, last_fired_unix, last_outcome, last_error_code, last_error_at, \
+                 consecutive_failures, last_outcome_at FROM registrations ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
-            for (v, last_fired) in rows {
+            for (v, last_fired, last, code, err_at, fails, at) in rows {
                 // B-3/m-5, 2026-09-24: a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
@@ -817,6 +861,13 @@ impl Store for PgStore {
                 let mut rec: RegistrationRecord =
                     serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "registration"))?;
                 rec.last_fired_unix = last_fired as u64;
+                rec.outcome = crate::store::RegOutcome {
+                    last,
+                    error_code: code,
+                    error_at: err_at.max(0) as u64,
+                    consecutive_failures: fails.max(0) as u64,
+                    at: at.max(0) as u64,
+                };
                 out.push(rec);
             }
             Ok(out)

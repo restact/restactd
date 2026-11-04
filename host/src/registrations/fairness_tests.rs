@@ -126,6 +126,7 @@ impl Fx {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         };
         self.st.regs.store.put_registration(&rec).expect("persist");
         self.st.regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());

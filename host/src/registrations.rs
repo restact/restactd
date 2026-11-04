@@ -181,7 +181,56 @@ fn record_json(rec: &RegistrationRecord) -> serde_json::Value {
     if rec.last_fired_unix > 0 {
         v["lastFiredAt"] = rec.last_fired_unix.into();
     }
+    render_outcome(rec, &mut v);
     v
+}
+
+/// The firing-outcome members of a registration's representation (restact#1002): `lastOutcome`,
+/// `lastError {code, at}`, `consecutiveFailures`, and, for a schedule only, the computed
+/// `nextFireAt`. All are host-written and read-only. This is the one place they are rendered.
+fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
+    let o = &rec.outcome;
+    if let Some(last) = &o.last {
+        v["lastOutcome"] = last.clone().into();
+        v["consecutiveFailures"] = o.consecutive_failures.into();
+        if let Some(code) = &o.error_code {
+            v["lastError"] = serde_json::json!({ "code": code, "at": o.error_at });
+        }
+    }
+    // Computed, never stored: a schedule that has fired is next due one interval after that.
+    if let (Some(i), true) = (rec.interval_seconds, rec.last_fired_unix > 0) {
+        v["nextFireAt"] = rec.last_fired_unix.saturating_add(i).into();
+    }
+}
+
+/// Record one firing's outcome on registration `id` (restact#1002): `outcome` is `ok`, `error` or
+/// `skipped`, `code` the reserved code of the latter two, and `started_at` the firing's start
+/// (claim) time, not its finish time. The pool can finish one owner's firings out of order, so an
+/// outcome older than the newest applied one is ignored. Writes the store only when the persisted
+/// record changes (see [`crate::store::RegOutcome::apply`]). A missing id is a no-op, never an
+/// insert; the live write lock is held across the store write, as DELETE holds it across its
+/// removal, so a deleted registration is never resurrected.
+pub(crate) fn record_outcome(
+    state: &Arc<AppState>,
+    id: &str,
+    started_at: u64,
+    outcome: &str,
+    code: Option<&str>,
+) {
+    let mut live = state.regs.live.write_safe();
+    let Some(cur) = live.get_mut(id) else { return };
+    let mut next = cur.clone();
+    let write = next.outcome.apply(started_at, outcome, code);
+    if write {
+        if let Err(e) = state.regs.store.record_registration_outcome(&next, started_at, outcome, code) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] its outcome could not be stored: {e}",
+                next.kind, next.id
+            );
+        }
+    }
+    *cur = next;
 }
 
 /// Shared registration validation: the target must resolve to a deployed
@@ -514,6 +563,7 @@ async fn create_registration(
         // immediately), so registering is never itself an invocation.
         last_fired_unix: now_unix(),
         grant,
+        outcome: Default::default(),
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
         // R3-I1: route through the same generic-body
@@ -731,11 +781,7 @@ pub(crate) async fn subscription_item(
 /// the quota gate refused the call, or a schedule was removed while this
 /// firing waited for its permit. None of those is a schedule/subscription
 /// OUTCOME, so no metric point at all.
-async fn fire(
-    state: &Arc<AppState>,
-    rec: &RegistrationRecord,
-    input: Vec<u8>,
-) -> Option<crate::telemetry::facade::ScheduleOutcome> {
+async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
     use crate::telemetry::facade::ScheduleOutcome;
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
     // follows a grant fires only while that grant is live, and -- a target is
@@ -760,7 +806,7 @@ async fn fire(
                 "[{} {}] not fired: its delegation no longer allows it",
                 rec.kind, rec.id
             );
-            return None;
+            return Fired::skipped("delegation-bound");
         }
     }
     let registrant = registrant_principal(&rec.owner);
@@ -773,7 +819,7 @@ async fn fire(
             "[{} {}] not fired: registrant '{}' over quota",
             rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
         );
-        return None;
+        return Fired::skipped("quota");
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
@@ -804,9 +850,10 @@ async fn fire(
     })
     .await;
     match res {
-        Ok(None) => None,
-        Ok(Some(Ok(_))) => Some(ScheduleOutcome::Ok),
-        Ok(Some(Err(e))) => {
+        Ok(None) => Fired { metric: None, record: None },
+        Ok(Some(Ok(_))) => Fired { metric: Some(ScheduleOutcome::Ok), record: Some(("ok", None)) },
+        Ok(Some(Err(err))) => {
+            let e = &err;
             // ADR-0100 D10 (guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
             // failing invocation's `e` can itself carry a guest-thrown raw
@@ -820,7 +867,10 @@ async fn fire(
                 "[{} {} -> {}] firing failed: {e}",
                 rec.kind, rec.id, target
             );
-            Some(ScheduleOutcome::VerbError)
+            Fired {
+                metric: Some(ScheduleOutcome::VerbError),
+                record: Some(("error", Some(crate::http_util::registration_error_code(err)))),
+            }
         }
         Err(e) => {
             tracing::error!(
@@ -828,7 +878,29 @@ async fn fire(
                 "[{} {}] firing task failed: {e}",
                 rec.kind, rec.id
             );
-            Some(ScheduleOutcome::TaskFailed)
+            Fired { metric: Some(ScheduleOutcome::TaskFailed), record: Some(("error", Some("internal"))) }
+        }
+    }
+}
+
+/// What one firing came to: the metric outcome (`None` when the target never ran) and the
+/// registration outcome to record (`None` when nothing is recorded: the target never ran because
+/// the registration was deleted while the firing waited, or its row could not be read).
+struct Fired {
+    metric: Option<crate::telemetry::facade::ScheduleOutcome>,
+    record: Option<(&'static str, Option<&'static str>)>,
+}
+
+impl Fired {
+    /// A firing skipped before the target ran: an outcome, but no metric point.
+    fn skipped(code: &'static str) -> Self {
+        Fired { metric: None, record: Some(("skipped", Some(code))) }
+    }
+
+    /// Record this firing on registration `id`, started at `started_at`.
+    fn record_on(&self, state: &Arc<AppState>, id: &str, started_at: u64) {
+        if let Some((outcome, code)) = self.record {
+            record_outcome(state, id, started_at, outcome, code);
         }
     }
 }
@@ -1076,9 +1148,10 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
         // after it, and removes the row and the entry this block wrote.
         let claim = {
             let mut live = state.regs.live.write_safe();
-            if !live.contains_key(&rec.id) {
-                continue;
-            }
+            // The sweep's snapshot predates this lock; the outcome is host-written and may have
+            // moved since, and the claim persists the whole record, so carry the live one.
+            let Some(cur) = live.get(&rec.id) else { continue };
+            rec.outcome = cur.outcome.clone();
             let r = state.coordinator.claim_schedule(&rec, prev);
             if matches!(r, Ok(true)) {
                 live.insert(rec.id.clone(), rec.clone());
@@ -1102,12 +1175,14 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                 let job: FiringJob = Box::pin(async move {
                     use tracing::Instrument as _;
                     let span = crate::telemetry::facade::schedule_fire_span();
-                    if let Some(outcome) = fire(&st, &job_rec, payload.to_string().into_bytes())
+                    let fired = fire(&st, &job_rec, payload.to_string().into_bytes())
                         .instrument(span)
-                        .await
-                    {
+                        .await;
+                    if let Some(outcome) = fired.metric {
                         crate::telemetry::facade::record_schedule_fired(outcome);
                     }
+                    // The firing's start is the sweep's claim time, not when it finished.
+                    fired.record_on(&st, &job_rec.id, now);
                 }
                 .with_current_subscriber());
                 slot.submit(job);
@@ -1260,14 +1335,16 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         });
         // ADR-0100 D4: `restact.subscription.deliver` is a ROOT span per delivery, opened
         // when the pool runs it. A delivery must never count as a schedule fire (ADR-0100
-        // review B5), so `fire()`'s outcome is discarded.
+        // review B5), so `fire()`'s metric outcome is discarded; its registration outcome is recorded.
         let (st, job_rec) = (state.clone(), rec.clone());
+        let started_at = now_unix();
         let job: FiringJob = Box::pin(async move {
             use tracing::Instrument as _;
             let span = crate::telemetry::facade::subscription_deliver_span();
-            let _outcome = fire(&st, &job_rec, payload.to_string().into_bytes())
+            let fired = fire(&st, &job_rec, payload.to_string().into_bytes())
                 .instrument(span)
                 .await;
+            fired.record_on(&st, &job_rec.id, started_at);
         }
         .with_current_subscriber());
         slot.submit(job);

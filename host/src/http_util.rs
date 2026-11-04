@@ -122,6 +122,48 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
     }
 }
 
+/// The `restact_code` values the draft's error table registers (plus `trap`). A registration
+/// records these as they are.
+const REGISTERED_CODES: &[&str] = &[
+    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
+    "not-declared", "forbidden", "forbidden-side-effect", "invalid-call-graph", "unauthorized",
+    "unsupported-feature", "unsupported-consistency", "conflict", "precondition-failed",
+    "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
+    "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
+    "invalid-source", "invalid-input", "delegation-bound", "trap",
+];
+
+/// Host-side failure codes that are not registered: a registration records them as `internal`.
+const HOST_SIDE_CODES: &[&str] = &[
+    "internal", "store-error", "unavailable", "egress-denied", "egress-connector-ungoverned",
+    "egress-not-allowed", "egress-blocked-address", "secret-not-declared", "secret-not-bound",
+    "secret-not-mount", "secret-denied", "secret-too-short", "placeholder-in-caller-data",
+    "egress-connector-invalid", "connector-birth-ungoverned", "connector-typed-not-http",
+    "egress-method-refused", "splice-slot-conflict", "splice-body-not-json", "egress-busy",
+    "egress-bounds-exceeded", "egress-redirect-refused", "egress-upstream-error",
+    "secret-unresolvable", "secret-not-utf8", "egress-unavailable-in-worker",
+    "mediated-egress-unavailable", "typed-call-unavailable-under-isolation", "budget-unconfigured",
+    "llm-provider-unsupported", "connector-kind-mismatch", "llm-model-not-allowed",
+    "llm-request-too-large", "llm-calls-exceeded", "llm-upstream-error", "budget-ungoverned",
+    "budget-exhausted",
+];
+
+/// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
+/// after [`invoke_error_parts`]: a registered code stays as it is; a known host-side failure
+/// becomes `internal`; anything else arose in the verb (a guest's own code, `script-runtime`,
+/// `script-frame`) and becomes `application-error`. Only these fixed strings are ever returned,
+/// so no guest-chosen text can reach a stored record.
+pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
+    let (_, code, _detail) = invoke_error_parts(e);
+    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+        c
+    } else if HOST_SIDE_CODES.contains(&code.as_str()) {
+        "internal"
+    } else {
+        "application-error"
+    }
+}
+
 /// HTTP status for a reserved `restact_code`, reachable from the sibling modules
 /// that mint their own codes rather than an `InvokeError` — today
 /// `egress::EgressError::status` (ADR-0094 D9), so the mediated call's refusals
@@ -579,6 +621,45 @@ mod tests {
             detail: "clash".into(),
         });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::CONFLICT, "conflict", "clash"));
+    }
+
+    #[test]
+    fn registration_error_code_is_reserved_or_application_error() {
+        assert_eq!(registration_error_code(InvokeError::Trap("x".into())), "trap");
+        assert_eq!(registration_error_code(InvokeError::Timeout), "timeout");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "quota".into(), message: "m".into() }), "quota");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }), "application-error");
+        assert_eq!(
+            registration_error_code(InvokeError::Remote { status: 422, code: "sold-out".into(), detail: "d".into() }),
+            "application-error"
+        );
+        assert_eq!(registration_error_code(InvokeError::Refused { code: "store-error".into(), detail: "d".into() }), "internal");
+        for code in ["script-runtime", "script-frame", "totally-made-up"] {
+            assert_eq!(
+                registration_error_code(InvokeError::Remote { status: 500, code: code.into(), detail: "d".into() }),
+                "application-error",
+                "{code}"
+            );
+        }
+        for code in ["unavailable", "egress-denied", "secret-denied", "llm-upstream-error"] {
+            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "internal", "{code}");
+        }
+        assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "internal");
+        assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
+        // Every variant the host mints on its own lands in the vocabulary.
+        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None };
+        for e in [
+            InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
+            InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,
+            InvokeError::MethodMismatch(VerbKind::Function), InvokeError::Unauthorized,
+            InvokeError::Forbidden("f".into()), InvokeError::PropertyFinal("p".into()),
+            InvokeError::PreconditionFailed("p".into()), InvokeError::Quota(hit()),
+            InvokeError::TooLarge("t".into()), InvokeError::FunctionSideEffect("s".into()),
+            ] {
+            let name = format!("{e:?}");
+            assert_ne!(registration_error_code(e), "application-error", "{name} is a host code");
+        }
     }
 
     #[test]
