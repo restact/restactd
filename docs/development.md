@@ -38,9 +38,11 @@ Makefile). Clippy with `-D warnings` is the enforced style gate.
 ### How long `make ci` takes
 
 As a rough guide, on a machine with six CPUs and a warm build directory, the parts of `make ci` take:
-1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for restactd's own
+1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, about 5 for restactd's own
 suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for cargo-deny and
-the secrets scan, and under 1 for the plugin lint. That is about 10 to 18 minutes on an unchanged
+the secrets scan, and under 1 for the plugin lint. (`host-tests` runs the integration binaries
+concurrently under cargo-nextest; on CI's 8-CPU pod that cut the step from 9 minutes to 7.)
+That is about 9 to 17 minutes on an unchanged
 tree, and about 25 after a change to the host crate, which rebuilds the test binaries. From a cold
 build directory, expect about 30 minutes. A machine with fewer cores, including a standard
 GitHub-hosted runner, takes longer. `make suites`, the black-box suites, add about 35 minutes on
