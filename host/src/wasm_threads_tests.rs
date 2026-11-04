@@ -1,8 +1,9 @@
 //! restact#1041: the engine pins the threads proposal off. A core module that declares a `shared`
 //! memory or uses an atomic instruction fails validation at deploy as `invalid-component`, on the
-//! pooling allocator and on the on-demand fallback alike. Without the pin, a shared memory is
-//! refused only at instantiation on the pool, and on the on-demand allocator its growth bypasses
-//! the verb's ResourceLimiter.
+//! pooling allocator and on the on-demand fallback alike. Without the pin, the pool refused a shared
+//! memory for its own reasons, but the on-demand allocator accepted it, and its growth bypassed the
+//! verb's ResourceLimiter. Each refusal must be a parse failure, so the pool's own check can't pass
+//! for the pin.
 //!
 //! Run with `cargo test -p restactd --lib wasm_threads`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -62,7 +63,10 @@ fn assert_refused(what: &str, module: &str) {
         let r = exec.deploy("threads:probe", &verb_with(module), opts());
         match r {
             Err(DeployError::InvalidComponent(m)) => {
-                assert!(!m.is_empty(), "{alloc}: {what}: refusal carries a message");
+                assert!(
+                    m.contains("failed to parse") || m.contains("failed to compile"),
+                    "{alloc}: {what}: the refusal must come from validation, not the allocator: {m}"
+                );
             }
             Err(other) => panic!("{alloc}: {what}: expected InvalidComponent, got {other:?}"),
             Ok(_) => panic!("{alloc}: {what}: must be refused at deploy, was accepted"),

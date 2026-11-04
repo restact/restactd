@@ -248,7 +248,6 @@ mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 #[cfg(test)]
-#[path = "wasm_threads_tests.rs"]
 mod wasm_threads_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]

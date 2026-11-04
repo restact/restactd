@@ -67,6 +67,6 @@ change this host's accepted surface.
   defaults. If a later review wants a fully-enumerated allowlist instead, that is an extension of
   this decision, not a reversal.
 
-## Amendment (2026-11-04): the threads proposal is pinned off
+## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
 
-Amended 2026-11-04, accepted by Chris Byrd: the threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
+Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
