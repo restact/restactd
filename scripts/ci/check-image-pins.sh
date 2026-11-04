@@ -8,7 +8,7 @@
 # container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
 # image argument of `docker run`/`docker pull`, `*_IMAGE ?=`/`:=`/`=` assignments, the BuildKit image of a
 # `--driver-opt image=` / `driver-opts: image=`, and any other `name[:tag]@sha256:<digest>` token), and docs/**/*.md
-# (`name[:tag]@sha256:<digest>` tokens only). A
+# (`name:tag@sha256:<digest>` tokens only, outside URLs). A
 # `${VAR:-default}` ref is checked by its default. One name:tag must carry one digest everywhere.
 # Tracking (restact#1077): when ROOT has .github/dependabot.yml, every ref must equal, tag AND digest, a
 # ref Dependabot bumps: a literal FROM in a Dockerfile in a `docker` entry's directory, or a literal
@@ -118,14 +118,20 @@ def compose(rel, text):
         for m in re.finditer(r"[{,]\s*image:\s*([^\s,}]+)", line):
             check(rel, n, m.group(1))
 
-def pinned_tokens(rel, n, line):
+def pinned_tokens(rel, n, line, prose=False):
     """Every digest-pinned ref on the line, whatever holds it (`SKOPEO=...`, `export X=...`, `${X:-...}`, a second
-    image on a line, a Markdown code span), so each pin is held to the tracking rule."""
+    image on a line, a Markdown code span), so each pin is held to the tracking rule. The walk back takes in `$`,
+    braces and parentheses, so a ref built from a variable (`${REG}/x`, `x:${TAG}`) keeps check()'s `$` exemption,
+    and only a `${VAR:-` / `${VAR-` default prefix is cut. In prose (docs) a ref without a tag, or inside a URL,
+    is left alone: `cosign verify name@sha256:...` names an image, not a copy of a pin."""
     for m in re.finditer(r"@sha256:[0-9a-f]{64}", line):
         j = m.start()
-        while j > 0 and re.match(r"[\w./:-]", line[j - 1]):
+        while j > 0 and re.match(r"[\w./:${}()-]", line[j - 1]):
             j -= 1
-        check(rel, n, line[j:m.start()].rsplit(":-", 1)[-1].lstrip("-") + m.group(0))
+        tok = re.sub(r"^.*\$\{[A-Za-z_][A-Za-z0-9_]*:?-", "", line[j:m.start()]).lstrip("-") + m.group(0)
+        if prose and ("://" in tok or not PIN.match(tok)):
+            continue
+        check(rel, n, tok)
 
 def shellish(rel, text):
     for n, line in logical_lines(text):
@@ -182,7 +188,7 @@ for d, dirs, files in os.walk(root):
             # Docs: only digest-pinned refs (an operator copies them); unpinned example commands are prose.
             for n, line in enumerate(text.splitlines(), 1):
                 if MARK not in line:
-                    pinned_tokens(rel, n, line)
+                    pinned_tokens(rel, n, line, prose=True)
 
 for nametag, ds in sorted(digests.items()):
     if len(ds) > 1:

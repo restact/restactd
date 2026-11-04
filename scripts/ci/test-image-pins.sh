@@ -208,6 +208,12 @@ mk; trk "$D"; mkdir -p "$D/docs"; printf 'Run `docker run moby/buildkit:v0.34.1@
 verdict fail "tracked: a stale pinned copy in docs (unpinned doc examples are not refs)" "docs/x.md:1: moby/buildkit:v0.34.1"
 mk; trk "$D"; mkdir -p "$D/docs"; printf 'Run `docker run restactd` or `docker pull moby/buildkit`.\n' > "$D/docs/x.md"; run "$D"
 verdict pass "docs: unpinned example commands are prose" ""
+mk; trk "$D"; printf 'BUILDKIT_IMAGE=${REG}/moby/buildkit:v0.35.0@%s\ndocker run "$(MIRROR)/x:1@%s"\nX=img:${TAG}@%s\n' "$DG3" "$DG" "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict pass "tracked: a ref built from a variable (registry, tag) stays exempt" ""
+mk; trk "$D"; printf 'B="${B-moby/buildkit:v0.34.1@%s}"\n' "$DG" > "$D/scripts/s.sh"; run "$D"
+verdict fail "tracked: a stale copy as a \${VAR-default} is named whole" "scripts/s.sh:1: moby/buildkit:v0.34.1 is"
+mk; trk "$D"; mkdir -p "$D/docs"; printf 'cosign verify ghcr.io/x/y@%s\nsee https://example.test/x:1@%s\n' "$DG" "$DG" > "$D/docs/x.md"; run "$D"
+verdict pass "docs: a digest-only ref or a URL is prose, not a copy" ""
 mk; mkdir -p "$D/.github"; printf 'version: 2\nupdates:\n  - "docker"\n' > "$D/.github/dependabot.yml"; run "$D"
 verdict fail "tracked: a malformed dependabot.yml fails with a message" "dependabot.yml"
 
