@@ -1609,6 +1609,92 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    // Binary object values (feature `binary-values`, registry feature-tokens.md): a non-JSON `PUT
+    // /v1/<obj>` stores the body, and a `GET` serves the bytes with the stored content type and an
+    // entity tag. The payload is deliberately not UTF-8 and not JSON. The `If-None-Match` -> 304
+    // and tag-changes-on-overwrite checks rest on RFC 9110 13.1.2 / 8.8.3 applied to that tag
+    // (the tag is content-addressed, so different bytes cannot share one).
+    const BIN_A: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0xc0, 0x00];
+    const BIN_B: &[u8] = &[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff, 0xfe];
+    fn bin_path(tag: &str) -> String {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("/v1/conf-bin/{tag}-{}-{uniq}", std::process::id())
+    }
+    fn bin_put(c: &Client, path: &str, ctype: &str, body: &[u8]) -> Result<(), String> {
+        status(&c.send("PUT", path, &[("content-type", ctype)], Some(body))?, 204)
+    }
+    r.run("OPT/BINARY-01", "§Object data (binary values)", Optional("binary-values"), |c| {
+        let path = bin_path("rt");
+        let checked = (|| {
+            bin_put(c, &path, "image/png", BIN_A)?;
+            let got = c.send("GET", &path, &[], None)?;
+            status(&got, 200)?;
+            if got.body_bytes != BIN_A {
+                return Err(format!("GET did not return the stored bytes: {:?}", got.body_bytes));
+            }
+            let ct = got.ctype.clone().unwrap_or_default();
+            if !ct.to_ascii_lowercase().starts_with("image/png") {
+                return Err(format!("GET Content-Type is '{ct}', wanted image/png"));
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+    r.run("OPT/BINARY-02", "§Object data (binary values)", Optional("binary-values"), |c| {
+        let path = bin_path("etag");
+        let checked = (|| {
+            bin_put(c, &path, "application/octet-stream", BIN_A)?;
+            let got = c.send("GET", &path, &[], None)?;
+            status(&got, 200)?;
+            let etag = got.etag.ok_or("a binary GET carries no ETag")?;
+            let cond = c.send("GET", &path, &[("if-none-match", &etag)], None)?;
+            status(&cond, 304)?;
+            if !cond.body_bytes.is_empty() {
+                return Err("a 304 carried a body".into());
+            }
+            // A tag that does not match must not 304.
+            let miss = c.send("GET", &path, &[("if-none-match", "\"conf-not-the-tag\"")], None)?;
+            status(&miss, 200)?;
+            if miss.body_bytes != BIN_A {
+                return Err("a non-matching If-None-Match did not return the bytes".into());
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+    r.run("OPT/BINARY-03", "§Object data (binary values)", Optional("binary-values"), |c| {
+        let path = bin_path("over");
+        let checked = (|| {
+            bin_put(c, &path, "image/png", BIN_A)?;
+            let first = c.send("GET", &path, &[], None)?;
+            status(&first, 200)?;
+            let old_tag = first.etag.ok_or("no ETag before the overwrite")?;
+            bin_put(c, &path, "application/octet-stream", BIN_B)?;
+            let second = c.send("GET", &path, &[], None)?;
+            status(&second, 200)?;
+            if second.body_bytes != BIN_B {
+                return Err(format!("GET after overwrite returned {:?}", second.body_bytes));
+            }
+            let new_tag = second.etag.clone().ok_or("no ETag after the overwrite")?;
+            if new_tag == old_tag {
+                return Err("an overwrite with different bytes kept the same ETag".into());
+            }
+            let ct = second.ctype.clone().unwrap_or_default();
+            if !ct.to_ascii_lowercase().starts_with("application/octet-stream") {
+                return Err(format!("Content-Type after overwrite is '{ct}'"));
+            }
+            // The superseded tag no longer validates.
+            status(&c.send("GET", &path, &[("if-none-match", &old_tag)], None)?, 200)
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+
     // Atomic conditional writes (draft §Consistency, ADR-0061): a server advertising
     // `atomic-conditional` guarantees a single-resource `If-Match` check-and-write is
     // one atomic compare-and-swap. Observable single-writer guarantees: a matching
