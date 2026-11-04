@@ -1829,7 +1829,7 @@ pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 ///
 /// The tally only ever grows, and `memory_grow_failed` / `table_grow_failed` are deliberately not
 /// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
-/// delta, a memory past its own maximum), so backing out "the last approved grow" would let a guest
+/// delta, a memory growth the engine refuses before asking), so backing out "the last approved grow" would let a guest
 /// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
 /// an approved grow fails only past the guest's own declared maximum.
 #[derive(Default)]
