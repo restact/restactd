@@ -718,6 +718,7 @@ impl EventBus {
     /// (`delete_pre_attrs` is `#[serde(skip)]`): it is consulted by a subtree
     /// delivery's per-connection read-gate at render time (`lib.rs`), never
     /// persisted, and never reaches the wire.
+    #[cfg(test)]
     pub fn publish_delete(
         &self,
         topic: &str,
@@ -1044,6 +1045,7 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
 /// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
 /// reserved, so a verb cannot forge a boundary. In seq order, the LAST boundary decides: an `onCreate` keeps
 /// itself and everything after it; an `onDelete` drops itself and everything before it; no boundary keeps all.
+#[cfg(test)]
 pub fn current_incarnation(events: &[Event]) -> &[Event] {
     &events[current_incarnation_start(events)..]
 }
