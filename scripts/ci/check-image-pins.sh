@@ -29,7 +29,11 @@
 # carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
 # and scripts/ci/test-image-pins.sh (the self-test's own probes). Anything else it cannot resolve is a finding.
 # Accepted residuals (deliberate obfuscation a line scanner cannot see): `echo "docker pull x:1" | sh`, ANSI-C
-# quoting (`$'...'`), and `d=docker; $d pull x:1`.
+# quoting (`$'...'`), and `d=docker; $d pull x:1`, `${DOCKER:-docker} run x:1` and `"docker" run x:1`.
+# Also accepted: a scalar variable before the image (`$FLAGS`, `$(FLAGS)`, `${{ matrix.f }}`) is exempt like the image
+# itself; `RUST_IMAGE="$(docker pull -q rust:1)"` and `export PG_IMAGE=postgres:16` (only a bare `*_IMAGE` assignment
+# is checked); a comment ending in `\` folds the next line (right for make, not for sh). Refused though pinned:
+# `--env-file <(env) img@digest` (fails closed).
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
@@ -59,7 +63,7 @@ ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "-c", "--name"
             "--gpus", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period",
             "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip",
             "--log-opt", "--mac-address", "--memory-reservation", "--memory-swap", "--memory-swappiness",
-            "--network-alias", "--net-alias", "--oom-score-adj", "--pids-limit", "--runtime", "--stop-timeout",
+            "--network-alias", "--net-alias", "--dns-opt", "--oom-score-adj", "--pids-limit", "--runtime", "--stop-timeout",
             "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from",
             "--kernel-memory", "--cpu-count", "--cpu-percent", "--io-maxbandwidth", "--io-maxiops"}
 GLOBAL_OPTS = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
@@ -231,6 +235,7 @@ def compose(rel, text):
         bad.append(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
         return
     accounted, seen = set(), set()
+    folded = compose_folded[rel] = []
     def marked(*nodes):
         return any(MARK in lines[x.start_mark.line] for x in nodes if x.start_mark.line < len(lines))
     def walk(node):
@@ -247,6 +252,10 @@ def compose(rel, text):
                     if isinstance(v, yaml.ScalarNode) and not marked(k, v):
                         if k.value in ("image", "container") or (k.value == "uses" and v.value.startswith("docker://")):
                             check(rel, v.start_mark.line + 1, v.value)
+                    if k.value == "run" and isinstance(v, yaml.ScalarNode) and v.style != "|" \
+                            and (v.end_mark.line > v.start_mark.line or v.style in ("'", '"')) \
+                            and not any(MARK in lines[j] for j in range(v.start_mark.line, min(v.end_mark.line + 1, len(lines)))):
+                        folded.append((v.value, v.start_mark.line))  # YAML folds or unquotes it before the shell sees it
                 walk(v)
         elif isinstance(node, yaml.SequenceNode):
             for v in node.value:
@@ -264,6 +273,7 @@ def compose(rel, text):
         for m in IMG_FLOW.finditer(line):
             check(rel, n, m.group(1))
 
+compose_folded = {}  # rel -> [(parsed run: value, start line)] of YAML-folded or quoted run: scalars
 CONTROL = {";", "&&", "||", "|", "&", ";;", "|&", ")"}
 
 def is_redir(t):
@@ -287,8 +297,13 @@ def shell_tokens(tail):
             continue
     return None
 
-def shellish(rel, text):
+# A word that expands to a list of words (options), never to the one image: "$@", "${a[@]}", ${X:+--flag v}.
+LISTISH = re.compile(r"\$(?:[@*]|\{[@*]|\{[A-Za-z_]\w*\[[@*]\]|\{[A-Za-z_]\w*:?\+-)")
+SHORT_VAL = {"-a", "-c", "-e", "-h", "-l", "-m", "-p", "-u", "-v", "-w"}
+
+def shellish(rel, text, offset=0):
     for n, line in logical_lines(text):
+        n += offset
         s = line.strip()
         if s.startswith("#") or MARK in line:
             continue
@@ -299,7 +314,7 @@ def shellish(rel, text):
         # block-scalar line `image=REF` under driver-opts.
         for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
             check(rel, n, m.group(1))
-        for m in re.finditer(r"(?<![\w-])docker\s+", line):  # every invocation on the line, not only the first
+        for m in re.finditer(r"(?<!\w)(?<!\w-)docker\s+", line):  # every invocation on the line, not only the first
             # Prose inside a string that echo or printf opened is not a command.
             if ECHOED.search(line[:m.start()]):
                 continue
@@ -325,6 +340,15 @@ def shellish(rel, text):
                     i += 2; continue
                 if t.isdigit() and i + 1 < len(toks) and is_redir(toks[i + 1]):  # 2>/dev/null
                     i += 3; continue
+                if LISTISH.match(t):  # skip it (and the rest of a ${...} the lexer split at a space)
+                    depth = t.count("{") - t.count("}")
+                    i += 1
+                    while depth > 0 and i < len(toks) and toks[i] is not None:
+                        depth += toks[i].count("{") - toks[i].count("}"); i += 1
+                    continue
+                if re.fullmatch(r"-[A-Za-z]{2,}", t):  # a pflag cluster: the first value-taking letter takes the rest or the next word
+                    k = next((k for k, ch in enumerate(t[1:]) if "-" + ch in SHORT_VAL and "-" + ch in opts), None)
+                    i += 2 if k == len(t) - 2 else 1; continue
                 if t.startswith("-"):
                     i += 2 if (t in opts) else 1; continue
                 check(rel, n, t.rstrip(")`;\"'"))
@@ -345,6 +369,8 @@ def scan(rel, text):
         scanned.add(os.path.realpath(os.path.join(root, rel)))
         compose(rel, text)
         shellish(rel, text)
+        for val, off in compose_folded.get(rel, []):
+            shellish(rel, val, off)
     elif f == "Makefile":
         shellish(rel, text)
     elif f.endswith(".sh") and (rel.startswith("scripts" + os.sep) or rel.startswith("plugins" + os.sep)):
@@ -392,6 +418,8 @@ while queue:
             before = len(local_uses)
             try:
                 compose(rel, text); shellish(rel, text)
+                for val, off in compose_folded.get(rel, []):
+                    shellish(rel, val, off)
             except (RecursionError, MemoryError):
                 bad.append(f"{rel}: refused (nesting or size beyond what the guard will parse)")
             queue.extend(local_uses[before:])
@@ -401,7 +429,7 @@ for nametag, ds in sorted(digests.items()):
         bad.append(f"{nametag}: {len(ds)} different digests (" + ", ".join(f"{w} {d[:19]}" for d, w in ds.items()) + ")")
 
 if bad:
-    print("\n".join(bad))
+    print("\n".join(dict.fromkeys(bad)))
     print("check-image-pins: pin each external image as name:tag@sha256:<digest>.", file=sys.stderr)
     sys.exit(1)
 print("check-image-pins: ok")

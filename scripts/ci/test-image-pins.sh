@@ -386,6 +386,36 @@ script_ pass "docker run --rm ; (no image) reports nothing for the operator" "" 
 # The finding prints the image without a trailing quote, paren or backtick.
 script_ fail 'CID="$(docker create postgres:16)" is reported as postgres:16, not postgres:16)"' "postgres:16" 'CID="$(docker create postgres:16)"'
 
+# Round 5: an option word, a list-valued expansion or a flag cluster before the image must not hide it.
+script_ fail 'image-boot-smoke shape: ${EX[@]+"${EX[@]}"} "$@" <literal image>' "ghcr.io/stackumi/restactd:latest" 'docker run --rm ${EX[@]+"${EX[@]}"} "$@" ghcr.io/stackumi/restactd:latest --version'
+script_ fail 'docker run "${args[@]}" postgres:16'          "postgres:16" 'docker run "${args[@]}" postgres:16 true'
+script_ fail 'docker run --rm "$@" alpine:3'                "alpine:3"    'docker run --rm "$@" alpine:3'
+script_ fail 'docker run --rm ${PLATFORM:+--platform "$PLATFORM"} rust:1' "rust:1" 'docker run --rm ${PLATFORM:+--platform "$PLATFORM"} rust:1 true'
+script_ fail 'docker run -e A=1 ${GPU:+--gpus all} alpine:3' "alpine:3"   'docker run --rm -e A=1 ${GPU:+--gpus all} alpine:3'
+script_ fail 'docker run -dp "$PG_PORT:5432" postgres:16'   "postgres:16" 'docker run -dp "$PG_PORT:5432" postgres:16'
+script_ fail 'docker run -dv "$PWD:/src" alpine:3 ls'       "alpine:3"    'docker run -dv "$PWD:/src" alpine:3 ls'
+script_ fail 'docker run -itv "$PWD:/w" alpine:3 sh'        "alpine:3"    'docker run -itv "$PWD:/w" alpine:3 sh'
+script_ fail 'docker run --dns-opt "$O" alpine:3'           "alpine:3"    'docker run --dns-opt "$O" alpine:3'
+script_ pass 'docker run -dp 5432:5432 <pinned>'            ""            "docker run -dp 5432:5432 postgres:16@$DG"
+script_ pass 'docker run --rm "${args[@]}" "$IMG" true'     ""            'docker run --rm "${args[@]}" "$IMG" true'
+# Makefile recipe prefixes (-, @) are not part of the word `docker`.
+mkf_() { mk; printf '%s\n' "$4" > "$D/Makefile"; run "$D"; verdict "$1" "$2" "$3"; }
+mkf_ fail 'Makefile -docker pull'    "alpine:3" "$(printf 'x:\n\t-docker pull alpine:3')"
+mkf_ fail 'Makefile @docker pull'    "alpine:3" "$(printf 'x:\n\t@docker pull alpine:3')"
+mkf_ fail 'Makefile -@docker pull'   "alpine:3" "$(printf 'x:\n\t-@docker pull alpine:3')"
+mkf_ fail 'Makefile @-docker pull'   "alpine:3" "$(printf 'x:\n\t@-docker pull alpine:3')"
+mkf_ pass 'Makefile -docker rm -f'   ""         "$(printf 'x:\n\t-docker rm -f c')"
+script_ pass 'nvidia-docker run is not docker' "" 'nvidia-docker run alpine:3'
+# A YAML-folded or quoted run: is the command after YAML joins or unquotes it.
+wf_ fail 'run: >- folded docker run'  "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >-\n          docker run --rm\n          postgres:16 true')"
+wf_ fail 'run: > folded docker run'   "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >\n          docker run --rm\n          postgres:16 true')"
+wf_ fail 'double-quoted multi-line run:' "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: "docker run --rm\n          postgres:16 true"')"
+wf_ fail 'plain multi-line run:'      "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm\n          postgres:16 true')"
+wf_ pass 'run: >- with a pinned image' "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >-\n          docker run --rm\n          postgres:16@%s true' "$DG")"
+wf_ pass 'run: >- carrying the marker' "" "$(printf 'jobs:\n  j:\n    steps:\n      - run: >-\n          docker run --rm # image-pin: local\n          postgres:16 true')"
+# A backtick closes a substitution: the old rstrip(")") reported `postgres:16@dg` with its backtick.
+script_ pass 'X=`docker create <pinned>` (backtick after the image)' "" "X=\`docker create postgres:16@\$DG\`"
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \
