@@ -424,7 +424,10 @@ async fn listen_with_an_explicit_bearer_still_lends_it_to_header_less_clients() 
     let reqs = bounded(listen_run(
         &work,
         &[],
-        &[("RESTACT_MCP_BEARER", EXPLICIT)],
+        &[
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+            ("RESTACT_MCP_ALLOW_SHARED_LISTENER", "1"),
+        ],
         &host,
     ))
     .await;

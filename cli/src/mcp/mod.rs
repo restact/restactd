@@ -246,6 +246,14 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
                     config::ALLOW_NONLOOPBACK_VAR
                 );
             }
+            if !config.shared_listener.is_empty() {
+                eprintln!(
+                    "restact mcp: warning: this listener shares {} with every local user and \
+                     process because {} is set",
+                    config.shared_listener.join(", "),
+                    config::ALLOW_SHARED_LISTENER_VAR
+                );
+            }
             eprintln!("restact mcp: serving MCP over Streamable HTTP at http://{addr}/mcp");
             transport::serve(
                 addr,
