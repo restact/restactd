@@ -367,6 +367,22 @@ if [ -n "$opid" ]; then
   cb=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
   ca=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
   { [ "$cb" = "404" ] && [ "$ca" = "200" ]; } && ok "op_cancel on B is owner-scoped cross-node (bob 404, alice 200)" || bad "op_cancel cross-node: bob=$cb (want 404) alice=$ca (want 200)"
+  # #1025: a cancelled op's stored error is the same full problem value the in-memory backend
+  # stores (problem_value(200, "cancelled", ...)). Test 4's op has long settled, and a cancel
+  # leaves a done op alone, so seed an in-flight row with the same owner, cancel it on B and
+  # read the shared row back.
+  cseed="op-0-cancelseed"
+  pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null   # a row left by an aborted run would already be done
+  pg_sql "INSERT INTO operations (id, owner, done, created_at) SELECT '$cseed', owner, false, extract(epoch from now())::bigint FROM operations WHERE id='$opid'" >/dev/null
+  cc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$cseed")
+  [ "$cc" = "200" ] && ok "alice cancels the seeded in-flight op on B (200)" || bad "cancel of the seeded in-flight op on B: $cc (want 200)"
+  cerr=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations/$cseed" | python3 -c '
+import sys, json
+e = json.load(sys.stdin).get("error") or {}
+print(",".join(sorted(e)), e.get("type"), e.get("title"), e.get("status"), e.get("detail"), e.get("restact_code"))' 2>/dev/null)
+  cwant="detail,restact_code,restact_verb,status,title,type about:blank OK 200 operation cancellation requested cancelled"
+  [ "$cerr" = "$cwant" ] && ok "cancelled op error on B carries the full problem members" || bad "cancelled op error shape on B: '$cerr' (want '$cwant')"
+  pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null
 else
   bad "async op LIST/CANCEL: no op id captured in test 4"
 fi
@@ -1511,6 +1527,47 @@ fi
     stop_hosts
   done
 }
+
+# ============================================================================
+# Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
+# bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
+# (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
+# script verb's get-bytes-at.
+say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
+truncate_all
+start_two || exit 2
+printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
+p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+[ "$c" = 204 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 204)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+[ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
+p999_js=
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+    "$A/v1/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && { p999_js=1; ok "P: deploy tools:p999 ($c)"; } || bad "P: deploy tools:p999: HTTP $c (want 201)"
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
+p999_read() { # <tag> <want>
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+  [ "$c" = "$2" ] && ok "P: $1: GET ($c)" || bad "P: $1: GET HTTP $c (want $2)"
+  if [ -n "$p999_js" ]; then
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/v1/tools:p999")
+    [ "$c" = "$2" ] && ok "P: $1: script get-bytes-at ($c)" || bad "P: $1: script get-bytes-at HTTP $c (want $2)"
+  fi
+}
+n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
+case "$n" in "UPDATE 1") ok "P: the blob row's bytes replaced" ;; *) bad "P: could not damage the blob row: $n" ;; esac
+p999_read "corrupt row (bytes do not hash to the key)" 500
+n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
+case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not delete the blob row: $n" ;; esac
+p999_read "deleted row (dangling ref)" 500
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
+[ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
+rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+stop_hosts
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"

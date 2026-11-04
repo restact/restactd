@@ -181,10 +181,10 @@ override it with the names clients use.
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)
-make docker-run                      # -p 127.0.0.1:8080:8080 (loopback; PORT=0.0.0.0:8080 exposes it), persisting to the `restact-data` volume
+make docker-run                      # -p 127.0.0.1:8080:8080 (loopback only; with no authentication a wider PORT is refused at boot), persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restactd:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restactd:dev
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 

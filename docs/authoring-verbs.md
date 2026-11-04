@@ -188,7 +188,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `object::get_bytes()`. Because a verb's output is already binary, this suits read-time media
   transforms: an `avatar:get` accessor reads the stored image, transforms it and returns the new
   bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
-  a quarter of the script heap (6 MiB).
+  a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
+  or corrupt blob reference with `500`; neither reads as `None`.
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition

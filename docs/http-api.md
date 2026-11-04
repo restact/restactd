@@ -175,6 +175,13 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
   `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
   merge), not a blob.
+- A store error while reading a binary value is never a `404`. An error reading the object's
+  attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
+  read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
+  check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
+  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
+  with the same status instead of returning no value.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
@@ -557,7 +564,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
 | `429` | quota / rate / fuel budget exhausted |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
@@ -683,6 +690,8 @@ DELETE /operations/{id}      # cancel
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
 absent from the listing). The listing is unpaginated by design — the table is bounded and
 owner-filtered (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
+`status` `200` ([Errors](reference/errors.md)).
 
 On a host with authentication configured an anonymous caller has no operations: its
 `Prefer: respond-async` is ignored (the action runs synchronously), `GET /operations` is empty,
