@@ -3,9 +3,9 @@ status: accepted
 amends: [41, 93]
 summary: >-
   Every request's Host must be localhost, 127.0.0.1, [::1] or a name in RESTACT_ALLOWED_HOSTS; a
-  non-loopback bind without that variable refuses to start. Unsafe methods, and every /mcp request,
-  refuse a browser cross-origin request unless its origin is listed in RESTACT_CORS_ALLOW_ORIGIN, or CORS
-  is * and the request needed a preflight.
+  non-loopback bind refuses to start without that variable, or with no authentication unless
+  RESTACT_ALLOW_UNAUTHENTICATED_BIND is set. Unsafe methods and /mcp refuse a browser cross-origin
+  request unless RESTACT_CORS_ALLOW_ORIGIN lists its origin, or CORS is * and it needed a preflight.
 ---
 # ADR-0117 — Host allowlist and cross-origin request checks
 
@@ -89,6 +89,19 @@ send no `Origin`.
   access control: a remote caller that sends `Host: localhost` passes, so an unauthenticated container
   must be published on loopback.
 - This makes the invariant `mcp_facet.rs` cited true for restactd itself.
+- Amended by restactd#998: a non-loopback bind with no authentication configured (no
+  `RESTACT_JWT_SECRET`, no OIDC set, no `RESTACT_TRUSTED_IDENTITY_HEADER`) also refuses to start,
+  unless the operator sets `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`. The allowlist does not make such a
+  host safe: a non-browser caller writes any `Host` it likes, and the allowlist only stops a page
+  from rebinding a victim's browser to it. The refusal names the three ways to turn authentication
+  on and the switch. It runs at the same two points as the allowlist check: early, when
+  `RESTACT_BIND` parses, by whether the authentication variables are set; then authoritatively after
+  the bind, on the authentication the host parsed. Starting on the switch prints a boot warning. A
+  switch value that is not a boolean is a boot error.
+- The image does not set the switch, so an image run with no authentication refuses to start until
+  the operator sets `RESTACT_JWT_SECRET` or passes the switch. The compose demos, which run
+  anonymous-open by design, pass it explicitly. `make docker-run` and `make docker-run-d` pass it
+  only while `PORT` publishes on loopback, so `PORT=0.0.0.0:8080` is refused rather than exposed.
 
 **D3 — One cross-origin check for unsafe methods and `/mcp`.**
 
@@ -187,6 +200,9 @@ Operator-visible changes, all intentional:
   `RESTACT_ALLOWED_HOSTS`.
 - A host that binds a non-loopback address without `RESTACT_ALLOWED_HOSTS` refuses to start. This
   includes embedders that start through restactd's serve path; stackumi's chart binds `0.0.0.0:8080`.
+- A host that binds a non-loopback address with no authentication refuses to start unless
+  `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set (restactd#998). This includes `docker run` of the image
+  with no authentication variable, and an embedder's anonymous mode.
 - The image answers `403` to any `Host` but `localhost`, `127.0.0.1` and `[::1]` until
   `RESTACT_ALLOWED_HOSTS` is overridden.
 - A cross-origin form or `text/plain` POST is refused, under CORS `*` too. A cross-origin JSON or bearer
