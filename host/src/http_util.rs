@@ -396,6 +396,18 @@ mod tests {
         assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
     }
 
+    /// restact#999: a callee's dangling-ref fault reaches its caller as the code `internal`
+    /// (the composed `InvocationError`). When the caller propagates it, the request is a 500,
+    /// not the 422 an unknown code falls back to.
+    #[test]
+    fn restact_status_maps_internal_to_500() {
+        assert_eq!(restact_status("internal"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "internal".into(), message: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+        // The sibling propagated code stays 503.
+        assert_eq!(restact_status("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn restact_status_maps_reserved_codes_and_defaults_to_422() {
         assert_eq!(restact_status("timeout"), StatusCode::REQUEST_TIMEOUT);

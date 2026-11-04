@@ -28537,3 +28537,106 @@ mod issue_999_blob_read_fault {
         assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "the owner reads past the gate into the dangling ref");
     }
 }
+
+/// restact#999: the native binary read reports a store fault instead of "no value".
+/// `NativeCtx::get_bytes` and `RouteExecutor::object_get_blob` return
+/// `Result<Option<(String, Vec<u8>)>, InvocationError>`: `unavailable` for a `get_attrs` or
+/// `get_blob` error, `internal` for a missing or corrupt blob, `Ok(None)` for absent or unreadable.
+mod issue_999_native_blob_read {
+    use super::*;
+    use crate::fault_store_tests::FaultStore;
+    use crate::store::Store;
+
+    type Read = Result<Option<(String, Vec<u8>)>, crate::InvocationError>;
+
+    fn seeded() -> (Arc<WasmtimeExecutor>, Arc<FaultStore>, String) {
+        let fs = FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.object_put_blob("media/logo", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        exec.object_put_blob("media/secret", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        let mut a = fs.get_attrs("media/secret").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        fs.put_attrs("media/secret", &a).unwrap();
+        let sha = fs.get_attrs("media/logo").unwrap().str_of("$blob").unwrap().to_string();
+        (Arc::new(exec), fs, sha)
+    }
+
+    fn code_of(r: Read) -> String {
+        match r {
+            Ok(Some(_)) => "some".into(),
+            Ok(None) => "none".into(),
+            Err(e) => e.code,
+        }
+    }
+
+    fn route_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
+        let re = crate::RouteExecutor { inner: exec.clone() };
+        code_of(re.object_get_blob(path, &subj(who)))
+    }
+
+    /// The same read through a native verb's `NativeCtx::get_bytes`; the verb reports what it saw.
+    fn native_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
+        let handler: crate::wasm_exec::NativeHandler =
+            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+                let r: Read = ctx.get_bytes("media/probe-target");
+                Ok(code_of(r).into_bytes())
+            });
+        let _ = path;
+        if exec.resolve_kind("media:probe999").is_none() { exec.register_native_verb(
+            "media:probe999",
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy::default_for("anonymous"),
+            ),
+            handler,
+        ); }
+        let out = exec
+            .invoke("media:probe999", Some(crate::wasm_exec::VerbKind::Function), &subj(who), Vec::new())
+            .expect("native invoke ok");
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn route_executor_object_get_blob_reports_faults() {
+        let (exec, fs, sha) = seeded();
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "some", "control");
+        fs.fail_get_attrs("media/logo");
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "unavailable", "get_attrs error");
+        fs.heal();
+        fs.fail_get_blob(&sha);
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "unavailable", "get_blob error");
+        fs.heal();
+        fs.hide_blob(&sha);
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "internal", "dangling ref");
+        // Absent and unreadable stay `Ok(None)` with every blob fault armed.
+        assert_eq!(route_read(&exec, "alice", "media/nope"), "none");
+        assert_eq!(route_read(&exec, "bob", "media/secret"), "none");
+    }
+
+    #[test]
+    fn native_ctx_get_bytes_reports_faults() {
+        // The native verb reads "media/probe-target"; point it at each case by re-seeding that path.
+        let (exec, fs, sha) = seeded();
+        exec.object_put_blob("media/probe-target", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        let sha = fs.get_attrs("media/probe-target").unwrap().str_of("$blob").map(String::from).unwrap_or(sha);
+        assert_eq!(native_read(&exec, "alice", ""), "some", "control");
+        fs.fail_get_attrs("media/probe-target");
+        assert_eq!(native_read(&exec, "alice", ""), "unavailable", "get_attrs error");
+        fs.heal();
+        fs.fail_get_blob(&sha);
+        assert_eq!(native_read(&exec, "alice", ""), "unavailable", "get_blob error");
+        fs.heal();
+        fs.hide_blob(&sha);
+        assert_eq!(native_read(&exec, "alice", ""), "internal", "dangling ref");
+        fs.heal();
+        // Unreadable by the caller stays none, with the blob fault armed.
+        let mut a = fs.get_attrs("media/probe-target").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        fs.put_attrs("media/probe-target", &a).unwrap();
+        fs.hide_blob(&sha);
+        assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
+    }
+}

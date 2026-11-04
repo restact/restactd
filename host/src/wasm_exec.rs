@@ -5400,6 +5400,43 @@ mod script_blob_read_tests {
         assert_eq!(store.injected(), 0, "a refused or absent read must not reach the blob store");
     }
 
+
+    /// restact#999: a governing policy that cannot be resolved (the anchor's record errors) is a
+    /// store fault. The data plane answers it 503; `get-bytes`/`get-bytes-at` must not turn it into
+    /// "no value" (a denial). A policy that resolves and denies stays "no value".
+    #[test]
+    fn an_unresolvable_governing_policy_fails_get_bytes_503_not_no_value() {
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut e = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        e.set_policy_inheritance(true);
+        let exec = Arc::new(e);
+        let mut anchor = BTreeMap::new();
+        anchor.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        anchor.insert(
+            "$policy".to_string(),
+            serde_json::Value::from(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
+        );
+        store.put_attrs("ws", &anchor).unwrap();
+        put(&exec, "ws/p1", 12);
+        // Control: the anchor resolves; alice reads, bob is denied (no value).
+        for (label, r) in reads(&exec, "alice", "ws/p1") {
+            assert!(matches!(r, Ok(Some(_))), "control {label}: the owner reads");
+        }
+        for (label, r) in reads(&exec, "bob", "ws/p1") {
+            assert!(matches!(r, Ok(None)), "control {label}: a resolved denial is no value");
+        }
+        store.fail_get_attrs("ws");
+        let before = store.injected();
+        for who in ["alice", "bob"] {
+            for (label, r) in reads(&exec, who, "ws/p1") {
+                match r {
+                    Err(e) => assert_eq!(status_of(e), 503, "{who} {label}"),
+                    Ok(v) => panic!("{who} {label}: an unresolvable governing policy must fail the invocation, got {v:?}"),
+                }
+            }
+        }
+        assert!(store.injected() > before, "the injected anchor fault must have fired");
+    }
 }
 
 #[cfg(test)]

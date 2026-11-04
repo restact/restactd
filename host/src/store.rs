@@ -4626,6 +4626,7 @@ mod tests {
         fs::write(dir.path().join(format!("blobs/{key}.wasm")), b"tampered").unwrap();
         let err = s.get_blob(&key).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(is_blob_integrity_fault(&err), "a hash mismatch is an integrity fault (500), not a store error (503)");
     }
 
     #[test]
