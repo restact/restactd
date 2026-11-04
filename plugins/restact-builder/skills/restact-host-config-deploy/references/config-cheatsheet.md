@@ -57,6 +57,7 @@ tokens `401`).
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage and object caps are never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. Counted per `$owner`, cluster-wide on PG. An over-cap creation → `429` `quota`, no `Retry-After`; updates, deletes and reowns are never refused. With no auth every caller is anonymous and shares one count. |
+| `RESTACT_QUOTA_VERBS` | *(unset)* | Per-owner cap on deployed verbs (wasm and script together). Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. A write that creates a new record for an owner at the cap (`POST /v1/modules` on a new route, `:code`/`:policy`/`:props` at a new `{id}` instance path) → `429` `quota`, no `Retry-After`, nothing stored; replace, rollback, policy/props/meta on an existing route and delete are never refused; boot deploys and native verbs are exempt. Soft cap: concurrent creates can overshoot. With no auth every caller is anonymous and shares one count. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_ROUTE_BYTES` | `1024` | Max verb route length (decoded bytes) on deploy and `PUT :code`/`:policy`; `400` over it. Bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
@@ -187,6 +188,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a
       long-running host (lifetime caps eventually trip every active tenant permanently).
 - [ ] `RESTACT_QUOTA_OBJECTS` (for example `10000`) when untrusted principals can write; needs auth to be per-user.
+- [ ] `RESTACT_QUOTA_VERBS` (for example `200`) when untrusted principals or agents can deploy verbs.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
 - [ ] `RESTACT_BIND` deliberate, behind TLS termination.
 - [ ] Management plane reachable only by trusted principals.
