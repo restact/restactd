@@ -137,10 +137,10 @@ function highlightWit(src) {
 
 async function loadWit() {
   const el = $("wit-src");
-  // The core (world.wit) plus the additive object-data capability
+  // The core (world.wit, types.wit, host.wit, compose.wit) plus the additive object-data capability
   // (object.wit), shown as the one package the host actually binds.
   const parts = await Promise.all(
-    ["/wit/world.wit", "/wit/object.wit"].map((u) =>
+    ["/wit/world.wit", "/wit/types.wit", "/wit/host.wit", "/wit/compose.wit", "/wit/object.wit"].map((u) =>
       fetch(u).then((r) => (r.ok ? r.text() : "")).catch(() => "")),
   );
   const src = parts.filter(Boolean).join("\n\n");
