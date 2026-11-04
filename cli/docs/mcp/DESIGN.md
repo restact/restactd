@@ -1407,10 +1407,11 @@ default open with their M2/M7 meaning:
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
+| `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 
 With a gate closed the tool is absent from `tools/list`, a gated argument is absent from the schema,
 and a call that names either anyway is `invalid_params`. The refusal is checked at call time too
-(`admin_tools::refusal`, `admin_tools::check_deploy_args`): a client that cached an older list, or
+(`admin_tools::refusal`, `admin_tools::check_deploy_args`, `admin_tools::check_get_blob_args`; `overwrite: false` stays accepted): a client that cached an older list, or
 guessed a name, gets the same answer. The registration tools additionally need the host's own
 feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list a tool the host
 cannot serve. `RESTACT_MCP_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
@@ -1657,7 +1658,10 @@ component (`""`, `.`). Then the disk is consulted:
 - **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
   (never created), and the target may never be a symlink (live, dangling, or pointing inside the
   root: a write never travels through a link), a directory or any non-regular file. An existing
-  file needs `overwrite: true`.
+  file needs `overwrite: true`, which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`: with it off,
+  `get_blob` stays listed and writes new files, `tools/list` omits `overwrite`, and `overwrite: true`
+  is `invalid_params` at call time (`check_get_blob_args`). A replaced file is written 0600; its
+  original mode (an exec bit) is not carried over.
 - **Landing.** The bytes go to a temp file in the target's directory (`O_EXCL|O_NOFOLLOW`, mode
   0600), the parent is re-verified, then the temp file is renamed into place (`overwrite`) or
   hard-linked (no `overwrite`, so a file that appeared since the check is never replaced). An

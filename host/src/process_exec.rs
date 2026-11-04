@@ -340,6 +340,11 @@ impl ProcessExecutor {
     /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
     fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
+        // Test builds only (restact#1030): the lib test binary mutates its own environment in
+        // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
+        // handed explicitly below.
+        #[cfg(test)]
+        crate::test_support::scrub_inherited_env(&mut cmd);
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
@@ -1339,6 +1344,17 @@ impl Executor for ProcessExecutor {
         // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit(&label, charged_fuel);
+        // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
+        // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
+        // the worker measured.
+        let result = match result {
+            Err(InvokeError::Remote { status: 408, .. })
+                if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
+            {
+                Err(InvokeError::Timeout)
+            }
+            other => other,
+        };
         if let Some(span) = &span {
             // Record the WORKER's own native
             // classification when it sent one — computed in-process, on the
@@ -2525,6 +2541,48 @@ mod tests {
             .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
             .expect_err("deadline");
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+    }
+
+    #[test]
+    fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
+        // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
+        // today only by the worker kill. The verb's own wall limit must end it first, with the
+        // usual wall-limit error. The worker timeout is set far above the wall limit so the
+        // kill path cannot satisfy this.
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
+                    return;
+                }
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 1_500, ..Limits::default() };
+        pe.deploy("pw:sleep", &probe, o).expect("deploy");
+        pe.set_worker_timeout_ms(10_000);
+        let t = std::time::Instant::now();
+        let err = pe
+            .invoke("pw:sleep", Some(VerbKind::Action), &Principal::anonymous(), b"sleep:max".to_vec())
+            .expect_err("a forever sleep must not succeed");
+        let took = t.elapsed();
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "ended after {took:?}: bounded by the 10 s worker kill, not the 1500 ms verb wall limit"
+        );
     }
 
     // ═════════════════════════════════════════════════════════════════════
