@@ -286,6 +286,13 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<(String, Vec<u8>)> {
         WasmtimeExecutor::object_get_blob(self, object_path, principal)
     }
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
+    }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }

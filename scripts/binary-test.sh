@@ -309,6 +309,70 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
 mount_matrix "in-process"
 mount_matrix "process-isolation" RESTACT_ISOLATION=process
 
+# restact#999: a store error reading a binary value is NOT "no such object". On the filesystem store,
+# damage the blob file behind a stored `$blob` reference and read it three ways (HTTP GET, and when obj-probe
+# is built a verb's get-bytes / get-bytes-at), on both backends:
+#   file deleted (dangling ref)                      -> 500
+#   file's bytes do not hash to its name (corrupt)   -> 500 (an integrity fault, never 404)
+#   file unreadable (a directory in its place, or
+#   mode 000 when not root)                          -> 503 (a store fault; the host path never reaches the client)
+# Absent objects stay 404 / "no value", and the value reads again once the file is restored.
+fault_matrix() {  # fault_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Binary read faults on the filesystem store — $label"
+  start_host "$@" || return
+  local obj=users/dave/avatar other=tools
+  printf 'PNGDATA12345' > "$TMP/dave.png"
+  local sha f; sha="$(sha256sum "$TMP/dave.png" | cut -d' ' -f1)"
+  code "[$label] PUT the binary value" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/v1/$obj"
+  f="$(find "$DATA" -name "$sha.*" -type f | head -1)"
+  if [ -z "$f" ]; then bad "[$label] could not find the blob file for $sha under the data dir"; return; fi
+  cp "$f" "$TMP/dave.blob"
+  if [ -n "$OP" ]; then
+    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$obj:probe&kind=action&$WALL"
+    code "[$label] deploy $other:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$other:probe&kind=action&$WALL"
+  fi
+  reads() {  # reads <tag> <want GET> <want verb status>
+    local tag="$1" wg="$2" wv="$3"
+    code "[$label] $tag: GET" "$wg" "$B/v1/$obj"
+    if [ -n "$OP" ]; then
+      code "[$label] $tag: VERB get-bytes" "$wv" -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+      code "[$label] $tag: VERB get-bytes-at" "$wv" -X POST --data-binary "bytesat $obj" "$B/v1/$other:probe"
+    fi
+  }
+  reads "control" 200 200
+  # Absent: the plain answers, unchanged by the faults below.
+  absent() {
+    code "[$label] $1: GET of an absent object stays 404" 404 "$B/v1/users/dave/nope"
+    [ -n "$OP" ] && body "[$label] $1: get-bytes-at of an absent object stays <none>" '<none>' -X POST --data-binary 'bytesat users/dave/nope' "$B/v1/$other:probe"
+  }
+  absent "control"
+
+  rm -f "$f"
+  reads "blob file deleted (dangling ref)" 500 500
+  absent "blob file deleted"
+  cp "$TMP/dave.blob" "$f"
+  reads "restored" 200 200
+
+  printf 'tampered-bytes-that-do-not-hash-to-the-name' > "$f"
+  reads "blob file corrupt (hash mismatch)" 500 500
+  cp "$TMP/dave.blob" "$f"
+
+  rm -f "$f"; mkdir "$f"
+  reads "blob path is a directory (read error)" 503 503
+  nbody "[$label] the 503 never names a host path" "$DATA" "$B/v1/$obj"
+  rmdir "$f"; cp "$TMP/dave.blob" "$f"
+  if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$f"
+    reads "blob file mode 000 (read error)" 503 503
+    chmod 644 "$f"
+  fi
+  reads "restored again" 200 200
+  stop_host; rm -rf "$DATA"; DATA=
+}
+fault_matrix "in-process"
+fault_matrix "process-isolation" RESTACT_ISOLATION=process
+
 # Per-tenant STORAGE quota (ADR-0053, RESTACT_QUOTA_STORAGE_BYTES): a blob is metered
 # against a dedicated storage dimension (not fuel), checked BEFORE the write → over-cap
 # PUT is 429. Cap = 1500 bytes; each PUT below is ~1000 bytes.

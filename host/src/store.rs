@@ -2417,6 +2417,32 @@ pub fn is_object_index_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<ObjectIndexFault>())
 }
 
+/// A stored blob whose bytes do not hash to their content address (on-disk or in-database
+/// corruption, or tampering), carried inside an `io::Error` so a reader can tell an integrity
+/// failure (a `500`) from an I/O fault (a `503`) by type, never by message text (restact#999).
+/// Every store that re-verifies on read (`FsStore`, the PostgreSQL store) returns it; the memory
+/// store never holds mismatched bytes.
+#[derive(Debug)]
+pub struct BlobIntegrityFault(String);
+
+impl std::fmt::Display for BlobIntegrityFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlobIntegrityFault {}
+
+/// The error `get_blob` returns for bytes that fail content-address verification.
+pub(crate) fn blob_integrity_error(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, BlobIntegrityFault(message))
+}
+
+/// Whether `e` is a blob integrity failure.
+pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BlobIntegrityFault>())
+}
+
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
 /// refusing rather than silently substituting an empty list when the file is
 /// PRESENT but fails to parse (ADR-0100's F-2 amendment, 2026-09-24). A MISSING
@@ -2887,10 +2913,9 @@ impl Store for FsStore {
                 // path: the compiled component is cached after the first read.)
                 let actual = sha256_hex(&b);
                 if actual != sha256 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("blob {sha256} failed content-address verification (on-disk hash {actual})"),
-                    ));
+                    return Err(blob_integrity_error(format!(
+                        "blob {sha256} failed content-address verification (on-disk hash {actual})"
+                    )));
                 }
                 Ok(Some(b))
             }
@@ -4601,6 +4626,7 @@ mod tests {
         fs::write(dir.path().join(format!("blobs/{key}.wasm")), b"tampered").unwrap();
         let err = s.get_blob(&key).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(is_blob_integrity_fault(&err), "a hash mismatch is an integrity fault (500), not a store error (503)");
     }
 
     #[test]

@@ -557,6 +557,10 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
+    /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
+    /// store error go to the log, never the caller (restact#999).
+    Internal(String),
     /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
     /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
@@ -590,6 +594,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }
     }
