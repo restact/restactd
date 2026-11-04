@@ -44,7 +44,9 @@ services:
       # This demo runs anonymous-open (no RESTACT_JWT_SECRET), so a write on one node is
       # readable on the other with no token — the simplest active-active illustration. To
       # demo AUTHENTICATED cross-node sessions instead, set the SAME RESTACT_JWT_SECRET on
-      # BOTH nodes (a token minted against node A then validates on node B).
+      # BOTH nodes (a token minted against node A then validates on node B), and drop the
+      # next line: with no authentication the host refuses a non-loopback bind unless it is set.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -64,7 +66,8 @@ services:
       RESTACT_PG_ALLOW_PLAINTEXT: "1"
       RESTACT_BIND: 0.0.0.0:8080
       # Anonymous-open like node A (see its note). For an authenticated demo, set the SAME
-      # RESTACT_JWT_SECRET here as on node A.
+      # RESTACT_JWT_SECRET here as on node A, and drop the next line.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
       - "127.0.0.1:8081:8080"
     depends_on:
