@@ -1022,9 +1022,72 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
         .unwrap_or_default()
 }
 
+/// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
+/// reserved, so a verb cannot forge a boundary. In seq order, the LAST boundary decides: an `onCreate` keeps
+/// itself and everything after it; an `onDelete` drops itself and everything before it; no boundary keeps all.
+pub fn current_incarnation(events: &[Event]) -> &[Event] {
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ev(seq: u64, name: &str) -> Event {
+        Event { seq, topic: "rooms/r1".into(), name: name.into(), data: "{}".into(), ..Default::default() }
+    }
+    fn seqs(evs: &[Event]) -> Vec<u64> {
+        evs.iter().map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn incarnation_no_boundary_keeps_everything() {
+        let evs = [ev(1, "note"), ev(2, "say"), ev(3, "onChange")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![1, 2, 3]);
+        assert!(current_incarnation(&[]).is_empty());
+    }
+
+    #[test]
+    fn incarnation_create_only_keeps_everything() {
+        let evs = [ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn incarnation_delete_then_create_drops_the_earlier_owner() {
+        let evs = [
+            ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note"), ev(4, "onDelete"),
+            ev(5, "onCreate"), ev(6, "onChange"),
+        ];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![5, 6]);
+    }
+
+    #[test]
+    fn incarnation_create_lands_before_the_old_delete() {
+        // The new onCreate was published before the old onDelete: the delete is the last boundary, so
+        // the new incarnation's own create is dropped with the old history (the safe side).
+        let evs = [ev(1, "onCreate"), ev(2, "onChange"), ev(3, "onCreate"), ev(4, "onDelete")];
+        assert!(seqs(current_incarnation(&evs)).is_empty());
+    }
+
+    #[test]
+    fn incarnation_delete_without_create_yet_leaves_nothing_of_the_old() {
+        let evs = [ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete")];
+        assert!(seqs(current_incarnation(&evs)).is_empty());
+        // Events published after the delete (the new object, create not yet published) survive.
+        let evs = [ev(1, "onCreate"), ev(2, "onDelete"), ev(3, "note")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![3]);
+    }
+
+    #[test]
+    fn incarnation_two_cycles_keep_only_the_last() {
+        let evs = [
+            ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete"),
+            ev(4, "onCreate"), ev(5, "note"), ev(6, "onDelete"),
+            ev(7, "onCreate"), ev(8, "onChange"),
+        ];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![7, 8]);
+    }
 
     #[test]
     fn publish_assigns_monotonic_seq_and_rings() {
