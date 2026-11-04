@@ -1,4 +1,4 @@
-//! restact#1005 slice 1: a standalone UTC cron parser and next-fire evaluator.
+//! A standalone UTC cron parser and next-fire evaluator for schedules.
 //!
 //! Five fields (minute hour day-of-month month day-of-week), each a comma list of `*`, `*/n`, `a`,
 //! `a-b` or `a-b/n`; at most 128 ASCII bytes; no names, aliases, `?`/`L`/`W`/`#` or seconds. All
