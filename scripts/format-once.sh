@@ -88,10 +88,14 @@ cat <<MSG
 Format commit: $sha (nothing was pushed)
 
 A branch that is still open does this once, on the branch:
-  git merge ${sha}^                     # the main this commit was made on; the branch may have merged it already
-  scripts/format-once.sh --fmt-only     # or: cargo fmt --all, then cargo fmt --manifest-path <crate>/Cargo.toml
-                                        #     for sdk/rust and each examples/*, repeated until nothing changes
+  # the main this commit was made on (skip if the branch already has it)
+  git merge ${sha}^
+  # format with the same rules; or run cargo fmt --all, then cargo fmt --manifest-path <crate>/Cargo.toml
+  # for sdk/rust and each examples/* crate, repeated until nothing changes
+  scripts/format-once.sh --fmt-only
   git commit -am "style: format the Rust code with rustfmt"
-  git merge -s ours $sha                # takes in the format commit's history, keeps the branch's formatted files
-  git merge origin/main                 # any later main commits now merge cleanly
+  # take in the format commit's history and keep the branch's formatted files
+  git merge -s ours $sha
+  # later main commits now merge cleanly
+  git merge origin/main
 MSG
