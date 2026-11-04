@@ -5,7 +5,7 @@
 # next to synthetic mise.toml / rust-toolchain.toml / Cargo.toml / Dockerfile files.
 # New rule under test: the Dockerfile builder stage `FROM rust:<X.Y.Z>-... AS builder` must carry
 # exactly mise.toml's Rust version (a floating `rust:1-bookworm` or any other version is drift), and the
-# Dockerfile's cargo-component version must equal every cargo-component install in ci.yml.
+# Dockerfile's cargo-component version must equal every cargo-component install in the workflows and actions.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 real="$(cd "$here/.." && pwd)"
@@ -74,7 +74,7 @@ CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml
 CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
 
-# ---- #711 hardening: cargo-component installs in every YAML spelling and in workflows other than ci.yml. ----
+# ---- restactd#711 hardening: cargo-component installs in every YAML spelling and in workflows other than ci.yml. ----
 # extra_cc <relative-path> <file-body>: a consistent tree (Dockerfile cargo-component 0.21.1) plus one more
 # workflow/action file carrying the given body.
 extra_cc() { # want label path body
@@ -121,6 +121,41 @@ extra_cc fail "nightly.yaml (.yaml extension) install, drifted" .github/workflow
 extra_cc fail "composite action install, drifted"           .github/actions/x/action.yml "$(printf 'runs:\n  using: composite\n  steps:\n    - uses: taiki-e/install-action@%s # v2\n      with:\n        tool: cargo-component@0.21.0\n' "$(printf 'd%.0s' $(seq 40))")"
 extra_cc pass "another workflow with no cargo-component"    .github/workflows/other.yml "$(wfbody '      - with:
           tool: cargo-nextest@0.9.100')"
+
+# install-action's own list syntax ("whitespace or comma separated"), block scalars, a value on the next line,
+# and a space before the colon: the tool values are read from the PARSED YAML.
+extra_cc fail "whitespace-separated list, cargo-component drifted"   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: shellcheck cargo-component@0.21.0')"
+extra_cc pass "whitespace-separated list, cargo-component matching"  .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: shellcheck cargo-component@0.21.1')"
+extra_cc fail "literal block scalar (|), drifted"                    .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            shellcheck
+            cargo-component@0.21.0')"
+extra_cc pass "literal block scalar (|), matching"                   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            shellcheck
+            cargo-component@0.21.1')"
+extra_cc fail "folded block scalar (>-) with commas, drifted"        .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: >-
+            shellcheck,
+            cargo-component@0.21.0')"
+extra_cc fail "block scalar, floating cargo-component"               .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            cargo-component')"
+extra_cc fail "value on the next line, drifted"                      .github/workflows/ci.yml "$(wfbody '      - with:
+          tool:
+            cargo-component@0.21.0')"
+extra_cc fail "space before the colon (tool : x), drifted"           .github/workflows/ci.yml "$(wfbody '      - with:
+          tool : cargo-component@0.21.0')"
+extra_cc fail "tool given as a YAML list, drifted"                   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: [shellcheck, cargo-component@0.21.0]')"
+extra_cc fail "anchor and alias, drifted"                            .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: &t cargo-component@0.21.0
+      - with:
+          tool: *t')"
+extra_cc fail "a workflow that does not parse is refused"            .github/workflows/ci.yml "$(wfbody '      - with: [unclosed
+          tool: cargo-component@0.21.1')"
 
 # Builder/runtime release pairing: the builder's Debian release (`rust:X-<codename>`) must be the release the
 # distroless runtime (`cc-debian<N>`) is built from (trixie = 13, bookworm = 12, bullseye = 11), so the
