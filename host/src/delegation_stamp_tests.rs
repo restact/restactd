@@ -405,6 +405,7 @@ impl W {
     async fn sweep(&self) {
         let now = self.clock.fetch_add(100_000, Ordering::SeqCst) + 100_000;
         crate::registrations::fire_due_schedules(&self.st, now).await;
+        self.st.regs.firings_idle().await;
     }
 
     /// One published event on `topic`, delivered to its subscriptions.
@@ -417,6 +418,7 @@ impl W {
             ..Default::default()
         };
         crate::registrations::deliver_event(&self.st, &ev).await;
+        self.st.regs.firings_idle().await;
     }
 }
 

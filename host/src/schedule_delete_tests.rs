@@ -50,7 +50,7 @@ fn have_runner() -> Option<String> {
     None
 }
 
-/// Delegates to a real coordinator. Remembers which schedule was claimed last; once armed, the
+/// Delegates to a real coordinator. Remembers which schedule was claimed first (the one that fires first); once armed, the
 /// first write lock taken after a claim deletes the OTHER schedule over HTTP (the hold point).
 struct HoldCoord {
     inner: Arc<dyn Coordinator>,
@@ -117,7 +117,9 @@ impl Coordinator for HoldCoord {
     fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
         let won = self.inner.claim_schedule(rec, prev)?;
         if won {
-            *self.last_claimed.lock().unwrap() = Some(rec.id.clone());
+            // The FIRST claim: claims precede firings, and the first claimed is the one firing
+            // (and holding a write lock) when the hold point runs, so the victim is the other.
+            self.last_claimed.lock().unwrap().get_or_insert_with(|| rec.id.clone());
             if let Some(tx) = self.release.lock().unwrap().take() {
                 tx.send(()).ok();
             }
@@ -410,6 +412,7 @@ async fn race(f: &Fx, t0: u64) -> ((String, String), (String, String), usize) {
     let b = f.schedule(&rb).await;
     f.coord.armed.store(true, Ordering::SeqCst);
     let fired = crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
+    f.st.regs.firings_idle().await;
     let (victim, status) = f.coord.deleted.lock().unwrap().clone().expect("the hold point fired: a firing took a write lock and deleted the other schedule");
     assert_eq!(status, StatusCode::NO_CONTENT, "the DELETE during the sweep answers 204");
     let (survivor, v_root, s_root) = if victim == a { (b, ra, rb) } else { (a, rb, ra) };
@@ -453,11 +456,15 @@ async fn a_schedule_deleted_mid_sweep_never_fires_again() {
         let f = fx(&leg, &runner);
         let t0 = base_time();
         let ((_, s_root), (_, v_root), fired) = race(&f, t0).await;
-        assert_eq!(fired, 1, "[{}] the sweep fired a schedule that was deleted (204) before its claim", leg.name);
+        // Claims are taken before the firings run, so the deleted schedule may already be claimed and
+        // queued when the first firing deletes it (2); it is then dropped at its run, which the count
+        // checks below pin. Claimed after the delete (1) it is skipped outright.
+        assert!((1..=2).contains(&fired), "[{}] the sweep claimed {fired} schedules", leg.name);
         assert_eq!(f.count(&s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
         assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
         for k in [20, 30, 40] {
             let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
+            f.st.regs.firings_idle().await;
             assert_eq!(n, 1, "[{}] sweep at +{k}s: only the surviving schedule fires", leg.name);
         }
         assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
@@ -494,6 +501,7 @@ async fn reset_race(f: &Fx, regs_store: &Arc<ParkStore>, t0: u64) -> ((String, S
     *f.coord.reset.lock().unwrap() = Some(ResetPlan { parked, release });
     f.coord.armed.store(true, Ordering::SeqCst);
     crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
+    f.st.regs.firings_idle().await;
     f.coord.reset_thread.lock().unwrap().take().expect("the hold point ran the reset (the intercept fired)").join().expect("reset thread");
     ((a, ra), (b, rb))
 }
@@ -516,6 +524,7 @@ async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
         assert!(!ids.contains(&a) && !ids.contains(&b), "[{}] a schedule row survived the reset: {ids:?}", leg.name);
         for k in [20, 30, 40] {
             let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
+            f.st.regs.firings_idle().await;
             assert_eq!(n, 0, "[{}] sweep at +{k}s fired a schedule that existed before the reset", leg.name);
         }
         assert_eq!((f.count(&ra).await, f.count(&rb).await), (ca, cb), "[{}] a pre-reset target ran after the reset", leg.name);
@@ -554,11 +563,12 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
             assert!(std::time::Instant::now() < deadline, "[{}] the sweep never claimed the schedule (the intercept did not fire)", leg.name);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!sweep.is_finished(), "[{}] the firing was not parked on the permit", leg.name);
+        assert!(f.st.regs.firings_pending(), "[{}] the firing was not parked on the permit", leg.name);
         let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the firing waits: {b}", leg.name);
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("the sweep finishes once permits return").expect("sweep task");
+        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle()).await.expect("the firing finishes once permits return");
         assert_eq!(f.count(&root).await, None, "[{}] the schedule deleted while waiting for a permit ran its target", leg.name);
     }
 }
@@ -592,11 +602,12 @@ async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
             assert!(std::time::Instant::now() < deadline, "[{}] the delivery never reached its claim", leg.name);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!delivery.is_finished(), "[{}] the delivery was not parked on the permit", leg.name);
+        assert!(f.st.regs.firings_pending(), "[{}] the delivery was not parked on the permit", leg.name);
         let (s, b) = raw(&f.st, "DELETE", &format!("/v1/subscriptions/{id}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the delivery waits: {b}", leg.name);
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), delivery).await.expect("the delivery finishes once permits return").expect("delivery task");
+        tokio::time::timeout(Duration::from_secs(30), f.st.regs.firings_idle()).await.expect("the firing finishes once permits return");
         assert_eq!(f.count(&root).await, None, "[{}] the subscription deleted while waiting for a permit ran its target", leg.name);
     }
 }
@@ -696,12 +707,13 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
             assert!(std::time::Instant::now() < deadline, "node B never claimed the schedule (the intercept did not fire)");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!sweep.is_finished(), "node B's firing was not parked on the permit");
+        assert!(b.st.regs.firings_pending(), "node B's firing was not parked on the permit");
         let (s, body) = raw(&a.st, "DELETE", &format!("/v1/schedules/{id}"), &a.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A while B's firing waits: {body}");
         assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("B's sweep finishes once permits return").expect("sweep task");
+        tokio::time::timeout(Duration::from_secs(30), b.st.regs.firings_idle()).await.expect("B's firing finishes once permits return");
         assert_eq!(a.count(&root).await, None, "the schedule deleted on node A (204) ran its target on node B");
     }
 }
@@ -737,6 +749,7 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         // The claim advances the cursor of a subscription that still exists, so a deleted one is refused
         // at the claim and node B never reaches the fire.
         assert_eq!(crate::registrations::deliver_event(&b.st, &ev).await, 0, "node B's claim on the deleted subscription is refused");
+        b.st.regs.firings_idle().await;
         assert_eq!(a.count(&root).await, None, "the subscription deleted on node A (204) ran its target on node B");
     }
 }

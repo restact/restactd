@@ -3175,6 +3175,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
         crate::registrations::fire_due_schedules(&st, t0 + 10).await
     };
     assert_eq!(fired, 1, "expected exactly one due schedule to fire");
+    st.regs.firings_idle().await;
 
     let fires = layer.spans_named("restact.schedule.fire");
     assert_eq!(fires.len(), 1, "one root restact.schedule.fire span per tick; captured: {:?}", layer.spans());
@@ -3233,6 +3234,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         crate::registrations::deliver_event(&st, &ev).await
     };
     assert_eq!(fired, 1, "expected exactly one matching subscription to fire");
+    st.regs.firings_idle().await;
 
     let delivers = layer.spans_named("restact.subscription.deliver");
     assert_eq!(

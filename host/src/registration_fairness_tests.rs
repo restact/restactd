@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::app_state::AppState;
 use crate::policy::{Policy, Subject};
 use crate::registrations::RegState;
-use crate::store::{MemStore, RegistrationRecord, Store};
+use crate::store::{MemStore, RegistrationRecord};
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 #[derive(Clone, Debug)]

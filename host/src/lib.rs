@@ -154,8 +154,6 @@ mod grants_tests;
 #[cfg(test)]
 mod schedule_delete_tests;
 #[cfg(test)]
-mod registration_fairness_tests;
-#[cfg(test)]
 mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]

@@ -15,7 +15,7 @@
 //! `registrations.json` and reload at startup, so a restart resumes firing
 //! without bursting missed intervals (at most ONE catch-up firing per schedule).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -57,6 +57,8 @@ pub(crate) struct RegState {
     /// `RESTACT_SUB_MIN_GAP_MS` (default 1000): minimum gap between two firings
     /// of ONE subscription; firings inside the gap are dropped (logged).
     pub(crate) sub_min_gap_ms: u64,
+    /// The shared firing pool both loops hand their claimed firings to.
+    pool: Arc<FiringPool>,
 }
 
 impl RegState {
@@ -113,7 +115,23 @@ impl RegState {
             max_schedules,
             max_subscriptions,
             sub_min_gap_ms,
+            pool: FiringPool::new(),
         }
+    }
+
+    /// Resolves once every enqueued firing has finished (test seam: the loops no longer
+    /// await their firings).
+    #[cfg(test)]
+    pub(crate) async fn firings_idle(&self) {
+        while !self.pool.is_idle() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Whether a firing is queued or running (test seam).
+    #[cfg(test)]
+    pub(crate) fn firings_pending(&self) -> bool {
+        !self.pool.is_idle()
     }
 
     fn next_id(&self, kind: &str) -> String {
@@ -802,11 +820,122 @@ async fn fire(
     }
 }
 
+/// Firings in flight host-wide. Small on purpose: each one holds a wasm permit and a blocking
+/// thread for up to the verb wall limit, and the pool exists to stop one owner's slow targets
+/// delaying the rest, not to raise throughput.
+const FIRING_SLOTS: usize = 4;
+/// Pending firings one owner may have queued behind its running one. A firing past this is
+/// dropped (the new one, never an older one) with a warning.
+const OWNER_QUEUE_CAP: usize = 64;
+
+// Each job is wrapped `with_current_subscriber`: it runs under the dispatcher current where it
+// was claimed, as the inline firing it replaced did.
+use tracing::instrument::WithSubscriber as _;
+
+type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The shared, bounded, per-owner-fair firing pool. The loops claim a firing synchronously and
+/// enqueue it here; they never await it. Per owner (the registrant's principal label): at most
+/// one firing in flight, run in FIFO order, so one subscription's deliveries keep event order.
+/// Across owners: at most [`FIRING_SLOTS`] in flight, and when a slot frees the next owner with
+/// queued work is chosen round-robin. Each owner's queue is bounded by [`OWNER_QUEUE_CAP`].
+/// Queued firings are never refused by the per-principal invocation cap (a refusal there would
+/// be a silently skipped firing); they wait instead.
+struct FiringPool {
+    inner: Mutex<PoolInner>,
+}
+
+#[derive(Default)]
+struct PoolInner {
+    queues: HashMap<String, VecDeque<FiringJob>>,
+    /// Owners with queued work and nothing in flight, in round-robin order.
+    ready: VecDeque<String>,
+    /// Owners with a firing in flight.
+    running: HashSet<String>,
+}
+
+impl FiringPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(PoolInner::default()) })
+    }
+
+    /// Queue `job` for `owner`. `false` when that owner's queue is full (the job is dropped).
+    fn enqueue(self: &Arc<Self>, owner: &str, job: FiringJob) -> bool {
+        {
+            let mut g = self.inner.lock_safe();
+            let q = g.queues.entry(owner.to_string()).or_default();
+            if q.len() >= OWNER_QUEUE_CAP {
+                return false;
+            }
+            let was_empty = q.is_empty();
+            q.push_back(job);
+            if was_empty && !g.running.contains(owner) {
+                g.ready.push_back(owner.to_string());
+            }
+        }
+        self.pump();
+        true
+    }
+
+    /// Start queued firings while a slot is free.
+    fn pump(self: &Arc<Self>) {
+        loop {
+            let (owner, job) = {
+                let mut g = self.inner.lock_safe();
+                if g.running.len() >= FIRING_SLOTS {
+                    return;
+                }
+                let Some(owner) = g.ready.pop_front() else { return };
+                let job = g.queues.get_mut(&owner).and_then(VecDeque::pop_front);
+                if g.queues.get(&owner).is_some_and(VecDeque::is_empty) {
+                    g.queues.remove(&owner);
+                }
+                let Some(job) = job else { continue };
+                g.running.insert(owner.clone());
+                (owner, job)
+            };
+            let pool = self.clone();
+            tokio::spawn(async move {
+                // The job runs in its own task so a panic in it still frees the slot.
+                let _ = tokio::spawn(job).await;
+                {
+                    let mut g = pool.inner.lock_safe();
+                    g.running.remove(&owner);
+                    if g.queues.contains_key(&owner) {
+                        g.ready.push_back(owner);
+                    }
+                }
+                pool.pump();
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        let g = self.inner.lock_safe();
+        g.running.is_empty() && g.queues.is_empty()
+    }
+}
+
+/// Hand a claimed firing to the pool under the registrant's fairness key. `true` when queued.
+fn enqueue_firing(state: &Arc<AppState>, rec: &RegistrationRecord, job: FiringJob) -> bool {
+    let owner = registrant_principal(&rec.owner).label().to_string();
+    let queued = state.regs.pool.enqueue(&owner, job);
+    if !queued {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+            "[{} {}] dropped a firing: registrant '{}' has {} firings queued",
+            rec.kind, rec.id, crate::egress::escape_field(&rec.owner), OWNER_QUEUE_CAP
+        );
+    }
+    queued
+}
+
 /// One schedule sweep: fire every schedule whose interval has elapsed since its
 /// last firing. `last_fired` advances to `now` BEFORE the (possibly slow)
 /// invocation and is persisted, so a slow target can't double-fire and a
 /// restart resumes the cadence with at most ONE catch-up firing (never a burst
-/// of missed intervals). Returns how many fired (test seam — the loop is a thin
+/// of missed intervals). Returns how many it enqueued for firing (test seam — the loop is a thin
 /// wrapper, so tests drive sweeps deterministically without sleeping).
 pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize {
     let due: Vec<RegistrationRecord> = {
@@ -852,25 +981,23 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                     "target": rec.target,
                     "firedAt": now,
                 });
-                // ADR-0100 D4: `restact.schedule.fire` is a ROOT span
-                // (`parent: None`, facade.rs's own doc comment) per firing —
-                // this loop iterates ONE row per claimed due schedule, so one
-                // span wraps exactly one `fire` call. `.instrument()`, not
-                // `.enter()`, because the span must stay current across the
-                // `.await` inside `fire`.
-                {
+                // ADR-0100 D4: `restact.schedule.fire` is a ROOT span per firing, opened when
+                // the pool runs it. `restact.schedule.fired` counts schedule fires ONLY
+                // (ADR-0100 review B5), so it is recorded here, never inside the shared `fire()`.
+                let (st, job_rec) = (state.clone(), rec.clone());
+                let job: FiringJob = Box::pin(async move {
                     use tracing::Instrument as _;
                     let span = crate::telemetry::facade::schedule_fire_span();
-                    // ADR-0100 review B5: `restact.schedule.fired` counts
-                    // schedule fires ONLY — recorded here, at the schedule
-                    // caller, never inside the shared `fire()` (which
-                    // `deliver_event` below also calls).
-                    if let Some(outcome) = fire(state, &rec, payload.to_string().into_bytes())
+                    if let Some(outcome) = fire(&st, &job_rec, payload.to_string().into_bytes())
                         .instrument(span)
                         .await
                     {
                         crate::telemetry::facade::record_schedule_fired(outcome);
                     }
+                }
+                .with_current_subscriber());
+                if !enqueue_firing(state, &rec, job) {
+                    continue;
                 }
                 fired += 1;
             }
@@ -940,8 +1067,8 @@ fn delivery_gate_refusal(
 /// (+ the optional event-name filter), bounded per subscription by the min-gap
 /// rate limit — the publish→fire→publish loop bound (a self-triggering
 /// subscription fires at most once per gap, billed to its registrant; the
-/// registrant quota is the cumulative bound, per ADR-0014). Returns how many
-/// fired (test seam).
+/// registrant quota is the cumulative bound, per ADR-0014). Claims here, fires
+/// in the pool; returns how many it enqueued (test seam).
 pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Event) -> usize {
     let matches: Vec<RegistrationRecord> = {
         let live = state.regs.live.read_safe();
@@ -1016,22 +1143,20 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             "seq": ev.seq,
             "subscription": rec.id,
         });
-        // ADR-0100 D4: `restact.subscription.deliver`
-        // is a ROOT span (`parent: None`, facade.rs's own doc comment) per
-        // delivery — this loop iterates one row per matching, claimed
-        // subscription, so one span wraps exactly one `fire` call.
-        // `.instrument()`, not `.enter()`, because the span must stay
-        // current across the `.await` inside `fire`.
-        {
+        // ADR-0100 D4: `restact.subscription.deliver` is a ROOT span per delivery, opened
+        // when the pool runs it. A delivery must never count as a schedule fire (ADR-0100
+        // review B5), so `fire()`'s outcome is discarded.
+        let (st, job_rec) = (state.clone(), rec.clone());
+        let job: FiringJob = Box::pin(async move {
             use tracing::Instrument as _;
             let span = crate::telemetry::facade::subscription_deliver_span();
-            // ADR-0100 review B5: a subscription delivery must never count
-            // as a schedule fire — `fire()`'s outcome is deliberately
-            // discarded here (see the schedule loop's own call site, which
-            // records it).
-            let _outcome = fire(state, &rec, payload.to_string().into_bytes())
+            let _outcome = fire(&st, &job_rec, payload.to_string().into_bytes())
                 .instrument(span)
                 .await;
+        }
+        .with_current_subscriber());
+        if !enqueue_firing(state, &rec, job) {
+            continue;
         }
         fired += 1;
     }
@@ -1039,9 +1164,9 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
 }
 
 /// The schedule timer: a ~1s sweep loop. Spawned once at startup when schedules
-/// are enabled; firings are serialized within the loop (one slow target delays
-/// later schedules within a sweep — acceptable at reference scale, and the
-/// per-verb wall ceiling bounds each firing).
+/// are enabled. The sweep claims due schedules and hands them to the shared
+/// firing pool without awaiting them, so one owner's slow target does not delay
+/// another owner's firing or the next tick.
 pub(crate) fn spawn_schedule_loop(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1081,6 +1206,10 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
         }
     });
 }
+
+#[cfg(test)]
+#[path = "registration_fairness_tests.rs"]
+mod fairness_tests;
 
 #[cfg(test)]
 mod r3_i1_tests {
