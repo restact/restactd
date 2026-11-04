@@ -1197,6 +1197,11 @@ async fn upload_module_inner(
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
         }
+        // RESTACT_QUOTA_VERBS: a CREATE (no registration at this exact route) for an owner already
+        // at the cap is refused before anything is written. A replace is never counted.
+        if exec.verb_registration_at(&verb).is_none() && exec.verb_cap_reached(&opts.policy.owner) {
+            return Err(GateOrDeploy::Invoke(InvokeError::Quota(crate::quota::QuotaHit::verbs())));
+        }
         // Minting a NEW backing object (auto-create) must respect quota too, so an
         // object can't be squatted unbounded even via valid components (review
         // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
@@ -1564,6 +1569,17 @@ fn replace_hint(
     }
 }
 
+/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/{code,policy,props}` at a concrete
+/// instance path of a wildcard definition shadow-writes a NEW registration (ADR-0108 D11), owned
+/// by the definition's owner. Refused `429 quota` when that owner is at the cap; a write to an
+/// existing registration is never counted.
+fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Option<Response> {
+    if state.exec.verb_registration_at(route).is_some() || !state.exec.verb_cap_reached(&policy.owner) {
+        return None;
+    }
+    Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn property_op_locked(
     state: &Arc<AppState>,
@@ -1755,6 +1771,9 @@ fn property_op_locked(
         }
         ("code", &Method::PUT) => {
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
                 return r;
             }
             // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
@@ -1954,6 +1973,9 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+                return r;
+            }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
@@ -2044,6 +2066,9 @@ fn property_op_locked(
         }
         ("props", &Method::PUT) => {
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
                 return r;
             }
             if let Some(im) = match parse_if_match(headers) {

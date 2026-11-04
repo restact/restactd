@@ -566,6 +566,12 @@ pub trait Executor: Send + Sync {
     /// 429 can carry an honest `Retry-After` and detail (ADR-0057).
     fn quota_exceeded(&self, tenant: &str) -> Option<QuotaHit>;
 
+    /// Whether `owner` already owns the deployed-verb cap (`RESTACT_QUOTA_VERBS`) many records, so
+    /// a record CREATED for them is refused. Default false (no cap). Soft: read, not reserved.
+    fn verb_cap_reached(&self, _owner: &str) -> bool {
+        false
+    }
+
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
 

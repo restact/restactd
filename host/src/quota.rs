@@ -95,13 +95,24 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
 
 /// Parse a `RESTACT_QUOTA_VERBS` value (restact#988): the same rules as [`parse_object_cap`]; the
 /// refusal names `RESTACT_QUOTA_VERBS`.
-// STUB (restact#988): to be implemented; parses everything to "no cap" until then.
-pub(crate) fn parse_verb_cap(_raw: Option<&str>) -> Result<Option<u64>, String> {
-    Ok(None)
+pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let v = raw.trim();
+    if v.is_empty() || v == "off" {
+        return Ok(None);
+    }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(Some(n));
+        }
+    }
+    Err(format!(
+        "RESTACT_QUOTA_VERBS='{}' is not a whole number of verbs, `off` or empty; refusing to start",
+        crate::egress::escape_field(raw)
+    ))
 }
 
 /// The ONE reader of `RESTACT_QUOTA_VERBS` for the server: the boot refusal for an unusable value.
-// STUB (restact#988).
 pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
     parse_verb_cap(std::env::var("RESTACT_QUOTA_VERBS").ok().as_deref())
 }
@@ -117,7 +128,7 @@ pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
 /// stored bytes, or contact the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, or one of ADR-0094 D6's three egress
+    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
@@ -135,6 +146,11 @@ impl QuotaHit {
         Self { dimension: "objects", retry_after_secs: None }
     }
 
+    /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
+    pub(crate) fn verbs() -> Self {
+        Self { dimension: "verbs", retry_after_secs: None }
+    }
+
     /// The problem-details `detail` line (shared by the HTTP mapping, the
     /// worker wire mapping, and `InvokeError`'s `Display`).
     pub fn detail(&self) -> String {
@@ -144,6 +160,9 @@ impl QuotaHit {
                 .into(),
             ("objects", _) => "per-tenant objects quota exhausted; the object count does not \
                                expire with time — delete objects to free budget"
+                .into(),
+            ("verbs", _) => "per-tenant verbs quota exhausted; the deployed-verb count does not \
+                             expire with time — delete verbs to free budget"
                 .into(),
             (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
             (d, None) => format!("per-tenant {d} quota exhausted"),

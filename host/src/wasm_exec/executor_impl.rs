@@ -339,6 +339,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
     }
+    fn verb_cap_reached(&self, owner: &str) -> bool {
+        WasmtimeExecutor::verb_cap_reached(self, owner)
+    }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)
     }

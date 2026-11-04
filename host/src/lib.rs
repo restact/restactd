@@ -1491,6 +1491,14 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // The per-owner deployed-verb cap: a set-but-unusable value refuses boot too.
+    let verb_cap = match quota::verb_cap_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1634,6 +1642,7 @@ async fn serve(
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
+    wexec.set_verb_cap(verb_cap);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets

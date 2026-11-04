@@ -291,6 +291,9 @@ pub(crate) struct ExecCtx {
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
+    /// HTTP management plane only, in the parent process.
+    verb_cap: Option<u64>,
     /// ADR-0087 D3: the configured secrets mount's route PATTERN
     /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
     /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
@@ -4386,8 +4389,24 @@ impl WasmtimeExecutor {
     }
 
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restact#988); `None` is no cap.
-    // STUB (restact#988): ignores the cap, so every deploy is admitted.
-    pub fn set_verb_cap(&mut self, _cap: Option<u64>) {}
+    pub fn set_verb_cap(&mut self, cap: Option<u64>) {
+        self.ctx.verb_cap = cap;
+    }
+
+    /// Whether `owner` already owns at least the deployed-verb cap many records, so a NEW
+    /// record for them is refused. Always false with no cap. A soft cap: the count is read, not
+    /// reserved, so concurrent creates by one owner can overshoot by their own number. A store
+    /// error fails closed.
+    pub fn verb_cap_reached(&self, owner: &str) -> bool {
+        let Some(cap) = self.ctx.verb_cap else { return false };
+        match self.store.deployments_where(&|_| true) {
+            Ok(all) => all.iter().filter(|r| r.owner == owner).count() as u64 >= cap,
+            Err(e) => {
+                eprintln!("warning: verb count unreadable ({e}); refusing the creation");
+                true
+            }
+        }
+    }
 
     /// Override prefix-policy inheritance (ADR-0062). Production derives it from
     /// `RESTACT_POLICY_INHERITANCE` in `new()`; this test-only seam flips the
