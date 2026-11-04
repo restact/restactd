@@ -1436,7 +1436,6 @@ impl Executor for ConflictExec {
     fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
     fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
-    fn resolve_produces(&self, route: &str) -> Option<String> { self.inner.resolve_produces(route) }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }

@@ -252,9 +252,80 @@ run_gating_round() {
   rm -rf "$FILE_ROOT"
 }
 
+run_overwrite_gate_round() {
+  say "#1012 — get_blob overwrite needs RESTACT_MCP_ALLOW_DATA_WRITES; a replaced file is 0600"
+  FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
+  start_host "$HOSTENV" || exit 1
+  # seed the blob straight on the host: put_blob is not listed with data writes off
+  printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "204" ] \
+    && ok "seeded art/seed on the host" || bad "could not seed art/seed on the host"
+  mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=false
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[].name] | (index("get_blob") != null) and (index("put_blob") == null))
+      and ((.result.tools[] | select(.name=="get_blob") | .inputSchema.properties) | has("inline") and (has("overwrite") | not))
+    ' >/dev/null 2>&1; then
+    ok "data writes off: get_blob is listed without an overwrite property; put_blob is not listed"
+  else
+    bad "data-writes-off listing wrong: $(printf '%s' "$BODY" | jq -c '[.result.tools[] | {name, props: (.inputSchema.properties // {} | keys)}] | map(select(.name|test("blob")))')"
+  fi
+
+  call get_blob '{"path":"art/seed","file":"new.png"}'
+  if tool_ok && cmp -s "$FILE_ROOT/seed.png" "$FILE_ROOT/new.png"; then
+    ok "data writes off: get_blob still downloads to a new file"
+  else
+    bad "get_blob to a new file failed with data writes off: $BODY"
+  fi
+
+  head -c 64 /dev/urandom >"$FILE_ROOT/keep.bin"
+  chmod 755 "$FILE_ROOT/keep.bin"
+  cp "$FILE_ROOT/keep.bin" "$FILE_ROOT/keep.orig"
+  call get_blob '{"path":"art/seed","file":"keep.bin","overwrite":true}'
+  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | contains("RESTACT_MCP_ALLOW_DATA_WRITES"))' >/dev/null 2>&1; then
+    ok "data writes off: overwrite:true is invalid_params naming RESTACT_MCP_ALLOW_DATA_WRITES"
+  else
+    bad "overwrite:true with data writes off must be -32602 naming the switch: $BODY"
+  fi
+  if cmp -s "$FILE_ROOT/keep.bin" "$FILE_ROOT/keep.orig" && [ "$(mode_of "$FILE_ROOT/keep.bin")" = "755" ]; then
+    ok "the refused overwrite left the file byte-identical with its mode unchanged"
+  else
+    bad "the refused overwrite changed keep.bin (mode $(mode_of "$FILE_ROOT/keep.bin"))"
+  fi
+  call get_blob '{"path":"art/seed","file":"keep.bin","overwrite":false}'
+  refused_call && cmp -s "$FILE_ROOT/keep.bin" "$FILE_ROOT/keep.orig" \
+    && ok "overwrite:false onto an existing file is refused like omitted; file untouched" \
+    || bad "overwrite:false onto an existing file must be refused: $BODY"
+  call get_blob '{"path":"art/seed","file":"fresh.png","overwrite":false}'
+  tool_ok && cmp -s "$FILE_ROOT/seed.png" "$FILE_ROOT/fresh.png" \
+    && ok "overwrite:false to a new file behaves as omitted" || bad "overwrite:false to a new file failed: $BODY"
+  call put_blob '{"path":"art/nope","file":"seed.png","content_type":"image/png"}'
+  printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1 && ok "put_blob is refused at call time" || bad "put_blob should be -32602: $BODY"
+  mcp_stop
+
+  # switch on: overwrite replaces the file, and the replacement is 0600 (the exec bit is not kept)
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
+  mcp_req tools/list '{}'
+  printf '%s' "$BODY" | jq -e '(.result.tools[] | select(.name=="get_blob") | .inputSchema.properties) | has("overwrite")' >/dev/null 2>&1 \
+    && ok "data writes on: get_blob offers overwrite" || bad "data writes on: overwrite missing from get_blob's schema"
+  call get_blob '{"path":"art/seed","file":"keep.bin","overwrite":true}'
+  if tool_ok && cmp -s "$FILE_ROOT/seed.png" "$FILE_ROOT/keep.bin"; then
+    ok "data writes on: overwrite:true replaces the file"
+  else
+    bad "data writes on: overwrite:true did not replace the file: $BODY"
+  fi
+  [ "$(mode_of "$FILE_ROOT/keep.bin")" = "600" ] && ok "the replaced file is mode 0600" || bad "replaced file mode is $(mode_of "$FILE_ROOT/keep.bin"), want 600"
+  mcp_stop
+  stop_host
+  rm -rf "$FILE_ROOT"
+}
+
 run_roundtrip_round
 run_cap_round
 run_confinement_round
 run_gating_round
+run_overwrite_gate_round
 
 summary

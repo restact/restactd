@@ -5105,6 +5105,12 @@ mod tests {
         addr: std::net::SocketAddr,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Set by `Drop` before its wake-up connect; the accept loop stops on it.
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// A clone of the listening socket, held until `Drop` so the port stays bound
+        /// after the accept thread has served its last connection (restact#1033): the OS
+        /// cannot hand it to another test's listener, so `Drop`'s probe lands on this one.
+        _keep_bound: std::net::TcpListener,
     }
 
     impl Listener {
@@ -5163,19 +5169,29 @@ mod tests {
             let port = addr.port();
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
-                for _ in 0..serves {
+                let mut served = 0usize;
+                while served < serves {
                     let Ok((mut sock, _)) = listener.accept() else {
                         return;
                     };
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let n = sock.read(&mut buf).unwrap_or(0);
-                    // A connection that sends nothing is `Drop`'s shutdown
-                    // probe: stop, so no thread can outlive its test whatever
-                    // `serves` was set to.
-                    if n == 0 {
+                    // `Drop`'s wake-up connect (and anything after the flag) is ignored.
+                    if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
                     }
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    // A connection that sends nothing is not a request: it is not served.
+                    if n == 0 {
+                        continue;
+                    }
+                    served += 1;
                     seen_w
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -5224,6 +5240,8 @@ mod tests {
                 addr,
                 seen,
                 handle: Some(handle),
+                stop,
+                _keep_bound: keep_bound,
             }
         }
 
@@ -5237,14 +5255,38 @@ mod tests {
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks —
-            // on the address it actually bound, and with no bytes, which is the
-            // loop's stop signal.
+            // Unblock a listener still waiting on `accept` so no thread leaks: set the
+            // stop flag, then connect to the address it actually bound (still ours:
+            // `_keep_bound` holds the port until this struct is gone).
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
         }
+    }
+
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = Listener::start(ok_reply("{}"), 1);
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     enum Reply {
@@ -6883,6 +6925,10 @@ mod tests {
         port: u16,
         addr: std::net::SocketAddr,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Set by `Drop` before its wake-up connect (restact#1033).
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Keeps the port bound until `Drop` (restact#1033).
+        _keep_bound: std::net::TcpListener,
     }
 
     impl TlsListener {
@@ -6903,10 +6949,16 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             let port = addr.port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
+                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
                     return;
                 };
@@ -6932,12 +6984,15 @@ mod tests {
                 port,
                 addr,
                 handle: Some(handle),
+                stop,
+                _keep_bound: keep_bound,
             }
         }
     }
 
     impl Drop for TlsListener {
         fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();

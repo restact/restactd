@@ -126,6 +126,8 @@ mod request;
 // either way.
 #[allow(dead_code)]
 mod secrets;
+#[cfg(test)]
+mod test_support;
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
 // `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
 // default build's dependency graph and binary are unchanged. Same `dead_code`
@@ -3425,7 +3427,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel) = delegation::with_invoke_actor(req.actor, || {
+        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
@@ -3453,6 +3455,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 outcome: None,
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
+                ran_produces,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -3471,6 +3474,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     outcome: Some(outcome),
                     hook_usage,
                     unlinkable,
+                    ran_produces,
                 }
             }
         };
@@ -5092,32 +5096,31 @@ mod cors_tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
-    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    // The `RESTACT_CORS_ALLOW_ORIGIN` value is a local here, so the process environment is
+    // never touched and no other test can race it.
     #[test]
     fn cors_layer_env_gated() {
-        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
-        // single test (set → assert → unset) to avoid cross-test env races. This
-        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
-        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+        // restact#1030: the value is a local, never the process environment, so a spawned
+        // host or a parallel test cannot see it.
+        let mut val: Option<String>;
         let no_trusted = || auth::TrustedHeaders::default();
         let cors_secret = b"cors-test-secret".to_vec();
 
         // 1. Unset → no layer.
-        std::env::remove_var(VAR);
-        assert!(cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
+        val = None;
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
-        std::env::set_var(VAR, "  ");
+        val = Some("  ".to_string());
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5156,8 +5159,8 @@ mod cors_tests {
         );
 
         // 4. `*` → wildcard allow-origin.
-        std::env::set_var(VAR, "*");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("`*` → CORS on");
+        val = Some("*".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5191,8 +5194,8 @@ mod cors_tests {
         // sub-token-SHAPED-but-wrongly-signed bearer, and a mutating method
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5377,7 +5380,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);
@@ -5422,8 +5425,6 @@ mod cors_tests {
             Some("null")
         );
 
-        // Clean up so other tests see the var unset.
-        std::env::remove_var(VAR);
     }
 }
 

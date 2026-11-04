@@ -4593,6 +4593,10 @@ impl WasmtimeExecutor {
         // down the tree (E-3).
         #[cfg(test)]
         crate::hook_definition_tests::after_kind_check();
+        // The response's media type is the RAN definition's, never a later lookup's.
+        if let Some(r) = crate::request::current() {
+            r.record_ran_produces(dv.produces.clone());
+        }
         let (result, consumed) = run_tree(
             &self.ctx,
             route,
@@ -4617,27 +4621,29 @@ impl WasmtimeExecutor {
         result
     }
 
-    /// Like [`invoke`](Self::invoke), but returns `(result, fuel_consumed)` and
+    /// Like [`invoke`](Self::invoke), but returns `(result, fuel_consumed, produces)` and
     /// does NOT touch quota. The process-isolation worker uses this to run the
     /// tree and report consumption back to the parent, which owns the quota
     /// ledger (the worker's own quota state is fresh and meaningless). Resolution
     /// and the method/kind check still apply; on an early error consumption is 0.
+    /// `produces` is the declared `produces` of the definition that ran, or `None`
+    /// when it declares none or nothing ran; the worker sends it back to the parent.
     pub fn invoke_metered(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
-            Err(e) => return (Err(e), 0),
+            Err(e) => return (Err(e), 0, None),
         };
         let dv = resolved.0.clone();
         if let Some(req) = required {
             if dv.kind != req {
-                return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
+                return (Err(InvokeError::MethodMismatch(dv.kind)), 0, None);
             }
         }
         #[cfg(test)]
@@ -4655,7 +4661,7 @@ impl WasmtimeExecutor {
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
         self.ctx.guest_log_limiter.flush_drops();
-        result
+        (result.0, result.1, dv.produces.clone())
     }
 }
 
@@ -4854,6 +4860,10 @@ mod llm_call_site_tests {
         addr: std::net::SocketAddr,
         count: Arc<AtomicUsize>,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Set by `Drop` before its wake-up connect (restact#1033).
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
+        _keep_bound: std::net::TcpListener,
     }
 
     impl CountingListener {
@@ -4868,16 +4878,22 @@ mod llm_call_site_tests {
             let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
+                if stop_w.load(Ordering::SeqCst) {
+                    return;
+                }
                 count_w.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle) }
+            Self { addr, count, handle: Some(handle), stop, _keep_bound: keep_bound }
         }
 
         fn port(&self) -> u16 {
@@ -4891,12 +4907,37 @@ mod llm_call_site_tests {
 
     impl Drop for CountingListener {
         fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
+            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
+            // then connect (the port is still ours via `_keep_bound`).
+            self.stop.store(true, Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
         }
+    }
+
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = CountingListener::start();
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     struct FakeSecretsBackend {
