@@ -5253,6 +5253,119 @@ mod script_blob_read_tests {
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
     }
+
+    // ---- restact#999: a store error on a binary read fails the invocation, it is never "no value" ----
+
+    /// The outcome of a `get-bytes`/`get-bytes-at` import, whatever its return type: today an
+    /// `Option` (which cannot carry a fault), after the fix a result whose error traps the guest.
+    trait ReadOutcome {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error>;
+    }
+    impl ReadOutcome for Option<(String, Vec<u8>)> {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error> {
+            Ok(self)
+        }
+    }
+    impl ReadOutcome for wasmtime::Result<Option<(String, Vec<u8>)>> {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error> {
+            self
+        }
+    }
+
+    /// The HTTP status the host answers a guest trap with: the real trap classification, then
+    /// the real error-to-status table.
+    fn status_of(e: wasmtime::Error) -> u16 {
+        crate::http_util::invoke_error_parts(classify_trap_inner(false, e)).0.as_u16()
+    }
+
+    /// Both read imports, on a script frame and a compiled frame (they read through different
+    /// funnels): `(label, outcome)`.
+    fn reads(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> Vec<(String, std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error>)> {
+        let mut out = Vec::new();
+        for (tier, heap) in [("script", Some(frame::SCRIPT_HEAP_BYTES)), ("compiled", None)] {
+            let mut st = frame(exec, heap, VerbKind::Action, who, true, Some(path));
+            out.push((format!("{tier} get-bytes"), st.get_bytes().outcome()));
+            let mut st = frame(exec, heap, VerbKind::Action, who, true, None);
+            out.push((format!("{tier} get-bytes-at"), st.get_bytes_at(path.into()).outcome()));
+        }
+        out
+    }
+
+    fn sha_of(store: &FaultStore, path: &str) -> String {
+        store.get_attrs(path).unwrap().str_of("$blob").expect("$blob ref").to_string()
+    }
+
+    #[test]
+    fn a_get_attrs_error_fails_the_invocation_503_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            assert!(matches!(r, Ok(Some(_))), "control {label}: reads before the fault");
+        }
+        store.fail_get_attrs("media/logo");
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
+                Ok(v) => panic!("{label}: a store error on the attributes must fail the invocation, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
+    }
+
+    #[test]
+    fn a_get_blob_error_fails_the_invocation_503_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        store.fail_get_blob(&sha_of(&store, "media/logo"));
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
+                Ok(v) => panic!("{label}: a store error on the bytes must fail the invocation, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
+    }
+
+    #[test]
+    fn a_dangling_blob_ref_fails_the_invocation_500_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        store.hide_blob(&sha_of(&store, "media/logo"));
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 500, "{label}"),
+                Ok(v) => panic!("{label}: a ref whose blob is missing is an integrity fault, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the dangling-ref intercept must have fired for every read");
+    }
+
+    /// Only errors change: absent, unreadable and non-binary stay "no value" even with every
+    /// blob fault armed, and a refusal reaches no blob read (no existence oracle).
+    #[test]
+    fn absent_and_unreadable_stay_no_value_with_blob_faults_armed() {
+        let (store, exec) = setup();
+        let mut seed = BTreeMap::new();
+        seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        store.put_attrs("media/private", &seed).unwrap();
+        put(&exec, "media/private", 12);
+        let sha = sha_of(&store, "media/private");
+        for arm in 0..2 {
+            store.heal();
+            if arm == 0 { store.fail_get_blob(&sha) } else { store.hide_blob(&sha) }
+            for p in ["media/private", "media/absent"] {
+                for (label, r) in reads(&exec, "bob", p) {
+                    assert!(matches!(r, Ok(None)), "{label} {p} (arm {arm}): must stay no value");
+                }
+            }
+        }
+        assert_eq!(store.injected(), 0, "a refused or absent read must not reach the blob store");
+    }
+
 }
 
 #[cfg(test)]

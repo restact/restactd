@@ -28416,3 +28416,124 @@ async fn openapi_operator_component_under_a_generated_name_survives() {
     deploy_demo(&st, &q, &c).await;
     assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
 }
+
+// =========================================================================
+// restact#999 -- a store error reading a binary value is a 503, a dangling `$blob`
+// reference a 500; neither is the 404 that says "no such object".
+// =========================================================================
+mod issue_999_blob_read_fault {
+    use super::*;
+    use crate::fault_store_tests::FaultStore;
+    use crate::store::Store;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbits";
+    const OWNER_ONLY: &str = r#"{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}"#;
+
+    /// An HS256 host over a fault-injecting store holding alice's PNG at `media/logo`, at
+    /// `media/a b` (a path with a character the log must escape) and an owner-only one at
+    /// `media/secret`. Returns the blob's sha, which all three share.
+    fn seeded() -> (Arc<AppState>, Arc<FaultStore>, String) {
+        let fs = FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        for p in ["media/logo", "media/a b", "media/secret"] {
+            exec.object_put_blob(p, &subj("alice"), "image/png", PNG.to_vec(), None).expect("seed blob");
+        }
+        let mut a = fs.get_attrs("media/secret").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        fs.put_attrs("media/secret", &a).unwrap();
+        let sha = fs.get_attrs("media/logo").unwrap().str_of("$blob").expect("$blob ref").to_string();
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        (st, fs, sha)
+    }
+
+    fn token(sub: &str) -> String {
+        mint(&format!(r#"{{"sub":"{sub}","exp":9999999999}}"#))
+    }
+
+    /// Control: the seeded value reads back whole, so a later non-200 is the fault and nothing else.
+    async fn assert_reads(st: &Arc<AppState>, uri: &str) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, b) = send(st, req).await;
+        assert_eq!(s, StatusCode::OK, "control: {uri} must read before the fault is armed");
+        assert_eq!(b, PNG);
+    }
+
+    /// Pinned today as well (restact#205); kept so the three binary read errors sit together.
+    #[tokio::test]
+    async fn get_of_a_binary_object_with_a_get_attrs_error_is_503_with_the_fixed_message() {
+        let (st, fs, _) = seeded();
+        assert_reads(&st, "/v1/media/logo").await;
+        fs.fail_get_attrs("media/logo");
+        let (s, b) = get_as(&st, "/v1/media/logo", &token("alice")).await;
+        assert!(fs.injected() > 0, "the injected get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+        assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
+        assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+    }
+
+    #[tokio::test]
+    async fn get_of_a_binary_object_with_a_get_blob_error_is_503_with_the_fixed_message() {
+        let (st, fs, sha) = seeded();
+        assert_reads(&st, "/v1/media/logo").await;
+        fs.fail_get_blob(&sha);
+        let (s, b) = get_as(&st, "/v1/media/logo", &token("alice")).await;
+        assert!(fs.injected() > 0, "the injected get_blob fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a store error reading the bytes is a fault, not 'absent': {b}");
+        assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
+        assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+        // Transient: healed, the same object reads again.
+        fs.heal();
+        assert_reads(&st, "/v1/media/logo").await;
+    }
+
+    #[tokio::test]
+    async fn get_of_a_dangling_blob_ref_is_500_and_the_log_names_the_escaped_path_and_sha() {
+        let (st, fs, sha) = seeded();
+        assert_reads(&st, "/v1/media/a%20b").await;
+        fs.hide_blob(&sha);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            layer.clone(),
+        ));
+        tracing::callsite::rebuild_interest_cache();
+        let (s, b) = get_as(&st, "/v1/media/a%20b", &token("alice")).await;
+        assert!(fs.injected() > 0, "the dangling-ref intercept never fired");
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a ref whose blob is missing is an integrity fault, not 404: {b}");
+        assert!(!b.contains(&sha), "the blob hash must not reach the client: {b}");
+        let log = layer.all_text();
+        assert!(log.contains(&sha), "the log line must name the sha: {log}");
+        assert!(log.contains("media/a\\x20b"), "the log line must name the path, escaped: {log}");
+        assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
+    }
+
+    /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed
+    /// (the read gate runs first, so a fault is no existence oracle).
+    #[tokio::test]
+    async fn absent_and_unreadable_binary_objects_stay_404_with_blob_faults_armed() {
+        let (st, fs, sha) = seeded();
+        let (s, _) = get_as(&st, "/v1/media/secret", &token("bob")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "control: bob may not read media/secret");
+        let (s, _) = get_as(&st, "/v1/media/nope", &token("bob")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "control: absent");
+        for arm in 0..2 {
+            fs.heal();
+            if arm == 0 { fs.fail_get_blob(&sha) } else { fs.hide_blob(&sha) }
+            let (s, b) = get_as(&st, "/v1/media/secret", &token("bob")).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "unreadable must stay 404 (arm {arm}): {b}");
+            let (s, b) = get_as(&st, "/v1/media/nope", &token("bob")).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "absent must stay 404 (arm {arm}): {b}");
+            assert_eq!(fs.injected(), 0, "a refused or absent read must not reach the blob store");
+        }
+        // The owner is not refused, so the same fault is a 5xx for her.
+        let (s, _) = get_as(&st, "/v1/media/secret", &token("alice")).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "the owner reads past the gate into the dangling ref");
+    }
+}
