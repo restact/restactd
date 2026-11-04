@@ -243,7 +243,7 @@ pub(crate) fn complete(
         requested_model.as_deref(),
         &outcome,
     );
-    meter(ctx, principal, &outcome);
+    meter(ctx, billed_principal, &outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
@@ -551,7 +551,7 @@ fn dispatch(
     };
     // D6: the caller's own egress quota, checked BEFORE the call — the SAME
     // ledger a mediated HTTP call debits (Tier 0, ADR-0095 D5's table).
-    if let Some(hit) = ctx.quotas().egress_exceeded(principal.label()) {
+    if let Some(hit) = ctx.quotas().egress_exceeded(billed_principal.label()) {
         return Err(EgressError::new(
             egress::QUOTA,
             format!("{}; rule quota", hit.detail()),
