@@ -8,7 +8,8 @@
 #     BuildKit: an ARG a FROM uses is the LAST global declaration's default (quotes removed; a default may use
 #     earlier ARGs; a valueless re-declaration keeps the value); an undeclared ARG, or one with no default, is
 #     empty (so `rust:${B}` is checked as `rust:`). BuildKit's automatic ARGs (BUILDPLATFORM, TARGETARCH, ...)
-#     are always set to a value the guard cannot know, so a ref that depends on one is unresolved. `${X:-w}`,
+#     are set (or empty, for a VARIANT) to a value the guard cannot know, so a ref that uses one in any form is
+#     unresolved, as is one that a global `ARG` of the same name overrides. `${X:-w}`,
 #     `${X-w}`, `${X:+w}` and `${X+w}` resolve as the shell does: a set (and, with the colon, non-empty) X wins
 #     over the default. BuildKit refuses `${X:=w}`, `${X=w}` and any variable in `--from` / `from=`; the guard
 #     still checks the resolved value of those.
@@ -32,7 +33,7 @@ set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 python3 -E -P -c pass 2>/dev/null || { echo "check-image-pins: Python 3.11 or newer is required (python3 -P)" >&2; exit 2; }
 exec python3 -E -P - "$root" <<'PY'
-import os, re, sys
+import os, re, shlex, sys
 try:
     import yaml
 except ImportError:
@@ -138,6 +139,8 @@ def expand(ref, args, n):
             val = decl[1] if decl else None
             if decl and decl[0]:
                 n = decl[0]
+            if name in AUTO_ARGS and val == "$" + name:  # still BuildKit's own value: unknown (empty for a VARIANT on amd64)
+                out.append(val); i = j; continue
             colon = bool(op) and op.startswith(":")
             have = val is not None and (val != "" or not colon)
             if op is None:
@@ -181,7 +184,7 @@ def dockerfile(rel, text):
                 name = t.group(1)
                 pos = t.end()
                 if name in AUTO_ARGS and not seen_from:
-                    continue  # BuildKit's own value wins
+                    continue  # the guard does not model an override of an automatic ARG (BuildKit honours it); it stays unresolved
                 if t.group(2) is not None:
                     val = (n, expand(unquote(t.group(2)), scope, n)[0])
                 elif name in scope:
@@ -259,6 +262,22 @@ def compose(rel, text):
         for m in IMG_FLOW.finditer(line):
             check(rel, n, m.group(1))
 
+CONTROL = {";", "&&", "||", "|", "&", ";;", "|&", ")", "<", ">", ">>"}
+# A `docker` word inside a string that echo or printf opened and has not closed (no $( or backtick yet) is prose.
+ECHOED = re.compile(r"(?:^|[\s;&|{(])(?:echo|printf)(?:\s+-[A-Za-z]+)*\s+(?:\"[^\"$`]*|'[^']*)$")
+
+def shell_tokens(tail):
+    """Words of the rest of a command line: quoted arguments with spaces are one word; control operators are words.
+    An unclosed quote falls back to a plain whitespace split."""
+    tail = tail.replace("$(", " $(")
+    try:
+        lex = shlex.shlex(tail, posix=True, punctuation_chars=";&|<>")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except ValueError:
+        return tail.split()
+
 def shellish(rel, text):
     for n, line in logical_lines(text):
         s = line.strip()
@@ -272,7 +291,10 @@ def shellish(rel, text):
         for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
             check(rel, n, m.group(1))
         for m in re.finditer(r"(?<![\w-])docker\s+", line):  # every invocation on the line, not only the first
-            toks = line[m.end():].replace("$(", " $(").split()
+            # Prose inside a string that echo or printf opened is not a command.
+            if ECHOED.search(line[:m.start()]):
+                continue
+            toks = shell_tokens(line[m.end():])
             i = 0
             while i < len(toks) and toks[i].startswith("-"):  # docker's global options
                 i += 2 if toks[i] in GLOBAL_OPTS else 1
@@ -284,11 +306,11 @@ def shellish(rel, text):
             i += 1
             while i < len(toks):
                 t = toks[i]
+                if t in CONTROL:
+                    break
                 if t.startswith("-"):
                     i += 2 if (t in opts) else 1; continue
-                if t.count('"') % 2 or t.count("'") % 2:
-                    break  # the tail of a quoted message (`echo "docker create failed"`), not an image argument
-                check(rel, n, t.rstrip(")"))
+                check(rel, n, t.rstrip(")`;\"'"))
                 break
 
 SELFTEST = os.path.join("scripts", "ci", "test-image-pins.sh")

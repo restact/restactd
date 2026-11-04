@@ -234,6 +234,9 @@ wf_ fail "workflow container: image on the next line, tag only"       "node:20" 
 # PyYAML from the user site (bootstrap's `pip install --user`) must be found, like the actions guard: the
 # guard runs `python3 -E -P`, not `-I` (which disables the user site). The shadow yaml records that IT was
 # imported by the guard's own interpreter, then hands over to the real PyYAML.
+has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
+if ! has_user_site; then echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"
+else
 mk; mkdir -p "$tmp/home$n"; printf 'FROM rust:1.99.1-bookworm@%s AS b\n' "$DG" > "$D/Dockerfile"
 real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"  # where the caller's own PyYAML may live
 us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
@@ -243,7 +246,8 @@ import os, sys
 open(os.environ["YAMLMARK"], "a").close()
 _d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
 sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
-sys.path.append(os.environ.get("REAL_USERSITE", ""))
+if os.environ.get("REAL_USERSITE"):
+    sys.path.append(os.environ["REAL_USERSITE"])
 del sys.modules[__name__]
 import yaml as _real
 sys.modules[__name__] = _real
@@ -251,6 +255,7 @@ PYEOF
 OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" REAL_USERSITE="$real_us" "$guard" "$D" 2>&1)"; RC=$?
 if [ "$RC" -eq 0 ] && [ -e "$tmp/mark$n" ]; then ok "PyYAML from the user site is found (python3 -E -P, not -I)"
 else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+fi
 
 # ${NAME:-w} / ${NAME:=w} / ${NAME-w} use NAME's declared value (BuildKit); w only when NAME is unset (or
 # empty, for the colon forms). ${NAME:+w} / ${NAME+w} are w when NAME is set.
@@ -325,10 +330,32 @@ script_ pass "docker build then a pinned docker run"                 ""         
 for v in BUILDPLATFORM BUILDOS BUILDARCH BUILDVARIANT TARGETPLATFORM TARGETOS TARGETARCH TARGETVARIANT; do
   docker_ fail "FROM img:\${$v:-<pinned>}: BuildKit sets $v, so the default is not the ref" "unresolved variable" "FROM evil.example/img:\${$v:-1.2.3@$DG}"
 done
-docker_ pass "FROM img:\${TARGETARCH:+pinned}: set by BuildKit, so the word is the (pinned) ref"  "" "FROM evil.example/img:\${TARGETARCH:+1.2.3@$DG}"
+# Under :+ the VARIANT args are empty on amd64 and a global `ARG X=` overrides, so any expansion of an automatic ARG is unresolved.
+docker_ fail "FROM img\${TARGETARCH:+:pinned}: an automatic ARG under :+ is unresolved"  "unresolved variable" "FROM evil.example/img:\${TARGETARCH:+1.2.3@$DG}"
+docker_ fail "FROM img\${TARGETVARIANT:+:<pinned>} (empty on amd64)"        "unresolved variable" "FROM evil.example/img\${TARGETVARIANT:+:1.2.3@$DG}"
+docker_ fail "FROM img\${BUILDVARIANT:+:<pinned>} (empty on amd64)"         "unresolved variable" "FROM evil.example/img\${BUILDVARIANT:+:1.2.3@$DG}"
+docker_ fail "ARG TARGETARCH= (empty) then \${TARGETARCH:+:<pinned>}"        "unresolved variable" "$(printf 'ARG TARGETARCH=\nFROM evil.example/img${TARGETARCH:+:1.2.3@%s}' "$DG")"
 script_ pass "an echoed message that contains 'docker create failed' is not an image"  "" 'docker create "$IMAGE" || { echo "docker create failed" >&2; exit 2; }'
 docker_ fail "ARG TARGETARCH=<pinned> does not override BuildKit's TARGETARCH"   "unresolved variable" "$(printf 'ARG TARGETARCH=1.2.3@%s\nFROM evil.example/img:${TARGETARCH}' "$DG")"
 docker_ pass "FROM --platform=\$BUILDPLATFORM with a pinned image still passes"  ""                    "FROM --platform=\$BUILDPLATFORM evil.example/img:1.2.3@$DG"
+
+# Quoting: a quoted argument with a space is one token, a docker word inside a command substitution or an
+# sh -c string is still an invocation, and only prose that echo/printf opened is exempt.
+script_ fail 'CID="$(docker create ...)" substitution, tag only'      "postgres:16" 'CID="$(docker create postgres:16)"'
+script_ fail 'id="$(docker run -d ...)" substitution, tag only'       "postgres:16" 'id="$(docker run -d postgres:16)"'
+script_ fail 'echo "pg: $(docker run -d ...)" substitution'          "postgres:16" 'echo "pg: $(docker run -d postgres:16)"'
+script_ fail 'echo "`docker pull ...`" backticks'                    "postgres:16" 'echo "`docker pull postgres:16`"'
+script_ fail 'bash -c "docker pull ..."'                             "x:1"         'bash -c "docker pull x:1"'
+script_ fail "sh -c 'docker run ...'"                                "postgres:16" "sh -c 'docker run --rm postgres:16'"
+script_ fail 'ssh host "docker run --rm ..."'                        "postgres:16" 'ssh host "docker run --rm postgres:16"'
+script_ fail 'docker run -e "A=b c" (a quoted value with a space)'   "postgres:16" 'docker run --rm -e "POSTGRES_PASSWORD=a b" postgres:16'
+script_ fail 'docker run --name "my db"'                             "postgres:16" 'docker run --name "my db" postgres:16 true'
+script_ fail 'docker run -e "X= " floating image (a lone quote is not the image)' "evil.example/img:latest" 'docker run -e "X= " evil.example/img:latest'
+script_ fail 'quote open across a \ continuation'                    "postgres:16" "$(printf 'docker run --rm -e "MSG=hello \\\n  world" \\\n  postgres:16 true')"
+script_ pass "echo of a message mentioning docker create"            ""            'docker create "$IMAGE" || { echo "docker create failed" >&2; exit 2; }'
+script_ pass "echo -n of a message mentioning docker pull"           ""            'echo -n "docker pull postgres:16 failed"'
+script_ pass "printf of a message mentioning docker pull"            ""            "printf 'docker pull postgres:16 failed\\n'"
+script_ pass "quoted pinned image"                                   ""            "docker run --rm \"postgres:16@$DG\" true"
 
 # The real tree.
 run "$root"

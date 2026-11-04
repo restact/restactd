@@ -208,6 +208,9 @@ else bad "missing reusable workflow: wanted non-zero naming gone.yml; rc=$RC out
 # with `pip install --user` must keep being found (so a guard change to -I or -s would break dev boxes and
 # bootstrap.sh's `pip install --user`). The shadow `yaml` below sits in a throwaway HOME's user site, which comes
 # before the real site-packages, records that it was imported, then hands over to the real PyYAML.
+has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
+if ! has_user_site; then echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"
+else
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/home$n"
 printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"
 real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"  # where the caller's own PyYAML may live
@@ -218,7 +221,8 @@ import os, sys
 open(os.environ["YAMLMARK"], "a").write(" ".join(sys.argv) + "\n")
 _d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
 sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
-sys.path.append(os.environ.get("REAL_USERSITE", ""))
+if os.environ.get("REAL_USERSITE"):
+    sys.path.append(os.environ["REAL_USERSITE"])
 del sys.modules[__name__]
 import yaml as _real
 sys.modules[__name__] = _real
@@ -226,6 +230,7 @@ PYEOF
 OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" REAL_USERSITE="$real_us" "$guard" "$D" 2>&1)"; RC=$?
 if [ "$RC" -eq 0 ] && grep -qF check_actions_pinned.py "$tmp/mark$n" 2>/dev/null; then ok "PyYAML from the user site is found by the helper under python3 -E -P"
 else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+fi
 
 # The helper is started with -E and -P (3.11+: no script-dir or cwd on sys.path). The floor is already 3.11:
 # check-unsafe.sh and host-tests.sh need tomllib, and CI's setup-python is pinned to 3.15.2. A stub python3
