@@ -29,11 +29,15 @@ script installs with `pip` when they are absent.
 
 ### Formatting
 
-The repository has no auto-formatting. The Rust code is not rustfmt-formatted, and `rustfmt.toml`
-sets `disable_all_formatting = true` so `cargo fmt` and an editor's format-on-save change nothing.
-A change matches the style of the code around it. `.editorconfig` records the indentation in use
-(four spaces for Rust, Python and WIT, two for shell, JavaScript, YAML and JSON, tabs in the
-Makefile). Clippy with `-D warnings` is the enforced style gate.
+Rust is formatted with rustfmt: `rustfmt.toml` sets the width (120 columns) and the heuristics, so run
+`cargo fmt --all` before you commit, or let your editor format on save. The crates outside the workspace
+(`sdk/rust` and each `examples/*`) are formatted with `cargo fmt --manifest-path <crate>/Cargo.toml`.
+`make fmt-check` runs the same check on all of them, and CI's `static` job runs it. The generated
+`examples/*/src/bindings.rs` files are marked `#[rustfmt::skip]`, because `make check-bindings` compares them
+byte for byte with what the generator writes. The format commit is listed in `.git-blame-ignore-revs`; run
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` to have `git blame` skip it. `.editorconfig`
+records the indentation for the other languages (four spaces for Python and WIT, two for shell, JavaScript,
+YAML and JSON, tabs in the Makefile). Clippy with `-D warnings` is the lint gate.
 
 ### How long `make ci` takes
 
