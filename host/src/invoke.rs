@@ -601,29 +601,15 @@ fn produced_response_with_read_set(
         Some(hv) => hv,
         None => return octet_response(StatusCode::OK, bytes),
     };
-    let ct_str = ct.to_str().unwrap_or("");
-    let is_html = ct_str.starts_with("text/html");
+    let ct_str = ct.to_str().unwrap_or("").to_string();
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, ct);
-    // A verb's output is attacker-controlled (it may render uploaded object
-    // data); never let a browser sniff it into a more dangerous type, and when
-    // it is HTML lock it down so injected markup/links can't execute or escape
-    // (review H-sec2 — defense in depth alongside the verb's own escaping).
-    h.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    if is_html {
-        h.insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
-            ),
-        );
-    }
+    // A verb's output is attacker-controlled (it may render uploaded object data)
+    // and is served on the host's own origin; every type is hardened in one place.
+    crate::http_util::harden_verb_output_headers(h, &ct_str);
     if is_presentation {
         if let Some((reqctx, principal)) = read_set {
             let (raw_paths, capped) = reqctx.read_paths();

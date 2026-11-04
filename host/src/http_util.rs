@@ -353,6 +353,39 @@ pub(crate) fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// The strict Content-Security-Policy on every served verb output and stored blob: no script,
+/// no framing, no navigation, inline style and remote images only.
+pub(crate) const STRICT_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+
+/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
+/// A served body of such a type is forced to download rather than render inline, to
+/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
+pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    matches!(
+        base.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
+    ) || base.ends_with("+xml")
+}
+
+/// The one place a verb output's response headers are hardened, given its FINAL Content-Type:
+/// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
+/// other than HTML (HTML stays inline: docs pages, render-html). Callers must not insert these
+/// headers themselves.
+pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
+    use axum::http::HeaderValue;
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
+    let base = media_base(content_type);
+    if base != "text/html" && is_script_capable_media_type(&base) {
+        headers.insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
 /// token characters), with optional `;` parameters? A comma-joined list (`image/png,
 /// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
