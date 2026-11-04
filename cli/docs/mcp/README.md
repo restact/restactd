@@ -84,7 +84,7 @@ otherwise:
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
 | `get_policy` | An object's policy. Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
-| `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values` |
+| `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
 | `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
 | `host_features` | The features the server advertises. | |
@@ -187,7 +187,7 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 
 - `RESTACT_MCP_ALLOW_DEPLOY`: off hides `deploy_verb`, `delete_verb` and `rollback_verb`, leaving a
   bridge that only reads and invokes. On by default.
-- `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`).
+- `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
   `runs_as`, `invoker` and `exec` to `deploy_verb`. Off by default.
