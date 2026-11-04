@@ -54,7 +54,7 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
-// restact#1005: the schedule wiring (a later slice) uses the UTC cron parser; until then only its tests do.
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
 #[allow(dead_code)]
 mod cron;
 mod verb_schema;

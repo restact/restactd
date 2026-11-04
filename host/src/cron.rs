@@ -64,9 +64,9 @@ pub(crate) enum CronField {
 /// Parses a field's text into a bitset over `lo..=hi` (bit `v` set for each allowed value `v`).
 fn parse_field(text: &str, field: CronField, lo: u32, hi: u32) -> Result<u64, CronError> {
     let syntax = CronError::Syntax { field };
-    // A decimal number of at most `max_digits` digits (values 1-2 digits, a step up to 3).
-    let number = |s: &str, max_digits: usize| -> Result<u32, CronError> {
-        if s.is_empty() || s.len() > max_digits || !s.bytes().all(|b| b.is_ascii_digit()) {
+    // Every number, value or step, is one or two decimal digits.
+    let number = |s: &str| -> Result<u32, CronError> {
+        if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(syntax.clone());
         }
         Ok(s.bytes().fold(0, |n, b| n * 10 + u32::from(b - b'0')))
@@ -87,20 +87,20 @@ fn parse_field(text: &str, field: CronField, lo: u32, hi: u32) -> Result<u64, Cr
         let (start, end) = if base == "*" {
             (lo, hi)
         } else if let Some((a, b)) = base.split_once('-') {
-            let (a, b) = (bounded(number(a, 2)?)?, bounded(number(b, 2)?)?);
+            let (a, b) = (bounded(number(a)?)?, bounded(number(b)?)?);
             if a > b {
                 return Err(CronError::ReversedRange { field });
             }
             (a, b)
         } else {
-            let v = bounded(number(base, 2)?)?;
+            let v = bounded(number(base)?)?;
             if step.is_some() {
                 return Err(syntax); // `a/n` needs a range or `*`
             }
             (v, v)
         };
         let step = match step {
-            Some(s) => match number(s, 3)? {
+            Some(s) => match number(s)? {
                 0 => return Err(CronError::ZeroStep { field }),
                 n => n,
             },
@@ -154,17 +154,6 @@ pub(crate) fn parse(src: &str) -> Result<CronExpr, CronError> {
         }
     }
     Ok(expr)
-}
-
-/// Days since 1970-01-01 for a civil date (month 1-12, day 1-31).
-#[cfg(test)]
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// The (month, day of month) of a day count since 1970-01-01.
@@ -222,8 +211,6 @@ impl CronExpr {
         let mut from = start.rem_euclid(1440) as u32;
         for i in 0..HORIZON_DAYS {
             let day = first_day.checked_add(i)?;
-            // The whole day must be representable, which keeps the end of the i64 range a clean `None`.
-            day.checked_add(1)?.checked_mul(86_400)?;
             if self.day_matches(day) {
                 if let Some(t) = self.first_time_from(from) {
                     return day.checked_mul(1440)?.checked_add(i64::from(t))?.checked_mul(60);
