@@ -2,8 +2,8 @@
 # Python 3.13+). Install it BEFORE requirements.txt, with --require-hashes, so the sdist build uses these
 # pinned files rather than build dependencies pip would fetch unhashed. Direct pins are in build-requirements.in.
 #   python3 -m pip install --require-hashes -r scripts/ci/build-requirements.txt
-# Regenerate with the same --exclude-newer date as requirements.txt:
-#   cd scripts/ci && uv pip compile --universal --generate-hashes --python-version 3.11 --exclude-newer <date> build-requirements.in -o build-requirements.txt
+# Regenerate with the same --exclude-newer date as requirements.txt (2026-10-27):
+#   cd scripts/ci && uv pip compile --universal --generate-hashes --python-version 3.11 --exclude-newer 2026-10-27 build-requirements.in -o build-requirements.txt
 cython==3.3.0 \
     --hash=sha256:03056533fe4fdbc4f1d34a39178f9a4937ff35196f8bcdde2a67b5b5809c61fe \
     --hash=sha256:03bc5333932f5dda3ba9315298ecdd21daa1b58410bb1f8ce04c78ec8337130a \

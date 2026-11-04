@@ -7,10 +7,13 @@
 #     `RUN --mount ...from=` (also behind ONBUILD) unless it names a stage or index. ARG expansion follows
 #     BuildKit: an ARG a FROM uses is the LAST global declaration's default (quotes removed; a default may use
 #     earlier ARGs; a valueless re-declaration keeps the value); an undeclared ARG, or one with no default, is
-#     empty (so `rust:${B}` is checked as `rust:`). `${X:-w}`, `${X-w}`, `${X:=w}`, `${X=w}`, `${X:+w}` and
-#     `${X+w}` resolve as the shell does: a set (and, with the colon, non-empty) X wins over the default.
+#     empty (so `rust:${B}` is checked as `rust:`). BuildKit's automatic ARGs (BUILDPLATFORM, TARGETARCH, ...)
+#     are always set to a value the guard cannot know, so a ref that depends on one is unresolved. `${X:-w}`,
+#     `${X-w}`, `${X:+w}` and `${X+w}` resolve as the shell does: a set (and, with the colon, non-empty) X wins
+#     over the default. BuildKit refuses `${X:=w}`, `${X=w}` and any variable in `--from` / `from=`; the guard
+#     still checks the resolved value of those.
 #     In a Dockerfile a ref that is empty or still holds `$` after expansion (`${X#p}`) is a finding.
-#   docker-compose*.yml, compose*.yml, .github/workflows/*.y(a)ml, .github/actions/*/action.y(a)ml: the
+#   docker-compose*.yml, compose*.yml, .github/workflows/*.y(a)ml, composite action.y(a)ml files (any depth): the
 #     PARSED YAML (not lines), so a value on the next line, an anchor and a quoted key are read correctly:
 #     `image:`, a scalar `container:`, and `uses: docker://`. A file that does not parse is an error.
 #   workflows, composite actions (any depth, and every local `uses: ./x` target), scripts/**/*.sh,
@@ -20,14 +23,14 @@
 #     key accounts for (a compose file written by a `run:` heredoc) is checked by its text.
 # Outside a Dockerfile a `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default.
 # One name:tag must carry one digest everywhere; `docker.io/library/x:t` and `library/x:t` are `x:t`.
-# Needs PyYAML (scripts/ci/requirements.txt), found in the user
-# site too (`python3 -E -P`, Python 3.11+).
+# Needs PyYAML (scripts/ci/requirements.txt), found in the user site too (`python3 -E -P`, Python 3.11+).
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` outside a Dockerfile, a line
 # carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
 # and scripts/ci/test-image-pins.sh (the self-test's own probes). Anything else it cannot resolve is a finding.
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
+python3 -E -P -c pass 2>/dev/null || { echo "check-image-pins: Python 3.11 or newer is required (python3 -P)" >&2; exit 2; }
 exec python3 -E -P - "$root" <<'PY'
 import os, re, sys
 try:
@@ -57,6 +60,8 @@ ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "-c", "--name"
             "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from",
             "--kernel-memory", "--cpu-count", "--cpu-percent", "--io-maxbandwidth", "--io-maxiops"}
 GLOBAL_OPTS = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
+# BuildKit sets these in every Dockerfile's global scope; an ARG of the same name cannot override them.
+AUTO_ARGS = ("BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT", "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT")
 bad = []
 digests = {}  # name:tag -> {digest: first "file:line"}
 DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^{}]*)\}")
@@ -157,7 +162,7 @@ def expand(ref, args, n):
     return "".join(out), n
 
 def dockerfile(rel, text):
-    stages, gargs, sargs, seen_from = set(), {}, {}, False
+    stages, gargs, sargs, seen_from = set(), {a: (0, "$" + a) for a in AUTO_ARGS}, {}, False  # automatic ARGs: set, value unknown
     for n, line in logical_lines(text):
         if MARK in line:
             continue
@@ -174,6 +179,9 @@ def dockerfile(rel, text):
                 if not t:
                     break
                 name = t.group(1)
+                pos = t.end()
+                if name in AUTO_ARGS and not seen_from:
+                    continue  # BuildKit's own value wins
                 if t.group(2) is not None:
                     val = (n, expand(unquote(t.group(2)), scope, n)[0])
                 elif name in scope:
@@ -183,7 +191,6 @@ def dockerfile(rel, text):
                 else:
                     val = (0, None)
                 scope[name] = val
-                pos = t.end()
             continue
         om = re.match(r"\s*(?:ONBUILD\s+)?(?:COPY|ADD|RUN)\b", line, re.I)
         if om:
@@ -264,8 +271,8 @@ def shellish(rel, text):
         # block-scalar line `image=REF` under driver-opts.
         for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
             check(rel, n, m.group(1))
-        for m in re.finditer(r"(?<![\w-])docker\s+(.*)", line):
-            toks = m.group(1).replace("$(", " $(").split()
+        for m in re.finditer(r"(?<![\w-])docker\s+", line):  # every invocation on the line, not only the first
+            toks = line[m.end():].replace("$(", " $(").split()
             i = 0
             while i < len(toks) and toks[i].startswith("-"):  # docker's global options
                 i += 2 if toks[i] in GLOBAL_OPTS else 1
@@ -279,6 +286,8 @@ def shellish(rel, text):
                 t = toks[i]
                 if t.startswith("-"):
                     i += 2 if (t in opts) else 1; continue
+                if t.count('"') % 2 or t.count("'") % 2:
+                    break  # the tail of a quoted message (`echo "docker create failed"`), not an image argument
                 check(rel, n, t.rstrip(")"))
                 break
 

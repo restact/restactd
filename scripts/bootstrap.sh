@@ -132,6 +132,9 @@ if py_ok; then
 elif ! command -v python3 >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (python3 not found; install Python 3, then re-run)"
   missing="$missing python3"
+elif ! python3 -E -P -c pass >/dev/null 2>&1; then
+  echo "    PyYAML + jsonschema: MISSING (Python 3.11 or newer is required; python3 here is older)"
+  missing="$missing python3(3.11+)"
 elif ! python3 -m pip --version >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (pip not found for python3; install pip, or the distro packages python3-yaml python3-jsonschema)"
   missing="$missing pyyaml/jsonschema"

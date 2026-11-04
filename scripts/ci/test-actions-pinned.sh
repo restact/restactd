@@ -160,7 +160,7 @@ run "$D"; printf '%s' "$OUT" | grep -qE 't\.yml:8' && ok "violation reports file
 lact() { # label, want(pass|fail), needle, action-path (under D), action-body-uses-line, [workflow uses line]
   n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$D/$(dirname "$4")"
   printf 'name: x\nruns:\n  using: composite\n  steps:\n    %s\n' "$5" > "$D/$4"
-  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: %s\n' "${6:-./$(dirname "$4")}" > "$D/.github/workflows/t.yml"
+  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: %s\n' "${6:-actions/checkout@$SHA # v7.0.1}" > "$D/.github/workflows/t.yml"
   run "$D"
   if [ "$2" = pass ]; then
     [ "$RC" -eq 0 ] && ok "$1: accepted" || bad "$1: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
@@ -182,8 +182,7 @@ printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n
 run "$D"
 if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF 'tools/inner/action.yml'; then ok "local action used by a local action is scanned, file named"
 else bad "transitive local action: wanted non-zero naming tools/inner/action.yml; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
-# Must-pass: a `uses: ./x` that points at a directory with no action file (e.g. a reusable workflow path or a
-# missing dir) is not a crash and not a violation by itself.
+# A `uses: ./x` naming a reusable workflow file that exists is local and fine.
 wf "- uses: ./.github/workflows/reuse.yml"; printf 'on: workflow_call\njobs: {}\n' > "$D/.github/workflows/reuse.yml"; run "$D"
 [ "$RC" -eq 0 ] && ok "uses: ./.github/workflows/reuse.yml (an existing reusable workflow) is local: accepted" || bad "reusable workflow: wanted exit 0, got $RC: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
 
@@ -195,6 +194,9 @@ else bad "uses: ../outside: wanted non-zero naming ../outside; rc=$RC out: $(pri
 wf "- uses: ./tools/act"; mkdir -p "$D/tools" "$tmp/elsewhere$n"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' > "$tmp/elsewhere$n/action.yml"; ln -s "$tmp/elsewhere$n" "$D/tools/act"; run "$D"
 if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "./tools/act"; then ok "uses: ./tools/act symlinked outside the repo: refused, names ./tools/act"
 else bad "symlink out of the repo: wanted non-zero naming ./tools/act; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+wf "- uses: ./tools/act"; mkdir -p "$D/tools/act" "$tmp/elsewhere$n"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' > "$tmp/elsewhere$n/real.yml"; ln -s "$tmp/elsewhere$n/real.yml" "$D/tools/act/action.yml"; run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "action.yml resolves outside"; then ok "uses: ./tools/act whose action.yml is a symlink out of the repo: refused"
+else bad "symlinked action.yml: wanted non-zero naming 'action.yml resolves outside'; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 wf "- uses: ./tools/nothing-here"; run "$D"
 if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "./tools/nothing-here"; then ok "uses: ./tools/nothing-here (no action file): refused, names the path"
 else bad "missing action file: wanted non-zero naming ./tools/nothing-here; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
@@ -208,6 +210,7 @@ else bad "missing reusable workflow: wanted non-zero naming gone.yml; rc=$RC out
 # before the real site-packages, records that it was imported, then hands over to the real PyYAML.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/home$n"
 printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"
+real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"  # where the caller's own PyYAML may live
 us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
 mkdir -p "$us/yaml"
 cat > "$us/yaml/__init__.py" <<'PYEOF'
@@ -215,11 +218,12 @@ import os, sys
 open(os.environ["YAMLMARK"], "a").write(" ".join(sys.argv) + "\n")
 _d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
 sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
+sys.path.append(os.environ.get("REAL_USERSITE", ""))
 del sys.modules[__name__]
 import yaml as _real
 sys.modules[__name__] = _real
 PYEOF
-OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" "$guard" "$D" 2>&1)"; RC=$?
+OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" REAL_USERSITE="$real_us" "$guard" "$D" 2>&1)"; RC=$?
 if [ "$RC" -eq 0 ] && grep -qF check_actions_pinned.py "$tmp/mark$n" 2>/dev/null; then ok "PyYAML from the user site is found by the helper under python3 -E -P"
 else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 

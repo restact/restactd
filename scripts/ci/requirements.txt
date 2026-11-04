@@ -6,8 +6,8 @@
 #   python3 -m pip install --require-hashes -r scripts/ci/build-requirements.txt
 #   python3 -m pip install --require-hashes --no-build-isolation -r scripts/ci/requirements.txt
 # Python 3.11 or newer.
-# Regenerate with a cooldown date (every release at least 7 days old; newer files are excluded):
-#   cd scripts/ci && uv pip compile --universal --generate-hashes --python-version 3.11 --exclude-newer <date> requirements.in -o requirements.txt
+# Regenerated with a cooldown date, 2026-10-27 (newer files are excluded):
+#   cd scripts/ci && uv pip compile --universal --generate-hashes --python-version 3.11 --exclude-newer 2026-10-27 requirements.in -o requirements.txt
 attrs==26.1.0 \
     --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 \
     --hash=sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32

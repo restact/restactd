@@ -157,6 +157,27 @@ extra_cc fail "anchor and alias, drifted"                            .github/wor
 extra_cc fail "a workflow that does not parse is refused"            .github/workflows/ci.yml "$(wfbody '      - with: [unclosed
           tool: cargo-component@0.21.1')"
 
+# PyYAML from the user site (`pip install --user`, bootstrap's default) must be found: the guard runs
+# `python3 -E -P`, not `-I`. The shadow yaml in a throwaway HOME's user site records that it was imported, then
+# hands over to the real PyYAML (found through REAL_USERSITE when that is where it lives).
+tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$tmp/home$n"
+real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"
+us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
+mkdir -p "$us/yaml"
+cat > "$us/yaml/__init__.py" <<'PYEOF'
+import os, sys
+open(os.environ["YAMLMARK"], "a").close()
+_d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
+sys.path.append(os.environ.get("REAL_USERSITE", ""))
+del sys.modules[__name__]
+import yaml as _real
+sys.modules[__name__] = _real
+PYEOF
+OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" REAL_USERSITE="$real_us" "$D/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
+if [ "$RC" -eq 0 ] && [ -e "$tmp/mark$n" ]; then ok "PyYAML from the user site is found (python3 -E -P, not -I)"
+else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+
 # Builder/runtime release pairing: the builder's Debian release (`rust:X-<codename>`) must be the release the
 # distroless runtime (`cc-debian<N>`) is built from (trixie = 13, bookworm = 12, bullseye = 11), so the
 # binary's glibc and libssl match the base it runs on. Expected to name `cc-debian` and exit non-zero on a

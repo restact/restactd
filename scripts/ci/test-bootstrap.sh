@@ -39,7 +39,7 @@ for t in $want; do
   grep -qE "^\"?([a-z]+:[a-z/-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates (restactd#711 I6): PyYAML has no wheel for the newest Pythons, so pip builds it from source. Every real
+# Python gates (restactd#711): PyYAML has no wheel for the newest Pythons, so pip builds it from source. Every real
 # pip install line is hashed (--require-hashes) and installs one of the two locks: build-requirements.txt (the
 # build tools), then requirements.txt with --no-build-isolation so the build uses those hashed tools instead of
 # fetching unhashed ones. The same holds for every pip install in ci.yml.
@@ -54,6 +54,9 @@ pip_rules() { # file -> prints the problems
   printf '%s\n' "$lines" | grep -e "-r $BR" | grep -q -e '--no-build-isolation' && echo "build-requirements.txt installed without build isolation"
   [ "$(printf '%s\n' "$lines" | grep -c -e "-r $BR")" = "$(printf '%s\n' "$lines" | grep -c -e "-r $R")" ] \
     || echo "build-requirements.txt installs and requirements.txt installs differ in number"
+  # Order: each requirements.txt install is preceded by its own build-requirements.txt install.
+  printf '%s\n' "$lines" | awk -v br="-r $BR" -v r="-r $R" 'index($0, br) { b++ } index($0, r) { if (++q > b) bad = 1 } END { exit !bad }' \
+    && echo "a requirements.txt install comes before its build-requirements.txt install"
 }
 pp=$(pip_rules "$B" | head -3 | tr '\n' '|')
 { [ -z "$pp" ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \

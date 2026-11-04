@@ -70,7 +70,7 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
   cc_files=()
   while IFS= read -r f; do cc_files+=("$f"); done < <(find .github/workflows .github/actions -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | LC_ALL=C sort)
   for f in "${cc_files[@]}"; do
-    if ! tools="$(python3 -E -P - "$f" <<'PY'
+    if ! tools="$(python3 -E -P - "$f" 2>&1 <<'PY'
 import re, sys, yaml
 def items(v):
     if isinstance(v, str):
@@ -95,12 +95,12 @@ try:
     for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")):
         walk(d, set(), out)
 except Exception as e:
-    print(f"{type(e).__name__}", file=sys.stderr)
+    print(f"the file does not parse as YAML ({type(e).__name__})", file=sys.stderr)
     sys.exit(1)
 print("\n".join(out))
 PY
 )"; then
-      err "cargo-component installs in $f cannot be verified: the file does not parse as YAML"
+      err "cargo-component installs in $f cannot be verified: $(printf '%s' "$tools" | tail -1)"
       continue
     fi
     while IFS= read -r item; do

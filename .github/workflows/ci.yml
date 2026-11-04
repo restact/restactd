@@ -276,10 +276,7 @@ jobs:
       - name: committed examples/*/bindings.rs match canonical wit/
         run: make check-bindings
       - name: OpenAPI x-restact validation
-        run: |
-          python -m pip install --quiet --require-hashes -r scripts/ci/build-requirements.txt
-          python -m pip install --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt
-          python openapi/scripts/validate.py
+        run: python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
