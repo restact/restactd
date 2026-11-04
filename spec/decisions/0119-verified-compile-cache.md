@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0119 — Verified compile cache
 
-Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant; Chris accepted that on
+Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
 2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
 
 ## Context
@@ -145,8 +145,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant; Chris accep
 ## Alternatives considered
 
 - **Disable the disk cache.** No `unsafe` and no key, but every worker compiles every component on every
-  request, and every boot compiles the runners (102 s against 2.7 s for a debug boot, above). Chris
-  chose a verified cache instead.
+  request, and every boot compiles the runners (102 s against 2.7 s for a debug boot, above).
+  A verified cache was chosen instead.
 - **A per-boot random key.** The strongest default: only the running process can produce a valid entry.
   But every restart, and every suite's host boot, pays a full compile. It could be added later as an
   opt-in key mode.

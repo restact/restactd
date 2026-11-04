@@ -11,13 +11,15 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 | Interface | Kind | What it lets a verb do |
 |---|---|---|
 | `host` (`log`) | ambient | Write a structured log record. Rate limited per tenant. |
-| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`. It grants no authority the verb does not already have. |
+| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim` and `actor`. `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
 | `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values, run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |
 | `llm` | gated | Request one bounded text completion through a connector object, a stored record that names the endpoint and a secret. The model credential never reaches the verb. |
 
 Outbound HTTP follows the same rule. A verb has no network access of its own. The only outbound paths are host-mediated calls, such as the `llm` interface, where the host holds the credential, checks the destination against an operator allowlist and sends the request itself. See [Outbound calls and secrets](../guides/egress.md).
+
+A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It is granted `llm`, and so reports `networkAccess: "outbound"`, only when it is deployed with `POST /v1/modules` while the server offers `llm-connector`. To grant it after enabling the connector, deploy the verb again that way; code and policy writes keep the stored grant.
 
 Which worlds exist, and which Cargo feature or language global exposes each interface, is in [Authoring reference](../authoring-verbs.md#the-worlds). Whether a given server offers an interface is advertised in discovery; see [Discovery and optional features](discovery.md).
 
@@ -47,7 +49,7 @@ Beyond the per-invocation limits, operators can set per-tenant quotas on cumulat
 
 A verb in a composing world can call other verbs with `compose.invoke`. Each call must be listed in the calling verb's declared call graph (`?calls=a,b` at deploy), and the host refuses an undeclared edge before anything runs. An action may also declare a pattern like `*:audit`, which names a verb of that name on any object. A function that declares a pattern is rejected at deploy with `400 invalid-call-graph`.
 
-The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, never more. Functions chain freely, and a function may call only functions.
+The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
 
 ## What a caller sees
 

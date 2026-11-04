@@ -1436,7 +1436,6 @@ impl Executor for ConflictExec {
     fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
     fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
-    fn resolve_produces(&self, route: &str) -> Option<String> { self.inner.resolve_produces(route) }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
@@ -1481,6 +1480,7 @@ impl Executor for ConflictExec {
     fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
     fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
     fn object_get_blob(&self, p: &str, who: &crate::auth::Principal) -> Option<(String, Vec<u8>)> { self.inner.object_get_blob(p, who) }
+    fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
     fn object_readable_from_snapshot(&self, p: &str, attrs: &crate::store::Attrs, who: &crate::auth::Principal) -> bool {

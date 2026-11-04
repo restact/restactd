@@ -9,7 +9,10 @@
 #
 # Both host images are built with `WITH_PG=true` (the optional `postgres` Cargo
 # feature). Each node binds 0.0.0.0:8080 INSIDE its container (so the image's
-# /healthz healthcheck works); the host port mapping is what differs.
+# /healthz healthcheck works); the host port mapping is what differs. Every port is
+# published on 127.0.0.1 only: the nodes run with no authentication and the database
+# with a fixed password, and a bare "8080:8080" would publish on every interface
+# (on Linux, Docker's rules bypass ufw and firewalld).
 services:
   postgres:
     image: postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
@@ -17,7 +20,7 @@ services:
       POSTGRES_PASSWORD: restact
       POSTGRES_DB: restact
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -41,9 +44,11 @@ services:
       # This demo runs anonymous-open (no RESTACT_JWT_SECRET), so a write on one node is
       # readable on the other with no token — the simplest active-active illustration. To
       # demo AUTHENTICATED cross-node sessions instead, set the SAME RESTACT_JWT_SECRET on
-      # BOTH nodes (a token minted against node A then validates on node B).
+      # BOTH nodes (a token minted against node A then validates on node B), and drop the
+      # next line: with no authentication the host refuses a non-loopback bind unless it is set.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,9 +66,10 @@ services:
       RESTACT_PG_ALLOW_PLAINTEXT: "1"
       RESTACT_BIND: 0.0.0.0:8080
       # Anonymous-open like node A (see its note). For an authenticated demo, set the SAME
-      # RESTACT_JWT_SECRET here as on node A.
+      # RESTACT_JWT_SECRET here as on node A, and drop the next line.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
     depends_on:
       postgres:
         condition: service_healthy

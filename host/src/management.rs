@@ -734,6 +734,11 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
+    // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
+    if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "upload parameters may not contain U+0000".into(), "");
+    }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
@@ -807,7 +812,12 @@ async fn upload_module_inner(
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
-    let grant_llm = p.llm.as_deref() != Some("deny");
+    // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
+    // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
+    // a later policy or code write keeps whatever was stored.
+    let grant_llm = p.llm.as_deref() != Some("deny")
+        && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
+            || crate::egress::llm_connector_available(state.egress.as_ref()));
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {
@@ -816,6 +826,16 @@ async fn upload_module_inner(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
                 "produces is not a valid media type".into(),
+                &p.verb,
+            );
+        }
+        // Exactly one media type (#977): a list or a slash-less value could be read by a
+        // browser as a script-capable type the host's classifier did not see.
+        if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
                 &p.verb,
             );
         }
@@ -1279,6 +1299,20 @@ async fn upload_module_inner(
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
         Ok(info) => {
+            // A source-language verb shares the runner, whose imports are the world
+            // superset: report only the gated interfaces THIS deploy effectively granted.
+            let imports: Vec<String> = match info.script_grants {
+                Some(g) => info
+                    .imports
+                    .iter()
+                    .filter(|i| {
+                        let base = i.split('@').next().unwrap_or(i);
+                        base.strip_prefix("rest-act:plugin/").is_none_or(|n| g.holds(n))
+                    })
+                    .cloned()
+                    .collect(),
+                None => info.imports.clone(),
+            };
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
             // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
             let mut resp = json_response(
@@ -1287,7 +1321,7 @@ async fn upload_module_inner(
                     "verb": p.verb,
                     "kind": kind.as_str(),
                     "sha256": info.sha256,
-                    "imports": info.imports,
+                    "imports": imports,
                 }),
             );
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {

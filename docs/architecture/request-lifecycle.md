@@ -71,10 +71,10 @@ sequenceDiagram
   I-->>C: 200, or 202 + Location
 ```
 
-- `invoke_action` first handles an `Idempotency-Key`. A repeated key from the same authenticated caller replays the original result instead of running again. A claim on a key is released if the request is dropped.
+- `invoke_action` first handles an `Idempotency-Key`. A repeated key from the same authenticated caller replays the original result, with the media type its first response had, instead of running again. A claim on a key is released if the request is dropped.
 - The executor runs the action under the same checks. Writes to the verb's own object are buffered and merged into the store only if the invocation succeeds. Writes to other objects commit at the call, unless the server runs at the `atomic-invocation` consistency level, which commits the whole write set together.
 - After the response is decided, a data change the verb made can trigger lifecycle hooks and event delivery. These run as separate invocations under their registrant's authority and do not alter the response.
-- An action `POST` that sends `Prefer: respond-async` returns `202` with `Location: /operations/{id}`, which the client polls.
+- An action `POST` that sends `Prefer: respond-async` returns `202` with `Location: /operations/{id}`, which the client polls. On a host with authentication configured an anonymous caller's preference is ignored and the action runs synchronously (see the Async operations section of `docs/http-api.md`).
 
 ## With process isolation
 

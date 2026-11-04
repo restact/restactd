@@ -372,6 +372,17 @@ fn snapshot_of(p: &Principal) -> GrantSnapshot {
     }
 }
 
+/// #863: PostgreSQL cannot store U+0000 in the recorded snapshot, so a credential holding it
+/// (issuer-controlled) cannot be granted from. Checked before anything is written.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn refuse_nul_snapshot(p: &Principal) -> Result<(), Response> {
+    let nul = |s: &String| s.contains('\0');
+    if p.roles.iter().chain(&p.groups).chain(&p.scopes).any(nul) || p.claims.iter().any(|(k, v)| nul(k) || nul(v)) {
+        return Err(bad("the credential's roles, groups, scopes or claims contain U+0000; a grant cannot record them"));
+    }
+    Ok(())
+}
+
 // ---- body parsing ------------------------------------------------------------
 
 /// The `prefixes` refusal (D1): any member of that name, whatever its
@@ -517,6 +528,9 @@ async fn create_grant(
     // D1: an actor equal to the subject is refused.
     if actor.as_deref() == Some(subject.as_str()) {
         return bad("the actor of a grant may not be its subject");
+    }
+    if let Err(r) = refuse_nul_snapshot(&principal) {
+        return r;
     }
     if let Some(r) = rate_limited(&subject) {
         return r;
@@ -731,6 +745,9 @@ async fn patch_grant(
         Ok(c) => c,
         Err(r) => return r,
     };
+    if let Err(r) = refuse_nul_snapshot(&principal) {
+        return r;
+    }
     if let Some(r) = rate_limited(&subject) {
         return r;
     }

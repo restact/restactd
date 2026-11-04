@@ -87,9 +87,6 @@ impl Executor for WasmtimeExecutor {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_defining_route(self, route)
     }
-    fn resolve_produces(&self, route: &str) -> Option<String> {
-        WasmtimeExecutor::resolve_produces(self, route)
-    }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
     }
@@ -285,6 +282,13 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)> {
         WasmtimeExecutor::object_get_blob(self, object_path, principal)
+    }
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
     }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)

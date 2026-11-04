@@ -92,7 +92,7 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
+cargo build -p restactd && cargo build -p restact   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
 RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
@@ -139,7 +139,9 @@ below are the ones a session can break by not knowing them:
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
-  stored grant whose subject is `anonymous` never yields a delegated principal.
+  stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
+  caller also owns no async operations, schedules or subscriptions (respond-async ignored,
+  lists empty, item `404`).
 - **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
   `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
   with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
@@ -160,7 +162,8 @@ below are the ones a session can break by not knowing them:
   solely through the proxy that sets it.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
   `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
-  `RESTACT_BIND` without that variable refuses to start. Unsafe methods and all of `/mcp` refuse a
+  `RESTACT_BIND` without that variable refuses to start, and so does one with no authentication
+  unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set. Unsafe methods and all of `/mcp` refuse a
   browser cross-origin request unless its origin is in `RESTACT_CORS_ALLOW_ORIGIN`.
 - **`RESTACT_BIND` defaults to loopback** (`127.0.0.1:8080`); set `0.0.0.0:8080` to expose.
 
@@ -214,8 +217,8 @@ features and runs against any compliant server.
   project's `restact` and `restactd token mint` commands, plus the plugins' `verify-discovery.sh`, preflight and installer scripts, against a live local host, plus (M5) an MCP phase that builds `restact` and
   drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
   MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
-  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
-  fallback); the pinned release tag/shas live in `restact-pins.env`, updated per the release ritual
+  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --locked --git`
+  fallback at the pinned commit); the pinned release tag, commit and shas live in `restact-pins.env`, updated per the release ritual
   in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,

@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
-Proposed 2026-10-30; accepted 2026-10-30. Chris approved the standard change on 2026-10-29
-(stackumi/restact#30), and on 2026-10-30 accepted this design as
+Proposed 2026-10-30; accepted 2026-10-30. The standard change was approved on 2026-10-29
+(stackumi/restact#30), and this design was accepted as
 proposed: the `featureToken` enum value falls within that approval, the token is the code's own
 string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
 verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
@@ -19,7 +19,7 @@ verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043]
 **No `wit/` change**: the code is a new value of the existing `invocation-error.code` string, and
 the runners and SDK do not change. The standard changes (draft text, a registry row, the
 `featureToken` schema enum) are under "Draft and registry changes"; they fall within the approval
-above, and the restact-specs PR still needs Chris's OK to merge.
+above, and the restact-specs PR still needs the maintainer's OK to merge.
 
 ## Context
 
@@ -206,7 +206,7 @@ try {
 - **Token `verb-not-deployed`**, the code's own string (the `object-binding` precedent). The
   reference host and every embedder build always advertise it.
 - **No off-switch.** Turning a sharper error code off would only restore the ambiguity, and there
-  are no deployments to stay compatible with (Chris's no-shim ruling). The off state is what a
+  are no deployments to stay compatible with (the no-shim ruling). The off state is what a
   server without the token does.
 - **Contract**: the registry row under "Draft and registry changes". **Without the token** absence
   and refusal look alike, and a composer following D5 fails closed: every optional call looks
@@ -291,7 +291,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
    WIT. In this repo, add the token to the `featureToken` enum of
    `openapi/x-restact-extension.schema.json` and run `python3 openapi/scripts/validate.py`. The
    `invocation-error.code` comment ("e.g. invalid-input, not-found") stays accurate; naming the new
-   code there would need Chris's approval (ADR-0116) and could ride the WIT-comment lane (#627).
+   code there would need the maintainer's approval (ADR-0116) and could ride the WIT-comment lane (#627).
 
 ## Alternatives considered
 
@@ -389,7 +389,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## Implementation plan
 
-1. **Approval and spec** (orchestrator): Chris approves this ADR and the restact-specs PR.
+1. **Approval and spec** (orchestrator): the maintainer approves this ADR and the restact-specs PR.
 2. **Host tests** (test-engineer): the unit, HTTP, composition, accessor, native, isolation and
    `/mcp` cells in `host/src/`, the flipped pins, and the two `obj-remove-probe` commands (built by
    `scripts/build-examples.sh`). Done when each fails for the right reason.
@@ -406,7 +406,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 5. **Review** (code-reviewer): D2 to D4, the D7 parity points, test quality.
 6. **Docs** (docs-keeper, same PR): the Channel reach list and the docs fix under Consequences, then
    `make plugins-sync`, the re-bless, `make plugins-check`, `make adr-check`. The status moves to
-   accepted with Chris's approval.
+   accepted with the maintainer's approval.
 
 ## Residual risk
 

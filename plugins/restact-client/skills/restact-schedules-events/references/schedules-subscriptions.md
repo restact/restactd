@@ -60,7 +60,7 @@ curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"
 # same shapes under /v1/subscriptions
 ```
 
-Owner-scoped: you list/read/delete only your own. Registration with the
+Owner-scoped: you list/read/delete only your own (with auth configured an anonymous caller owns none: empty list, `404` on an id). Registration with the
 feature disabled server-side → `501`.
 
 ## Choosing the mechanism

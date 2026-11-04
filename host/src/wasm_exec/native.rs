@@ -230,9 +230,12 @@ impl NativeCtx {
     /// caller. The platform's binary-read surface for composing verbs — e.g. an
     /// `avatar:get` accessor that reads the stored image, transforms it, and returns
     /// the bytes (verb output is already binary). `None` if absent / not binary /
-    /// read-denied.
-    pub fn get_bytes(&self, path: &str) -> Option<(String, Vec<u8>)> {
-        self.inner.ctx.object_get_blob(path, &self.inner.principal)
+    /// read-denied; a store fault is `unavailable` and a dangling or corrupt blob `internal`.
+    pub fn get_bytes(&self, path: &str) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        self.inner
+            .ctx
+            .object_get_blob_checked(path, &self.inner.principal)
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
 
     // ---- async I/O bridge (ADR-0052) -------------------------------------------

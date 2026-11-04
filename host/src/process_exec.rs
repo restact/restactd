@@ -167,6 +167,11 @@ pub struct WireResponse {
     /// verb's returned code or any text, so the parent can remember the component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinkable: Vec<(String, String, String)>,
+    /// The `produces` the definition the worker ran declares, or none when it declares none or
+    /// the worker reached no run (both are served as octet-stream). The parent serves the
+    /// response with this type, never a later lookup's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_produces: Option<String>,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -754,6 +759,10 @@ impl ProcessExecutor {
             }
             bus.publish(topic, name, data);
         }
+        // The type the response is served with is the one the worker's RAN definition declares.
+        if let Some(ctx) = crate::request::current() {
+            ctx.record_ran_produces(resp.ran_produces.clone());
+        }
         if resp.ok {
             (
                 Ok(unb64(&resp.output_b64.unwrap_or_default())),
@@ -900,9 +909,6 @@ impl Executor for ProcessExecutor {
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
-    }
-    fn resolve_produces(&self, route: &str) -> Option<String> {
-        self.inner.resolve_produces(route)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
@@ -1139,6 +1145,13 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)> {
         self.inner.object_get_blob(object_path, principal)
+    }
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.inner.object_get_blob_checked(object_path, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         // Quota accounting over the parent's own ledger — never a worker
@@ -1812,7 +1825,6 @@ mod tests {
 
         // Read-side delegations.
         assert_eq!(pe.resolve_kind("pe:op"), Some(VerbKind::Action));
-        assert_eq!(pe.resolve_produces("pe:op").as_deref(), Some("text/plain"));
         assert!(pe.verb_policy("pe:op").is_some());
         assert!(pe.verb_code("pe:op").is_some());
         assert!(pe.verb_source("pe:op").is_none()); // wasm verb has no source repr
@@ -2398,7 +2410,12 @@ mod tests {
         crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
             .expect("seed budget state");
 
-        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        // The verb is only granted `llm` when the host offers the connector.
+        match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+            crate::egress::EgressBoot::On { config, .. } => inner.set_egress_config(config),
+            other => panic!("expected the feature to configure, got {other:?}"),
+        }
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
@@ -2410,6 +2427,7 @@ mod tests {
             });
         }"#;
         pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
+        assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
 
         let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
         let err = pe
@@ -3446,6 +3464,44 @@ mod tests {
         );
     }
 
+    // ---- restact#1014: the response type is the ran definition's, carried back by the worker ----
+
+    /// Run `pe.invoke` for the request root inside a request context and return what it recorded.
+    fn ran_produces_of(pe: &ProcessExecutor, route: &str) -> Option<String> {
+        let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
+        crate::request::with_request(ctx.clone(), || {
+            let _ = pe.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+        });
+        ctx.ran_produces()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_serves_the_type_the_worker_reports_its_ran_definition_declared() {
+        let (pe, _dir) = stub_worker(r#"{"ok":true,"output_b64":"","consumed_fuel":0,"ran_produces":"text/html"}"#);
+        assert_eq!(ran_produces_of(&pe, "any:thing").as_deref(), Some("text/html"));
+        // A ran definition that declares nothing (or a worker that reached no run) serves
+        // octet-stream.
+        let (pe, _dir) = stub_worker(r#"{"ok":true,"output_b64":"","consumed_fuel":0,"ran_produces":null}"#);
+        assert_eq!(ran_produces_of(&pe, "any:thing"), None);
+    }
+
+    #[test]
+    fn a_real_worker_reports_the_produces_of_the_definition_it_ran() {
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        pe.deploy("rp:echo", &demo, opts()).expect("deploy");
+        assert_eq!(ran_produces_of(&pe, "rp:echo").as_deref(), Some("text/plain"));
+    }
+
     // ---- restact#645: what the parent accepts from a worker's reply is bounded ----
 
     /// A stub worker that ignores stdin and prints the canned `reply`, wired to a fresh executor.
@@ -3669,6 +3725,7 @@ mod tests {
             outcome: None,
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),
+            ran_produces: None,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
@@ -3951,7 +4008,7 @@ mod tests {
         exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
         let who = tenant("n4");
         let fuel = |route: &str| {
-            let (r, f) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
+            let (r, f, _) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
             r.expect("invoke");
             f
         };

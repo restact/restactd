@@ -3,15 +3,15 @@ status: accepted
 amends: [23]
 summary: >-
   The WIT package rest-act:plugin@0.1.0 is not frozen until outside adoption: the first public
-  release of restactd, or earlier if Chris declares it. Until then each change needs Chris's
-  approval and a breaking one lands as one coordinated change set. After adoption, additions stay
-  in 0.1.0 behind feature tokens, a breaking change needs a new package version, and world.wit is
-  not edited.
+  release of restactd, or earlier if the maintainer declares it. Until then each change needs
+  maintainer approval and a breaking one lands as one coordinated change set. After adoption,
+  additions stay in 0.1.0 behind feature tokens, a breaking change needs a new package version, and
+  world.wit is not edited.
 ---
 # ADR-0116 — The WIT package freezes at outside adoption
 
-Decided by Chris on 2026-10-17 (restactd #351).
-Revised by Chris on 2026-10-23 (restactd #621).
+Decided 2026-10-17 (restactd #351).
+Revised 2026-10-23 (restactd #621).
 
 Adoption: <flip date>
 
@@ -36,15 +36,15 @@ freeze already protects someone.
 ### D1. Adoption starts the freeze
 
 The package is every file under `wit/`. It is not frozen until outside adoption, which starts at the
-first public release of restactd, or earlier on the day Chris declares it. The adoption date is
-recorded in the line under this ADR's header when it happens.
+first public release of restactd, or earlier on the day the maintainer declares it. The adoption
+date is recorded in the line under this ADR's header when it happens.
 
 ### D2. Before adoption: discouraged, and approved one change at a time
 
-Any change to a file under `wit/`, comments included, needs Chris's approval on the issue or PR that
-makes it. An agent that needs one stops and escalates. Doc comments are part of the parsed package
-and flow into generated bindings, so even a comment edit moves the vendored copy and the committed
-bindings.
+Any change to a file under `wit/`, comments included, needs the maintainer's approval on the issue
+or PR that makes it. An agent that needs one stops and escalates. Doc comments are part of the
+parsed package and flow into generated bindings, so even a comment edit moves the vendored copy and
+the committed bindings.
 
 `scripts/check-wit-contract.sh` enforces the declaration part of this rule. It compares every
 `wit/*.wit` file, with comments and blank lines stripped, against `wit/.contract-baseline`, and it
@@ -113,7 +113,7 @@ The reference host's behaviour, covered by tests on both executor backends:
 - A breaking change needs a new package version and a new feature token, as the draft requires.
   The ADR that makes the first one decides whether the host binds both versions at once.
 - `wit/world.wit` is not edited at all, comments included. A comment edit in a sibling file still
-  needs Chris's approval and leaves every declaration identical.
+  needs the maintainer's approval and leaves every declaration identical.
 
 This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Other ADRs that say
 "`world.wit` byte-unchanged" describe the additions they made and stay as written.
@@ -155,7 +155,7 @@ Follow-ups:
 2. [#626](https://github.com/stackumi/restactd/issues/626): report a stored verb that no longer
    links, and stop recompiling it on every call.
 3. `docs/reference/wit.md` describes today's behaviour. The PRs that close #625 and #626 update it.
-4. A restact-specs clarification, which needs Chris's approval: the draft's "MUST NOT make a
+4. A restact-specs clarification, which needs the maintainer's approval: the draft's "MUST NOT make a
    breaking change under the same package version" binds from adoption, so that D3 does not
    contradict it. #627 carries it.
 
@@ -169,7 +169,7 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
 ## Residual risk
 
 1. The contract gate (D2) catches a declaration change, but a re-bless of `wit/.contract-baseline`
-   is one command, and the gate cannot tell whether Chris approved it; review has to. The gate
+   is one command, and the gate cannot tell whether a maintainer approved it; review has to. The gate
    ignores comments. The byte gate locks the three `world.wit` copies against
    `scripts/wit-freeze.lock`, written once at adoption, and `--freeze` refuses once the lock is
    real. Resetting or hand-editing the lock is caught only in review. Other files under `wit/` are

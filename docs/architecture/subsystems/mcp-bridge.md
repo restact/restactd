@@ -18,8 +18,9 @@ sources:
 # restact mcp: the MCP bridge
 
 `cli/src/mcp/` (`restact mcp`, the `mcp` feature of the `restact` crate) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
-it embeds nothing and grants nothing; its whole authority is the bearer it forwards
-(runs-as-caller end to end). There are NO in-process references between `cli/src/mcp` and
+it embeds nothing and grants nothing; its whole authority is the bearer it forwards and, when
+configured, its file root (runs-as-caller end to end; a listener shares both with every local
+process, so it refuses to start with either unless acknowledged). There are NO in-process references between `cli/src/mcp` and
 `host/src`: every hop is HTTP, so no module arrow joins them.
 
 The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`

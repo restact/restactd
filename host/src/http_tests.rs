@@ -1760,6 +1760,23 @@ async fn upload_invalid_produces_is_rejected() {
 }
 
 #[tokio::test]
+async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
+    // #977: a list or a non-ASCII value could be read by a browser as a script-capable type.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    for q in [
+        "image%2Fsvg%2Bxml%2C",
+        "text%2Fhtml%2Cimage%2Fsvg%2Bxml%2C",
+        "image%2Fsvg%2Bxml%3Bx%3D%C3%A9",
+        "svg",
+    ] {
+        let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
+        assert!(body.contains("invalid-input"), "produces={q}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn upload_unsupported_source_language_is_415() {
     let st = fresh_state();
     let (s, body) = upload(
@@ -6498,7 +6515,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
     // A native FUNCTION reads the blob via `get_bytes` and reports its type + size.
     let handler: crate::wasm_exec::NativeHandler =
         std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-            let (ct, bytes) = ctx.get_bytes("media/logo").unwrap_or_default();
+            let (ct, bytes) = ctx.get_bytes("media/logo").ok().flatten().unwrap_or_default();
             let out = serde_json::json!({ "type": ct, "size": bytes.len() });
             Ok(serde_json::to_vec(&out).unwrap_or_default())
         });
@@ -6746,6 +6763,242 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
         read_set_header(&h).is_none() && read_set_coarse_header(&h).is_none(),
         "same reads, but a non-ui+json response never carries a read-set header"
     );
+}
+
+// ---- #977: the strict CSP covers EVERY verb output type ------------------------
+//
+// A verb's output is attacker-influenced bytes served on the host's own origin. The
+// strict CSP must ride every successful produced response (not only a lowercase
+// `text/html`), and a script-capable non-HTML type (svg, xhtml, xml, +xml) must also
+// be forced to download. `text/html` in any case stays inline: the docs pages and
+// render-html must keep rendering in a browser.
+
+const VERB_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+
+/// A native verb of `kind` at `route` producing `produces`, public execute.
+fn register_csp_probe(exec: &WasmtimeExecutor, route: &str, kind: crate::wasm_exec::VerbKind, produces: &str) {
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for("anonymous"));
+    spec.produces = Some(produces.to_string());
+    let h: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|_ctx| Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x()</script></svg>".to_vec()));
+    exec.register_native_verb(route, spec, h);
+}
+
+/// Assert the #977 header contract on one produced response.
+fn assert_verb_output_hardened(ct: &str, h: &HeaderMap, ctx: &str) {
+    assert_eq!(
+        h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some(ct),
+        "{ctx}: vacuity, the declared type reached the wire"
+    );
+    assert_eq!(
+        h.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff"),
+        "{ctx}: nosniff"
+    );
+    assert_eq!(
+        h.get("content-security-policy").and_then(|v| v.to_str().ok()),
+        Some(VERB_CSP),
+        "{ctx}: a verb output of type {ct:?} must carry the strict CSP"
+    );
+    let base = ct.split(';').next().unwrap().trim().to_ascii_lowercase();
+    let disp = h.get("content-disposition").and_then(|v| v.to_str().ok());
+    let script_capable = base == "application/xhtml+xml"
+        || base == "image/svg+xml"
+        || base == "application/xml"
+        || base == "text/xml"
+        || base == "text/xsl"
+        || base.ends_with("+xml");
+    if script_capable {
+        assert_eq!(disp, Some("attachment"), "{ctx}: script-capable {ct:?} must be forced to download");
+    } else {
+        assert_eq!(disp, None, "{ctx}: {ct:?} must stay inline (no attachment)");
+    }
+}
+
+const CSP_TYPES: &[&str] = &[
+    "image/svg+xml",
+    "application/xhtml+xml",
+    "TEXT/HTML",
+    "text/html; charset=utf-8",
+    "Text/Html;charset=UTF-8",
+    "application/atom+xml",
+    "application/xml",
+    "text/xml",
+    "text/xsl",
+    "application/json",
+    "text/html",
+];
+
+#[tokio::test]
+async fn verb_csp_977_every_produced_type_gets_the_strict_csp_sync_get() {
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    for (i, ct) in CSP_TYPES.iter().enumerate() {
+        register_csp_probe(&exec, &format!("csp{i}:out"), crate::wasm_exec::VerbKind::Function, ct);
+    }
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    for (i, ct) in CSP_TYPES.iter().enumerate() {
+        let (s, h) = get_headers(&st, &format!("/v1/csp{i}:out")).await;
+        assert_eq!(s, StatusCode::OK, "{ct}");
+        assert_verb_output_hardened(ct, &h, &format!("sync GET {ct}"));
+    }
+}
+
+#[tokio::test]
+async fn verb_csp_977_every_produced_type_gets_the_strict_csp_sync_post() {
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    for (i, ct) in CSP_TYPES.iter().enumerate() {
+        register_csp_probe(&exec, &format!("cspa{i}:go"), crate::wasm_exec::VerbKind::Action, ct);
+    }
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    for (i, ct) in CSP_TYPES.iter().enumerate() {
+        let req = Request::builder().method("POST").uri(format!("/v1/cspa{i}:go")).body(Body::empty()).unwrap();
+        let (s, h, _) = send(&st, req).await;
+        assert_eq!(s, StatusCode::OK, "{ct}");
+        assert_verb_output_hardened(ct, &h, &format!("sync POST {ct}"));
+    }
+}
+
+#[tokio::test]
+async fn verb_csp_977_a_negotiated_content_type_gets_the_strict_csp() {
+    // The per-invocation override (ADR-0053 `set_content_type`) wins over `produces`
+    // and must be hardened exactly like a declared type: a verb declaring a harmless
+    // type but negotiating svg on `Accept` must not escape the CSP.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Function,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.produces = Some("application/json".to_string());
+    let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        ctx.set_content_type("image/svg+xml");
+        Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec())
+    });
+    exec.register_native_verb("neg:out", spec, h);
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/neg:out").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_verb_output_hardened("image/svg+xml", &h, "negotiated override");
+}
+
+#[tokio::test]
+async fn verb_csp_977_idempotent_replay_keeps_the_hardening() {
+    // The replay branch resends a stored action result through the same response
+    // builder; it must carry the CSP + attachment too, not only the first run.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.produces = Some("image/svg+xml".to_string());
+    let counter = runs.clone();
+    let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(move |_ctx| {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--run {n}--></svg>").into_bytes())
+    });
+    exec.register_native_verb("idem:go", spec, h);
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = tok("alice");
+    let post = |st: Arc<AppState>, alice: String| async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/idem:go")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header("idempotency-key", "K977")
+            .body(Body::empty())
+            .unwrap();
+        send(&st, req).await
+    };
+    let (s1, h1, b1) = post(st.clone(), alice.clone()).await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_verb_output_hardened("image/svg+xml", &h1, "first run");
+    let (s2, h2, b2) = post(st.clone(), alice.clone()).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(b1, b2, "the second response is the stored bytes");
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "vacuity: the handler ran once, so the second is a replay");
+    assert_verb_output_hardened("image/svg+xml", &h2, "idempotent replay");
+}
+
+#[tokio::test]
+async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
+    // The default (no `produces`) exits through the same helper: nosniff + CSP, inline octet-stream.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Function,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(b"<svg/>".to_vec()));
+    exec.register_native_verb("noprod:out", spec, h);
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/noprod:out").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_verb_output_hardened("application/octet-stream", &h, "no produces");
+}
+
+#[tokio::test]
+async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
+    // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
+    // that is not exactly one media type is an attachment under the CSP.
+    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "svg"].iter().enumerate() {
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        );
+        spec.produces = Some("application/json".to_string());
+        let ct2 = ct.to_string();
+        let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(move |ctx| {
+            ctx.set_content_type(&ct2);
+            Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec())
+        });
+        exec.register_native_verb(&format!("mal{i}:out"), spec, h);
+        let st = mk_state(Arc::new(exec), None, Default::default());
+        let (s, h) = get_headers(&st, &format!("/v1/mal{i}:out")).await;
+        assert_eq!(s, StatusCode::OK, "{ct}");
+        assert_eq!(h.get("content-security-policy").and_then(|v| v.to_str().ok()), Some(VERB_CSP), "{ct}");
+        assert_eq!(
+            h.get("content-disposition").and_then(|v| v.to_str().ok()),
+            Some("attachment"),
+            "{ct:?} must be an attachment"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verb_csp_977_ui_json_keeps_read_set_and_gains_csp() {
+    // Unchanged contract: the presentation type still gets its read-set header;
+    // it now also carries the CSP (harmless on JSON) and stays inline.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+    store.put_attrs("pub/1", &attrs).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let rd: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        let _ = ctx.get_at("pub/1", "k");
+        Ok(b"{}".to_vec())
+    });
+    register_probe(
+        &exec,
+        "uij:view",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        rd,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/uij:view").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(read_set_header(&h).as_deref(), Some("pub/1"), "read-set header unchanged");
+    assert_verb_output_hardened(crate::discovery::PRESENTATION_MEDIA_TYPE, &h, "ui+json");
 }
 
 #[tokio::test]
@@ -7966,7 +8219,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Measure one frame's cost K for `burn N` under a generous (default) budget.
     exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[]))
         .expect("deploy solo");
-    let (r, k) = exec.invoke_metered(
+    let (r, k, _) = exec.invoke_metered(
         "burn:solo",
         Some(VerbKind::Action),
         &anon,
@@ -7995,7 +8248,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
     // its K from the ~0.5K remaining, so the tree fails rather than overspending.
     let input = format!("burncall {n} burn:b burn {n}").into_bytes();
-    let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r, consumed, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r.is_err(),
         "two K-sized frames must not both run under a ~1.5K budget: {r:?}"
@@ -8012,7 +8265,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // reserve/lend/reclaim, `a` reclaims only ~0.5K after `b` returns, so its own
     // K-sized burn traps and the tree is bounded.
     let input = format!("callburn {n} burn:b burn {n}").into_bytes();
-    let (r2, consumed2) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r2, consumed2, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r2.is_err(),
         "compose-before-burn must not let both frames run: {r2:?}"
@@ -9444,6 +9697,183 @@ fn js_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// restactd#932: the 201 body of a SOURCE-language deploy reports the verb's
+/// EFFECTIVE imports, not the shared runner's whole list: a gated
+/// `rest-act:plugin/{compose,object,event,llm}` entry the verb does not hold is
+/// dropped (`llm` also when the host has no connector); ungated ones stay.
+async fn js_deploy_imports(st: &Arc<AppState>, query: &str) -> Vec<String> {
+    let (s, b) = upload_src(
+        st,
+        &format!("{query}&lang=text/javascript&wall_ms=30000"),
+        "text/javascript",
+        "function invoke(i){ return 1; }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).expect("201 body is JSON");
+    v["imports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("201 body has no imports array: {b}"))
+        .iter()
+        .filter_map(|i| i.as_str().map(str::to_string))
+        .collect()
+}
+
+fn has_iface(imports: &[String], name: &str) -> bool {
+    imports.iter().any(|i| i.starts_with(&format!("rest-act:plugin/{name}")))
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_js_action_on_a_no_egress_host() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:plain&kind=action").await;
+    assert!(!has_iface(&imports, "llm"), "no connector, so no llm import in the 201: {imports:?}");
+    assert!(has_iface(&imports, "host"), "ungated host import must stay: {imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_withheld_compose_and_llm_for_a_js_function() {
+    let Some(st) = js_state() else { return };
+    let imports = js_deploy_imports(&st, "verb=imp932:fn&kind=function&compose=deny").await;
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(!has_iface(&imports, "compose"), "compose=deny must drop compose: {imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_keep_llm_for_a_js_action_on_an_egress_host() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let st = fresh_state_egress_configured();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let imports = js_deploy_imports(&st, "verb=imp932:egress&kind=action").await;
+    assert!(has_iface(&imports, "llm"), "granted llm on a connector host must stay listed: {imports:?}");
+}
+
+/// restactd#932 (rule B): a source-language verb deployed while the host has no
+/// LLM connector is stored with `granted_llm = false` (the same predicate as the
+/// wasm upload gate), so its descriptor shows no llm and `none`; with a connector
+/// it is stored granted and shows llm and `outbound`. The descriptor reflects the
+/// stored grant, so `:meta` round-trips truthfully.
+#[tokio::test]
+async fn deploy_js_llm_grant_follows_connector_availability() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let none = fresh_state();
+    let egress = fresh_state_egress_configured();
+    for st in [&none, &egress] {
+        crate::bootstrap::bootstrap_js_runner(st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    for (label, st, want) in [("no egress", &none, false), ("egress configured", &egress, true)] {
+        let imports = js_deploy_imports(st, "verb=g932:act&kind=action").await;
+        assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
+        let vi = st.exec.verb_info("g932:act").expect("deployed");
+        assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
+        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(ifaces.contains(&"rest-act:plugin/llm"), want, "{label}: {ifaces:?}");
+        assert_eq!(
+            d["capabilities"]["networkAccess"],
+            if want { "outbound" } else { "none" },
+            "{label}"
+        );
+    }
+}
+
+/// A script verb granted `llm` while the connector was present keeps that grant
+/// across a policy write and a code replace on a host that no longer offers it
+/// (restactd#932): the connector check applies only where a grant is declared.
+#[tokio::test]
+async fn script_llm_grant_survives_policy_and_code_writes_without_a_connector() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0137)");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let mut exec1 = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec1.set_egress_config(cfg.clone());
+    let st1 = with_egress(mk_state(Arc::new(exec1), None, Default::default()), cfg);
+    crate::bootstrap::bootstrap_js_runner(&st1, artifact(JS_RUNNER).to_str().unwrap());
+    js_deploy_imports(&st1, "verb=k932:keep&kind=action").await;
+    assert!(st1.exec.verb_info("k932:keep").expect("deployed").granted_llm, "granted with the connector");
+
+    // A restart without the connector, over the same store.
+    let st2 = mk_state(Arc::new(WasmtimeExecutor::new(store).expect("exec")), None, Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st2, artifact(JS_RUNNER).to_str().unwrap());
+    assert!(st2.exec.verb_info("k932:keep").expect("reloaded").granted_llm, "reload keeps the stored grant");
+    let pol = crate::policy::Policy::owner_only("anonymous");
+    st2.exec.set_policy("k932:keep", pol, None, None).expect("verb exists").expect("policy write");
+    assert!(st2.exec.verb_info("k932:keep").unwrap().granted_llm, "a policy write must keep the grant");
+    st2.exec
+        .replace_source("k932:keep", b"function invoke(i){ return 2; }", "text/javascript", None, None, None)
+        .expect("verb exists")
+        .expect("source replace");
+    assert!(st2.exec.verb_info("k932:keep").unwrap().granted_llm, "a source replace must keep the grant");
+}
+
+/// A script calling `llm.complete` on a connector-less host is refused as NOT
+/// GRANTED (`forbidden`), the existing ungranted path, not `mediated-egress-unavailable`.
+#[tokio::test]
+async fn js_llm_complete_on_a_connector_less_host_is_refused_forbidden() {
+    let Some(st) = js_state() else { return };
+    let src = r#"function invoke(i){ return JSON.stringify(llm.complete({connector:"ws/1/connectors/anthropic",messages:[{role:"user",content:"hi"}]})); }"#;
+    let (s, b) = upload_src(&st, "verb=g932:call&kind=action&lang=text/javascript&wall_ms=30000", "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder().method("POST").uri("/v1/g932:call").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let b = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("is not granted the llm typed-connector capability"), "{b}");
+}
+
+#[tokio::test]
+async fn deploy_201_imports_omit_llm_for_a_python_action_on_a_no_egress_host() {
+    if !artifact(PY_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
+        return;
+    }
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    let (s, b) = upload_src(
+        &st,
+        "verb=imp932:py&kind=action&lang=text/x-python&wall_ms=30000",
+        "text/x-python",
+        "def invoke(i):\n    return 1\n",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(!has_iface(&imports, "llm"), "{imports:?}");
+    assert!(has_iface(&imports, "host"), "{imports:?}");
+}
+
+/// A wasm component's 201 `imports` are its manifest, unchanged by the source rule:
+/// a component importing compose and deployed `compose=deny` still lists compose.
+#[tokio::test]
+async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
+    let st = fresh_state();
+    let wasm = component_importing("rest-act:plugin/compose@0.1.0");
+    let (s, b) = upload(&st, "verb=imp932:wasm&kind=action&compose=deny&wall_ms=30000", Some("application/wasm"), &wasm).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let imports: Vec<String> = v["imports"].as_array().expect("imports").iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+    assert!(has_iface(&imports, "compose"), "a component's own import stays listed: {imports:?}");
+}
+
 /// Like [`js_state`] but with HS256 bearer auth enabled, so a real principal can
 /// be threaded into a JS verb's `caller.*` (ADR-0027).
 fn js_auth_state() -> Option<Arc<AppState>> {
@@ -10063,11 +10493,17 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
         key: LLM_JS_SECRET.to_string(),
         value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
     }));
-    exec.set_egress_config(Arc::new(llm_egress_config()));
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    // The state carries the config too: a script verb is granted `llm` only on a host
+    // that advertises the connector, which the upload handler reads off `state.egress`.
+    let cfg = Arc::new(llm_egress_config());
+    exec.set_egress_config(cfg.clone());
+    let st = with_egress(
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
+        cfg,
     );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
@@ -10645,11 +11081,17 @@ fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
         key: LLM_JS_SECRET.to_string(),
         value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
     }));
-    exec.set_egress_config(Arc::new(llm_egress_config()));
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    // The state carries the config too: a script verb is granted `llm` only on a host
+    // that advertises the connector, which the upload handler reads off `state.egress`.
+    let cfg = Arc::new(llm_egress_config());
+    exec.set_egress_config(cfg.clone());
+    let st = with_egress(
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
+        cfg,
     );
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
@@ -13955,7 +14397,14 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(status_only(&st, anon).await, StatusCode::UNAUTHORIZED);
+    let (anon_status, _, anon_body) = send(&st, anon).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+    // restact#974: every 401 carries the one registered code, `unauthorized`.
+    let anon_body = String::from_utf8_lossy(&anon_body);
+    assert!(
+        anon_body.contains("\"restact_code\":\"unauthorized\""),
+        "{anon_body}"
+    );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let authed = Request::builder()
         .method("GET")
@@ -14098,6 +14547,225 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
         r#"{"operations":[]}"#,
         "{anon_body}"
     );
+}
+
+// ---- anonymous callers and async operations (#980) ------------------------
+//
+// With auth configured, every anonymous caller shares ONE owner namespace, so an
+// anonymous async operation would be listable, pollable and cancellable by every
+// other anonymous caller. The decided rules: an anonymous `Prefer: respond-async`
+// is ignored (sync result, no operation); anonymous list is empty; anonymous GET
+// of an id is 404; anonymous DELETE is the M3 401 before the id is looked up.
+
+/// POST `demo:run` with `echo hi`, optionally as `token`, optionally async.
+async fn demo_run(
+    st: &Arc<AppState>,
+    token: Option<&str>,
+    respond_async: bool,
+) -> (StatusCode, HeaderMap, String) {
+    let mut b = Request::builder().method("POST").uri("/v1/demo:run");
+    if respond_async {
+        b = b.header("prefer", "respond-async");
+    }
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, h, body) = send(st, b.body(Body::from(&b"echo hi"[..])).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&body).to_string())
+}
+
+async fn op_request(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+) -> (StatusCode, String) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, _, body) = send(st, b.body(Body::empty()).unwrap()).await;
+    (s, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn anonymous_respond_async_is_ignored_when_auth_is_configured() {
+    // #980 rule 1: the action runs synchronously and creates no operation.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s0, _, b0) = demo_run(&st, None, false).await;
+    assert_eq!(s0, StatusCode::OK, "plain anonymous sync call: {b0}");
+
+    let (s, h, b) = demo_run(&st, None, true).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "anonymous respond-async must run sync (200), not 202: {b}"
+    );
+    assert!(
+        h.get(header::LOCATION).is_none(),
+        "no Location for an ignored respond-async: {h:?}"
+    );
+    assert_eq!(b, b0, "the body is the ordinary sync result");
+
+    // …and nothing was created: the store holds no operation owned by anyone.
+    // (The HTTP list is itself gated, so inspect the store through the seam.)
+    assert!(
+        st.shared.op_list("anonymous").is_empty(),
+        "respond-async created an anonymous-owned operation"
+    );
+    assert!(
+        st.shared.op_list("alice").is_empty(),
+        "respond-async created an operation for alice"
+    );
+}
+
+#[tokio::test]
+async fn anonymous_operation_probes_are_empty_404_and_401_when_auth_is_configured() {
+    // #980 rules 2-4, probing a REAL operation id that alice started.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s, _, b) = demo_run(&st, Some(&alice), true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "alice's async start: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let id = v["callId"].as_str().unwrap().to_string();
+
+    // Seed an anonymous-OWNED operation directly (as a pre-auth database or a
+    // no-auth peer node would hold) and settle it with a result: the gates, not an
+    // empty store, must be what keeps it from every anonymous caller.
+    let anon_id = match st.shared.op_create("anonymous") {
+        crate::shared_state::OpCreate::Created(id) => id,
+        _ => panic!("op_create(anonymous) saturated"),
+    };
+    st.shared.op_settle(&anon_id, Ok(b"anon-secret".to_vec()));
+    assert!(
+        st.shared.op_get(&anon_id, "anonymous").is_some(),
+        "the seeded anonymous operation exists in the store"
+    );
+
+    // Rule 2: anonymous list is empty and never carries alice's id.
+    let (s, body) = op_request(&st, "GET", "/operations", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.replace(' ', ""), r#"{"operations":[]}"#, "{body}");
+
+    // Rule 3: anonymous GET of a real and of a made-up id are both 404.
+    let (s, _) = op_request(&st, "GET", &format!("/operations/{id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of a real id");
+    let (s, _) = op_request(&st, "GET", "/operations/op-9999-nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of a made-up id");
+    let (s, b) = op_request(&st, "GET", &format!("/operations/{anon_id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of an anonymous-owned id: {b}");
+    assert!(!b.contains("anon-secret"), "{b}");
+
+    // Rule 4: anonymous DELETE is 401 before the id is looked up: the same for a
+    // real id and a made-up one (no existence oracle).
+    let (s_real, b_real) = op_request(&st, "DELETE", &format!("/operations/{id}"), None).await;
+    assert_eq!(s_real, StatusCode::UNAUTHORIZED, "real id: {b_real}");
+    let (s_fake, b_fake) = op_request(&st, "DELETE", "/operations/op-9999-nope", None).await;
+    assert_eq!(s_fake, StatusCode::UNAUTHORIZED, "made-up id: {b_fake}");
+    let (s_anon, b_anon) = op_request(&st, "DELETE", &format!("/operations/{anon_id}"), None).await;
+    assert_eq!(s_anon, StatusCode::UNAUTHORIZED, "anonymous-owned id: {b_anon}");
+
+    // The refused DELETE did not cancel alice's operation; she still sees it.
+    let (s, _) = get_as(&st, &format!("/operations/{id}"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "alice's op survives the anonymous DELETE");
+}
+
+#[tokio::test]
+async fn authenticated_async_flow_is_unchanged_by_the_anonymous_rules() {
+    // #980 rule 5: alice starts, polls, lists and cancels her own op; bob stays scoped out.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s, h, b) = demo_run(&st, Some(&alice), true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert!(h.get(header::LOCATION).is_some());
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let id = v["callId"].as_str().unwrap().to_string();
+
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
+    let (_, list) = get_as(&st, "/operations", &alice).await;
+    assert!(list.contains(&id), "alice lists her op: {list}");
+    let (_, blist) = get_as(&st, "/operations", &bob).await;
+    assert!(!blist.contains(&id), "bob does not: {blist}");
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &bob).await.0, StatusCode::NOT_FOUND);
+    let (s, _) = op_request(&st, "DELETE", &format!("/operations/{id}"), Some(&bob)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "bob cannot cancel alice's op");
+    let (s, _) = op_request(&st, "DELETE", &format!("/operations/{id}"), Some(&alice)).await;
+    assert_eq!(s, StatusCode::OK, "alice cancels her own op");
+}
+
+#[tokio::test]
+async fn anonymous_respond_async_still_accepted_when_no_auth_is_configured() {
+    // #980 rule 5: an auth-less host is intentionally open; anonymous async keeps working.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run", &demo).await;
+    let (s, h, b) = demo_run(&st, None, true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let loc = h.get(header::LOCATION).expect("Location").to_str().unwrap().to_string();
+    assert_eq!(get(&st, &loc).await.0, StatusCode::OK);
+    let (s, _) = op_request(&st, "DELETE", &loc, None).await;
+    assert_eq!(s, StatusCode::OK, "anonymous cancel works on an open host");
+}
+
+#[tokio::test]
+async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
+    // #980 (registrations): rows owned by "anonymous" (written before auth was
+    // enabled) are not listable or readable by an anonymous caller on an auth host;
+    // DELETE is the M3 401. A no-auth host keeps serving them.
+    use crate::sync::RwLockExt;
+    fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
+        let rec = crate::store::RegistrationRecord {
+            id: id.into(),
+            kind: kind.into(),
+            owner: "anonymous".into(),
+            target: "demo:run".into(),
+            interval_seconds: if kind == "schedule" { Some(60) } else { None },
+            topic: if kind == "subscription" { Some("t".into()) } else { None },
+            event: None,
+            created_at_unix: 0,
+            last_fired_unix: 0,
+            grant: None,
+        };
+        st.regs.store.put_registration(&rec).unwrap();
+        st.regs.live.write_safe().insert(rec.id.clone(), rec);
+    }
+    let st = auth_state();
+    seed(&st, "sch-anon", "schedule");
+    seed(&st, "sub-anon", "subscription");
+    for (noun, id, key) in [
+        ("schedules", "sch-anon", "schedules"),
+        ("subscriptions", "sub-anon", "subscriptions"),
+    ] {
+        let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
+        let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item GET: {body}");
+        let (s, _) = op_request(&st, "GET", &format!("/v1/{noun}/no-such"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} made-up id");
+        let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{noun} DELETE: {body}");
+    }
+    assert!(st.regs.live.read_safe().contains_key("sch-anon"), "the refused DELETE removed nothing");
+
+    // Control: an open host still serves them.
+    let open = fresh_state();
+    seed(&open, "sch-anon", "schedule");
+    let (_, body) = op_request(&open, "GET", "/v1/schedules", None).await;
+    assert!(body.contains("sch-anon"), "{body}");
+    let (s, _) = op_request(&open, "GET", "/v1/schedules/sch-anon", None).await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 // =========================================================================
@@ -28226,4 +28894,343 @@ async fn openapi_operator_component_under_a_generated_name_survives() {
     let st = with_openapi_base(fresh_state(), base);
     deploy_demo(&st, &q, &c).await;
     assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
+}
+
+// =========================================================================
+// #1014: a response's headers come from the definition that RAN
+// =========================================================================
+
+type AfterRunHook = Box<dyn FnOnce() + Send>;
+
+fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> =
+        std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+/// The `#[cfg(test)]` seam `invoke::produced_response_with_read_set` calls on entry: it
+/// runs (once) the hook registered for `route`, i.e. between the verb's run and the
+/// response-header lookup. Keyed by route so parallel tests never fire each other's hook.
+pub(crate) fn after_run_seam(route: &str) {
+    let hook = {
+        let mut g = after_run_hooks().lock().unwrap();
+        g.iter().position(|(r, _)| route.starts_with(r.as_str())).map(|i| g.remove(i).1)
+    };
+    if let Some(h) = hook {
+        h();
+    }
+}
+
+/// Run a router-level deploy from the seam (a sync context inside the request task):
+/// a scoped thread with its own runtime drives the same HTTP deploy path.
+fn seam_deploy(st: Arc<AppState>, query: String, token: String, media: &'static str, src: String) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (s, b) = rt.block_on(upload_src_as(&st, &query, &token, media, &src));
+        assert_eq!(s, StatusCode::CREATED, "seam deploy: {b}");
+    })
+    .join()
+    .expect("seam deploy thread");
+}
+
+/// Deploy `p<tag>:show` declaring `ran_ct`, then arrange for the seam to deploy the more
+/// specific `p<tag>/b/{id}:show` declaring `swap_ct` after the run, and GET the specific
+/// route. Returns (seam fired, status, headers, body).
+async fn swap_between_run_and_headers(
+    tag: &str,
+    ran_ct: &str,
+    ran_body: &str,
+    swap_ct: &str,
+) -> (bool, StatusCode, HeaderMap, Vec<u8>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let st = auth_state();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let enc = |c: &str| c.replace('/', "%2F");
+    let (s, b) = upload_src_as(
+        &st,
+        &format!("verb=p{tag}:show&kind=function&lang=text/javascript&produces={}", enc(ran_ct)),
+        &alice,
+        "text/javascript",
+        &format!("function invoke(i){{ return {ran_body:?}; }}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let (f2, st2, alice2) = (fired.clone(), st.clone(), alice.clone());
+    let q = format!(
+        "verb=p{tag}/b/%7Bid%7D:show&kind=function&lang=text/javascript&produces={}",
+        enc(swap_ct)
+    );
+    let route = format!("p{tag}/b/1:show");
+    after_run_hooks().lock().unwrap().push((
+        format!("p{tag}/"),
+        Box::new(move || {
+            seam_deploy(st2, q, alice2, "text/javascript", r#"function invoke(i){ return "SWAPPED"; }"#.into());
+            f2.store(true, Ordering::SeqCst);
+        }),
+    ));
+    let (status, headers, body) = send(
+        &st,
+        Request::builder()
+            .uri(format!("/v1/{route}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    (fired.load(Ordering::SeqCst), status, headers, body)
+}
+
+#[tokio::test]
+async fn a_response_carries_the_media_type_of_the_definition_that_ran() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (#1014)");
+        return;
+    }
+    let (fired, status, h, body) =
+        swap_between_run_and_headers("1014a", "application/json", "{\"ran\":\"original\"}", "text/html").await;
+    assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(String::from_utf8_lossy(&body), "{\"ran\":\"original\"}", "the body is the function that ran");
+    assert_verb_output_hardened("application/json", &h, "the ran definition's type, not the one deployed afterwards");
+}
+
+#[tokio::test]
+async fn an_html_response_keeps_its_html_type_when_a_json_definition_is_deployed_after_the_run() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (#1014)");
+        return;
+    }
+    let (fired, status, h, body) =
+        swap_between_run_and_headers("1014b", "text/html", "<p>original</p>", "application/json").await;
+    assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(String::from_utf8_lossy(&body), "<p>original</p>");
+    assert_verb_output_hardened("text/html", &h, "the ran definition's type, not the one deployed afterwards");
+}
+
+// =========================================================================
+// restact#999 -- a store error reading a binary value is a 503, a dangling `$blob`
+// reference a 500; neither is the 404 that says "no such object".
+// =========================================================================
+mod issue_999_blob_read_fault {
+    use super::*;
+    use crate::fault_store_tests::FaultStore;
+    use crate::store::Store;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbits";
+    const OWNER_ONLY: &str = r#"{"read":["sub:alice"],"write":["sub:alice"],"delete":["sub:alice"]}"#;
+
+    /// An HS256 host over a fault-injecting store holding alice's PNG at `media/logo`, at
+    /// `media/a b` (a path with a character the log must escape) and an owner-only one at
+    /// `media/secret`. Returns the blob's sha, which all three share.
+    fn seeded() -> (Arc<AppState>, Arc<FaultStore>, String) {
+        let fs = FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        for p in ["media/logo", "media/a b", "media/secret"] {
+            exec.object_put_blob(p, &subj("alice"), "image/png", PNG.to_vec(), None).expect("seed blob");
+        }
+        let mut a = fs.get_attrs("media/secret").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        fs.put_attrs("media/secret", &a).unwrap();
+        let sha = fs.get_attrs("media/logo").unwrap().str_of("$blob").expect("$blob ref").to_string();
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        (st, fs, sha)
+    }
+
+    fn token(sub: &str) -> String {
+        mint(&format!(r#"{{"sub":"{sub}","exp":9999999999}}"#))
+    }
+
+    /// Control: the seeded value reads back whole, so a later non-200 is the fault and nothing else.
+    async fn assert_reads(st: &Arc<AppState>, uri: &str) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, b) = send(st, req).await;
+        assert_eq!(s, StatusCode::OK, "control: {uri} must read before the fault is armed");
+        assert_eq!(b, PNG);
+    }
+
+    /// Pinned today as well (restact#205); kept so the three binary read errors sit together.
+    #[tokio::test]
+    async fn get_of_a_binary_object_with_a_get_attrs_error_is_503_with_the_fixed_message() {
+        let (st, fs, _) = seeded();
+        assert_reads(&st, "/v1/media/logo").await;
+        fs.fail_get_attrs("media/logo");
+        let (s, b) = get_as(&st, "/v1/media/logo", &token("alice")).await;
+        assert!(fs.injected() > 0, "the injected get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+        assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
+        assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+    }
+
+    #[tokio::test]
+    async fn get_of_a_binary_object_with_a_get_blob_error_is_503_with_the_fixed_message() {
+        let (st, fs, sha) = seeded();
+        assert_reads(&st, "/v1/media/logo").await;
+        fs.fail_get_blob(&sha);
+        let (s, b) = get_as(&st, "/v1/media/logo", &token("alice")).await;
+        assert!(fs.injected() > 0, "the injected get_blob fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a store error reading the bytes is a fault, not 'absent': {b}");
+        assert!(b.contains("the object store could not be read"), "the fixed store-fault message: {b}");
+        assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+        // Transient: healed, the same object reads again.
+        fs.heal();
+        assert_reads(&st, "/v1/media/logo").await;
+    }
+
+    #[tokio::test]
+    async fn get_of_a_dangling_blob_ref_is_500_and_the_log_names_the_escaped_path_and_sha() {
+        let (st, fs, sha) = seeded();
+        assert_reads(&st, "/v1/media/a%20b").await;
+        fs.hide_blob(&sha);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            layer.clone(),
+        ));
+        tracing::callsite::rebuild_interest_cache();
+        let (s, b) = get_as(&st, "/v1/media/a%20b", &token("alice")).await;
+        assert!(fs.injected() > 0, "the dangling-ref intercept never fired");
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a ref whose blob is missing is an integrity fault, not 404: {b}");
+        assert!(!b.contains(&sha), "the blob hash must not reach the client: {b}");
+        let log = layer.all_text();
+        assert!(log.contains(&sha), "the log line must name the sha: {log}");
+        assert!(log.contains("media/a\\x20b"), "the log line must name the path, escaped: {log}");
+        assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
+    }
+
+    /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed
+    /// (the read gate runs first, so a fault is no existence oracle).
+    #[tokio::test]
+    async fn absent_and_unreadable_binary_objects_stay_404_with_blob_faults_armed() {
+        let (st, fs, sha) = seeded();
+        let (s, _) = get_as(&st, "/v1/media/secret", &token("bob")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "control: bob may not read media/secret");
+        let (s, _) = get_as(&st, "/v1/media/nope", &token("bob")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "control: absent");
+        for arm in 0..2 {
+            fs.heal();
+            if arm == 0 { fs.fail_get_blob(&sha) } else { fs.hide_blob(&sha) }
+            let (s, b) = get_as(&st, "/v1/media/secret", &token("bob")).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "unreadable must stay 404 (arm {arm}): {b}");
+            let (s, b) = get_as(&st, "/v1/media/nope", &token("bob")).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "absent must stay 404 (arm {arm}): {b}");
+            assert_eq!(fs.injected(), 0, "a refused or absent read must not reach the blob store");
+        }
+        // The owner is not refused, so the same fault is a 5xx for her.
+        let (s, _) = get_as(&st, "/v1/media/secret", &token("alice")).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "the owner reads past the gate into the dangling ref");
+    }
+}
+
+/// restact#999: the native binary read reports a store fault instead of "no value".
+/// `NativeCtx::get_bytes` and `RouteExecutor::object_get_blob` return
+/// `Result<Option<(String, Vec<u8>)>, InvocationError>`: `unavailable` for a `get_attrs` or
+/// `get_blob` error, `internal` for a missing or corrupt blob, `Ok(None)` for absent or unreadable.
+mod issue_999_native_blob_read {
+    use super::*;
+    use crate::fault_store_tests::FaultStore;
+    use crate::store::Store;
+
+    type Read = Result<Option<(String, Vec<u8>)>, crate::InvocationError>;
+
+    fn seeded() -> (Arc<WasmtimeExecutor>, Arc<FaultStore>, String) {
+        let fs = FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.object_put_blob("media/logo", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        exec.object_put_blob("media/secret", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        let mut a = fs.get_attrs("media/secret").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        fs.put_attrs("media/secret", &a).unwrap();
+        let sha = fs.get_attrs("media/logo").unwrap().str_of("$blob").unwrap().to_string();
+        (Arc::new(exec), fs, sha)
+    }
+
+    fn code_of(r: Read) -> String {
+        match r {
+            Ok(Some(_)) => "some".into(),
+            Ok(None) => "none".into(),
+            Err(e) => e.code,
+        }
+    }
+
+    fn route_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
+        let re = crate::RouteExecutor { inner: exec.clone() };
+        code_of(re.object_get_blob(path, &subj(who)))
+    }
+
+    /// The same read through a native verb's `NativeCtx::get_bytes`; the verb reports what it saw.
+    fn native_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
+        let handler: crate::wasm_exec::NativeHandler =
+            std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+                let r: Read = ctx.get_bytes("media/probe-target");
+                Ok(code_of(r).into_bytes())
+            });
+        let _ = path;
+        if exec.resolve_kind("media:probe999").is_none() { exec.register_native_verb(
+            "media:probe999",
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy::default_for("anonymous"),
+            ),
+            handler,
+        ); }
+        let out = exec
+            .invoke("media:probe999", Some(crate::wasm_exec::VerbKind::Function), &subj(who), Vec::new())
+            .expect("native invoke ok");
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn route_executor_object_get_blob_reports_faults() {
+        let (exec, fs, sha) = seeded();
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "some", "control");
+        fs.fail_get_attrs("media/logo");
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "unavailable", "get_attrs error");
+        fs.heal();
+        fs.fail_get_blob(&sha);
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "unavailable", "get_blob error");
+        fs.heal();
+        fs.hide_blob(&sha);
+        assert_eq!(route_read(&exec, "alice", "media/logo"), "internal", "dangling ref");
+        // Absent and unreadable stay `Ok(None)` with every blob fault armed.
+        assert_eq!(route_read(&exec, "alice", "media/nope"), "none");
+        assert_eq!(route_read(&exec, "bob", "media/secret"), "none");
+    }
+
+    #[test]
+    fn native_ctx_get_bytes_reports_faults() {
+        // The native verb reads "media/probe-target"; point it at each case by re-seeding that path.
+        let (exec, fs, sha) = seeded();
+        exec.object_put_blob("media/probe-target", &subj("alice"), "image/png", b"PNGDATA12345".to_vec(), None).unwrap();
+        let sha = fs.get_attrs("media/probe-target").unwrap().str_of("$blob").map(String::from).unwrap_or(sha);
+        assert_eq!(native_read(&exec, "alice", ""), "some", "control");
+        fs.fail_get_attrs("media/probe-target");
+        assert_eq!(native_read(&exec, "alice", ""), "unavailable", "get_attrs error");
+        fs.heal();
+        fs.fail_get_blob(&sha);
+        assert_eq!(native_read(&exec, "alice", ""), "unavailable", "get_blob error");
+        fs.heal();
+        fs.hide_blob(&sha);
+        assert_eq!(native_read(&exec, "alice", ""), "internal", "dangling ref");
+        fs.heal();
+        // Unreadable by the caller stays none, with the blob fault armed.
+        let mut a = fs.get_attrs("media/probe-target").unwrap();
+        a.insert("$owner".into(), serde_json::Value::from("alice".to_string()));
+        a.insert("$policy".into(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        fs.put_attrs("media/probe-target", &a).unwrap();
+        fs.hide_blob(&sha);
+        assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
+    }
 }

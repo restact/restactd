@@ -3,8 +3,9 @@
 The wire surface of the reference host. This is a practical reference; the normative definitions
 are in the [REST:ACT specification](https://github.com/stackumi/restact), which also covers the conceptual model.
 
-All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
-unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
+The data and verb API is under `/v1`. The host also serves `/healthz`, `/readyz`, the discovery
+document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
+operator routes under `/admin` when their variables are set, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
 curated in-repo documentation.
 
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
@@ -68,7 +69,8 @@ curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 
 The response body is the verb's output payload (`200`). Send `Prefer: respond-async` on an action
 `POST` and the host answers `202` with `Location: /operations/{id}` instead (see
-[Async operations](#async-operations)).
+[Async operations](#async-operations); an anonymous caller on a host with authentication configured
+is the exception and gets the synchronous result).
 
 ## Data plane (the noun)
 
@@ -86,7 +88,7 @@ curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
 `GET` returns the properties the caller may read; `PUT` merges its members, each stored typed (feature `typed-values`: a string, number, boolean, array or object, returned as sent), and a top-level `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`). Numbers follow I-JSON: finite, and a whole-number value within ±(2^53−1), so `1e21` is `400` `invalid-input` (an integral double folds to an integer and `-0` to `0`; send a larger value as a string). Nesting deeper than 64 levels is `400`. `$` members keep their shapes: `$policy` may be a JSON object (stored and served as a JSON string via `?meta=policy`), a non-string `$owner` or any other `$` member is `400`. The `ETag` is over the RFC 8785 canonical form of the readable map, so it is unchanged for an all-string object (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
+per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -166,13 +168,20 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   media.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
-  a served blob carries the same restrictive `Content-Security-Policy` as a verb's HTML output, and a
-  **script-capable** type (`text/html`, `image/svg+xml`, any `*+xml`) is additionally served
+  a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
+  **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
   Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
   `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
   merge), not a blob.
+- A store error while reading a binary value is never a `404`. An error reading the object's
+  attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
+  read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
+  check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
+  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
+  with the same status instead of returning no value.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
@@ -211,7 +220,8 @@ page; a different prefix, or none, is the same `400`. Send `prefix` only when di
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
 index, and path order is byte order, the same as on the in-memory and file stores.
 
-The `filter=`/`read_mask=` refinement is the **`object-query`** feature; `GET /v1` itself
+The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
+`key=value` is `400 invalid-filter`); `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
 `verb-object-query`), or by composing a native query verb the platform exposes (e.g.
@@ -243,8 +253,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
-  `widget/{id}:notify`, never the concrete route. A frame without it was retained from before the stamp
-  existed and is unattested.
+  `widget/{id}:notify`, never the concrete route.
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
@@ -301,7 +310,8 @@ of JavaScript, depending on the source) can exhaust the default and answer `429`
 deployed with a higher `fuel`.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
+response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type
+(optional parameters allowed, no comma list): anything else is `400 invalid-input`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
@@ -311,15 +321,16 @@ since it never has the grant `deny` would withhold.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
-> HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens such
-> responses with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy`, but the
+> HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens every verb
+> response with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy` (and serves
+> a script-capable non-HTML type such as SVG or XML as `Content-Disposition: attachment`), but the
 > **verb must still** escape raw HTML *and* allow-list URL schemes (reject `javascript:`/`data:` in
 > links/images) — see [`render-html`](../examples/render-html/) for the reference. Don't serve such
 > output same-origin with privileged cookies.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created`.
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
 
 **Born private (feature `verb-private-default`).** A new verb's policy admits only its
 owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but
@@ -464,7 +475,7 @@ Writing follows the prototype model: `PUT /docs/42:noise/code` defines `noise` *
 override); `GET` returns the effective code, resolving up the chain.
 
 Which properties exist, and which methods each accepts, is host-defined and discoverable — clients
-learn it from `OPTIONS` and the discovery manifest, never by guessing.
+learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never by guessing.
 
 ## Discovery
 
@@ -472,7 +483,7 @@ Clients never assume a feature; they ask.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
-OPTIONS /v1/<obj>:<verb>          # methods + accepted source languages for a resource
+OPTIONS /v1/<obj>:<verb>          # 204 with Allow: the verb's method and OPTIONS
 OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 ```
 
@@ -542,7 +553,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 |---|---|
 | `200` / `202` | success / accepted (async) |
 | `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
-| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and an undeclared call edge) |
+| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
@@ -553,7 +564,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
 | `429` | quota / rate / fuel budget exhausted |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
@@ -567,6 +578,10 @@ A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RE
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
 
+A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every route and method, reads and
+deletes included, before authentication; the query string is not checked, because verb input travels there.
+The upload parameters of `POST /v1/modules` (`verb`, `description`, `calls`, the schemas) may not contain `%00` either.
+
 A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
 body is refused `400 invalid-input`, naming the member, after authentication and before any authorization
 or lookup, so every authenticated caller gets the same answer. An anonymous mutation on a host with auth
@@ -575,7 +590,9 @@ This covers data-plane `PUT` bodies sent as JSON (a non-JSON body is stored as a
 accessor-mediated data-plane `PUT` is checked the same way), verb policy, props and rollback bodies,
 sub-token mint, grants (create and patch; redeem is unauthenticated and answers `400` to everyone),
 schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
-parse error). A disabled schedule or subscription surface still answers `501`. Verb input is not parsed by
+parse error). A disabled schedule or subscription surface still answers `501`. A string or member name holding U+0000 in those same bodies is refused `400 invalid-input` the same way,
+before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
+holding it is refused too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
 
 ### Conditional requests
@@ -655,7 +672,7 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 ### Idempotency
 
 For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same authenticated caller on
-the same route replays the first result, whatever the body. While the first request is still running,
+the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
 
@@ -666,13 +683,19 @@ An action `POST` that carries `Prefer: respond-async` returns `202 Accepted` wit
 
 ```sh
 GET    /operations           # the caller's own operations, oldest first
-GET    /operations/{id}      # AIP-151 fields: done, result, error, metadata
+GET    /operations/{id}      # AIP-151 fields: name, done, result or error
 DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
 absent from the listing). The listing is unpaginated by design — the table is bounded and
-owner-filtered (feature token `operations-listing`).
+owner-filtered (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
+`status` `200` ([Errors](reference/errors.md)).
+
+On a host with authentication configured an anonymous caller has no operations: its
+`Prefer: respond-async` is ignored (the action runs synchronously), `GET /operations` is empty,
+`GET /operations/{id}` is `404` and `DELETE /operations/{id}` is `401`.
 
 ## Other endpoints
 
@@ -692,10 +715,10 @@ These routes are brief here; the guides carry the worked examples.
 
 | Route | Purpose |
 |---|---|
-| `POST`/`GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped. See [Schedules and subscriptions](guides/schedules.md). |
-| `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object. See [Schedules and subscriptions](guides/schedules.md). |
+| `POST`/`GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped (with authentication configured an anonymous caller owns none: empty list, `404` on an item). See [Schedules and subscriptions](guides/schedules.md). |
+| `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
-| `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). |
+| `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)

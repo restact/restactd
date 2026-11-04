@@ -80,10 +80,11 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
 /// (review C1/C2). MOD-S10: the `@` check is per-SEGMENT (not just leading), so a
-/// path like `foo/@bar` is rejected too — matching the draft's "a segment beginning
+/// path like `foo/@bar` is rejected too; a path containing U+0000 is refused (#863) — matching the draft's "a segment beginning
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains('\0')
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
 }
 
@@ -233,6 +234,32 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+    /// A source-language verb's effective grants from THIS deploy (its `imports`
+    /// are the shared runner's superset); `None` for a wasm component.
+    pub script_grants: Option<ScriptGrants>,
+}
+
+/// The gated interfaces a source-language verb effectively holds.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptGrants {
+    pub compose: bool,
+    pub object: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
+impl ScriptGrants {
+    /// Whether the gated interface `gate` (`compose`, `object`, `event`, `llm`) is held;
+    /// any other name is ungated.
+    pub fn holds(&self, gate: &str) -> bool {
+        match gate {
+            "compose" => self.compose,
+            "object" => self.object,
+            "event" => self.event,
+            "llm" => self.llm,
+            _ => true,
+        }
+    }
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
@@ -530,6 +557,10 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
+    /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
+    /// store error go to the log, never the caller (restact#999).
+    Internal(String),
     /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
     /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
@@ -563,6 +594,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }
     }

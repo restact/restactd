@@ -4499,7 +4499,7 @@ mod tests {
         let server = single_host_server(host, true, None).with_opt_in(true, false, false);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("runs_as".into(), serde_json::json!("owner"));
-        // Structural D12 (ruling Q1): only an ACTION is granted `llm`.
+        // Structural D12: only an ACTION is granted `llm`.
         args.insert("kind".into(), serde_json::json!("action"));
         args.insert(
             "source".into(),
@@ -7626,7 +7626,7 @@ mod m9_registration_tests {
     // --- delete_registration --------------------------------------------------------
 
     // The spec documents no id format for schedules or subscriptions, so the collection is
-    // NAMED by `kind` and never inferred from an id's prefix (orchestrator ruling, T5).
+    // NAMED by `kind` and never inferred from an id's prefix.
     #[tokio::test]
     async fn delete_registration_picks_the_collection_from_kind_and_refuses_without_it() {
         let host = host_with(ALL).await;

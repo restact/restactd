@@ -156,6 +156,7 @@ probe_build() {
 TJ='function invoke(i){ var o=JSON.parse(i);
   if (o.op==="get"){ var v=obj.get(o.k); return JSON.stringify({t:(v===null||v===undefined)?"none":typeof v, arr:Array.isArray(v), v:(v===undefined?null:v)}); }
   if (o.op==="set"){ obj.set(o.k, o.v); return "ok"; }
+  if (o.op==="setat"){ obj.setAt(o.path, o.k, o.v); return "ok"; }
   if (o.op==="setundef"){ obj.set(o.k, undefined); return "ok"; }
   if (o.op==="setnull"){ obj.set(o.k, null); return "ok"; }
   if (o.op==="cas"){ obj.setAtIf(o.path, o.k, o.v, Object.prototype.hasOwnProperty.call(o,"exp") ? o.exp : null); return "ok"; }
@@ -235,6 +236,43 @@ typed_matrix() {
     body  "[$p] and the number landed" '"n":6' "${AH[@]}" "$B/v1/ty/1"
     jcode "[$p] js setAtIf with a number expected never matches the string \"abc\" (412)" 412 '{"op":"cas","path":"ty/1","k":"s","v":"x","exp":5}'
   fi
+  # ---- (5) U+0000 is refused on every write surface (restactd#863) ------------------------------
+  # PostgreSQL cannot hold U+0000, so the host refuses it everywhere: a verb's `set`/`set-at` value or
+  # name answers 422 invalid-input (the verb propagates the call's refusal) and stores nothing. Before the
+  # fix the call answered 200 and PostgreSQL silently dropped the write. At atomic-invocation the foreign
+  # `set-at` takes the buffered path. Controls: other control characters and the six-character text
+  # \u0000 (backslash, u, 0000) are NOT refused.
+  say "[$p] (5) U+0000 refused at the verb tier (#863)"
+  code "[$p] alice seeds tp/2 (a foreign object)" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/tp/2"
+  # A raw 0x00 byte cannot live in a bash string: printf pipes it to curl.
+  pnul() { local d="$1" in="$2" out; out="$(printf "$in" | curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data-binary @- "$B/v1/tp/1:probe")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '$out'";; esac;; *) bad "$d — wanted 422, got '$out'";; esac; }
+  pnul "[$p] probe set of a raw NUL value is refused 422 invalid-input" 'set kz a\0b'
+  pnul "[$p] probe setj of a \\u0000 string is refused 422 invalid-input" 'setj kz "a\\u0000b"'
+  pnul "[$p] probe set of a NUL member name is refused 422 invalid-input" 'set a\0b 1'
+  pnul "[$p] probe setj of a NUL member name is refused 422 invalid-input" 'setj a\0b 1'
+  pnul "[$p] probe set-at of a NUL value on a foreign object is refused" 'setat tp/2 kz a\0b'
+  pnul "[$p] probe set-at-json of a NUL value on a foreign object is refused" 'setatj tp/2 kz "a\\u0000b"'
+  pnul "[$p] probe set-at of a NUL member name on a foreign object is refused" 'setat tp/2 a\0b 1'
+  for o in tp/1 tp/2; do
+    nbody "[$p] nothing named kz was stored on $o" '"kz"' "${AH[@]}" "$B/v1/$o"
+    nbody "[$p] no U+0000 reached the store on $o" '\u0000' "${AH[@]}" "$B/v1/$o"
+  done
+  jnul() { local d="$1" in="$2" out; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data "$in" "$B/v1/ty/1:js")"
+    case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '$out'";; esac;; *) bad "$d — wanted 422, got '$out'";; esac; }
+  jnul "[$p] js obj.set of a NUL value is refused 422 invalid-input" '{"op":"set","k":"z","v":"a\u0000b"}'
+  jnul "[$p] js obj.set of a NUL member name is refused 422 invalid-input" '{"op":"set","k":"a\u0000b","v":1}'
+  jnul "[$p] js obj.set of a nested NUL value is refused" '{"op":"set","k":"z","v":{"a":["\u0000"]}}'
+  jnul "[$p] js obj.setAt of a NUL value on a foreign object is refused" '{"op":"setat","path":"tp/2","k":"z","v":"a\u0000b"}'
+  jnul "[$p] js obj.setAt of a NUL member name on a foreign object is refused" '{"op":"setat","path":"tp/2","k":"a\u0000b","v":1}'
+  nbody "[$p] nothing named z was stored by the refused js calls" '"z":"a' "${AH[@]}" "$B/v1/ty/1"
+  nbody "[$p] no U+0000 reached ty/1" '\u0000' "${AH[@]}" "$B/v1/ty/1"
+  nbody "[$p] no U+0000 reached tp/2" '\u0000' "${AH[@]}" "$B/v1/tp/2"
+  # Controls: these must keep working (they also prove the verbs above are live).
+  exp1 "[$p] control: a U+0001 value is accepted" 'ok' 'setj kc "a\u0001b"'
+  exp1 "[$p] control: the text backslash-u0000 (no NUL) is accepted" 'ok' 'setj kd "a\\u0000b"'
+  body "[$p] control: and it reads back as backslash-u0000 text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/v1/tp/1"
+  jbody "[$p] control: js obj.set of the text backslash-u0000 is accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
 }
 
 for CONS in conditional atomic-invocation; do

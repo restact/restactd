@@ -9,9 +9,9 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Proposed 2026-10-17; accepted 2026-10-21 (Chris), restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
+Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments ([board/board-report.md](board/board-report.md); votes in
-[board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
+[board/votes.md](board/votes.md)) and the rulings of the same day, C1 to C9 (C9:
 [board/c9-review.md](board/c9-review.md)).
 
 **Implementation (2026-10-26).** Steps 1a (restact#370), 1b-i (the probe), 1b-ii (the guard, restact#292
@@ -488,7 +488,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 - **D11 — Forward-only, with an audit.** No existing object, verb or owner is refused, removed or
   re-owned at upgrade. A read-only audit lists what the upgrade would leave in place.
-  - **How it runs** (amended by ADR-0124 D1; Chris, 2026-10-20). `restactd audit ancestry` audits
+  - **How it runs** (amended by ADR-0124 D1). `restactd audit ancestry` audits
     the store and exits, with no listener and no serve-and-audit mode, and prints `ancestry-audit:`
     lines. It never creates or stamps a store.
   - **Exit codes.** 0, no findings; 3, findings; 1, the audit could not complete, including a data
@@ -510,7 +510,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
        deploy-order, route-order and D8 winners. Natives are included.
     3. Orphan definitions: every definition whose anchor object is absent or owned by someone other
        than the definition's owner.
-  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing); orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is listed or counted. Precedence changes are always listed and counted. State that this host's startup bootstrap writes (the backing objects, `docs/<stem>` with exactly `{document, title}`, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: route, file hash, kind, limits, allowed calls, policy, grants, produces, runs-as and paused flags, with no declared data property; read from the same environment the server reads) is listed as class `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted (Chris, 2026-10-27). The audit mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after serving starts, once the count finishes.
+  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing); orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is listed or counted. Precedence changes are always listed and counted. State that this host's startup bootstrap writes (the backing objects, `docs/<stem>` with exactly `{document, title}`, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: route, file hash, kind, limits, allowed calls, policy, grants, produces, runs-as and paused flags, with no declared data property; read from the same environment the server reads) is listed as class `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted. The audit mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after serving starts, once the count finishes.
   - **Line format.** A finding names the ancestor and its owner, its class, the descendant count,
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
@@ -616,7 +616,7 @@ that remains is H4b.
 
 ## Proposed draft and registry text
 
-Chris approved this text on 2026-10-17 (C3 to C5). The restact-specs PR carries it; the x-restact
+This text is approved (C3 to C5). The restact-specs PR carries it; the x-restact
 `featureToken` enum already lists the token. Phase-2 text is held out (D10).
 
 **§Object Binding**, a new paragraph after "Under a coupled mode, because the object owns its verbs…":

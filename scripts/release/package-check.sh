@@ -20,7 +20,7 @@ case "${1:-}" in
   *) echo "usage: package-check.sh [--listing-dir DIR]" >&2; exit 2 ;;
 esac
 if [ -z "$dir" ]; then
-  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+  work="$(mktemp -d "${TMPDIR:-/tmp}/package-check.XXXXXX")"; trap 'rm -rf "$work"' EXIT
   dir="$work/listings"; mkdir -p "$dir" "$work/src"
   cd "$ROOT" || exit 2
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "package-check: not a git checkout ($ROOT)" >&2; exit 2; }

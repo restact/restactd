@@ -304,6 +304,13 @@ check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
 check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
 check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
 
+say "restactd#863: U+0000 is refused on every write surface (PostgreSQL cannot hold it)"
+check_code "data-plane PUT with a U+0000 value -> 400" 400 -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
+check_body "the refusal names the U+0000 rule" "U+0000" -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
+check_code "the refused PUT wrote nothing" 404 "$B/v1/nul863/a"
+check_code "GET of a URL path holding %00 -> 400" 400 "$B/v1/nul863/a%00b"
+check_code "control: U+0001 and the text backslash-u0000 are accepted -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"a\u0001b","t":"\\u0000"}' "$B/v1/nul863/ctl"
+
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"
@@ -457,6 +464,30 @@ fi
 say "JavaScript capability gating + resource bounds (ADR-0024)"
 if [ -f "$RUNNER" ]; then
   JS='Content-Type: text/javascript'; M="$B/v1/modules"
+  # restactd#932: smoke runs with no egress configured, so a plain script action
+  # (no llm= param, default grant) can never reach a model and its descriptor must
+  # not claim it: no rest-act:plugin/llm, networkAccess "none" (discovery and :meta).
+  check_code "deploy plain js action jllm:plain (default llm grant)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain&kind=action&lang=text/javascript&$WALL"
+  check_json "no-egress host: plain js action lists no llm (discovery)" \
+    "'rest-act:plugin/llm' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'jllm:plain')['capabilities']['interfaces']" \
+    "$B/.well-known/restact"
+  check_json "no-egress host: plain js action reports networkAccess none (discovery)" \
+    "next(v['verb'] for v in d['verbs'] if v['route'] == 'jllm:plain')['capabilities']['networkAccess'] == 'none'" \
+    "$B/.well-known/restact"
+  check_json "no-egress host: plain js action lists no llm and no outbound (:meta)" \
+    "'rest-act:plugin/llm' not in d['verb']['capabilities']['interfaces'] and d['verb']['capabilities']['networkAccess'] == 'none'" \
+    "$B/v1/jllm:plain/meta"
+  # The deploy's own 201 body reports effective imports, not the runner's whole list.
+  DEP201=$(curl -gs -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain2&kind=action&lang=text/javascript&$WALL")
+  if printf '%s' "$DEP201" | python3 -c "import sys,json; d=json.load(sys.stdin); I=d['imports']; sys.exit(0 if (any(i.startswith('rest-act:plugin/host') for i in I) and not any(i.startswith('rest-act:plugin/llm') for i in I)) else 1)" 2>/dev/null; then
+    ok "no-egress host: the deploy 201 body lists no llm import, keeps host (restactd#932)"
+  else
+    bad "no-egress host: the deploy 201 body lists an llm import or lacks host: $DEP201"
+  fi
+  # Vacuity guard: the descriptor was found (a rename of the route breaks this loudly).
+  check_json "jllm:plain is present in discovery" \
+    "any(v['route'] == 'jllm:plain' for v in d['verbs'])" \
+    "$B/.well-known/restact"
   # A JS verb gets the runner's full surface (log/compose/object), but each
   # capability is contained by the SAME per-verb gates as a hand-written wasm verb
   # — there is no JS-specific deny-default. These assert the gates actually bite.
@@ -902,6 +933,28 @@ check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/
 # Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
 check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+# #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
+# download; text/html in any case stays inline. Same word-count component, different `produces`.
+CSP977='default-src '"'"'none'"'"'; style-src '"'"'unsafe-inline'"'"'; img-src http: https:; base-uri '"'"'none'"'"'; form-action '"'"'none'"'"
+csp977_cell() { # <route-suffix> <produces (url-encoded)> <want-attachment: yes|no> <label>
+  local r="csp977:$1" q="$2" att="$3" label="$4" hdrs
+  check_code "deploy $r ($label) -> 201" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=$r&kind=function&produces=$q&$WALL"
+  hdrs="$(curl -gs -o /dev/null -D - "$B/v1/$r" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hdrs" in *"x-content-type-options: nosniff"*) ok "$label has nosniff" ;; *) bad "$label lacked nosniff" ;; esac
+  case "$hdrs" in *"content-security-policy: $CSP977"*) ok "$label has the strict CSP" ;; *) bad "$label lacked the strict CSP (#977)" ;; esac
+  case "$att:$hdrs" in
+    yes:*"content-disposition: attachment"*) ok "$label is forced to download" ;;
+    yes:*) bad "$label is script-capable but not forced to download (#977)" ;;
+    no:*"content-disposition"*) bad "$label must stay inline but has Content-Disposition" ;;
+    *) ok "$label stays inline" ;;
+  esac
+}
+csp977_cell svg   'image%2Fsvg%2Bxml'                   yes "svg output"
+csp977_cell xhtml 'application%2Fxhtml%2Bxml'           yes "xhtml output"
+csp977_cell atom  'application%2Fatom%2Bxml'            yes "atom (+xml) output"
+csp977_cell upper 'TEXT%2FHTML'                         no  "uppercase TEXT/HTML output"
+csp977_cell mixed 'Text%2FHtml%3Bcharset%3DUTF-8'       no  "mixed-case Text/Html;charset output"
+csp977_cell json  'application%2Fjson'                  no  "json output"
 check_json "pv:homeView tagged role view" \
   "any(v['route']=='pv:homeView' and v['verb'].get('role')=='view' for v in d['verbs'])" \
   "$B/.well-known/restact"
