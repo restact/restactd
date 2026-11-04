@@ -1,10 +1,10 @@
 # WIT contracts
 
-`rest-act:plugin@0.1.0` is the contract every ACT verb implements. The `plugin` and
-`plugin-compose` worlds are in [`world.wit`](world.wit); the interfaces they import are in
-[`types.wit`](types.wit), [`host.wit`](host.wit) and [`compose.wit`](compose.wit). The package is the single source of truth shared by the host
-(which generates host-side bindings) and the guest SDK (which generates guest-side bindings). The package is `0.1.0` and
-freezes at outside adoption (see [Versioning](#versioning)).
+`rest-act:plugin@0.1.0` is the contract every ACT verb implements and the one source of truth
+for host and guest bindings. [`world.wit`](world.wit) holds the `plugin` and `plugin-compose`
+worlds; [`types.wit`](types.wit), [`host.wit`](host.wit) and [`compose.wit`](compose.wit) hold the
+interfaces they import. The package is `0.1.0` and freezes at outside adoption (see
+[Versioning](#versioning)).
 
 ## The worlds
 
