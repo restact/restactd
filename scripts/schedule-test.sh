@@ -431,5 +431,43 @@ say "restact#311: delivered events carry their publisher (process isolation)"
 start_host RESTACT_ISOLATION=process || exit 1
 publisher_check "publisher-isolation"
 
+# ---------------------------------------------------------------------------
+# restact#1044: a slow target of one owner must not delay another owner's firings. Alice registers four
+# schedules whose target busy-waits 3 s; bob registers one fast schedule. With firings awaited one at a time a
+# sweep takes 12 s+ and bob fires at most once in it; with the per-owner-fair pool bob keeps his own 1 s cadence.
+# Bob's firings are counted on an object he owns. Alice's wall limit is lifted so the busy-wait is not cut short.
+fairness_check() {
+  local p="$1" i n=0 t0 t1 BUSY
+  BUSY='function invoke(i){ obj.set("n", "1"); var e = Date.now() + 3000; while (Date.now() < e) {} return "slow"; }'
+  code "[$p] deploy slow:wait (alice, busy-waits 3 s)" 201 -X POST -H 'Content-Type: text/javascript' -H "$AH" \
+    --data-binary "$BUSY" "$B/v1/modules?verb=slow:wait&kind=action&lang=text/javascript&wall_ms=30000&fuel=100000000000"
+  code "[$p] deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
+    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
+  for i in 1 2 3 4; do
+    code "[$p] alice registers slow schedule $i" 201 -X POST -H "$JA" -H "$AH" -d '{"target":"slow:wait","intervalSeconds":1}' "$B/v1/schedules"
+  done
+  code "[$p] bob registers a fast schedule" 201 -X POST -H "$JA" -H "$BH" -d '{"target":"bnpc:tick","intervalSeconds":1}' "$B/v1/schedules"
+  t0=$(date +%s)
+  while :; do
+    n="$(curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; n="${n:-0}"
+    [ "$n" -ge 3 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 9 ] && break
+    sleep 0.25
+  done
+  t1=$(( $(date +%s) - t0 ))
+  [ "$n" -ge 3 ] && ok "[$p] bob's schedule fired $n times in ${t1}s while alice's targets ran 3 s each" \
+    || bad "[$p] bob's schedule fired only $n times in ${t1}s: alice's slow targets delayed another owner's firings"
+}
+if command -v openssl >/dev/null 2>&1; then
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (in-process)"
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  fairness_check "fairness"
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (process isolation)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1
+  fairness_check "fairness-isolation"
+else
+  echo "  (skip) fairness cell: openssl unavailable"
+fi
+
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
