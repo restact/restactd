@@ -471,10 +471,10 @@ run_multihost_anonymous_round() {
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B (201)"; else bad "seed mh:thing host B ($RC): $BODY"; fi
 
   req PUT "$BASE/v1/data/alphaObj" '{"marker":"alpha-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/alphaObj on host A (204)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/alphaObj on host A (201)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
 
   req PUT "$BASE2/v1/data/betaObj" '{"marker":"beta-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/betaObj on host B (204)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/betaObj on host B (201)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2"
 

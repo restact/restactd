@@ -139,7 +139,7 @@ hook_quota_matrix() { # hook_quota_matrix <label> [KEY=VAL env...]
   code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PINGSRC" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKESRC" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary 'x' "$B/v1/bobping:ping"
 
   code "[$p] alice's verb write fires the hook -> 200" 200 -X POST -H "$A" --data-binary 'one' "$B/v1/poke:go"
@@ -185,7 +185,7 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$TW"
   code "[$p] carol deploys spin:go (her own verb spins to its time limit)" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=spin:go&kind=action&exec=public&lang=text/javascript&$TW"
   code "[$p] carol deploys carolping:ping" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=carolping:ping&kind=action&exec=public&lang=text/javascript&$TW"
-  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
 
@@ -211,7 +211,7 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
   code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$W"
-  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
 
   local t0 t1; t0=$(date +%s)
@@ -235,7 +235,7 @@ cap_in_invocation_matrix() { # cap_in_invocation_matrix <label> [KEY=VAL env...]
   code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
   code "[$p] bob deploys bobping:ping (his deploys leave him just under the cap)" 201 -X POST -H "$Bo" -H "$JSH" --data-binary 'function invoke(i){ return "p"; }' "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] alice deploys poke:go (five writes in one invocation)" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE5" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/v1/hq/w"
+  code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] one invocation writes the hooked object five times -> 200" 200 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
   body "[$p] control: the first hook run landed (intercept is live)" '"n":' -H "$Bo" "$B/v1/hqlog"
@@ -290,11 +290,11 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
 
-  for i in 1 2 3; do code "[$p] alice creates objs/a$i" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a$i"; done
+  for i in 1 2 3; do code "[$p] alice creates objs/a$i" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a$i"; done
   refused "[$p] alice's fourth creation" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
   code "[$p] the refused creation stored nothing" 404 -H "$A" "$B/v1/objs/a4"
   code "[$p] an update at the cap -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"w"}' "$B/v1/objs/a1"
-  code "[$p] bob has his own count: his creation -> 204" 204 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
+  code "[$p] bob has his own count: his creation -> 201" 201 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
 
   # A verb creating past the cap: the guest sees the code at the call.
   local MK='function invoke(i){ obj.setAt("objs/vmade-" + caller.subject(),"k","v"); return "ok"; }'
@@ -309,7 +309,7 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/v1/objs/vmade-bob"
 
   code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"
-  code "[$p] a creation after the delete -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
+  code "[$p] a creation after the delete -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
 
   # Restart on the same data directory: still at the cap.
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
@@ -327,8 +327,8 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
 
   # The counts are kept with no cap; a cap set at the next start binds at once.
   obj_start "$p" "" "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  code "[$p] with the variable unset, alice's fourth object -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
-  code "[$p] ... and a fifth" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a6"
+  code "[$p] with the variable unset, alice's fourth object -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  code "[$p] ... and a fifth" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a6"
   obj_start "$p" 5 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   refused "[$p] cap set to the count the unset run reached: the next creation is refused" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a7"
 

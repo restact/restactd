@@ -208,7 +208,7 @@ _ALLOW405="$(_allow_of -X POST --data-binary x "$B/v1/nocolon")"
 _ALLOWOPT="$(_allow_of -X OPTIONS "$B/v1/nocolon")"
 if [ -n "$_ALLOW405" ] && [ "$_ALLOW405" = "$_ALLOWOPT" ]; then ok "bare path 405 Allow matches OPTIONS ($_ALLOW405)"; else bad "bare path 405 Allow '$_ALLOW405' != OPTIONS '$_ALLOWOPT'"; fi
 # restact#182: If-None-Match: * on an object PUT is create-only (first 204, then 412, object unchanged).
-check_code "create-only PUT on an absent object -> 204" 204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"first"}' "$B/v1/co182/smoke"
+check_code "create-only PUT on an absent object -> 201" 201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"first"}' "$B/v1/co182/smoke"
 check_code "create-only PUT on an existing object -> 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"second"}' "$B/v1/co182/smoke"
 check_nbody "refused create-only PUT left the object unchanged" "second" "$B/v1/co182/smoke"
 check_code "forged Host refused (ADR-0117)" 403 -H 'Host: evil.example' "$B/v1"
@@ -289,7 +289,7 @@ say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # This host is anonymous-open, so the principal is anonymous: a reader is admitted
 # (200); once the object's read policy no longer admits it the SAME verb refuses
 # (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
-check_code "PUT readers object (public read)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
+check_code "PUT readers object (public read)" 201 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
 check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rdr:run&exec=owner&$WALL"
 check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/v1/rdr:run/policy"
 check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
@@ -301,15 +301,16 @@ say "Data plane: a non-empty write with no Content-Type is refused (restact#660)
 check_code "unlabelled JSON PUT -> 415" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
 check_body "unlabelled PUT is an invalid-input problem" "invalid-input" -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
 check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
-check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
-check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
+check_code "the same body labelled application/json -> 201" 201 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_code "a labelled binary PUT -> 201" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
+check_code "a labelled binary PUT again (replace) -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abcd' "$B/v1/nolabel660/bin"
 
 say "restactd#863: U+0000 is refused on every write surface (PostgreSQL cannot hold it)"
 check_code "data-plane PUT with a U+0000 value -> 400" 400 -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
 check_body "the refusal names the U+0000 rule" "U+0000" -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
 check_code "the refused PUT wrote nothing" 404 "$B/v1/nul863/a"
 check_code "GET of a URL path holding %00 -> 400" 400 "$B/v1/nul863/a%00b"
-check_code "control: U+0001 and the text backslash-u0000 are accepted -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"a\u0001b","t":"\\u0000"}' "$B/v1/nul863/ctl"
+check_code "control: U+0001 and the text backslash-u0000 are accepted -> 201" 201 -X PUT -H "$JA" --data-binary '{"k":"a\u0001b","t":"\\u0000"}' "$B/v1/nul863/ctl"
 
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
@@ -508,8 +509,8 @@ if [ -f "$RUNNER" ]; then
   # ADR-0033: object introspection (obj.shape) + cross-object write (obj.setAt).
   JA='Content-Type: application/json'
   check_code "deploy cat:probe (js obj.shape)"       201 -X POST -H "$JS" --data-binary 'function invoke(i){ return JSON.stringify(obj.shape()); }' "$M?verb=cat:probe&kind=action&lang=text/javascript&$WALL"
-  check_code "seed object cat"                       204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/cat"
-  check_code "seed child cat/sub"                    204 -X PUT -H "$JA" -d '{"y":"1"}' "$B/v1/cat/sub"
+  check_code "seed object cat"                       201 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/cat"
+  check_code "seed child cat/sub"                    201 -X PUT -H "$JA" -d '{"y":"1"}' "$B/v1/cat/sub"
   check_body "js shape lists a property"             "title"   -X POST --data 'x' "$B/v1/cat:probe"
   check_body "js shape lists a child object"         "cat/sub" -X POST --data 'x' "$B/v1/cat:probe"
   check_body "js shape lists a verb name"            "probe"   -X POST --data 'x' "$B/v1/cat:probe"
@@ -619,7 +620,7 @@ if [ -f "$PYRUNNER" ]; then
   # ADR-0033: obj.shape() (dataclass with .properties/.children/.verbs) + obj.set_at.
   JA='Content-Type: application/json'
   check_code "deploy pcat:probe (py obj.shape)"      201 -X POST -H "$PY" --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$M?verb=pcat:probe&kind=action&lang=text/x-python&$WALL"
-  check_code "seed object pcat"                      204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/pcat"
+  check_code "seed object pcat"                      201 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/pcat"
   check_body "py shape exposes verb names"           "probe" -X POST --data 'x' "$B/v1/pcat:probe"
   check_code "deploy psa:writer (py obj.set_at)"     201 -X POST -H "$PY" --data-binary 'def invoke(i):
     obj.set_at("ptgt", "note", i)
@@ -652,12 +653,13 @@ else
 fi
 
 say "Object data plane (the noun; ADR-0023, feature data-plane)"
-check_code "PUT object data -> 204"        204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
+check_code "PUT object data -> 201"        201 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
+check_code "PUT the same object again (replace) -> 204" 204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody2"}' "$B/v1/things/1"
 check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
 # Typed property values (ADR-0136, feature typed-values): a non-string member keeps its JSON type.
 check_body "discovery advertises typed-values"     '"typed-values"' -X GET "$B/.well-known/restact"
-check_code "PUT typed members -> 204"              204 -X PUT -H "$JA" -d '{"n":5,"b":true,"a":[1,"x"],"s":"str"}' "$B/v1/things/2"
+check_code "PUT typed members -> 201"              201 -X PUT -H "$JA" -d '{"n":5,"b":true,"a":[1,"x"],"s":"str"}' "$B/v1/things/2"
 check_body "typed GET: number stays a number"      '"n":5,' -X GET "$B/v1/things/2"
 check_body "typed GET: array/bool keep their types" '"a":[1,"x"]' -X GET "$B/v1/things/2"
 check_code "PUT integer beyond 2^53-1 -> 400"      400 -X PUT -H "$JA" -d '{"n":9007199254740993}' "$B/v1/things/3x"
@@ -665,13 +667,13 @@ check_code "refused typed PUT stored nothing"      404 -X GET "$B/v1/things/3x"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
 # A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is a typed value (typed-values).
 check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
-check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
+check_code "PUT seed null-rule object -> 201"      201 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
 check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
 check_body "null rule: a was set"                  '"a":"9"' -X GET "$B/v1/nullrule/1"
 check_nbody "null rule: b is removed"              '"b"'     -X GET "$B/v1/nullrule/1"
 check_nbody "null rule: no null is stored"         'null'    -X GET "$B/v1/nullrule/1"
 check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"nope":null}' "$B/v1/nullrule/1"
-check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
+check_code "PUT all-null on a free path -> 201"    201 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
 check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
 check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
 check_code "PUT non-null non-string is a typed value" 204 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
@@ -688,7 +690,7 @@ check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
 # DELETE on a bare object (ADR-0030). Default mode is implicit, so this removes
 # only the object's data. Use a dedicated object so the later things/1 checks stand.
 check_header "OPTIONS bare object Allow DELETE" "DELETE" -X OPTIONS "$B/v1/things/1"
-check_code "PUT object to delete -> 204"   204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/things/del"
+check_code "PUT object to delete -> 201"   201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/things/del"
 check_code "DELETE object data -> 204"     204 -X DELETE "$B/v1/things/del"
 check_code "GET deleted object -> 404"     404 -X GET "$B/v1/things/del"
 check_code "DELETE missing object -> 404"  404 -X DELETE "$B/v1/things/del"
@@ -729,7 +731,7 @@ for Q in "dots750/../" "dots750/./" "dots750/%2e%2e/" "../" "%2E%2E/"; do
   check_code "GET /v1?prefix=$Q -> 400" 400 --path-as-is -X GET "$B/v1?prefix=$Q"
 done
 for N in "a.b" "..." ".hidden" "x..y"; do
-  check_code "control: PUT /v1/dots750ok/$N -> 204" 204 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/dots750ok/$N"
+  check_code "control: PUT /v1/dots750ok/$N -> 201" 201 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/dots750ok/$N"
   check_code "control: GET /v1/dots750ok/$N -> 200" 200 --path-as-is "$B/v1/dots750ok/$N"
 done
 check_code "control: GET /v1?prefix=dots750ok/.../ -> 200" 200 -X GET "$B/v1?prefix=dots750ok/.../"
@@ -818,16 +820,16 @@ check_code 'data-plane PUT @reserved -> 400'          400 -gX PUT -H "$JA" -d '{
 check_body 'data-plane PUT @reserved is invalid-input' 'invalid-input' -gX PUT -H "$JA" -d '{"@x":"v"}' "$B/v1/atres/new"
 check_code 'data-plane PUT @reserved null -> 400'     400 -gX PUT -H "$JA" -d '{"@x":null}' "$B/v1/atres/new"
 check_code 'refused @ PUT created nothing -> 404'     404 -gX GET "$B/v1/atres/new"
-check_code 'create atres/1 (ordinary member)'         204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/atres/1"
+check_code 'create atres/1 (ordinary member)'         201 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/atres/1"
 check_code 'ordinary + @ member refuses the whole PUT' 400 -gX PUT -H "$JA" -d '{"k":"changed","@x":"v"}' "$B/v1/atres/1"
 check_body 'refused mixed PUT changed nothing'        '"k":"v"' -gX GET "$B/v1/atres/1"
 check_code 'ordinary + @ null member -> 400'          400 -gX PUT -H "$JA" -d '{"k":null,"@x":null}' "$B/v1/atres/1"
 check_body 'refused null PUT removed nothing'         '"k":"v"' -gX GET "$B/v1/atres/1"
-check_code 'a non-leading @ stays an ordinary name'   204 -gX PUT -H "$JA" -d '{"a@b":"1"}' "$B/v1/atres/2"
+check_code 'a non-leading @ stays an ordinary name'   201 -gX PUT -H "$JA" -d '{"a@b":"1"}' "$B/v1/atres/2"
 check_code 'declare @x on confl:a -> 400'             400 -gX PUT -H "$JA" -d '[{"name":"@x"}]' "$B/v1/confl:a/props"
 check_code 'declare $x on confl:a -> 400 (control)'   400 -gX PUT -H "$JA" -d '[{"name":"$x"}]' "$B/v1/confl:a/props"
 # Dedicated object, so a failure here can't lock anonymous out elsewhere.
-check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
+check_code 'create xfer/1 (anonymous owns)'        201 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (restate owner) -> 204' 204 -gX PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/xfer/1"
 # compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
@@ -856,7 +858,7 @@ check_body "SDK publish reached the replay ring (payload)"    '"verb":"ops/{id}:
 
 say "Object policy + inheritance + accessor dispatch (ADR-0031)"
 # --- Object-level read gate via $policy (the one client-writable $-field) ------
-check_code "PUT priv/1 data -> 204"             204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
+check_code "PUT priv/1 data -> 201"             201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
 check_body "GET priv/1 public-read shows x"     '"x"' -X GET "$B/v1/priv/1"
 check_code 'set $policy read=nobody -> 204'     204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/priv/1"
 check_code "GET priv/1 read-denied -> 404"      404 -X GET "$B/v1/priv/1"
@@ -866,10 +868,10 @@ PRIV="$(curl -gs "$B/v1/priv/1")"
 case "$PRIV" in *'$policy'*|*'$owner'*) bad "repr leaks a system field: $PRIV" ;; *'"x"'*) ok "repr excludes \$policy/\$owner (got: $PRIV)" ;; *) bad "GET priv/1 unexpected: $PRIV" ;; esac
 check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["team:x"]}}' "$B/v1/priv/1"
 # --- Object-level write + delete gates ----------------------------------------
-check_code "PUT wg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
+check_code "PUT wg/1 data -> 201"               201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
 check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"
 check_code "undeclared write now denied -> 403" 403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/v1/wg/1"
-check_code "PUT dg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
+check_code "PUT dg/1 data -> 201"               201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
 check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
 check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
 # --- Property value inheritance (ADR-0031): inheritance ENRICHES an existing
@@ -882,14 +884,14 @@ check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'se
 # A never-created instance is ABSENT even though `theme`/`lang` would inherit — an
 # inheritable default/ancestor value must not resurrect a phantom path (the bug).
 check_code "phantom cfg/1 (no data) -> 404 despite inherit" 404 -X GET "$B/v1/cfg/1"
-check_code "PUT cfg/1 local data -> 204"        204 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
+check_code "PUT cfg/1 local data -> 201"        201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
 check_body "existing cfg/1 inherits theme=blue" 'blue' -X GET "$B/v1/cfg/1"
 check_body "existing cfg/1 inherits lang default" 'en'  -X GET "$B/v1/cfg/1"
 CFG1="$(curl -gs "$B/v1/cfg/1")"
 case "$CFG1" in *'plain'*) bad "non-inherit 'plain' leaked to child: $CFG1" ;; *) ok "non-inherit property does not inherit (got: $CFG1)" ;; esac
-check_code "PUT cfg/2 local theme=red -> 204"   204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
+check_code "PUT cfg/2 local theme=red -> 201"   201 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
 check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
-check_code "PUT cfg/9 local data -> 204"        204 -X PUT -H "$JA" -d '{"own":"y"}' "$B/v1/cfg/9"
+check_code "PUT cfg/9 local data -> 201"        201 -X PUT -H "$JA" -d '{"own":"y"}' "$B/v1/cfg/9"
 check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
 check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action&$WALL"
 check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
@@ -902,7 +904,7 @@ check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP"
 check_body "POST acc/1 dispatches to :create"   'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
 check_header "OPTIONS acc/1 Allow includes POST" "POST" -X OPTIONS "$B/v1/acc/1"
 # Accessor's execute policy OVERRIDES the baseline $policy read gate (layering).
-check_code "PUT ovr/1 data -> 204"              204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
+check_code "PUT ovr/1 data -> 201"              201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
 check_code 'ovr/1 $policy read=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
 check_code "GET ovr/1 stored read gated -> 404" 404 -X GET "$B/v1/ovr/1"
 check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function&$WALL"
@@ -956,13 +958,13 @@ say "Docs render (object capability + data plane + produces; bootstrap_docs depl
 RENDER_FIXTURE=scripts/fixtures/docs/render-sample.md
 if curl -gs "$B/.well-known/restact" | grep -q 'docs:renderHTML' && [ -f "$RENDER_FIXTURE" ]; then
   RENDER_DOC=$(python3 -c "import json,sys; print(json.dumps({'document': open(sys.argv[1]).read()}))" "$RENDER_FIXTURE")
-  check_code "seed render fixture -> 204" 204 -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample"
+  check_code "seed render fixture -> 201" 201 -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample"
   check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
   check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/render-sample:renderHTML"
   # Review H-sec2: hardening headers + URL-scheme sanitization on rendered HTML.
   check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/render-sample:renderHTML"
   check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/render-sample:renderHTML"
-  check_code "seed XSS doc -> 204"             204 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
+  check_code "seed XSS doc -> 201"             201 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
   check_body "dangerous URL schemes neutralized to #" 'href="#"' -X GET "$B/v1/docs/xss:renderHTML"
   check_body "no live javascript: scheme in output" 'src="#"' -X GET "$B/v1/docs/xss:renderHTML"
   # renderPDF: a second accessor on `docs` producing a different media type.
@@ -1111,7 +1113,7 @@ else
     check_code "repeated member: an authenticated caller who may not write gets 400, not 403" 400 -X PUT "${BH[@]}" \
       "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ro"
     check_code "repeated member: nothing was stored" 404 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/ijson"
-    check_code "repeated member: the control without a repeat is stored" 204 -X PUT \
+    check_code "repeated member: the control without a repeat is stored" 201 -X PUT \
       -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","$policy":{"read":["owner"]}}' "$DB/v1/dgspike/ijson"
     check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
     check_code "readable but not writable: PUT is 403" 403 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
@@ -1184,7 +1186,7 @@ say "Events: publisher stamp and reserved names (restact#311)"
 if [ -f "$RUNNER" ]; then
   EVPUB='function invoke(i){ var a = JSON.parse(i); publish("evsmk/t", a.n, a.d); return "ok"; }'
   check_code "deploy evsmk:pub (js action) -> 201" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$EVPUB" "$B/v1/modules?verb=evsmk:pub&kind=action&lang=text/javascript&$WALL"
-  check_code "create the topic object -> 204" 204 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/evsmk/t"
+  check_code "create the topic object -> 201" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/evsmk/t"
   check_code "a verb publishing ping -> 200" 200 -X POST -d '{"n":"ping","d":"{}"}' "$B/v1/evsmk:pub"
   check_code "a verb publishing a forged onDelete is refused -> 403" 403 -X POST -d '{"n":"onDelete","d":"{}"}' "$B/v1/evsmk:pub"
   check_code "a verb publishing a name with a newline is refused -> 422" 422 -X POST -d '{"n":"a\nb","d":"{}"}' "$B/v1/evsmk:pub"

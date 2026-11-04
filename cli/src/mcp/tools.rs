@@ -2965,6 +2965,27 @@ mod tests {
         );
     }
 
+    /// restact#1017: the host answers `201 Created` to a PUT that creates the object, with an
+    /// empty body; the bridge treats it as the same success as the `204` of a replace.
+    #[tokio::test]
+    async fn put_object_impl_treats_a_201_create_as_success() {
+        let (url, handle) = mock_once(201, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/2".to_string(),
+                value: json!({"title": "Emma"}),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_ne!(result.is_error, Some(true), "a 201 create is a success");
+        assert_eq!(result.structured_content, Some(json!({"path": "library/book/2"})));
+    }
+
     #[tokio::test]
     async fn put_object_impl_problem_becomes_tool_error() {
         let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;

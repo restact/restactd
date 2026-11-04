@@ -211,12 +211,12 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
         gx.hook(&route, "chg").await;
         // Control: an open object fires the hook (the intercept is live).
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT);
         assert!(gx.fired("chg", &open).await, "control: the hook fires on a readable object: {}", gx.hits_of(&gx.bob, &gx.tag).await);
 
         let obj = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await, StatusCode::CREATED);
         let (layer, _g) = capture();
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(serde_json::from_str(READ_ALICE).unwrap())).await, StatusCode::NO_CONTENT);
         assert!(!gx.fired("chg", &obj).await, "the hook must not run for an object its registrant cannot read");
@@ -242,10 +242,10 @@ async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
         let route = format!("{}/{{id}}:onCreate", gx.root());
         gx.hook(&route, "cre").await;
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v"}"#).await, StatusCode::CREATED);
         assert!(gx.fired("cre", &open).await, "no $policy: the hook fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
         let obj = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         assert!(!gx.fired("cre", &obj).await, "the create hook must not run: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });
 }
@@ -259,11 +259,11 @@ async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
         let route = format!("{}/{{id}}:onDelete", gx.root());
         gx.hook(&route, "del").await;
         let admit = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &admit, &Gx::body(json!(["sub:alice", "sub:bob"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &admit, &Gx::body(json!(["sub:alice", "sub:bob"]))).await, StatusCode::CREATED);
         assert_eq!(gx.delete(&gx.alice, &admit).await, StatusCode::NO_CONTENT);
         assert!(gx.fired("del", &admit).await, "a snapshot that admits bob fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
         let deny = format!("{}/2", gx.root());
-        assert_eq!(gx.put(&gx.alice, &deny, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &deny, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let (layer, _g) = capture();
         assert_eq!(gx.delete(&gx.alice, &deny).await, StatusCode::NO_CONTENT);
         assert!(!gx.fired("del", &deny).await, "a snapshot that denies bob skips: {}", gx.hits_of(&gx.bob, &gx.tag).await);
@@ -314,14 +314,14 @@ async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
         gx.hook_as(&gx.alice, &far, "far", &atag).await;
         // Control: under a subtree only the ancestor covers, alice's hook runs.
         let only_far = format!("{}/c/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &only_far, r#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &only_far, r#"{"k":"v"}"#).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &only_far, r#"{"k":"w"}"#).await, StatusCode::NO_CONTENT);
         assert!(
             gx.hits_of(&gx.alice, &atag).await.contains(&key("far", &only_far)),
             "control: the ancestor hook fires where it is the nearest: {}", gx.hits_of(&gx.alice, &atag).await
         );
         let obj = format!("{}/b/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
         assert!(!gx.fired("near", &obj).await, "bob's nearer hook is refused");
         assert!(
@@ -341,7 +341,7 @@ async fn the_gate_principal_is_the_registrant_not_the_writer() {
         gx.hook(&route, "chg").await;
         let obj = format!("{}/1", gx.root());
         // Alice owns the object but the read list names only bob.
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:bob"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:bob"]))).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:bob"]))).await, StatusCode::NO_CONTENT);
         assert!(gx.fired("chg", &obj).await, "the registrant can read, so the hook fires: {}", gx.hits_of(&gx.bob, &gx.tag).await);
     });
@@ -362,11 +362,11 @@ async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
         assert_eq!(r.status, StatusCode::CREATED, "deploy the writer verb: {}", r.text);
         // Control: on an open object the verb's write fires the hook.
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
         let r0 = deploy_poke(&gx, "wo", &open).await;
         assert_eq!(r0.status, StatusCode::OK, "{}", r0.text);
         assert!(gx.fired("chg", &open).await, "control: the verb write fires the hook: {}", gx.hits_of(&gx.bob, &gx.tag).await);
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let r = raw(&gx.st, "POST", &format!("/v1/wr{}:poke", gx.tag), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert!(!gx.fired("chg", &obj).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
@@ -403,7 +403,7 @@ async fn a_role_group_scope_or_claim_only_registrant_is_refused() {
             let body = Gx::body(json!(["sub:alice", matcher]));
             // Control (the token really carries the credential): bob reads it directly.
             let obj = format!("{}/1", gx.root());
-            assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::NO_CONTENT);
+            assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::CREATED);
             let direct = raw(&gx.st, "GET", &format!("/v1/{obj}"), &gx.bob, None, "").await;
             assert_eq!(direct.status, StatusCode::OK, "[{what}] control: bob reads it directly through his token: {}", direct.text);
             assert_eq!(gx.put(&gx.alice, &obj, &body).await, StatusCode::NO_CONTENT);
@@ -429,8 +429,8 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
         gx.hook(&route, "chg").await;
         let open = format!("{}/0", gx.root());
         let closed = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
-        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let poke = |target: &str| {
             if bound {
                 // A verb bound to the object itself: `obj.set` writes `this`.
@@ -485,8 +485,8 @@ async fn gate_covers_an_accessor_mediated_write() {
         gx.hook(&route, "chg").await;
         let open = format!("{}/0", gx.root());
         let closed = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
-        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
+        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         // Deployed after seeding: from here a write to the object dispatches to the accessor.
         let acc = format!("{}/{{id}}:update", gx.root());
         let r = gx
@@ -518,14 +518,14 @@ async fn a_skipped_hook_debits_no_quota() {
         gx.exec.ctx().quotas().reset();
         assert!(!gx.exec.ctx().quotas().is_exceeded("bob"), "fixture: the ledger starts clean");
         let closed = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
         assert!(!gx.fired("chg", &closed).await, "the hook is skipped");
         assert_eq!(crate::wasm_exec::hook_depth(), 0, "a skip leaves the hook depth where it was");
         assert!(!gx.exec.ctx().quotas().is_exceeded("bob"), "a skipped hook must not debit the registrant");
         // Control: a firing hook DOES debit (its fuel reaches the cap of one).
         let open = format!("{}/0", gx.root());
-        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::CREATED);
         assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT);
         assert!(gx.exec.ctx().quotas().is_exceeded("bob"), "control: a fired hook debits bob's quota");
     }
@@ -540,7 +540,7 @@ async fn a_paused_hook_on_an_unreadable_object_logs_the_paused_line() {
         gx.hook(&route, "chg").await;
         gx.seed_paused(&route);
         let obj = format!("{}/1", gx.root());
-        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::CREATED);
         let (layer, _g) = capture();
         assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
         let lines = hook_lines(&layer);
@@ -576,7 +576,7 @@ async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_eve
             ("non-reader", json!(["sub:alice"]), StatusCode::NOT_FOUND),
         ] {
             let obj = format!("{}/{}", gx.root(), what.replace(' ', "_"));
-            assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(readers)).await, StatusCode::NO_CONTENT, "{what}: create");
+            assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(readers)).await, StatusCode::CREATED, "{what}: create");
             let events = r4_change_events(&gx, &obj);
             assert!(!fired(obj.clone()).await, "{what}: the create does not fire onChange");
             let s = gx.put(&gx.bob, &obj, "{}").await;

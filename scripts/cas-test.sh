@@ -97,7 +97,7 @@ matrix() {
   local p="$1"
 
   say "[$p] data-plane atomic If-Match"
-  code "[$p] initial PUT box/1"            204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/box/1"
+  code "[$p] initial PUT box/1"            201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/box/1"
   local et; et="$(etag_of box/1)"
   [ -n "$et" ] && ok "[$p] object carries an ETag ($et)" || bad "[$p] no ETag on object"
   code "[$p] matching If-Match commits"    204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $et" --data '{"v":"2"}' "$B/v1/box/1"
@@ -110,7 +110,7 @@ matrix() {
   code "[$p] conditional DELETE match → 204" 204 -X DELETE -H "If-Match: $et2" "$B/v1/box/1"
 
   say "[$p] two writers racing one ETag resolve to exactly one 204 + one 412"
-  code "[$p] seed race/1" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
+  code "[$p] seed race/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
   local ret; ret="$(etag_of race/1)"
   local c1 c2 f1 f2
   f1="${TMPDIR:-/tmp}/cas-race1.$$"; f2="${TMPDIR:-/tmp}/cas-race2.$$"
@@ -127,10 +127,10 @@ matrix() {
   esac
 
   say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 204 + the rest 412"
-  code "[$p] create-only PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
+  code "[$p] create-only PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
   code "[$p] create-only PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"2"}' "$B/v1/co/1"
   body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
-  code "[$p] create-only blob PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
+  code "[$p] create-only blob PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
   code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/v1/co/blob"
   local cn=8 cdir ci cwin=0 cref=0 cc cpids=()
   cdir="$(mktemp -d "${TMPDIR:-/tmp}/cas-co.XXXXXX")"
@@ -139,17 +139,17 @@ matrix() {
     cpids+=("$!")
   done
   wait "${cpids[@]}"
-  for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
+  for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 201) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
   rm -rf "$cdir"
   [ "$cwin" = 1 ] && [ "$cref" = $((cn-1)) ] \
     && ok "[$p] $cn racing create-only PUTs: one 204, $((cn-1)) × 412" \
     || bad "[$p] racing create-only PUTs not 1×204 + $((cn-1))×412 — got $cwin×204, $cref×412"
 
   say "[$p] DELETE and GET join the one precondition rule (restact#182)"
-  code "[$p] seed dl/1"                                   204 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
+  code "[$p] seed dl/1"                                   201 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
   code "[$p] DELETE If-None-Match:* on existing → 412"    412 -X DELETE -H 'If-None-Match: *' "$B/v1/dl/1"
   body "[$p] the refused DELETE left the object"          '"v":"keep"' "$B/v1/dl/1"
-  code "[$p] seed dl/blob"                                204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
+  code "[$p] seed dl/blob"                                201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
   local bet; bet="$(etag_of dl/blob)"
   [ -n "$bet" ] && ok "[$p] binary value carries an ETag ($bet)" || bad "[$p] no ETag on binary value"
   code "[$p] DELETE with the binary GET ETag → 204"       204 -X DELETE -H "If-Match: $bet" "$B/v1/dl/blob"
@@ -232,7 +232,7 @@ matrix() {
   # gate re-opened to the anonymous owner; a 404 would mean the object's state was
   # torn away. Both are failures.
   say "[$p] a concurrent write storm must not open a \$policy gate"
-  code "[$p] PUT pol/conc with delete=sub:nobody" 204 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
+  code "[$p] PUT pol/conc with delete=sub:nobody" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
   code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/v1/pol/conc"
   code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
   local pcodes pbad=0
