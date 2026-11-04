@@ -42,7 +42,9 @@ while IFS= read -r sha; do
   if [ "$ok" = 0 ]; then
     [ "$bad" = 0 ] && echo "check-dco: commits without a Signed-off-by matching their author:" >&2
     bad=$((bad + 1))
-    subj=$(git log -1 --format='%s' "$sha" | tr -d '[:cntrl:]')
+    # Printable ASCII only, and no "##" left to start a ##[command]: the runner reads workflow
+    # commands from the log, and a subject is the PR author's text.
+    subj=$(git log -1 --format='%s' "$sha" | LC_ALL=C tr -cd '[:print:]' | sed -E ':a; s/##/# #/; ta')
     echo "  $(git log -1 --format='%h' "$sha") $subj" >&2
   fi
 done <<<"$commits"

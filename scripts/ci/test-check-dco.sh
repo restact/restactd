@@ -106,6 +106,10 @@ fresh; add "x"$'\n\nSigned-off-by: Not Alice Author <alice@example.com>'
 run "$BASE" HEAD; want "sign-off name that merely contains the author's" 1
 fresh; add "x"$'\n\nSigned-off-by: Alice Author <alice@example.com.evil.test>'
 run "$BASE" HEAD; want "sign-off email that merely starts with the author's" 1
+fresh; add "x"$'\n\nSigned-off-by: Alice Author'
+run "$BASE" HEAD; want "sign-off that is only a prefix of the author's identity (name, no email)" 1
+fresh; add "x"$'\n\nSigned-off-by: Alice Author <alice@example.co'
+run "$BASE" HEAD; want "sign-off that is only a prefix of the author's identity (cut email)" 1
 
 # 14. Two-dot range: an unsigned commit on BASE after the fork point is not the PR's.
 fresh; add "side$SIGN"; side=$(g rev-parse HEAD)
@@ -152,6 +156,10 @@ printf '%s\n' "$out" | grep -q '^::' && bad "subject: a line of output starts wi
 fresh; add "::add-mask::secret"
 run "$BASE" HEAD; want "subject starting with ::" 1
 printf '%s\n' "$out" | grep -q '^::' && bad "subject: a line of output starts with ::"
+# The runner also honours the older ##[command] form anywhere in a line.
+fresh; add "fix ##[add-mask]secret and ##[error]boom"
+run "$BASE" HEAD; want "subject with ##[" 1
+printf '%s' "$out" | grep -qF '##[' && bad "subject: output contains a ##[ workflow command"
 
 # 10. Empty range.
 fresh; add "unsigned but outside the range"
