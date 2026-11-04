@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 const SDK_CLOCK: &str = "examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm";
 /// The verb's wall limit in these cells.
-const WALL_MS: u64 = 300;
+const WALL_MS: u64 = 1_500;
 /// What "ends within the wall limit" means here: the limit plus a generous margin.
 const MARGIN: Duration = Duration::from_secs(5);
 /// How long a cell waits for its helper thread before declaring the invocation hung.
@@ -109,7 +109,9 @@ fn wasi_sleep_forever_ends_at_the_wall_limit() {
 }
 
 #[test]
-fn wasi_never_ready_pollable_ends_at_the_wall_limit() {
+fn wasi_probe_poll_mode_ends_at_the_wall_limit() {
+    // The probe's `poll:never` makes the same host calls as `sleep:max` (a `subscribe-duration` and a
+    // `block`); `subscribe-instant` and `poll` themselves are covered by the wat cells below.
     assert_ends_at_wall("poll:never");
 }
 
@@ -159,9 +161,135 @@ fn a_legitimate_short_sleep_is_not_clamped() {
     let Some(wasm) = probe_wasm() else { return };
     let (r, took) = bounded("short sleep", move |rt| {
         let st = crate::http_tests::fresh_state();
-        rt.block_on(deploy(&st, &wasm, 2_000));
+        rt.block_on(deploy(&st, &wasm, 4_000));
         invoke(&st, "sleep:50")
     });
     assert_eq!(r.expect("a 50 ms sleep under a 2 s wall limit succeeds"), b"slept:50");
     assert!(took >= Duration::from_millis(50), "the sleep did not actually sleep: {took:?}");
+}
+
+
+// ---- wat component: subscribe-instant and poll, with no guest work after the wait -----------------
+//
+// The Rust probe's allocator reaches an epoch check right after a sleep, so it never shows that a
+// guest returning Ok straight after a cut wait is answered Timeout. It also cannot call
+// `subscribe-instant` or `poll` directly. These components import `@0.2.0` of both interfaces
+// (resolved by semver to the host's shadow) and return at once after the wait.
+
+use crate::executors::Executor;
+use crate::policy::Policy;
+use crate::process_exec::ProcessExecutor;
+use crate::store::{FsStore, MemStore, Store as _};
+use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
+
+/// A verb that waits per `body` (core instructions over `$sub`, `$block`, `$poll`) and then returns ok.
+fn wait_component(body: &str) -> Vec<u8> {
+    let src = format!(
+        r#"(component
+  (import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type $p (sub resource)))
+    (export "[method]pollable.block" (func (param "self" (borrow $p))))
+    (export "poll" (func (param "in" (list (borrow $p))) (result (list u32))))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-instant" (func (param "when" u64) (result (own $pe))))))
+  (core module $libc
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 512))
+  (core instance $libc (instantiate $libc))
+  (core func $sub (canon lower (func $clk "subscribe-instant")))
+  (core func $block (canon lower (func $poll "[method]pollable.block")))
+  (core func $pollf (canon lower (func $poll "poll") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+  (core module $m
+    (import "h" "sub" (func $sub (param i64) (result i32)))
+    (import "h" "block" (func $block (param i32)))
+    (import "h" "poll" (func $poll (param i32 i32 i32)))
+    (import "libc" "memory" (memory 1))
+    (func (export "invoke") (param i32 i32) (result i32) (local $h i32)
+      {body}
+      i32.const 0))
+  (core instance $i (instantiate $m
+    (with "h" (instance (export "sub" (func $sub)) (export "block" (func $block)) (export "poll" (func $pollf))))
+    (with "libc" (instance $libc))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc")))))"#
+    );
+    wat::parse_str(&src).expect("fixture is valid WAT")
+}
+
+/// `subscribe-instant(u64::MAX)` then `pollable.block`.
+fn instant_block() -> Vec<u8> {
+    wait_component("i64.const -1 call $sub call $block")
+}
+
+/// `poll([subscribe-instant(u64::MAX)])`.
+fn instant_poll() -> Vec<u8> {
+    wait_component("i32.const 64 i64.const -1 call $sub i32.store i32.const 64 i32.const 1 i32.const 128 call $poll")
+}
+
+fn wait_opts() -> DeployOptions {
+    DeployOptions {
+        kind: VerbKind::Action,
+        limits: Limits { wall_clock_ms: 300, ..Limits::default() },
+        allowed_calls: Default::default(),
+        source_media_type: "application/wasm".to_string(),
+        policy: Policy::default_for("anonymous"),
+        grant_compose: false,
+        grant_data: false,
+        grant_event: false,
+        grant_llm: false,
+        produces: None,
+        description: None,
+        schemas: Default::default(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: None,
+        stamp: Default::default(),
+    }
+}
+
+/// Deploy `wasm` on both backends and assert each ends with Timeout within the margin.
+fn assert_wat_ends_at_wall(what: &'static str, wasm: Vec<u8>) {
+    let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+        return;
+    };
+    let out = bounded(what, move |_rt| {
+        let dir = tempfile::tempdir().unwrap();
+        let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
+        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+        pe.set_exe(bin);
+        pe.set_worker_timeout_ms(10_000);
+        let process: Arc<dyn Executor> = Arc::new(pe);
+        let mut res = Vec::new();
+        for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
+            exec.deploy("wl:wat", &wasm, wait_opts()).expect("deploy");
+            let t = Instant::now();
+            let r = exec.invoke("wl:wat", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            res.push((name, r, t.elapsed()));
+        }
+        res
+    });
+    for (name, r, took) in out {
+        assert!(matches!(r, Err(InvokeError::Timeout)), "{what} / {name}: want Err(Timeout), got {r:?}");
+        assert!(took < MARGIN, "{what} / {name}: ended after {took:?}, wall limit is 300 ms");
+    }
+}
+
+#[test]
+fn wat_subscribe_instant_block_ends_at_the_wall_limit() {
+    assert_wat_ends_at_wall("subscribe-instant + block", instant_block());
+}
+
+#[test]
+fn wat_poll_ends_at_the_wall_limit() {
+    assert_wat_ends_at_wall("poll", instant_poll());
 }

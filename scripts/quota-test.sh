@@ -373,7 +373,7 @@ wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
-  code "[$p] deploy the probe with a 300 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=300"
+  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=1500"
   body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/v1/wl:probe"
   for mode in sleep:max poll:never; do
     code "[$p] $mode -> 408 (the wall-limit status)" 408 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"

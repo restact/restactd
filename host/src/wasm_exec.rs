@@ -3538,8 +3538,8 @@ fn instantiate_and_call(
         }
     })();
     // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
-    // deadline and may return before the next epoch check. Past the limit it timed out, whatever it
-    // returned.
+    // deadline and may return before the next epoch check. A success past the limit is a timeout.
+    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
     let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
     (r, store)
 }
@@ -3584,6 +3584,9 @@ impl WallGuard {
 /// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
 /// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
 /// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
+/// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
+/// another version, this would shadow a stray instance and leave the stock one unclamped; the
+/// `wasi_wall_tests` wat cells import `@0.2.0` and then fail, which is what flags the bump.
 fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::Resource;
     use wasmtime::StoreContextMut;

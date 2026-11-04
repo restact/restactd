@@ -2553,7 +2553,7 @@ mod tests {
             }
         };
         let mut o = opts();
-        o.limits = Limits { wall_clock_ms: 300, ..Limits::default() };
+        o.limits = Limits { wall_clock_ms: 1_500, ..Limits::default() };
         pe.deploy("pw:sleep", &probe, o).expect("deploy");
         pe.set_worker_timeout_ms(10_000);
         let t = std::time::Instant::now();
@@ -2564,7 +2564,7 @@ mod tests {
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
         assert!(
             took < std::time::Duration::from_secs(5),
-            "ended after {took:?}: bounded by the 10 s worker kill, not the 300 ms verb wall limit"
+            "ended after {took:?}: bounded by the 10 s worker kill, not the 1500 ms verb wall limit"
         );
     }
 
