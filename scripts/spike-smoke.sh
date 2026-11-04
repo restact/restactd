@@ -933,6 +933,28 @@ check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/
 # Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
 check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+# #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
+# download; text/html in any case stays inline. Same word-count component, different `produces`.
+CSP977='default-src '"'"'none'"'"'; style-src '"'"'unsafe-inline'"'"'; img-src http: https:; base-uri '"'"'none'"'"'; form-action '"'"'none'"'"
+csp977_cell() { # <route-suffix> <produces (url-encoded)> <want-attachment: yes|no> <label>
+  local r="csp977:$1" q="$2" att="$3" label="$4" hdrs
+  check_code "deploy $r ($label) -> 201" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=$r&kind=function&produces=$q&$WALL"
+  hdrs="$(curl -gs -o /dev/null -D - "$B/v1/$r" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$hdrs" in *"x-content-type-options: nosniff"*) ok "$label has nosniff" ;; *) bad "$label lacked nosniff" ;; esac
+  case "$hdrs" in *"content-security-policy: $CSP977"*) ok "$label has the strict CSP" ;; *) bad "$label lacked the strict CSP (#977)" ;; esac
+  case "$att:$hdrs" in
+    yes:*"content-disposition: attachment"*) ok "$label is forced to download" ;;
+    yes:*) bad "$label is script-capable but not forced to download (#977)" ;;
+    no:*"content-disposition"*) bad "$label must stay inline but has Content-Disposition" ;;
+    *) ok "$label stays inline" ;;
+  esac
+}
+csp977_cell svg   'image%2Fsvg%2Bxml'                   yes "svg output"
+csp977_cell xhtml 'application%2Fxhtml%2Bxml'           yes "xhtml output"
+csp977_cell atom  'application%2Fatom%2Bxml'            yes "atom (+xml) output"
+csp977_cell upper 'TEXT%2FHTML'                         no  "uppercase TEXT/HTML output"
+csp977_cell mixed 'Text%2FHtml%3Bcharset%3DUTF-8'       no  "mixed-case Text/Html;charset output"
+csp977_cell json  'application%2Fjson'                  no  "json output"
 check_json "pv:homeView tagged role view" \
   "any(v['route']=='pv:homeView' and v['verb'].get('role')=='view' for v in d['verbs'])" \
   "$B/.well-known/restact"

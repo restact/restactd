@@ -38,7 +38,7 @@ Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y`
 ```sh
 VERSION=0.1.0                            # the release you want
 docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
 ```
 
 `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners` checks an image's build provenance.
@@ -46,19 +46,25 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/re
 ## Run it
 
 ```sh
-docker run -d --name restactd -p 8080:8080 -v restact-data:/data restactd:dev
+docker run -d --name restactd -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl -s localhost:8080/healthz
 ```
 
+`-p 127.0.0.1:8080:8080` publishes the port on your machine only (other containers on the same Docker network can still reach it). A bare `-p 8080:8080` publishes it on every interface, and on Linux Docker's rules bypass ufw and firewalld.
+
+The host listens on `0.0.0.0` inside the container and has no authentication configured, so it refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` says you mean it. That is fine with the port published on `127.0.0.1`. Anywhere else, set `RESTACT_JWT_SECRET` instead, as in [Allowed host names](#allowed-host-names).
+
 `docker run --rm restactd:dev --version` prints the version and the commit the image was built from, then exits. An image built by `make docker-build` reports `dev` as the version; a release image reports its version number. `make docker-build` passes the commit; a hand-run `docker build` needs `--build-arg RESTACT_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`, since the build context has no `.git`.
 
-The image sets these variables, so it works without any:
+The image sets these variables:
 
 | Variable | Value in the image | Why |
 |---|---|---|
-| `RESTACT_BIND` | `0.0.0.0:8080` | A container must listen on all interfaces to be reachable. |
+| `RESTACT_BIND` | `0.0.0.0:8080` | A container must listen on all interfaces to be reachable. Which machines can reach it is set by where you publish the port. |
 | `RESTACT_DATA_DIR` | `/data` | The [filesystem store](storage.md#filesystem) lives on the `/data` volume. |
-| `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. See below. |
+| `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. This is not access control; see below. |
+
+It sets no authentication and does not set `RESTACT_ALLOW_UNAUTHENTICATED_BIND`, so a run with neither refuses to start.
 
 The container runs as uid and gid 65532 on a distroless base with no shell. A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership, because Docker copies it only into an empty volume. A bind mount (`-v ./data:/data`), or a named volume that already holds files owned by another uid, must be owned by uid 65532, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory. Fix a bind mount with `sudo chown -R 65532:65532 ./data` and a named volume, which needs no shell in the image, with:
 
@@ -76,14 +82,18 @@ docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshot
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
 
 > [!WARNING]
-> A host with no authentication configured is open: any caller can deploy, replace and delete verbs. `docker run` as shown is fine on your machine. Before you publish the port anywhere else, set `RESTACT_JWT_SECRET` (or OIDC) as in the example below.
+> A host with no authentication configured is open: any caller can deploy, replace and delete verbs, and read and write every object. The commands on this page that pass `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` publish on `127.0.0.1`, which is fine on your machine. Before you publish the port anywhere else, drop that variable and set `RESTACT_JWT_SECRET` (or OIDC) as in the example below.
 
 ### Allowed host names
 
-The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks. Requests from another machine to `http://my-server:8080` fail with `403` until you list the name:
+The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a web page in your browser reaches the host under a name it controls.
+
+The allowlist is not access control. A client writes its own `Host` header, so a caller on another machine that sends `Host: localhost` passes it. Turn on authentication before you publish the port beyond your machine, then list the names clients use:
 
 ```sh
+SECRET=$(openssl rand -base64 32)   # restactd token mint signs tokens with it
 docker run -d -p 8080:8080 -v restact-data:/data \
+  -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
   restactd:dev
 ```
@@ -213,7 +223,7 @@ Both files are local demonstrations, not production templates.
 docker compose -f docker-compose.postgres.yml up --build
 ```
 
-Starts one PostgreSQL 16 container and two restactd nodes built with `WITH_PG=true`, both pointing at the same database through `RESTACT_DATABASE_URL`. Node A listens on `localhost:8080` and node B on `localhost:8081`. A write, deploy, schedule or event on one node is visible on the other. The demo runs without authentication and sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because the stock `postgres:16` image has no TLS; in production use `sslmode=verify-full` and drop that variable. `down -v` removes the database volume.
+Starts one PostgreSQL 16 container and two restactd nodes built with `WITH_PG=true`, both pointing at the same database through `RESTACT_DATABASE_URL`. Node A is published on `127.0.0.1:8080`, node B on `127.0.0.1:8081` and PostgreSQL on `127.0.0.1:5432`, so only your machine can reach them. A write, deploy, schedule or event on one node is visible on the other. The demo runs without authentication and sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because the stock `postgres:16` image has no TLS; in production use `sslmode=verify-full` and drop that variable. `down -v` removes the database volume.
 
 ### `docker-compose.openbao.yml`
 
@@ -221,7 +231,7 @@ Starts one PostgreSQL 16 container and two restactd nodes built with `WITH_PG=tr
 docker compose -f docker-compose.openbao.yml up --build
 ```
 
-Starts a throwaway OpenBao server in dev mode, a one-shot container that writes a token file readable only by the restactd user, and one restactd node built with `WITH_OPENBAO=true` and pointed at it through `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_TOKEN_FILE`. It exists to develop against the OpenBao secrets backend. The dev-mode server is unsealed, in-memory and uses a fixed root token, so never reuse it outside local development.
+Starts a throwaway OpenBao server in dev mode, a one-shot container that writes a token file readable only by the restactd user, and one restactd node built with `WITH_OPENBAO=true` and pointed at it through `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_TOKEN_FILE`. It exists to develop against the OpenBao secrets backend. The dev-mode server is unsealed, in-memory and uses a fixed root token, so never reuse it outside local development. OpenBao is published on `127.0.0.1:8200` and the host on `127.0.0.1:8080`.
 
 ## Related
 

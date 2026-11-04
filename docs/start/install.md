@@ -100,14 +100,16 @@ Releases publish two images to `ghcr.io/stackumi/restactd`:
 A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
 ```
+
+The container listens on `0.0.0.0` inside it, so with no authentication configured it refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is set. That is fine for trying it on your own machine. Anywhere else, set `RESTACT_JWT_SECRET` instead (see [Configuration](../configuration.md)).
 
 For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
 
 ```sh
 docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
 ```
 
 The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
@@ -192,7 +194,7 @@ make docker-run        # serves http://127.0.0.1:8080 until Ctrl-C
 
 Things to know about the image:
 
-- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. `PORT=0.0.0.0:8080 make docker-run` publishes it on every interface, which serves an unauthenticated server to your network unless you configure authentication.
+- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. The image has no authentication, so `make docker-run` passes `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` only while it publishes on loopback: `PORT=0.0.0.0:8080 make docker-run` is refused at boot rather than serving an unauthenticated host to your network. To expose it, run `docker run` with `RESTACT_JWT_SECRET` (see [Run with Docker](../operate/docker.md)).
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.

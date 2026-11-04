@@ -144,7 +144,7 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 
 .PHONY: deny
 deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
-	cargo deny check
+	cargo deny --locked check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
 	cargo deny --manifest-path $(PY_MANIFEST) --target wasm32-wasip2 --config deny.toml check
@@ -220,6 +220,13 @@ check-mktemp-selftest: ## Selftest of check-mktemp: each bare form fires; a temp
 check-tmp-leaks: ## Run the tests that make temp dirs, each with an empty TMPDIR of its own, and fail if one leaves anything there
 	./scripts/check-tmp-leaks.sh
 
+.PHONY: check-loopback-publish check-loopback-publish-selftest
+check-loopback-publish: ## Fail when a compose file or a container command in the docs publishes a host with no authentication beyond 127.0.0.1
+	python3 -I scripts/check-loopback-publish.py
+
+check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
+	./scripts/check-loopback-publish-selftest.sh
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -290,7 +297,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -588,13 +595,17 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 	bash scripts/ci/image-structure.sh $(IMAGE_CHECK_REF)
 	bash scripts/ci/image-boot-smoke.sh $(IMAGE_CHECK_REF)
 
+# The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
+# docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
+DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
+
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
-docker-run-d: ## Run the image detached, with the built-in site
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run-d: ## Run the image detached, with the built-in site and no authentication
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

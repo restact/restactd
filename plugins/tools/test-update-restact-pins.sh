@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
 FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
+REV="0123456789abcdef0123456789abcdef01234567"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-update-restact-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -26,12 +27,17 @@ pass() {
 }
 
 # --- 1. write mode: rewrites the pins file from the fixture -----------------
-"$UPDATER" "$TAG" --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null
+"$UPDATER" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null
 
 if grep -qF 'RESTACT_MCP_RELEASE_TAG="v9.9.9-fixture"' "$PINS"; then
   pass "write mode: RESTACT_MCP_RELEASE_TAG set"
 else
   fail "write mode: RESTACT_MCP_RELEASE_TAG missing/wrong in $PINS"
+fi
+if grep -qF "RESTACT_MCP_RELEASE_REV=\"$REV\"" "$PINS"; then
+  pass "write mode: RESTACT_MCP_RELEASE_REV set from --rev"
+else
+  fail "write mode: RESTACT_MCP_RELEASE_REV missing/wrong in $PINS"
 fi
 
 declare -A EXPECT=(
@@ -52,7 +58,7 @@ if [ -x "$PINS" ] || [ ! -f "$PINS" ]; then
 fi
 
 # --- 2. --check positive: freshly written pins file matches the fixture -----
-if "$UPDATER" "$TAG" --check --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null 2>"$TMP/check-ok.err"; then
+if "$UPDATER" "$TAG" --rev "$REV" --check --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null 2>"$TMP/check-ok.err"; then
   pass "--check: matches (exit 0)"
 else
   fail "--check: expected exit 0 on a matching pins file; stderr: $(cat "$TMP/check-ok.err")"
@@ -62,7 +68,7 @@ fi
 sed 's/^SHA256_X86_64_UNKNOWN_LINUX_GNU=.*/SHA256_X86_64_UNKNOWN_LINUX_GNU="0000000000000000000000000000000000000000000000000000000000000000"/' \
   "$PINS" >"$TMP/stale-pins.env"
 
-if "$UPDATER" "$TAG" --check --checksums-file "$FIXTURE" --pins-file "$TMP/stale-pins.env" >/dev/null 2>"$TMP/check-stale.err"; then
+if "$UPDATER" "$TAG" --rev "$REV" --check --checksums-file "$FIXTURE" --pins-file "$TMP/stale-pins.env" >/dev/null 2>"$TMP/check-stale.err"; then
   fail "--check: expected nonzero exit on a stale sha, got 0"
 else
   pass "--check: detects a stale sha (nonzero exit)"
@@ -104,7 +110,12 @@ GHBIN="$TMP/ghbin"
 mkdir -p "$GHBIN"
 cat >"$GHBIN/gh" <<STUB
 #!/usr/bin/env bash
-# Simulates: gh release download <tag> --repo <repo> --pattern checksums.txt --dir <dir> --clobber
+# Simulates: gh release download <tag> --repo <repo> --pattern checksums.txt --dir <dir> --clobber,
+# and gh api repos/<repo>/commits/<tag> --jq .sha (the tag's commit).
+if [ "\$1" = api ]; then
+  case "\$2" in repos/example/example/commits/$TAG) echo fedcba9876543210fedcba9876543210fedcba98; exit 0 ;; esac
+  exit 1
+fi
 dir=""
 prev=""
 for a in "\$@"; do
@@ -123,6 +134,11 @@ if out="$(PATH="$GHBIN:$PATH" "$UPDATER" "$TAG" --repo example/example --pins-fi
   if grep -qF "RESTACT_MCP_RELEASE_TAG=\"$TAG\"" "$GH_PINS" \
     && grep -qF 'SHA256_X86_64_UNKNOWN_LINUX_GNU="8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8"' "$GH_PINS"; then
     pass "gh PATH-shim: happy path fetches via gh and writes the pins file"
+    if grep -qF 'RESTACT_MCP_RELEASE_REV="fedcba9876543210fedcba9876543210fedcba98"' "$GH_PINS"; then
+      pass "gh PATH-shim: with no --rev, the tag's commit comes from the GitHub API"
+    else
+      fail "gh PATH-shim: RESTACT_MCP_RELEASE_REV is not the API's commit: $(cat "$GH_PINS")"
+    fi
   else
     fail "gh PATH-shim: pins file missing expected content: $(cat "$GH_PINS" 2>/dev/null)"
   fi
@@ -136,7 +152,7 @@ fi
 # starts or ends like the wanted asset must never be picked.
 MULTI="$REPO_ROOT/plugins/tools/testdata/checksums-release-fixture.txt"
 MPINS="$TMP/multi-pins.env"
-if "$UPDATER" v0.1.0 --checksums-file "$MULTI" --pins-file "$MPINS" >/dev/null 2>"$TMP/multi.err"; then
+if "$UPDATER" v0.1.0 --rev "$REV" --checksums-file "$MULTI" --pins-file "$MPINS" >/dev/null 2>"$TMP/multi.err"; then
   for pair in \
     SHA256_X86_64_UNKNOWN_LINUX_GNU=bf78b8b091919bc138203e11c488f9c781dd5f62022087671a81cca763d0d382 \
     SHA256_AARCH64_UNKNOWN_LINUX_GNU=20666d93ffdcf21f6045d5137024684fd8ecfc8a1c99f1d730763736823822c2 \
@@ -152,12 +168,50 @@ else
 fi
 # restact's own lines removed, decoys left: the updater must fail rather than pick restactd / restact-conformance.
 grep -vE '  restact-v0\.1\.0-' "$MULTI" >"$TMP/multi-nobin.txt"
-if "$UPDATER" v0.1.0 --checksums-file "$TMP/multi-nobin.txt" --pins-file "$TMP/multi-nobin-pins.env" >/dev/null 2>"$TMP/multi-nobin.err"; then
+if "$UPDATER" v0.1.0 --rev "$REV" --checksums-file "$TMP/multi-nobin.txt" --pins-file "$TMP/multi-nobin-pins.env" >/dev/null 2>"$TMP/multi-nobin.err"; then
   fail "multi-product checksums without a restact asset: expected a failure, the updater succeeded"
 elif grep -q 'no entry for' "$TMP/multi-nobin.err"; then
   pass "multi-product checksums without a restact asset: fails with 'no entry for', never picks a decoy"
 else
   fail "multi-product checksums without a restact asset: failed for the wrong reason: $(cat "$TMP/multi-nobin.err")"
+fi
+
+# --- 11. the rev: an unresolvable tag, or a --rev that is not a commit id, fails ---
+NOGH="$TMP/nogh"
+mkdir -p "$NOGH"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$NOGH/gh"; chmod +x "$NOGH/gh"
+printf '#!/usr/bin/env bash\nexit 128\n' >"$NOGH/git"; chmod +x "$NOGH/git"   # no ls-remote either
+if PATH="$NOGH:$PATH" "$UPDATER" "$TAG" --repo example/example --checksums-file "$FIXTURE" --pins-file "$TMP/norev.env" >/dev/null 2>"$TMP/norev.err"; then
+  fail "unresolvable tag with no --rev: expected a failure, the updater wrote $(cat "$TMP/norev.env")"
+elif grep -q -- 'pass --rev' "$TMP/norev.err" && [ ! -e "$TMP/norev.env" ]; then
+  pass "unresolvable tag with no --rev: fails, names --rev, writes nothing"
+else
+  fail "unresolvable tag with no --rev: wrong failure: $(cat "$TMP/norev.err")"
+fi
+# No gh: `git ls-remote` answers, and an annotated tag's peeled ^{} line (the commit) wins
+# over the tag object's own id.
+LSR="$TMP/lsremote"
+mkdir -p "$LSR"
+cp "$NOGH/gh" "$LSR/gh"
+cat >"$LSR/git" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = ls-remote ] || exit 128
+printf '%s\trefs/tags/%s\n' 1111111111111111111111111111111111111111 "${3#refs/tags/}"
+printf '%s\trefs/tags/%s^{}\n' 2222222222222222222222222222222222222222 "${3#refs/tags/}"
+STUB
+chmod +x "$LSR/git"
+if PATH="$LSR:$PATH" "$UPDATER" "$TAG" --repo example/example --checksums-file "$FIXTURE" --pins-file "$TMP/lsr.env" >/dev/null 2>"$TMP/lsr.err" \
+  && grep -qF 'RESTACT_MCP_RELEASE_REV="2222222222222222222222222222222222222222"' "$TMP/lsr.env"; then
+  pass "no gh: the rev comes from git ls-remote, the annotated tag's peeled commit"
+else
+  fail "ls-remote rev: expected 2222…, got $(cat "$TMP/lsr.env" 2>/dev/null) (stderr: $(cat "$TMP/lsr.err"))"
+fi
+if "$UPDATER" "$TAG" --rev main --checksums-file "$FIXTURE" --pins-file "$TMP/badrev.env" >/dev/null 2>"$TMP/badrev.err"; then
+  fail "--rev main: expected a failure (a branch name is not a commit id)"
+elif grep -q '40-character commit' "$TMP/badrev.err" && [ ! -e "$TMP/badrev.env" ]; then
+  pass "--rev that is not a 40-character commit id is refused, and nothing is written"
+else
+  fail "--rev main: wrong failure: $(cat "$TMP/badrev.err")"
 fi
 
 if [ "$FAILURES" -gt 0 ]; then

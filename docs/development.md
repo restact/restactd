@@ -181,10 +181,10 @@ override it with the names clients use.
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)
-make docker-run                      # -p 127.0.0.1:8080:8080 (loopback; PORT=0.0.0.0:8080 exposes it), persisting to the `restact-data` volume
+make docker-run                      # -p 127.0.0.1:8080:8080 (loopback only; with no authentication a wider PORT is refused at boot), persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restactd:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restactd:dev
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 
@@ -194,7 +194,7 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The maintainer steps for cutting a release are in [Releasing](project/releasing.md).
+- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The steps a maintainer follows to cut a release are in [Releasing](project/releasing.md).
 - The `Dockerfile` build above is for development, and it targets `linux/amd64`.
   [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
   Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).

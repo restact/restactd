@@ -28,7 +28,7 @@ required. The bridge picks its host in this order:
 
 Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token (per host under `RESTACT_MCP_HOSTS`:
 `RESTACT_MCP_BEARER_<NAME>`); `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
-context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
+context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. Under `RESTACT_MCP_LISTEN`, `RESTACT_MCP_BEARER` (and `RESTACT_MCP_FILE_ROOT`) also need `RESTACT_MCP_ALLOW_SHARED_LISTENER=1`, because every local process can reach a listener. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
 local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and
@@ -41,7 +41,7 @@ script resolves a `restact` binary.
 
 **Cold start:** the first launch on a machine with no pinned release
 available for its platform (or before the project's first `v*` release) falls
-back to `cargo install --git`. A first build compiles restact and its dependencies from source and can take
+back to `cargo install --locked --git`. A first build compiles restact and its dependencies from source and can take
 **several minutes**, so build ahead of time (see "Intel Macs" in
 [`../README.md`](../README.md)); the bootstrap reuses a binary installed into its cache, and
 `RESTACT_MCP_BOOTSTRAP_BIN` is only for a binary you built somewhere else.

@@ -602,14 +602,6 @@ impl WasmtimeExecutor {
         })
     }
 
-    /// The resolved verb's declared output media type (`produces`; ADR-0023).
-    /// A cheap resolve (no descriptor clone), for the per-invocation response
-    /// content type — most verbs have none (review H-perf1).
-    pub fn resolve_produces(&self, route: &str) -> Option<String> {
-        let (object_path, verb) = split_route(route);
-        self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
-    }
-
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
     /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
     pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {

@@ -106,6 +106,11 @@ cover verbs that render or transform their object's data and read inherited or s
 - **Rendered HTML.** `render-html` allow-lists link/image URL schemes (dangerous schemes → `#`);
   `produces:text/html` responses carry `X-Content-Type-Options: nosniff` and a strict
   `Content-Security-Policy`.
+  Amended 2026-11-04 (#977): every verb response carries `nosniff` and the strict CSP, whatever its
+  type. A script-capable type other than `text/html` (SVG, XHTML, XML, `+xml`, `text/xsl`), and any
+  value that is not a single media type, is served as `Content-Disposition: attachment`. A verb's
+  `text/html` stays inline under the CSP; a blob's `text/html` is an attachment. Deploy refuses a
+  `produces` that is not a single ASCII media type (`400 invalid-input`).
 
 ### Object ownership + reserved fields
 

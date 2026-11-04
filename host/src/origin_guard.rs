@@ -207,6 +207,30 @@ pub(crate) fn bind_refusal(bind: &str) -> String {
     )
 }
 
+/// D2 (restactd#998): the switch that lets a host with no authentication serve a non-loopback bind.
+pub(crate) const ALLOW_UNAUTHENTICATED_BIND: &str = "RESTACT_ALLOW_UNAUTHENTICATED_BIND";
+
+/// D2 (restactd#998): does this listener address refuse to start? A non-loopback address needs
+/// authentication, or the operator's explicit `RESTACT_ALLOW_UNAUTHENTICATED_BIND`. The Host
+/// allowlist is no substitute: a caller writes its own `Host` header.
+pub(crate) fn unauthenticated_bind_refused(addr: &SocketAddr, auth_configured: bool, allowed: bool) -> bool {
+    bind_requires_allowlist(addr) && !auth_configured && !allowed
+}
+
+/// The restactd#998 refusal text.
+pub(crate) fn unauthenticated_bind_refusal(bind: &str) -> String {
+    format!(
+        "fatal: RESTACT_BIND={bind} is not a loopback address and no authentication is configured, so anyone who can reach it can read and write; set RESTACT_JWT_SECRET, OIDC (RESTACT_OIDC_ISSUER, RESTACT_OIDC_JWKS_URL, RESTACT_OIDC_AUDIENCE) or RESTACT_TRUSTED_IDENTITY_HEADER, or set {ALLOW_UNAUTHENTICATED_BIND}=1 to serve it without authentication anyway"
+    )
+}
+
+/// The restactd#998 warning when the switch is what let the host start.
+pub(crate) fn unauthenticated_bind_warning(addr: &SocketAddr) -> String {
+    format!(
+        "warning: {ALLOW_UNAUTHENTICATED_BIND} is set and no authentication is configured; this host listens on {addr}, and anyone who can reach it can read and write"
+    )
+}
+
 /// Refused values already logged, bounded (D1).
 fn refused_seen() -> &'static Mutex<HashSet<String>> {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();

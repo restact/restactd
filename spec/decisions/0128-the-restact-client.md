@@ -89,7 +89,8 @@ both read and on any `RESTACT_MCP_*` name the host reads, except the exact name 
   set (restact#640).
 - Under `RESTACT_MCP_LISTEN` the context supplies the bridge's URL only. A stored token there would become
   the fallback identity of every HTTP client that connects without a bearer of its own. An explicit
-  `RESTACT_MCP_BEARER` is the operator's choice and still works.
+  `RESTACT_MCP_BEARER` is the operator's choice and still works once `RESTACT_MCP_ALLOW_SHARED_LISTENER`
+  acknowledges that every local user and process that can reach the listener shares it.
 - A token is never printed. `context show` says `stored`; `-v` omits the `Authorization` header.
 
 Minting a token is a server-side task (`restactd token mint`); the client does not mint.
