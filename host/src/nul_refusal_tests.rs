@@ -630,16 +630,13 @@ async fn nul_863_embedder_object_put_refuses_a_nul_property_name() {
 /// `mk_state` carries an in-process `SharedState`, so the PostgreSQL leg must swap in the database's own
 /// (`PgSharedState::op_settle` writes `operations.error`). A no-op on Mem and Fs.
 #[allow(unused_variables, unused_mut)]
-fn with_pg_shared(st: Arc<AppState>, backend: &str) -> Arc<AppState> {
+fn with_pg_shared(st: &mut Arc<AppState>, backend: &str) {
     #[cfg(feature = "postgres")]
     if backend == "postgres" {
         let url = std::env::var("RESTACT_DATABASE_URL").expect("RESTACT_DATABASE_URL (the postgres backend is live)");
         let pg = crate::pg::tests::connect_serialized(&url).expect("connect postgres");
-        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-        st.shared = pg.shared;
-        return Arc::new(st);
+        Arc::get_mut(st).expect("state already shared").shared = pg.shared;
     }
-    st
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -647,7 +644,7 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
     for b in backends() {
         let n = b.name;
         let mut f = Fx::new(b.store.clone(), false);
-        f.st = with_pg_shared(f.st.clone(), n);
+        with_pg_shared(&mut f.st, n);
         f.seed("o1").await;
         let route = format!("/v1/{}:run", f.path("o1"));
         let r = rq(&f.st, "POST", &route, Some(&f.alice), Some("text/plain"), &[("prefer", "respond-async")], "fail a\0b".as_bytes().to_vec()).await;
