@@ -457,6 +457,17 @@ fairness_check() {
   t1=$(( $(date +%s) - t0 ))
   [ "$n" -ge 3 ] && ok "[$p] bob's schedule fired $n times in ${t1}s while alice's targets ran 3 s each" \
     || bad "[$p] bob's schedule fired only $n times in ${t1}s: alice's slow targets delayed another owner's firings"
+  # The control: alice's slow firing itself completed (the busy-wait ran to its end and wrote), so bob was not
+  # fast merely because alice's targets never ran.
+  local a=0
+  t0=$(date +%s)
+  while :; do
+    a="$(curl -gs -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
+    [ "$a" -ge 1 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 15 ] && break
+    sleep 0.5
+  done
+  [ "$a" -ge 1 ] && ok "[$p] alice's slow firing completed (n=$a)" || bad "[$p] alice's slow firing never completed: the cell proved nothing"
 }
 if command -v openssl >/dev/null 2>&1; then
   say "restact#1044: one owner's slow schedule targets do not delay another owner's (in-process)"

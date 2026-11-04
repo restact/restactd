@@ -140,8 +140,11 @@ impl Fx {
     }
 
     fn sweep(&self) -> tokio::task::JoinHandle<usize> {
+        self.sweep_at(1_000)
+    }
+    fn sweep_at(&self, now: u64) -> tokio::task::JoinHandle<usize> {
         let st = self.st.clone();
-        tokio::spawn(async move { crate::registrations::fire_due_schedules(&st, 1_000).await })
+        tokio::spawn(async move { crate::registrations::fire_due_schedules(&st, now).await })
     }
     fn deliver(&self, topic: &str, seq: u64) -> tokio::task::JoinHandle<usize> {
         let st = self.st.clone();
@@ -185,7 +188,8 @@ async fn a_slow_schedule_target_does_not_delay_another_owners_schedule() {
         let r = &fx.probe.runs_of(&format!("bob{i}"))[0];
         assert!(r.start.duration_since(t0) < WITHIN, "bob{i}'s schedule started {:?} after the sweep began, behind alice's slow target", r.start.duration_since(t0));
     }
-    assert!(fx.probe.runs_of("alice").iter().all(|r| r.end.duration_since(t0) > WITHIN) , "alice's slow target ended before the others started: the sweep was not contended");
+    assert!(fx.probe.inflight.load(Ordering::SeqCst) >= 1, "alice's slow target is not in flight: the sweep was not contended");
+    assert!(fx.probe.runs_of("alice").iter().all(|r| r.end.duration_since(t0) > WITHIN), "alice's slow target ended before the others started");
     assert_eq!(tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("sweep returns").unwrap(), 8, "the sweep reports every claimed firing");
     wait_until("all of alice's firings ran", 20, || probe.runs_of("alice").len() == 4).await;
 }
@@ -302,9 +306,9 @@ async fn a_full_owner_queue_drops_the_new_firing_not_the_old() {
     driver.await.unwrap();
     let probe = fx.probe.clone();
     wait_until("the queued deliveries drained", 20, || probe.total() >= 64).await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    fx.st.regs.firings_idle().await;
     let seqs: Vec<u64> = fx.probe.runs_of("alice").iter().map(|r| r.seq.unwrap()).collect();
-    assert!((64..=65).contains(&seqs.len()), "{} deliveries ran; the queue bound keeps 64 (65 with the running one): {seqs:?}", seqs.len());
+    assert_eq!(seqs.len(), 65, "the first delivery runs and 64 wait; the other 5 are skipped: {seqs:?}");
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "the kept deliveries are the earliest, in order");
 }
 
@@ -353,6 +357,54 @@ async fn a_firing_queued_for_a_deleted_registration_does_not_run() {
     driver.await.unwrap();
     let probe = fx.probe.clone();
     wait_until("the blocker ran", 10, || !probe.runs_of("alice").is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    st.regs.firings_idle().await;
     assert!(fx.probe.runs_of("victim").is_empty(), "a firing queued for a registration deleted before its turn ran");
+}
+
+/// A schedule whose target outlasts several sweeps is not claimed again while its firing is
+/// pending: it stays due, fires once more when the earlier firing ends, and leaves no backlog.
+#[tokio::test]
+async fn a_schedule_that_outlasts_several_sweeps_catches_up_once() {
+    let mut fx = Fx::new();
+    let t = fx.target("alice", 600, false);
+    let id = fx.schedule("alice", &t);
+    assert_eq!(fx.sweep_at(1_000).await.unwrap(), 1);
+    for now in [1_010, 1_020, 1_030] {
+        assert_eq!(fx.sweep_at(now).await.unwrap(), 0, "sweep at {now} claimed a schedule that is still firing");
+    }
+    assert_eq!(fx.st.regs.live.read().unwrap()[&id].last_fired_unix, 1_000, "a skipped sweep spent the claim");
+    fx.st.regs.firings_idle().await;
+    assert_eq!(fx.probe.runs_of("alice").len(), 1);
+    assert_eq!(fx.sweep_at(1_040).await.unwrap(), 1, "the schedule did not catch up once the firing ended");
+    assert_eq!(fx.sweep_at(1_041).await.unwrap(), 0, "a backlog of catch-up firings");
+    fx.st.regs.firings_idle().await;
+    assert_eq!(fx.probe.runs_of("alice").len(), 2, "more than one catch-up firing ran");
+}
+
+/// A firing that finds its owner's queue full is skipped BEFORE its claim: a schedule keeps its
+/// `last_fired` (stays due), and the skipped events of a subscription record no min-gap.
+#[tokio::test]
+async fn a_full_queue_skips_before_the_claim_is_spent() {
+    let mut fx = Fx::new();
+    let topic = "@host/fair-full";
+    let held = fx.target("alice", 0, true);
+    let sub = fx.subscription("alice", &held, topic);
+    let sched_target = fx.target("alice2", 0, false);
+    let sched = fx.schedule("alice", &sched_target);
+    // One running, 64 waiting.
+    for seq in 1..=65u64 {
+        assert_eq!(fx.deliver(topic, seq).await.unwrap(), 1);
+    }
+    assert_eq!(fx.deliver(topic, 66).await.unwrap(), 0, "the 66th delivery was queued past the cap");
+    assert!(!fx.st.regs.sub_last_fired.lock().unwrap().is_empty());
+    fx.st.regs.sub_last_fired.lock().unwrap().remove(&sub);
+    assert_eq!(fx.deliver(topic, 67).await.unwrap(), 0);
+    assert!(fx.st.regs.sub_last_fired.lock().unwrap().is_empty(), "a skipped delivery recorded a min-gap");
+    assert_eq!(fx.sweep_at(1_000).await.unwrap(), 0, "a schedule was queued past the cap");
+    assert_eq!(fx.st.regs.live.read().unwrap()[&sched].last_fired_unix, 0, "a skipped schedule spent its claim");
+    fx.probe.gate_open.store(true, Ordering::SeqCst);
+    fx.st.regs.firings_idle().await;
+    assert_eq!(fx.sweep_at(1_000).await.unwrap(), 1, "the skipped schedule did not stay due");
+    fx.st.regs.firings_idle().await;
+    assert_eq!(fx.probe.runs_of("alice2").len(), 1);
 }
