@@ -139,7 +139,9 @@ below are the ones a session can break by not knowing them:
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
-  stored grant whose subject is `anonymous` never yields a delegated principal.
+  stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
+  caller also owns no async operations, schedules or subscriptions (respond-async ignored,
+  lists empty, item `404`).
 - **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
   `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
   with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
@@ -160,7 +162,8 @@ below are the ones a session can break by not knowing them:
   solely through the proxy that sets it.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
   `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
-  `RESTACT_BIND` without that variable refuses to start. Unsafe methods and all of `/mcp` refuse a
+  `RESTACT_BIND` without that variable refuses to start, and so does one with no authentication
+  unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set. Unsafe methods and all of `/mcp` refuse a
   browser cross-origin request unless its origin is in `RESTACT_CORS_ALLOW_ORIGIN`.
 - **`RESTACT_BIND` defaults to loopback** (`127.0.0.1:8080`); set `0.0.0.0:8080` to expose.
 

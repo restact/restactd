@@ -80,6 +80,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 pub(crate) use data::WritePrecondition;
+pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
 
@@ -113,7 +114,13 @@ wasmtime::component::bindgen!({
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error. This import, and only it, is trappable.
-    imports: { "rest-act:plugin/object.query": trappable },
+    // restact#999: `get-bytes`/`get-bytes-at` return an option, which cannot carry a store fault;
+    // a fault traps the guest through a typed host error rather than reading as "no value".
+    imports: {
+        "rest-act:plugin/object.query": trappable,
+        "rest-act:plugin/object.get-bytes": trappable,
+        "rest-act:plugin/object.get-bytes-at": trappable,
+    },
 });
 
 // `InvocationError` is brought into module scope by `bindgen!` (the world
@@ -1975,11 +1982,12 @@ impl HostState {
     /// `get-bytes`/`get-bytes-at` after the grant and path checks. A script frame reads through
     /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
     /// (ADR-0126 D2/D3); any other frame reads the whole value.
-    fn read_blob(&self, path: &str) -> Option<(String, Vec<u8>)> {
-        match self.script_heap {
+    fn read_blob(&self, path: &str) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
+        let capped = match self.script_heap {
             Some(heap) => match self.ctx.object_get_blob_capped(path, &self.principal, heap / 4) {
-                Ok(v) => v,
-                Err(()) => Some((
+                Ok(v) => Ok(v),
+                Err(BlobReadError::Fault(e)) => Err(e),
+                Err(BlobReadError::OverCap) => Ok(Some((
                     format!(
                         "{}memory-limit\u{1}binary value is over the {}-byte read limit for script verbs \
                          (a quarter of the {} MiB script heap); read it from a compiled verb",
@@ -1988,10 +1996,16 @@ impl HostState {
                         heap / (1024 * 1024)
                     ),
                     Vec::new(),
-                )),
+                ))),
             },
-            None => self.ctx.object_get_blob(path, &self.principal),
-        }
+            None => match self.ctx.object_get_blob_capped(path, &self.principal, usize::MAX) {
+                Ok(v) => Ok(v),
+                Err(BlobReadError::Fault(e)) => Err(e),
+                // `usize::MAX` is never exceeded; kept total rather than unreachable.
+                Err(BlobReadError::OverCap) => Ok(None),
+            },
+        };
+        capped.map_err(|e| wasmtime::Error::new(BlobReadTrap(e)))
     }
 
     fn compose_invoke_inner(
@@ -2932,21 +2946,21 @@ impl rest_act::plugin::object::Host for HostState {
         object_shape_to_wit(shape)
     }
 
-    fn get_bytes(&mut self) -> Option<(String, Vec<u8>)> {
+    fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Binary read of the bound object `this` (ADR-0053). Gated on the `object`
         // grant; the object-level read policy is applied in `object_get_blob`.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
-        let path = self.data.as_ref()?.object_path.clone();
+        let Some(path) = self.data.as_ref().map(|d| d.object_path.clone()) else { return Ok(None) };
         self.read_blob(&path)
     }
 
-    fn get_bytes_at(&mut self, path: String) -> Option<(String, Vec<u8>)> {
+    fn get_bytes_at(&mut self, path: String) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
         // up front. (`object_get_blob` re-checks addressability, so this is defensive.)
         if !self.effective.data || !is_addressable_object_path(&path) {
-            return None;
+            return Ok(None);
         }
         self.read_blob(&path)
     }
@@ -3387,7 +3401,7 @@ fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
+pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     match e {
         InvokeError::Timeout => ie("timeout", "sub-verb wall-clock deadline exceeded".into()),
         InvokeError::OutOfMemory => ie("memory-limit", "sub-verb memory limit exceeded".into()),
@@ -3425,17 +3439,36 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
         InvokeError::Unavailable(m) => ie("unavailable", m),
+        InvokeError::Internal(m) => ie("internal", m),
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
         InvokeError::Refused { code, detail } => ie(&code, detail),
     }
 }
 
+/// The host error a `get-bytes`/`get-bytes-at` store fault traps the guest with; carries the
+/// `InvokeError` the request is answered with (restact#999).
+#[derive(Debug)]
+struct BlobReadTrap(InvokeError);
+
+impl std::fmt::Display for BlobReadTrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BlobReadTrap {}
+
 /// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
 /// `oom` flag directly so it is independent of the concrete `Store` state type.
-fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
+fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
     if oom {
         return InvokeError::OutOfMemory;
+    }
+    // restact#999: a binary read's store fault (503) or dangling/corrupt ref (500).
+    match err.downcast::<BlobReadTrap>() {
+        Ok(BlobReadTrap(e)) => return e,
+        Err(back) => err = back,
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
         return match e {
@@ -5159,9 +5192,9 @@ mod script_blob_read_tests {
         let (_s, exec) = setup();
         put(&exec, "media/at-cap", CAP);
         let mut st = script(&exec, "alice", Some("media/at-cap"));
-        let (ct, bytes) = st.get_bytes().expect("bound read at the cap");
+        let (ct, bytes) = st.get_bytes().unwrap().expect("bound read at the cap");
         assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
-        let (ct, bytes) = st.get_bytes_at("media/at-cap".into()).expect("at-read at the cap");
+        let (ct, bytes) = st.get_bytes_at("media/at-cap".into()).unwrap().expect("at-read at the cap");
         assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
     }
 
@@ -5173,8 +5206,8 @@ mod script_blob_read_tests {
         put(&exec, "media/over", CAP + 1);
         let before = store.blob_reads();
         let mut st = script(&exec, "alice", Some("media/over"));
-        assert_eq!(st.get_bytes(), Some(refusal()), "bound read");
-        assert_eq!(st.get_bytes_at("media/over".into()), Some(refusal()), "at-read");
+        assert_eq!(st.get_bytes().unwrap(), Some(refusal()), "bound read");
+        assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), Some(refusal()), "at-read");
         assert_eq!(store.blob_reads(), before, "a refused read must make no get_blob call");
     }
 
@@ -5192,8 +5225,8 @@ mod script_blob_read_tests {
             };
             store.put_attrs(path, &attrs).unwrap();
             let mut st = script(&exec, "alice", Some(path));
-            assert_eq!(st.get_bytes(), Some(refusal()), "{path}: bound read");
-            assert_eq!(st.get_bytes_at(path.into()), Some(refusal()), "{path}: at-read");
+            assert_eq!(st.get_bytes().unwrap(), Some(refusal()), "{path}: bound read");
+            assert_eq!(st.get_bytes_at(path.into()).unwrap(), Some(refusal()), "{path}: at-read");
         }
     }
 
@@ -5218,13 +5251,13 @@ mod script_blob_read_tests {
         store.put_attrs("media/sizeonly", &sized).unwrap();
 
         let mut st = script(&exec, "bob", Some("media/private"));
-        assert_eq!(st.get_bytes(), None, "unreadable, bound");
-        assert_eq!(st.get_bytes_at("media/private".into()), None, "unreadable, at");
+        assert_eq!(st.get_bytes().unwrap(), None, "unreadable, bound");
+        assert_eq!(st.get_bytes_at("media/private".into()).unwrap(), None, "unreadable, at");
         for p in ["media/absent", "users/alice", "media/sizeonly", "@reserved/x", ""] {
-            assert_eq!(st.get_bytes_at(p.into()), None, "{p:?}");
+            assert_eq!(st.get_bytes_at(p.into()).unwrap(), None, "{p:?}");
         }
         let mut st = script(&exec, "alice", Some("users/alice"));
-        assert_eq!(st.get_bytes(), None, "non-binary, bound");
+        assert_eq!(st.get_bytes().unwrap(), None, "non-binary, bound");
     }
 
     /// No `object` grant: `none` at any size, never the refusal (which would confirm a value).
@@ -5233,7 +5266,7 @@ mod script_blob_read_tests {
         let (_s, exec) = setup();
         put(&exec, "media/over", CAP + 1);
         let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Action, "alice", false, None);
-        assert_eq!(st.get_bytes_at("media/over".into()), None);
+        assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), None);
     }
 
     /// A compiled frame keeps the full `RESTACT_MAX_BLOB_BYTES` (8 MiB by default).
@@ -5243,8 +5276,8 @@ mod script_blob_read_tests {
         put(&exec, "media/big", CAP + 1);
         put(&exec, "media/bigger", 7 * 1024 * 1024);
         let mut st = frame(&exec, None, VerbKind::Action, "alice", true, Some("media/big"));
-        assert_eq!(st.get_bytes().expect("bound").1.len(), CAP + 1);
-        assert_eq!(st.get_bytes_at("media/bigger".into()).expect("at").1.len(), 7 * 1024 * 1024);
+        assert_eq!(st.get_bytes().unwrap().expect("bound").1.len(), CAP + 1);
+        assert_eq!(st.get_bytes_at("media/bigger".into()).unwrap().expect("at").1.len(), 7 * 1024 * 1024);
     }
 
     /// A `function` frame may read (a pure read), at the cap, and gets the refusal over it.
@@ -5254,8 +5287,8 @@ mod script_blob_read_tests {
         put(&exec, "media/at-cap", CAP);
         put(&exec, "media/over", CAP + 1);
         let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Function, "alice", true, None);
-        assert_eq!(st.get_bytes_at("media/at-cap".into()).expect("function read").1.len(), CAP);
-        assert_eq!(st.get_bytes_at("media/over".into()), Some(refusal()));
+        assert_eq!(st.get_bytes_at("media/at-cap".into()).unwrap().expect("function read").1.len(), CAP);
+        assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), Some(refusal()));
     }
 
     /// The tag names a code a runner turns into an error; stored data must never be able to carry
@@ -5319,6 +5352,157 @@ mod script_blob_read_tests {
             assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
+    }
+
+    // ---- restact#999: a store error on a binary read fails the invocation, it is never "no value" ----
+
+    /// The outcome of a `get-bytes`/`get-bytes-at` import, whatever its return type: today an
+    /// `Option` (which cannot carry a fault), after the fix a result whose error traps the guest.
+    trait ReadOutcome {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error>;
+    }
+    impl ReadOutcome for Option<(String, Vec<u8>)> {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error> {
+            Ok(self)
+        }
+    }
+    impl ReadOutcome for wasmtime::Result<Option<(String, Vec<u8>)>> {
+        fn outcome(self) -> std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error> {
+            self
+        }
+    }
+
+    /// The HTTP status the host answers a guest trap with: the real trap classification, then
+    /// the real error-to-status table.
+    fn status_of(e: wasmtime::Error) -> u16 {
+        crate::http_util::invoke_error_parts(classify_trap_inner(false, e)).0.as_u16()
+    }
+
+    /// Both read imports, on a script frame and a compiled frame (they read through different
+    /// funnels): `(label, outcome)`.
+    type ReadResult = std::result::Result<Option<(String, Vec<u8>)>, wasmtime::Error>;
+    fn reads(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> Vec<(String, ReadResult)> {
+        let mut out = Vec::new();
+        for (tier, heap) in [("script", Some(frame::SCRIPT_HEAP_BYTES)), ("compiled", None)] {
+            let mut st = frame(exec, heap, VerbKind::Action, who, true, Some(path));
+            out.push((format!("{tier} get-bytes"), st.get_bytes().outcome()));
+            let mut st = frame(exec, heap, VerbKind::Action, who, true, None);
+            out.push((format!("{tier} get-bytes-at"), st.get_bytes_at(path.into()).outcome()));
+        }
+        out
+    }
+
+    fn sha_of(store: &FaultStore, path: &str) -> String {
+        store.get_attrs(path).unwrap().str_of("$blob").expect("$blob ref").to_string()
+    }
+
+    #[test]
+    fn a_get_attrs_error_fails_the_invocation_503_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            assert!(matches!(r, Ok(Some(_))), "control {label}: reads before the fault");
+        }
+        store.fail_get_attrs("media/logo");
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
+                Ok(v) => panic!("{label}: a store error on the attributes must fail the invocation, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
+    }
+
+    #[test]
+    fn a_get_blob_error_fails_the_invocation_503_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        store.fail_get_blob(&sha_of(&store, "media/logo"));
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 503, "{label}"),
+                Ok(v) => panic!("{label}: a store error on the bytes must fail the invocation, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the injected fault must have fired for every read");
+    }
+
+    #[test]
+    fn a_dangling_blob_ref_fails_the_invocation_500_not_no_value() {
+        let (store, exec) = setup();
+        put(&exec, "media/logo", 12);
+        store.hide_blob(&sha_of(&store, "media/logo"));
+        let before = store.injected();
+        for (label, r) in reads(&exec, "alice", "media/logo") {
+            match r {
+                Err(e) => assert_eq!(status_of(e), 500, "{label}"),
+                Ok(v) => panic!("{label}: a ref whose blob is missing is an integrity fault, got {v:?}"),
+            }
+        }
+        assert!(store.injected() >= before + 4, "the dangling-ref intercept must have fired for every read");
+    }
+
+    /// Only errors change: absent, unreadable and non-binary stay "no value" even with every
+    /// blob fault armed, and a refusal reaches no blob read (no existence oracle).
+    #[test]
+    fn absent_and_unreadable_stay_no_value_with_blob_faults_armed() {
+        let (store, exec) = setup();
+        let mut seed = BTreeMap::new();
+        seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
+        store.put_attrs("media/private", &seed).unwrap();
+        put(&exec, "media/private", 12);
+        let sha = sha_of(&store, "media/private");
+        for arm in 0..2 {
+            store.heal();
+            if arm == 0 { store.fail_get_blob(&sha) } else { store.hide_blob(&sha) }
+            for p in ["media/private", "media/absent"] {
+                for (label, r) in reads(&exec, "bob", p) {
+                    assert!(matches!(r, Ok(None)), "{label} {p} (arm {arm}): must stay no value");
+                }
+            }
+        }
+        assert_eq!(store.injected(), 0, "a refused or absent read must not reach the blob store");
+    }
+
+
+    /// restact#999: a governing policy that cannot be resolved (the anchor's record errors) is a
+    /// store fault. The data plane answers it 503; `get-bytes`/`get-bytes-at` must not turn it into
+    /// "no value" (a denial). A policy that resolves and denies stays "no value".
+    #[test]
+    fn an_unresolvable_governing_policy_fails_get_bytes_503_not_no_value() {
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut e = WasmtimeExecutor::new(store.clone()).expect("build executor");
+        e.set_policy_inheritance(true);
+        let exec = Arc::new(e);
+        let mut anchor = BTreeMap::new();
+        anchor.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        anchor.insert(
+            "$policy".to_string(),
+            serde_json::Value::from(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),
+        );
+        store.put_attrs("ws", &anchor).unwrap();
+        put(&exec, "ws/p1", 12);
+        // Control: the anchor resolves; alice reads, bob is denied (no value).
+        for (label, r) in reads(&exec, "alice", "ws/p1") {
+            assert!(matches!(r, Ok(Some(_))), "control {label}: the owner reads");
+        }
+        for (label, r) in reads(&exec, "bob", "ws/p1") {
+            assert!(matches!(r, Ok(None)), "control {label}: a resolved denial is no value");
+        }
+        store.fail_get_attrs("ws");
+        let before = store.injected();
+        for who in ["alice", "bob"] {
+            for (label, r) in reads(&exec, who, "ws/p1") {
+                match r {
+                    Err(e) => assert_eq!(status_of(e), 503, "{who} {label}"),
+                    Ok(v) => panic!("{who} {label}: an unresolvable governing policy must fail the invocation, got {v:?}"),
+                }
+            }
+        }
+        assert!(store.injected() > before, "the injected anchor fault must have fired");
     }
 }
 

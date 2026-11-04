@@ -8,8 +8,9 @@ same set.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). Use an IP literal; a name that resolves to several addresses (`localhost` on dual-stack) is refused. |
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS`, and auth or `RESTACT_ALLOW_UNAUTHENTICATED_BIND`, or boot is refused (ADR-0117). Use an IP literal; a name that resolves to several addresses (`localhost` on dual-stack) is refused. |
 | `RESTACT_ALLOWED_HOSTS` | *(unset)* | `Host` names served beyond the always-allowed `localhost`/`127.0.0.1`/`[::1]` (comma list of names or IP literals, IPv6 bracketed, any port). Any other `Host` → `403 forbidden` on every route and `/mcp` (not `/healthz`/`/readyz`); the DNS-rebinding defense. Entries with a port/scheme/path/wildcard are a boot error; `*` alone disables the check (boot warning). **Required** when `RESTACT_BIND` is non-loopback. The image sets `localhost`. Behind a proxy that forwards the public `Host`, list that name. |
+| `RESTACT_ALLOW_UNAUTHENTICATED_BIND` | off | `1`/`true` lets a host with **no auth** configured (no JWT secret, OIDC set or trusted header) bind non-loopback; boots with a warning. Without it that boot is refused. No effect on loopback or with auth on. The image does **not** set it; `make docker-run` passes it only for a loopback `PORT`, and the compose demos pass it. Never set it in production. |
 | `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, a corrupt manifest, or a `page-token.key` that is not a 32-byte owner-only regular file owned by the server user) → **fatal boot refusal, exit 1** — never a silent fallback. The key file is hard-linked into place, so a data dir on a filesystem without hard links also refuses boot. One server per directory: an exclusive lock on `<data-dir>/locks/data-dir.lock`; a second host on it is a fatal boot refusal (exit 1), and a filesystem that cannot lock only warns (under `RESTACT_ISOLATION=process` it refuses boot). A `RESTORE-IN-PROGRESS.json` in the directory also refuses boot. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (a binary without it refuses to start). Bad URL is fatal. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 base document (ADR-0055) that `GET /openapi.json` merges with the live generated parts — `x-restact` + each verb's descriptor always stay live, the base is the only source of data-plane documentation. `.yaml`/`.yml` parses as YAML, else JSON. Bad file is fatal. |
@@ -33,6 +34,8 @@ same set.
 
 **M3 posture:** once ANY auth is configured, an anonymous caller may not MUTATE (deploy,
 management writes, data-plane PUT/PATCH/DELETE → `401`); reads + public action invocation stay open.
+An anonymous caller then also owns no async operations, schedules or subscriptions (`respond-async`
+ignored, lists empty, item `404`).
 OIDC requires **outbound HTTPS to the JWKS host on 443** (a blocked fetch fails closed → all OIDC
 tokens `401`).
 

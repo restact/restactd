@@ -43,6 +43,14 @@ fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address; set RESTACT_ALLOWED_
 
 A host bound beyond loopback must say which `Host` names it answers to. Set `RESTACT_ALLOWED_HOSTS=restact.example.com`. See [Allowed host names](docker.md#allowed-host-names).
 
+### Refuses to start with no authentication
+
+```text
+fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address and no authentication is configured, so anyone who can reach it can read and write; set RESTACT_JWT_SECRET, OIDC (RESTACT_OIDC_ISSUER, RESTACT_OIDC_JWKS_URL, RESTACT_OIDC_AUDIENCE) or RESTACT_TRUSTED_IDENTITY_HEADER, or set RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 to serve it without authentication anyway
+```
+
+A host bound beyond loopback with no authentication would let anyone who reaches the port read and write. The container image binds `0.0.0.0` inside the container, so a plain `docker run` hits this. Turn on [authentication](../configuration.md#authentication--authorization), or, to try the host on your own machine with a loopback-published port, pass `-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`.
+
 ### Cannot open the data directory
 
 ```text

@@ -172,7 +172,6 @@ fn a_single_memory_past_the_cap_is_still_refused() {
     assert_oom("single-initial", &verb(1, 300, 0), 16 * MIB); // ~18.75 MiB
 }
 
-
 /// A verb with `n` table-owning core instances whose `invoke` grows each table by `grow` elements,
 /// trapping on refusal (`table.grow` yields -1).
 fn table_verb(n: usize, grow: usize) -> Vec<u8> {

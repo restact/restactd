@@ -306,6 +306,14 @@ impl AppState {
             self.trusted_headers.subject_header.is_some(),
         )
     }
+
+    /// True for an ANONYMOUS caller on a server with authentication configured.
+    /// Every such caller shares the label "anonymous", so the owner-scoped
+    /// surfaces (async operations, schedules, subscriptions) and the M3 gate
+    /// treat it as having no identity of its own.
+    pub(crate) fn is_anonymous_under_auth(&self, principal: &crate::Principal) -> bool {
+        principal.is_anonymous() && self.auth_configured()
+    }
 }
 
 #[cfg(test)]
