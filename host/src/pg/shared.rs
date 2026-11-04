@@ -252,11 +252,12 @@ impl SharedState for PgSharedState {
         let pool = self.backend.pool();
         let id_s = id.to_string();
         let owner_s = owner.to_string();
-        let err = serde_json::json!({
-            "restact_code": "cancelled",
-            "title": "operation cancellation requested",
-            "status": 200,
-        });
+        let err = crate::http_util::problem_value(
+            axum::http::StatusCode::OK,
+            "cancelled",
+            "operation cancellation requested".into(),
+            id,
+        );
         let r: io::Result<Option<OperationView>> = self.backend.block(async move {
             // Cancel a not-yet-done op (owner-scoped), returning the post-cancel view.
             let updated: Option<OpRow> = sqlx::query_as(
