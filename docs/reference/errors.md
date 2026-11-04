@@ -55,6 +55,8 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 
 Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (an action `POST` with `Prefer: respond-async`; poll the `Location: /operations/{id}`), `204`, and `304` for a matching `If-None-Match`.
 
+An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded.
+
 ## Resource limits
 
 A verb runs under three limits. Each has its own status so a client can tell which one it hit.
