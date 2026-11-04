@@ -7079,6 +7079,112 @@ mod m9_blob_tests {
         );
     }
 
+    /// Same as `server` but `RESTACT_MCP_ALLOW_DATA_WRITES=false` (#1012).
+    fn server_no_data_writes(host: &MockHost, root: &Path) -> BridgeServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            false,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_file_root(root.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn get_blob_overwrite_true_is_invalid_params_with_data_writes_off_and_the_file_is_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let fs = Scratch::new();
+        let keep = fs.root.join("keep.png");
+        std::fs::write(&keep, b"precious").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server_no_data_writes(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        let err = r.expect_err("overwrite:true must be a protocol error, not a tool result");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        assert_eq!(std::fs::read(&keep).unwrap(), b"precious");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "mode unchanged"
+        );
+        assert!(
+            data_requests(&host).is_empty(),
+            "refused before anything reached the host: {:?}",
+            data_requests(&host).iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_with_data_writes_off_still_downloads_new_files_and_inline() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server_no_data_writes(&host, &fs.root);
+        for args in [
+            json!({"path": "art/logo", "file": "fresh.png"}),
+            json!({"path": "art/logo", "file": "fresh2.png", "overwrite": false}),
+        ] {
+            let r = call(&srv, "get_blob", args).await;
+            assert!(succeeded(&r), "{r:?}");
+        }
+        assert_eq!(std::fs::read(fs.root.join("fresh.png")).unwrap(), PNGISH.to_vec());
+        assert_eq!(std::fs::read(fs.root.join("fresh2.png")).unwrap(), PNGISH.to_vec());
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "x.png", "inline": true}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        assert!(sc(&r)["base64"].is_string(), "{:?}", sc(&r));
+        // an existing file is still refused without overwrite (unchanged)
+        std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "keep.png"})).await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(std::fs::read(fs.root.join("keep.png")).unwrap(), b"precious");
+    }
+
+    /// With data writes ON, overwrite replaces the file and the replacement is 0600: the
+    /// original mode (an exec bit) is not carried over (#1012, documented).
+    #[tokio::test]
+    async fn get_blob_overwrite_with_data_writes_on_replaces_the_file_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let fs = Scratch::new();
+        let keep = fs.root.join("keep.png");
+        std::fs::write(&keep, b"precious").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        assert!(succeeded(&r), "{r:?}");
+        assert_eq!(std::fs::read(&keep).unwrap(), PNGISH.to_vec());
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     #[tokio::test]
     async fn get_blob_never_creates_directories_or_escapes_the_root() {
         let fs = Scratch::new();

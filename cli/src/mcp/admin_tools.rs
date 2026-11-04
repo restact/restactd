@@ -566,3 +566,77 @@ fn write_tool(
         ToolAnnotations::new().open_world(false),
     )
 }
+
+/// TEST STUB for #1012 (test-engineer): compiles, never refuses, so the tests below fail
+/// for the right reason. The implementer DELETES this and adds the real
+/// `pub(crate) fn check_get_blob_args(arguments: Option<&JsonObject>, gates: &Gates)
+/// -> Result<(), McpError>` beside `check_deploy_args`: `invalid_params` naming
+/// `RESTACT_MCP_ALLOW_DATA_WRITES` when `overwrite` is `true` and `!gates.allow_data_writes`.
+#[cfg(test)]
+pub(crate) fn check_get_blob_args(
+    _arguments: Option<&JsonObject>,
+    _gates: &Gates,
+) -> Result<(), McpError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod get_blob_overwrite_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args(v: serde_json::Value) -> JsonObject {
+        v.as_object().unwrap().clone()
+    }
+
+    fn gates(allow_data_writes: bool) -> Gates {
+        Gates {
+            allow_data_writes,
+            file_root: true,
+            ..Gates::default()
+        }
+    }
+
+    /// get_blob stays callable with data writes off: it needs only the file root.
+    #[test]
+    fn get_blob_is_not_refused_with_data_writes_off_when_the_root_is_set() {
+        assert_eq!(refusal(GET_BLOB, &gates(false)), None);
+        assert_eq!(refusal(GET_BLOB, &gates(true)), None);
+        // put_blob stays refused, naming the switch (unchanged).
+        assert!(refusal(PUT_BLOB, &gates(false))
+            .unwrap()
+            .contains("RESTACT_MCP_ALLOW_DATA_WRITES"));
+    }
+
+    #[test]
+    fn overwrite_true_is_invalid_params_naming_the_switch_with_data_writes_off() {
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
+        let err = check_get_blob_args(Some(&a), &gates(false))
+            .expect_err("overwrite:true must be refused with data writes off");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("overwrite"), "{}", err.message);
+    }
+
+    #[test]
+    fn overwrite_false_or_absent_is_accepted_with_data_writes_off() {
+        for a in [
+            Some(args(json!({"path": "a/b", "file": "x.bin", "overwrite": false}))),
+            Some(args(json!({"path": "a/b", "file": "x.bin"}))),
+            Some(args(json!({"path": "a/b", "file": "x.bin", "inline": true}))),
+            None,
+        ] {
+            assert!(check_get_blob_args(a.as_ref(), &gates(false)).is_ok(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn overwrite_true_is_accepted_with_data_writes_on() {
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
+        assert!(check_get_blob_args(Some(&a), &gates(true)).is_ok());
+    }
+}
