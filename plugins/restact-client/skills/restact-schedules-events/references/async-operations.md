@@ -19,8 +19,10 @@ curl -gsS "$BASE/operations/$ID"
 
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
 route, absent from the listing. Poll with the SAME identity that made the
-original request; anonymous op ids carry an unguessable suffix and anonymous
-"ownership" is shared.
+original request. With auth configured an anonymous caller has no operations:
+`Prefer: respond-async` is ignored (the action runs sync), the list is empty,
+`GET` is `404` and `DELETE` is `401`. On an auth-less host anonymous op ids
+carry an unguessable suffix and "ownership" is shared.
 
 ## Idempotency (retry-safe actions)
 

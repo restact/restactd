@@ -92,7 +92,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | What | Request |
 |---|---|
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
-| List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
+| List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
 | Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
