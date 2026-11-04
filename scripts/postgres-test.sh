@@ -339,6 +339,39 @@ for cur in none 0; do
   case "$o983" in *alice*|*"event: onDelete"*|*"event: onChange"*) bad "983 ($cur): an earlier incarnation's event crossed the deletion (got: $o983)";; *) ok "983 ($cur): nothing of alice's incarnation (subject, onChange, onDelete) in mallory's replay";; esac
 done
 
+# 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
+# every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
+# before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
+# paths too, cross-node. Probes alice's live op from test 4 and an anonymous-OWNED row seeded
+# straight into the table (what a pre-auth database or a no-auth peer node would hold), so the
+# list and GET gates, not an empty table, are what keep it from anonymous callers.
+if [ -n "$opid" ]; then
+  anon_seed="op-0-anonseed"
+  pg_sql "INSERT INTO operations (id, owner, done, result, created_at) VALUES ('$anon_seed','anonymous',true,'leak'::bytea,extract(epoch from now())::bigint)" >/dev/null
+  seeded=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$seeded" = "1" ] && ok "seeded one anonymous-owned operation row" || bad "seeding the anonymous operation row: count=$seeded (want 1)"
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty (alice's op and the anonymous-owned row both withheld)" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
+  ag=$(code_of "$B/operations/$opid")
+  [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
+  ags=$(code_of "$B/operations/$anon_seed")
+  [ "$ags" = "404" ] && ok "anonymous op_get on B of the anonymous-owned row -> 404" || bad "anonymous op_get of the anonymous-owned row: $ags (want 404)"
+  adr=$(code_of -X DELETE "$B/operations/$opid"); adf=$(code_of -X DELETE "$B/operations/op-9999-nope"); ads=$(code_of -X DELETE "$B/operations/$anon_seed")
+  { [ "$adr" = "401" ] && [ "$adf" = "401" ] && [ "$ads" = "401" ]; } && ok "anonymous op_cancel on B -> 401 for a real, a made-up and the anonymous-owned id" || bad "anonymous op_cancel on B: real=$adr made-up=$adf anon-owned=$ads (want 401 x3)"
+  # An anonymous respond-async runs sync (200, no Location) and creates no shared-store operation.
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' \
+    "$A/v1/modules?verb=anonops:run&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "deploy anonops:run on A ($c)" || bad "deploy anonops:run: HTTP $c (want 201)"
+  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" --data-binary x "$A/v1/anonops:run" | tr -d '\r')
+  case "$(printf '%s' "$anon_h" | head -1)" in *" 200"*) ok "anonymous respond-async on A runs sync (200)";; *) bad "anonymous respond-async on A wanted 200, got: $(printf '%s' "$anon_h" | head -1)";; esac
+  printf '%s' "$anon_h" | grep -qi '^location:' && bad "anonymous respond-async on A returned a Location" || ok "anonymous respond-async on A has no Location"
+  n=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$n" = "1" ] && ok "the operations table holds only the seeded anonymous row (respond-async created none)" || bad "anonymous operation rows: $n (want 1, the seeded one)"
+  pg_sql "DELETE FROM operations WHERE id='$anon_seed'" >/dev/null
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
+fi
+
 # 6. Async op LIST + CANCEL cross-node (review E): reuse the op started on A in test 4.
 # op_list on B is owner-scoped (alice sees the op, bob doesn't); op_cancel on B routes to
 # the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
@@ -1494,6 +1527,47 @@ fi
     stop_hosts
   done
 }
+
+# ============================================================================
+# Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
+# bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
+# (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
+# script verb's get-bytes-at.
+say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
+truncate_all
+start_two || exit 2
+printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
+p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+[ "$c" = 204 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 204)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+[ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
+p999_js=
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+    "$A/v1/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && { p999_js=1; ok "P: deploy tools:p999 ($c)"; } || bad "P: deploy tools:p999: HTTP $c (want 201)"
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
+p999_read() { # <tag> <want>
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+  [ "$c" = "$2" ] && ok "P: $1: GET ($c)" || bad "P: $1: GET HTTP $c (want $2)"
+  if [ -n "$p999_js" ]; then
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/v1/tools:p999")
+    [ "$c" = "$2" ] && ok "P: $1: script get-bytes-at ($c)" || bad "P: $1: script get-bytes-at HTTP $c (want $2)"
+  fi
+}
+n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
+case "$n" in "UPDATE 1") ok "P: the blob row's bytes replaced" ;; *) bad "P: could not damage the blob row: $n" ;; esac
+p999_read "corrupt row (bytes do not hash to the key)" 500
+n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
+case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not delete the blob row: $n" ;; esac
+p999_read "deleted row (dangling ref)" 500
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
+[ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
+rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+stop_hosts
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"
