@@ -6190,7 +6190,10 @@ const MAX_INVOCATION_SECS: u64 = 6;
 /// The schedule interval used when the server does not state its floor (its default, 10 s).
 const DEFAULT_SCHEDULE_INTERVAL_SECS: u64 = 10;
 /// The lowest interval the delegated-schedule checks register at, whatever floor the host allows.
+/// It also keeps the gap between alice's 28th and 29th grant write above the 60 s fixed grant-write
+/// window (see [`own_owner_auth`] and the assertion below).
 const MIN_SCHEDULE_INTERVAL_SECS: u64 = 2;
+const _: () = assert!(5 * (MIN_SCHEDULE_INTERVAL_SECS + MAX_INVOCATION_SECS) + 3 * QUIESCE_SECS > 60);
 
 /// The quiet window in which an illegal firing would have to show: one full schedule interval
 /// plus the longest invocation (16 s at the default 10 s interval).
@@ -6210,19 +6213,20 @@ fn floor_from_detail(body: &str) -> Option<u64> {
 /// the `400` that a 1 s registration of `target` gets with `hdrs`), never below
 /// [`MIN_SCHEDULE_INTERVAL_SECS`], else 10 s when the server does not state a floor. A host with
 /// the default floor therefore sees the 10 s schedules and 16 s quiet windows it always did.
-/// If the probe is accepted (a floor of 1 s or less) its schedule is deleted again.
-fn schedule_interval_secs(c: &Client, hdrs: &[(&str, &str)], target: &str) -> u64 {
+/// If the probe is accepted (a floor of 1 s or less) its schedule is deleted again, and that
+/// delete must return 204.
+fn schedule_interval_secs(c: &Client, hdrs: &[(&str, &str)], target: &str) -> Result<u64, String> {
     let body = format!(r#"{{"target":"{target}","intervalSeconds":1}}"#);
     let Ok(r) = c.anonymous().send("POST", "/v1/schedules", hdrs, Some(body.as_bytes())) else {
-        return DEFAULT_SCHEDULE_INTERVAL_SECS;
+        return Ok(DEFAULT_SCHEDULE_INTERVAL_SECS);
     };
     if r.status == 201 {
-        if let Some(id) = json_of(&r)["id"].as_str() {
-            let _ = c.anonymous().send("DELETE", &format!("/v1/schedules/{id}"), hdrs, None);
-        }
-        return MIN_SCHEDULE_INTERVAL_SECS;
+        let id = json_of(&r)["id"].as_str().ok_or("the 1 s probe schedule had no id")?.to_string();
+        let d = c.anonymous().send("DELETE", &format!("/v1/schedules/{id}"), hdrs, None)?;
+        status(&d, 204)?;
+        return Ok(MIN_SCHEDULE_INTERVAL_SECS);
     }
-    floor_from_detail(&r.body).map_or(DEFAULT_SCHEDULE_INTERVAL_SECS, |f| f.max(MIN_SCHEDULE_INTERVAL_SECS))
+    Ok(floor_from_detail(&r.body).map_or(DEFAULT_SCHEDULE_INTERVAL_SECS, |f| f.max(MIN_SCHEDULE_INTERVAL_SECS)))
 }
 
 /// Wait until every counter in `paths` has held still for [`QUIESCE_SECS`] (at most 60 s) and
@@ -6254,8 +6258,8 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 ///
 /// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
 /// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
-/// under 30 per window only because the QUIET/settle waits in those cases (at least 104 s
-/// between her 28th and 29th write, per review) span a window boundary. Recount over those
+/// under 30 per window only because the QUIET/settle waits in those cases (at least 64 s at the
+/// 2 s schedule interval, 104 s at 10 s, between her 28th and 29th write, per review; the fixed window is 60 s) span a window boundary. Recount over those
 /// functions before shortening any wait.
 fn own_owner_auth(env: &str, shared: &str) -> String {
     match std::env::var(env).ok().filter(|s| !s.is_empty()) {
@@ -6518,8 +6522,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // REGISTRATION: a subscription and a schedule registered under the grant fire while it is
     // live and are skipped once the grant is read-only (target is an action) and after DELETE.
-    // Timing: the schedule runs at the server's minimum interval (10 s by default, so about a minute
-    // and a half; 2 s under the harness) and each quiet window is that interval plus the longest invocation.
+    // Timing: the schedule runs at the server's minimum interval (10 s by default, so about 75 s;
+    // 2 s under the harness) and each quiet window is that interval plus the longest invocation.
     if has_js && has_sched && has_subs {
         r.run("AUTHZ/DELEG-REGISTRATION", D, opt, |c| {
             let own = own_owner_auth("RESTACT_TOKEN_DELEG_REG", ah);
@@ -6531,7 +6535,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, ah, "dgrgb:onev", "action", "&exec=public", COUNT_SRC)?, 201)?;
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hj, "dgrgs:tick");
+                let interval = schedule_interval_secs(c, &hj, "dgrgs:tick")?;
                 let quiet = quiet_window_secs(interval);
                 let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"dgrgs:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
@@ -6600,7 +6604,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hb, "dgds:act");
+                let interval = schedule_interval_secs(c, &hb, "dgds:act")?;
                 let quiet = quiet_window_secs(interval);
                 status(&any(c).send("POST", "/v1/schedules", &hb, Some(format!(r#"{{"target":"dgds:act","intervalSeconds":{interval}}}"#).as_bytes()))?, 201)?;
                 // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
@@ -6925,7 +6929,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let src = r#"function invoke(i){ obj.set("seen", JSON.stringify({s: caller.subject() || null, a: caller.actor() || null})); return "ok"; }"#;
                 status(&deploy_kind(c, ah, &format!("{tick}:tick"), "action", "&exec=public", src.as_bytes())?, 201)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"));
+                let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"))?;
                 let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
                 if !poll_body(c, ah, &tick, "seen", 30)? {
