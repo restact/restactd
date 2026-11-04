@@ -113,6 +113,8 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
+        Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.
@@ -230,7 +232,7 @@ fn restact_status(code: &str) -> StatusCode {
         // `DeployError::Io` handling uses (`management.rs`'s
         // `store_error_problem`), reached here via `InvokeError::Refused` on
         // the object-data plane's cascade delete (`wasm_exec/data.rs`).
-        "script-runtime" | "script-frame" | "trap" | "store-error" => {
+        "script-runtime" | "script-frame" | "trap" | "store-error" | "internal" => {
             StatusCode::INTERNAL_SERVER_ERROR
         } // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -472,6 +474,18 @@ mod tests {
         assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
         let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
         assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
+    }
+
+    /// restact#999: a callee's dangling-ref fault reaches its caller as the code `internal`
+    /// (the composed `InvocationError`). When the caller propagates it, the request is a 500,
+    /// not the 422 an unknown code falls back to.
+    #[test]
+    fn restact_status_maps_internal_to_500() {
+        assert_eq!(restact_status("internal"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "internal".into(), message: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+        // The sibling propagated code stays 503.
+        assert_eq!(restact_status("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

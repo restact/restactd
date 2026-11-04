@@ -1513,5 +1513,46 @@ fi
 }
 
 # ============================================================================
+# Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
+# bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
+# (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
+# script verb's get-bytes-at.
+say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
+truncate_all
+start_two || exit 2
+printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
+p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+[ "$c" = 204 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 204)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+[ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
+p999_js=
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+    "$A/v1/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && { p999_js=1; ok "P: deploy tools:p999 ($c)"; } || bad "P: deploy tools:p999: HTTP $c (want 201)"
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
+p999_read() { # <tag> <want>
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+  [ "$c" = "$2" ] && ok "P: $1: GET ($c)" || bad "P: $1: GET HTTP $c (want $2)"
+  if [ -n "$p999_js" ]; then
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/v1/tools:p999")
+    [ "$c" = "$2" ] && ok "P: $1: script get-bytes-at ($c)" || bad "P: $1: script get-bytes-at HTTP $c (want $2)"
+  fi
+}
+n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
+case "$n" in "UPDATE 1") ok "P: the blob row's bytes replaced" ;; *) bad "P: could not damage the blob row: $n" ;; esac
+p999_read "corrupt row (bytes do not hash to the key)" 500
+n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
+case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not delete the blob row: $n" ;; esac
+p999_read "deleted row (dangling ref)" 500
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
+[ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
+rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+stop_hosts
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
