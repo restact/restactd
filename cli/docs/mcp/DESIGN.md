@@ -1745,12 +1745,19 @@ revealed.
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
 
-A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says the permission
-this session acts under does not allow this and to ask the user, with the host's detail appended (omitted
-when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
+A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says a delegation refused the call and
+that the host's detail says which one, with that detail appended (the line notes it when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
 place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
-another code, keeps the generic rendering. The wording is deliberately not "you may not": the
-refusal is the delegated session's ceiling, not a verdict on the user.
+another code, keeps the generic rendering. The wording is deliberately neutral, neither "you may not"
+nor "ask the user": a delegation refused the call, and which one (a read-only grant, a paused stamp
+whose owner re-saving it ends the pause) is the host's detail to give (#270).
+
+An HTTP answer from discovery inside a tool call (`discover_for_tool`: `list_objects` with a prefix,
+any tool given request options, `host_features`, the admin, registration and blob tools) is a tool
+error, not a protocol error: a problem body as a problem tool error, anything else as a plain line
+naming the status. The client core reports it as the typed `host::DiscoveryHttpFailure` (status,
+content type, body), decided by type, never by message text. No HTTP answer (refused, DNS, TLS) stays
+the protocol error "discovery failed: ..." (#460).
 The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
 invocation tree, and then in its own words, so a verb that merely throws the code in
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did

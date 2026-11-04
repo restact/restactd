@@ -22,17 +22,14 @@ impl ProblemExt for Problem {
         let bound = self.status == Some(403)
             && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
         let line = if bound {
-            // ADR-0109: the session's delegated permission, not the user's, refused this.
+            // ADR-0109: a delegation refused this; the host's detail says which one (#270).
             let detail = self.detail.as_deref().unwrap_or("");
-            let suffix = if detail.is_empty() {
-                String::new()
+            let head = "REST:ACT problem: delegation-bound (HTTP 403): a delegation refused this call";
+            if detail.is_empty() {
+                format!("{head} (the host gave no detail).")
             } else {
-                format!(" Host detail: {detail}")
-            };
-            format!(
-                "REST:ACT problem: delegation-bound (HTTP 403): the permission this session \
-                 acts under does not allow this; ask the user.{suffix}"
-            )
+                format!("{head}; the host's detail says which one. Host detail: {detail}")
+            }
         } else {
             format!("REST:ACT problem: {}", self.summary())
         };

@@ -254,8 +254,13 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   that would not be checked.
 - **A deploy fails with `422`.** The server rejected the source. The error points at
   `restact-mcp:guide/authoring`; the agent should read it and deploy again.
-- **A call fails with "the permission this session acts under does not allow this; ask the user".**
-  The token is a delegated one, and this action is outside what it was granted.
+- **A call fails with "a delegation refused this call; the host's detail says which one".**
+  The token is a delegated one, and a delegation refused this action. The host's detail says which
+  delegation and what ends it (for a paused stamp, its owner re-saving it).
+- **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
+  discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
+  non-problem body as a plain line with the status. Only a failure with no HTTP answer at all
+  (connection refused, DNS, TLS) is a protocol error.
 
 ## Development
 

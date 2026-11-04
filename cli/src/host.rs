@@ -162,6 +162,24 @@ pub struct RequestTimedOut {
     pub after: Duration,
 }
 
+/// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
+/// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
+/// a problem tool error. `body` is truncated to `SYNTHESIZED_DETAIL_LIMIT` characters.
+#[derive(Debug)]
+pub struct DiscoveryHttpFailure {
+    pub status: reqwest::StatusCode,
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+impl std::fmt::Display for DiscoveryHttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery failed: HTTP {} body={}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for DiscoveryHttpFailure {}
+
 impl std::fmt::Display for RequestTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -298,6 +316,11 @@ impl HostClient {
         }
         let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if !status.is_success() {
             // Truncated to the same limit `problem::Problem::synthesize` uses for a
@@ -308,7 +331,7 @@ impl HostClient {
                 .chars()
                 .take(SYNTHESIZED_DETAIL_LIMIT)
                 .collect();
-            anyhow::bail!("discovery failed: HTTP {status} body={body}");
+            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)

@@ -327,10 +327,28 @@ impl BridgeServer {
                     Err(e) => Err(e),
                 }
             }
-            Err(err) => Err(McpError::internal_error(
-                format!("discovery failed: {}", tools::host_err_text(&err)),
-                None,
-            )),
+            // An HTTP answer from discovery (any status) is a tool error: a problem body as
+            // a problem, anything else as a plain line naming the status. No answer at all
+            // (refused, DNS, TLS) stays the protocol error.
+            Err(err) => match err.downcast_ref::<host::DiscoveryHttpFailure>() {
+                Some(failure) => {
+                    let body = failure.body.as_bytes();
+                    let problem = restact::problem::Problem::from_http(
+                        failure.status.as_u16(),
+                        failure.content_type.as_deref(),
+                        body,
+                    );
+                    if failure.content_type.as_deref().is_some_and(|c| c.contains("problem+json")) {
+                        Ok(Err(problem.into_tool_error()))
+                    } else {
+                        let line = format!("{}", failure);
+                        let mut result = CallToolResult::structured_error(problem.raw);
+                        result.content = vec![rmcp::model::ContentBlock::text(line)];
+                        Ok(Err(result))
+                    }
+                }
+                None => Err(McpError::internal_error(discovery_failed_text(&err), None)),
+            },
         }
     }
 
@@ -481,7 +499,7 @@ impl BridgeServer {
                 continue;
             };
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
+                McpError::internal_error(discovery_failed_text_for(&err, Some(idx)), None)
             })?;
             fetched.push((idx, doc));
         }
@@ -571,7 +589,7 @@ impl BridgeServer {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(format!("discovery failed: {}", tools::host_err_text(&err)), None))
+            .map_err(|err| McpError::internal_error(discovery_failed_text(&err), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -8982,5 +9000,20 @@ mod discovery_http_failure_tests {
             let err = result.expect_err(label);
             assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
         }
+    }
+}
+
+/// The protocol-error text for a discovery failure, with "discovery failed" said once even
+/// when the error's own text already starts with it (an HTTP answer's does).
+fn discovery_failed_text(err: &anyhow::Error) -> String {
+    discovery_failed_text_for(err, None)
+}
+
+fn discovery_failed_text_for(err: &anyhow::Error, host_idx: Option<usize>) -> String {
+    let text = tools::host_err_text(err);
+    match host_idx {
+        Some(idx) => format!("discovery failed for host {idx}: {}", text.strip_prefix("discovery failed: ").unwrap_or(&text)),
+        None if text.starts_with("discovery failed") => text,
+        None => format!("discovery failed: {text}"),
     }
 }
