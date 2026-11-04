@@ -1146,6 +1146,13 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, Vec<u8>)> {
         self.inner.object_get_blob(object_path, principal)
     }
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.inner.object_get_blob_checked(object_path, principal)
+    }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         // Quota accounting over the parent's own ledger — never a worker
         // round-trip, exactly like the storage dimension.
