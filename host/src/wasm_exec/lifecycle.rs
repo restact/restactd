@@ -129,6 +129,7 @@ impl WasmtimeExecutor {
         Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         store: Arc<dyn VerbStore>,
         coordinator: Arc<dyn Coordinator>,
@@ -158,6 +159,10 @@ impl WasmtimeExecutor {
         // The host's linker/bindgen are fully synchronous; an async-lifted
         // component must be refused at validation, not fail strangely later.
         config.wasm_component_model_async(false);
+        // Components cannot spawn threads, and a shared memory's growth is not seen
+        // by the per-store limiter, so the threads proposal (shared memories,
+        // atomics) is pinned off.
+        config.wasm_threads(false);
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
         // native code. `compile_cache` below seals and verifies every entry.
@@ -173,8 +178,8 @@ impl WasmtimeExecutor {
         pool.total_core_instances(1000);
         pool.total_memories(256);
         pool.total_tables(256);
-        // MOD-D2: bound elements PER table (the ResourceLimiter caps dynamic growth
-        // at the same value; this pre-reserves the pool slot to match).
+        // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
+        // caps dynamic growth at MAX_TABLE_ELEMENTS.
         pool.table_elements(MAX_TABLE_ELEMENTS);
         #[cfg(test)]
         if single_slot {
