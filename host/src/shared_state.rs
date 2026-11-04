@@ -285,7 +285,7 @@ impl SharedState for InProcessSharedState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -350,6 +350,40 @@ mod tests {
             OpCreate::Saturated => panic!(),
         };
         assert!(s.op_cancel(&id2, "bob").is_none());
+    }
+
+    /// The one shape a cancelled running operation's stored `error` must have on EVERY
+    /// `SharedState` backend (#1025): the full RFC 9457 problem value, member for member.
+    /// Shared with the PostgreSQL backend's test so the two cannot drift.
+    pub(crate) fn assert_cancelled_error_shape(s: &dyn SharedState) {
+        let id = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("unexpected saturation"),
+        };
+        let cancelled = s.op_cancel(&id, "alice").expect("owner can cancel");
+        let want = crate::http_util::problem_value(
+            axum::http::StatusCode::OK,
+            "cancelled",
+            "operation cancellation requested".into(),
+            &id,
+        );
+        assert!(cancelled.done);
+        assert_eq!(cancelled.error.as_ref(), Some(&want), "op_cancel view error");
+        // A later read of the stored row has the same shape (what GET /operations/{id} serves).
+        let got = s.op_get(&id, "alice").expect("owner can read");
+        assert_eq!(got.error.as_ref(), Some(&want), "stored error after cancel");
+        for member in ["type", "title", "status", "detail", "restact_code", "restact_verb"] {
+            assert!(want.get(member).is_some(), "reference problem lacks {member}");
+            assert!(
+                got.error.as_ref().unwrap().get(member).is_some(),
+                "cancelled error is missing the problem member {member}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_error_is_the_full_problem_value() {
+        assert_cancelled_error_shape(&InProcessSharedState::new());
     }
 
     #[test]
