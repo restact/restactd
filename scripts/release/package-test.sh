@@ -17,7 +17,7 @@ set -euo pipefail
 export LC_ALL=C
 here="$(cd "$(dirname "$0")" && pwd)"
 PKG="$here/package.sh"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/package-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 ok()  { echo "ok   - $1"; }

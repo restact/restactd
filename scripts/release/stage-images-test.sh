@@ -25,7 +25,7 @@ sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 # script can read the archive's amd64 config digest (the loaded image must carry it).
 layout() { # layout DEST PLATFORMS SUFFIX
   local dest="$1" plat="$2" sfx="$3" d ms="" arch cd_ m md idx idd
-  d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"
+  d="$(mktemp -d "${TMPDIR:-/tmp}/oci-layout.XXXXXX")"; mkdir -p "$d/blobs/sha256"
   for arch in amd64 arm64; do
     case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
     cd_="$(sha "config-$arch$sfx")"; printf 'config-%s%s' "$arch" "$sfx" > "$d/blobs/sha256/$cd_"

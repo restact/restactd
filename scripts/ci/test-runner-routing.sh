@@ -6,7 +6,7 @@ G=scripts/ci/check-runner-routing.py
 fail=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+t=$(mktemp -d "${TMPDIR:-/tmp}/test-runner-routing.XXXXXX"); trap 'rm -rf "$t"' EXIT
 expect() { python3 -I "$G" "$2" >/dev/null 2>&1; rc=$?; [ "$rc" = "$3" ] && ok "$1 (rc $rc)" || bad "$1: rc $rc, want $3"; }
 fresh() { rm -rf "$t/w"; mkdir -p "$t/w"; cp .github/workflows/*.yml "$t/w/"; }
 # edit FILE PYTHON-EXPR-ON-s: rewrites s

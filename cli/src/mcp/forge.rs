@@ -180,8 +180,8 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError
 }
 
 /// `calls: string[]` -> the CSV the host's `calls=` query param expects; omitted
-/// entirely (not sent as `calls=`) when absent or empty, per the brief's "empty/absent
-/// => param omitted".
+/// entirely (not sent as `calls=`) when absent or empty: an empty list and no list mean
+/// the same thing.
 fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
     calls
         .as_ref()
@@ -339,7 +339,7 @@ pub async fn deploy_impl(
                 .await
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (ruling Q1: the D12 criterion is structural, not a source scan).
+        // `llm` (the D12 criterion is structural, not a source scan).
         let llm = kind == "action" && args.llm.as_deref() != Some("deny");
         (invocation, true, owner, llm)
     } else if options_redeploy {
@@ -508,7 +508,7 @@ pub(crate) fn covered_by_listing(doc: &DiscoveryDoc, route: &str) -> bool {
 
 /// D12 (upstream ADR-0095 B4), echoed to the model when a verb runs as its owner AND is
 /// granted `llm` (structural, from the deploy's own declarations or the verb's descriptor,
-/// never from scanning its source; ruling Q1).
+/// never from scanning its source).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
     every connector it names, so keep its execute list narrower than the \
@@ -1637,7 +1637,7 @@ mod tests {
 
     /// The success text must name `invoke_verb` as the immediate-call path: a client
     /// that caches `tools/list` at connect time never surfaces the just-deployed
-    /// dynamic tool (a downstream M4 field failure — see DESIGN.md's M8 section), so
+    /// dynamic tool (a failure seen in a field run; see DESIGN.md's M8 section), so
     /// the deploy result itself has to hand the agent a way to call the verb that
     /// doesn't depend on a re-list.
     #[tokio::test]
@@ -2054,7 +2054,7 @@ mod m9_deploy_tests {
         assert_eq!(structured(&result)["created"], json!(false));
     }
 
-    // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
+    // --- options redeploy of an existing route is refused ---
 
     /// Every option, each alone, on an existing route: a tool error naming it, and nothing
     /// but discovery reaches the host. (Includes `calls`/`produces`, which ride the same
@@ -2314,7 +2314,7 @@ mod m9_deploy_tests {
     // --- refusals ---------------------------------------------------------------------------
 
     /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
-    /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
+    /// (SPEC-GAPS (k)): refused, never sent, never silently
     /// unconditional.
     #[tokio::test]
     async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
@@ -2428,7 +2428,7 @@ mod m9_deploy_tests {
         );
     }
 
-    /// Ruling Q1: the criterion is structural (the verb runs as its owner AND is granted
+    /// The D12 criterion is structural (the verb runs as its owner AND is granted
     /// `llm`), not a scan of the source. A new owner ACTION is granted `llm` unless it
     /// withholds it, so it warns even when its source never mentions `llm`.
     #[tokio::test]

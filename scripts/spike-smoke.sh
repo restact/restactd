@@ -464,6 +464,30 @@ fi
 say "JavaScript capability gating + resource bounds (ADR-0024)"
 if [ -f "$RUNNER" ]; then
   JS='Content-Type: text/javascript'; M="$B/v1/modules"
+  # restactd#932: smoke runs with no egress configured, so a plain script action
+  # (no llm= param, default grant) can never reach a model and its descriptor must
+  # not claim it: no rest-act:plugin/llm, networkAccess "none" (discovery and :meta).
+  check_code "deploy plain js action jllm:plain (default llm grant)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain&kind=action&lang=text/javascript&$WALL"
+  check_json "no-egress host: plain js action lists no llm (discovery)" \
+    "'rest-act:plugin/llm' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'jllm:plain')['capabilities']['interfaces']" \
+    "$B/.well-known/restact"
+  check_json "no-egress host: plain js action reports networkAccess none (discovery)" \
+    "next(v['verb'] for v in d['verbs'] if v['route'] == 'jllm:plain')['capabilities']['networkAccess'] == 'none'" \
+    "$B/.well-known/restact"
+  check_json "no-egress host: plain js action lists no llm and no outbound (:meta)" \
+    "'rest-act:plugin/llm' not in d['verb']['capabilities']['interfaces'] and d['verb']['capabilities']['networkAccess'] == 'none'" \
+    "$B/v1/jllm:plain/meta"
+  # The deploy's own 201 body reports effective imports, not the runner's whole list.
+  DEP201=$(curl -gs -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain2&kind=action&lang=text/javascript&$WALL")
+  if printf '%s' "$DEP201" | python3 -c "import sys,json; d=json.load(sys.stdin); I=d['imports']; sys.exit(0 if (any(i.startswith('rest-act:plugin/host') for i in I) and not any(i.startswith('rest-act:plugin/llm') for i in I)) else 1)" 2>/dev/null; then
+    ok "no-egress host: the deploy 201 body lists no llm import, keeps host (restactd#932)"
+  else
+    bad "no-egress host: the deploy 201 body lists an llm import or lacks host: $DEP201"
+  fi
+  # Vacuity guard: the descriptor was found (a rename of the route breaks this loudly).
+  check_json "jllm:plain is present in discovery" \
+    "any(v['route'] == 'jllm:plain' for v in d['verbs'])" \
+    "$B/.well-known/restact"
   # A JS verb gets the runner's full surface (log/compose/object), but each
   # capability is contained by the SAME per-verb gates as a hand-written wasm verb
   # — there is no JS-specific deny-default. These assert the gates actually bite.

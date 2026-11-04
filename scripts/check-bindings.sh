@@ -39,7 +39,7 @@ bad()  { printf '  \033[31mDRIFT\033[0m %s\n' "$*"; }
 
 if ! command -v cargo-component >/dev/null 2>&1; then
   echo "ERROR: cargo-component is not installed — this guard cannot run." >&2
-  echo "       Install it with: cargo install cargo-component --locked   (or ./scripts/bootstrap.sh)" >&2
+  echo "       Install the version CI pins with ./scripts/bootstrap.sh" >&2
   exit 2
 fi
 

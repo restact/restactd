@@ -9,7 +9,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 R="$(cd "$here/../.." && pwd)"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/build-runners-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
@@ -69,6 +69,7 @@ mutant "SDK checksum failure aborts the build (sha256sum -c ... && ...)" sum_abo
 mutant "cargo install cargo-component is --locked" install_locked 's/ --locked( --version)/\1/'
 mutant "js runner build is --locked" locked_both '/js-runner/ s/ --locked//'
 mutant "py runner build is --locked" locked_both '/py-runner/ s/ --locked//'
+chk "scripts/build-py-runner.sh builds --locked" grep -qE '^[[:space:]]*cargo component build .*--locked' "$R/scripts/build-py-runner.sh"
 
 chk "release/build.Dockerfile exists" test -f "$DF"
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"

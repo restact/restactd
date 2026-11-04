@@ -37,7 +37,7 @@ one.
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
   **Bumping Rust = edit all four together** (the fourth is the Dockerfile builder stage's tag and digest), fix whatever the new clippy reports, and re-run
-  `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
+  `make clippy clippy-otel clippy-guests` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
@@ -92,7 +92,7 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
+cargo build -p restactd && cargo build -p restact   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
 RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 

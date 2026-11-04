@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0131 — Offline reown: `restactd reown` (restact#392)
 
-Proposed 2026-10-27; accepted 2026-10-27 (Chris), with residual risk 2 made a refusal (D5). Not
+Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Not
 implemented. Driven by restact#392, the offline half; the audit half is
 ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door to D3's recovery that
 `RESTACT_ADMIN_REOWN` does not gate, and the provenance subject it records; D1, D6), ADR-0124 (its
@@ -167,7 +167,7 @@ the change to ADR-0125 D1, which has every offline command hold the lock.
 
 ### D4. PostgreSQL: one more node
 
-Recommended, and decided here unless Chris rules otherwise: the command runs beside live servers
+Recommended, and decided here unless the maintainer rules otherwise: the command runs beside live servers
 with no flag. It connects as a process-isolation worker does (`pg::connect_worker`: no migrations,
 separate query and lock pools), and to the cluster it is one more node.
 
@@ -213,7 +213,7 @@ Secret-mount slots are skipped and counted, which needs the mount pattern. The c
 backend. A usable pair gives its pattern. A pair with one half missing, an unknown scheme or an
 `http(s)` URL on a build without OpenBao exits 2, since the server would refuse to start with it.
 
-The mount is never assumed absent (Chris, 2026-10-27). With both variables unset, the command
+The mount is never assumed absent. With both variables unset, the command
 refuses unless `--no-secrets` declares that the server runs without a mount: it exits 2 before
 opening the store, a dry run included, with
 `restactd reown: no secrets mount is configured; set RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT
@@ -336,7 +336,7 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
 11. **Persist the secrets mount in the store, or assume none when the variables are unset.** The
     first changes the store format for one command. The second moves slots whenever the operator
     forgets the server's environment, which ADR-0111 D5 forbids. Rejected for the refusal and
-    `--no-secrets` (D5; Chris, 2026-10-27), at the cost of one flag for operators without secrets.
+    `--no-secrets` (D5), at the cost of one flag for operators without secrets.
 12. **Text output only.** Scripts that handle both doors would parse two formats, and the parity
     test could not compare bytes. Rejected for `--json`.
 
@@ -440,7 +440,7 @@ step runs under both executor backends.
 
 Each task starts with test-engineer's failing tests and ends with code-reviewer.
 
-1. Chris accepts this ADR, including D4's PostgreSQL posture and D8's busy code.
+1. The maintainer accepts this ADR, including D4's PostgreSQL posture and D8's busy code.
 2. Engine extraction (host-engineer): `host/src/reown.rs`, a slimmer `admin_reown.rs` and
    `WasmtimeExecutor::reown`; no observable change. Gate: the handler tests, the log-line test,
    `object-binding-test.sh` and conformance, on both backends.

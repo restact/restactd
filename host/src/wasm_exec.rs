@@ -4007,8 +4007,11 @@ fn load_object_snapshot(
     if needs_shared && shared_key != instance_key {
         keys.push(shared_key.clone());
     }
-    keys.sort();
-    let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
+    // Each lock stripe once, in the stripe order `with_locks` takes (not key-string order):
+    // the stripe mutexes are non-reentrant and two keys can share one, and a different order
+    // could deadlock against a concurrent writer holding the other stripe.
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let locks = ctx.coordinator.lock_set_for(&key_refs);
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
     let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.

@@ -531,10 +531,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // meaning). Derived from the SAME `interfaces` list the caller already
 // assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
-// says was granted (this narrowing is unconditional on the
-// `llm-connector` discovery token itself, which gates only whether a verb
-// could ever be GRANTED `llm` in the first place, per `wasm_exec::deploy`'s
-// upload gate).
+// says was granted. A script verb is granted `llm` only at a deploy on a host
+// offering `llm-connector`, so this narrowing follows the stored grant.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
     let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
         "outbound"
@@ -583,10 +581,8 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             ifaces.push("rest-act:plugin/event".to_string());
         }
         // `llm` typed connector (ADR-0095), gated like compose/object/event —
-        // shown when granted. (The `llm-connector` discovery TOKEN
-        // is `service_config_json`'s job, above; the `networkAccess:
-        // "outbound"` narrowing this capability drives is `capabilities_json`'s,
-        // just below `verb_descriptor_json_inner` — both now implemented.)
+        // shown when granted. A script verb is granted `llm` at deploy only on a
+        // host that offers `llm-connector`, so the stored grant is the truth here.
         if vi.granted_llm {
             ifaces.push("rest-act:plugin/llm".to_string());
         }
@@ -1085,32 +1081,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn descriptor_lists_llm_only_when_granted() {
-        let state = fresh_state();
-        let granted = super::verb_descriptor_json(&state, &source_verb_info(true));
-        let ifaces: Vec<&str> = granted["capabilities"]["interfaces"]
+    fn descriptor_facts(d: &serde_json::Value) -> (Vec<String>, String) {
+        let ifaces = d["capabilities"]["interfaces"]
             .as_array()
             .expect("interfaces array")
             .iter()
-            .filter_map(|v| v.as_str())
+            .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        assert!(
-            ifaces.contains(&"rest-act:plugin/llm"),
-            "a granted_llm verb must list rest-act:plugin/llm, got {ifaces:?}"
-        );
+        (ifaces, d["capabilities"]["networkAccess"].as_str().expect("networkAccess").to_string())
+    }
 
-        let not_granted = super::verb_descriptor_json(&state, &source_verb_info(false));
-        let ifaces: Vec<&str> = not_granted["capabilities"]["interfaces"]
-            .as_array()
-            .expect("interfaces array")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(
-            !ifaces.contains(&"rest-act:plugin/llm"),
-            "an ungranted verb must not list rest-act:plugin/llm, got {ifaces:?}"
-        );
+    /// The descriptor reflects the STORED grant alone, on any host (restactd#932,
+    /// rule B): a source verb granted `llm` lists it and reports `outbound`, an
+    /// ungranted one does not. Withholding the grant on a connector-less host
+    /// happens at deploy (`http_tests::deploy_js_llm_grant_follows_connector_availability`),
+    /// never at render, so the bridge's `:meta`-rebuilt grants stay truthful.
+    #[test]
+    fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
+        let llm = "rest-act:plugin/llm".to_string();
+        for (host, state) in [
+            ("no egress", fresh_state()),
+            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
+        ] {
+            for (rendering, granted_d, ungranted_d) in [
+                (
+                    "verb_descriptor_json",
+                    super::verb_descriptor_json(&state, &source_verb_info(true)),
+                    super::verb_descriptor_json(&state, &source_verb_info(false)),
+                ),
+                (
+                    "verb_descriptor_redacted",
+                    super::verb_descriptor_redacted(&state, &source_verb_info(true)),
+                    super::verb_descriptor_redacted(&state, &source_verb_info(false)),
+                ),
+            ] {
+                let (ifaces, net) = descriptor_facts(&granted_d);
+                assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb lists llm, got {ifaces:?}");
+                assert_eq!(net, "outbound", "{rendering}/{host}");
+                let (ifaces, net) = descriptor_facts(&ungranted_d);
+                assert!(!ifaces.contains(&llm), "{rendering}/{host}: an ungranted verb lists no llm, got {ifaces:?}");
+                assert_eq!(net, "none", "{rendering}/{host}: ungranted");
+            }
+        }
     }
 
     #[test]

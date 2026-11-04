@@ -1,6 +1,6 @@
 # Store and query object data
 
-Every path under `/v1` can hold data: a flat set of string properties. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
+Every path under `/v1` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
 
 This guide covers the HTTP side first, then the verb side: reads and writes, queries, the object's own path, and atomic invocations.
 
@@ -264,18 +264,18 @@ This transfer verb writes the source account first and then checks for enough fu
 // transfer.js
 function invoke(input) {
   const t = JSON.parse(input);
-  const from = Number(obj.getAt(t.from, "balance"));
-  const to = Number(obj.getAt(t.to, "balance"));
-  obj.setAt(t.from, "balance", String(from - t.amount));
+  const from = obj.getAt(t.from, "balance");
+  const to = obj.getAt(t.to, "balance");
+  obj.setAt(t.from, "balance", from - t.amount);
   if (from - t.amount < 0) throw new Error("insufficient funds");   // after the first write
-  obj.setAt(t.to, "balance", String(to + t.amount));
+  obj.setAt(t.to, "balance", to + t.amount);
   return { from: from - t.amount, to: to + t.amount };
 }
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":"100"}' localhost:8080/v1/acct/a
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":"50"}'  localhost:8080/v1/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/v1/acct/a
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/v1/acct/b
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
   'localhost:8080/v1/modules?verb=bank:transfer&kind=action&lang=text/javascript'
 curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/v1/bank:transfer
@@ -288,7 +288,7 @@ With `atomic-invocation`:
 ```json
 {"from":70,"to":80}
 {"detail":"Error: insufficient funds\n    at invoke (eval_script:7:38)\n","restact_code":"script-error",…}
-{"balance":"70"}
+{"balance":70}
 ```
 
 The failed transfer left account `a` at `70`. Under the default level, the same request leaves it at `-430`, because the first `setAt` had already committed.

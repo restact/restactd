@@ -812,7 +812,12 @@ async fn upload_module_inner(
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
-    let grant_llm = p.llm.as_deref() != Some("deny");
+    // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
+    // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
+    // a later policy or code write keeps whatever was stored.
+    let grant_llm = p.llm.as_deref() != Some("deny")
+        && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
+            || crate::egress::llm_connector_available(state.egress.as_ref()));
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {
@@ -1284,6 +1289,20 @@ async fn upload_module_inner(
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
         Ok(info) => {
+            // A source-language verb shares the runner, whose imports are the world
+            // superset: report only the gated interfaces THIS deploy effectively granted.
+            let imports: Vec<String> = match info.script_grants {
+                Some(g) => info
+                    .imports
+                    .iter()
+                    .filter(|i| {
+                        let base = i.split('@').next().unwrap_or(i);
+                        base.strip_prefix("rest-act:plugin/").is_none_or(|n| g.holds(n))
+                    })
+                    .cloned()
+                    .collect(),
+                None => info.imports.clone(),
+            };
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
             // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
             let mut resp = json_response(
@@ -1292,7 +1311,7 @@ async fn upload_module_inner(
                     "verb": p.verb,
                     "kind": kind.as_str(),
                     "sha256": info.sha256,
-                    "imports": info.imports,
+                    "imports": imports,
                 }),
             );
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {

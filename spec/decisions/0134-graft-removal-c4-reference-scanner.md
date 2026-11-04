@@ -8,9 +8,9 @@ summary: >-
 ---
 # ADR-0134 — Remove graft; C4 arrows come from an in-repo Rust reference scanner (restact#695)
 
-Accepted 2026-10-28. Chris approved removing graft from restactd, stackumi and agent-config
-(restact#695). This ADR records how the one artifact graft fed, the C4 component model, is built
-without it. No feature token: the change is dev tooling and documentation only.
+Accepted 2026-10-28. Graft is removed from restactd and the tooling around it (restact#695). This
+ADR records how the one artifact graft fed, the C4 component model, is built without it. No
+feature token: the change is dev tooling and documentation only.
 
 ## Context
 
@@ -117,6 +117,6 @@ is repository tooling and informative documentation.
 
 ## References
 
-restact#695, stackumi#789, agent-config#10; `docs-site/scripts/gen-c4.mjs`,
+restact#695; `docs-site/scripts/gen-c4.mjs`,
 `docs-site/scripts/rust-deps.mjs`, `docs-site/scripts/CONTRACT.md`,
 `docs/architecture/c4/workspace.dsl`, `docs/architecture/subsystems/`.

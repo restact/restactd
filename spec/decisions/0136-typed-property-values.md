@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0136 — Typed property values (restactd #807, #814)
 
-Accepted 2026-11-01: Chris ruled on D1, D4 and D8 on #814, having approved the direction on #807
+Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
 (stackumi/restact#36). Not yet implemented.
 This ADR amends the following:
 
@@ -23,7 +23,7 @@ This ADR amends the following:
 It also fits [ADR-0127](0127-object-property-removal.md) (proposed). There a `null` member removes,
 so `null` is never a stored value.
 
-**Standard changes, each needing Chris's approval:**
+**Standard changes, each needing the maintainer's approval:**
 
 - The `wit/object.wit` diff in D1. It is a breaking change before adoption
   ([ADR-0116](0116-wit-freeze-scope.md) D2/D3) and includes a re-bless of `wit/.contract-baseline`.
@@ -324,8 +324,8 @@ stackumi can bump to any main revision. The plan avoids that state:
    fail-closed readers. The data-plane refusal and the string `default` stay, and the token is not
    advertised. No path can then store a non-string, so the shim is the identity. Typed cases are
    unit-tested at store and executor level on Mem, Fs and PostgreSQL.
-2. **#517 (rebind script verbs to the current runner) does not gate #816** (Chris, 2026-11-01: it
-   still needs a design, so it is not small enough to pull forward). #816's release notes require a
+2. **#517 (rebind script verbs to the current runner) does not gate #816** (it still
+   needs a design, so it is not small enough to pull forward). #816's release notes require a
    redeploy of every stored script verb; stackumi's rev bump performs that redeploy.
 3. **#816 is one PR under ADR-0116 D3.** It carries the D1 WIT change and removes the shim. It lifts
    the refusal and admits typed defaults. It adds the `NativeCtx` siblings and updates both runners,
