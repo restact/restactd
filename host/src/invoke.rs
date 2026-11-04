@@ -481,6 +481,11 @@ async fn list_operations_inner(
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, "/operations") {
         return resp;
     }
+    // Anonymous callers share one label, so under configured auth they own no
+    // operations: nothing to list, and the store is not consulted.
+    if state.is_anonymous_under_auth(&principal) {
+        return json_response(StatusCode::OK, serde_json::json!({ "operations": [] }));
+    }
     let mine: Vec<serde_json::Value> = state
         .shared
         .op_list(principal.label())
@@ -525,6 +530,9 @@ async fn get_operation_inner(
             &id,
         )
     };
+    if state.is_anonymous_under_auth(&principal) {
+        return not_found();
+    }
     match state.shared.op_get(&id, principal.label()) {
         Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
         None => not_found(),
@@ -555,6 +563,13 @@ async fn cancel_operation_inner(
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
+    // Anonymous callers own no operations under configured auth: the M3 401,
+    // before the store is consulted.
+    if let Some(resp) =
+        crate::deny_anonymous_mutation(&state, &principal, &axum::http::Method::DELETE)
+    {
         return resp;
     }
     // ADR-0109 D5: cancelling an operation is a change, refused to a read-only
@@ -597,33 +612,24 @@ fn produced_response_with_read_set(
     // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
     // the deploy-time `produces`.
     let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
-    let ct = match chosen.and_then(|c| HeaderValue::from_str(&c).ok()) {
-        Some(hv) => hv,
-        None => return octet_response(StatusCode::OK, bytes),
+    // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
+    // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
+    let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
+    let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
+        Ok(hv) => (hv, chosen),
+        Err(_) => (
+            HeaderValue::from_static("application/octet-stream"),
+            "application/octet-stream".to_string(),
+        ),
     };
-    let ct_str = ct.to_str().unwrap_or("");
-    let is_html = ct_str.starts_with("text/html");
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, ct);
-    // A verb's output is attacker-controlled (it may render uploaded object
-    // data); never let a browser sniff it into a more dangerous type, and when
-    // it is HTML lock it down so injected markup/links can't execute or escape
-    // (review H-sec2 — defense in depth alongside the verb's own escaping).
-    h.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    if is_html {
-        h.insert(
-            "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
-            ),
-        );
-    }
+    // A verb's output is attacker-controlled (it may render uploaded object data)
+    // and is served on the host's own origin; every type is hardened in one place.
+    crate::http_util::harden_verb_output_headers(h, &ct_str);
     if is_presentation {
         if let Some((reqctx, principal)) = read_set {
             let (raw_paths, capped) = reqctx.read_paths();

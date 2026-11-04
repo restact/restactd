@@ -46,7 +46,7 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --git https://github.com/stackumi/restactd restactd`.
+it with `cargo install --locked --git https://github.com/stackumi/restactd restactd`.
 
 ```sh
 export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
@@ -83,7 +83,7 @@ mode a server runs.
    `GET /v1/<obj>:<verb>/policy` (shows the owner), or
    `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
    identity, or having the owner widen the policy.
-4. `403` with `restact_code: disallowed-import` or an undeclared-call message
+4. `403` with `restact_code: disallowed-import` or `not-declared` (an undeclared call)
    is not an auth problem — see the `restact-publish-verbs` skill.
 
 ## Setting policies

@@ -15,12 +15,14 @@ curl -gsS "$BASE/operations/$ID"
 |---|---|---|
 | Poll | `GET /operations/{id}` | until `done: true` — `scripts/watch-operation.sh` loops this with a timeout |
 | List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered) |
-| Cancel | `DELETE /operations/{id}` | best-effort |
+| Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
 route, absent from the listing. Poll with the SAME identity that made the
-original request; anonymous op ids carry an unguessable suffix and anonymous
-"ownership" is shared.
+original request. With auth configured an anonymous caller has no operations:
+`Prefer: respond-async` is ignored (the action runs sync), the list is empty,
+`GET` is `404` and `DELETE` is `401`. On an auth-less host anonymous
+"ownership" is shared. Every op id carries an unguessable random suffix.
 
 ## Idempotency (retry-safe actions)
 

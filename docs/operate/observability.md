@@ -23,7 +23,7 @@ Read the boot summary after every deployment: it states the store, the authentic
 |---|---|
 | `RESTACT_LOG` | A `tracing` filter directive such as `info`, `debug` or `restact.egress=debug`. The default admits restactd's own events at `info` and everything else at `warn`. |
 | `RESTACT_LOG_FORMAT=json` | One JSON object per line with the keys `ts`, `level`, `target`, `trace_id`, `span_id`, `message` and `fields`. |
-| `RESTACT_ACCESS_LOG=1` | One `access` line per data-plane request, collection listing, SSE subscribe and token mint: method, path, subject and status. Object values are never logged. |
+| `RESTACT_ACCESS_LOG=1` | One `access` line per data-plane request, collection listing, SSE subscribe, registration create and delete, token mint, grant endpoint, token exchange and MCP `tools/call`: method, path, subject and status. Object values are never logged. The [configuration reference](../configuration.md#observability) lists the exact coverage. |
 | `RESTACT_ACCESS_LOG_INVOCATIONS=1` | With the access log on, also one line per verb invocation, with the `:verb` in the path. |
 
 With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, an invocation line looks like this in text mode, and the same fields appear under `fields` in JSON mode. It carries the method, path, subject and status, and no error code:
@@ -50,7 +50,7 @@ Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresse
 
 ## OpenTelemetry
 
-Export is off unless two things are true: the binary was built with the `otel` Cargo feature, and an endpoint is set. With no endpoint nothing is built and no socket opens. The `Dockerfile` has no build argument for the `otel` feature, so an image with export needs a custom build. From source:
+Export is off unless two things are true: the binary was built with the `otel` Cargo feature, and an endpoint is set. With no endpoint nothing is built and no socket opens. The released `-full` images are built with it. The local `Dockerfile` has no build argument for the `otel` feature, so a locally built image with export needs a custom build. From source:
 
 ```sh
 cargo build -p restactd --release --features otel
