@@ -3,8 +3,9 @@
 The wire surface of the reference host. This is a practical reference; the normative definitions
 are in the [REST:ACT specification](https://github.com/stackumi/restact), which also covers the conceptual model.
 
-All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
-unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
+The data and verb API is under `/v1`. The host also serves `/healthz`, `/readyz`, the discovery
+document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MCP=1`, and the
+operator routes under `/admin` when their variables are set, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
 curated in-repo documentation.
 
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
@@ -243,9 +244,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
-  `widget/{id}:notify`, never the concrete route. A frame without it was retained from before the stamp
-  existed and is unattested.
-- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
+  `widget/{id}:notify`, never the concrete route. - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch).
@@ -319,7 +318,7 @@ since it never has the grant `deny` would withhold.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created`.
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
 
 **Born private (feature `verb-private-default`).** A new verb's policy admits only its
 owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but
@@ -464,7 +463,7 @@ Writing follows the prototype model: `PUT /docs/42:noise/code` defines `noise` *
 override); `GET` returns the effective code, resolving up the chain.
 
 Which properties exist, and which methods each accepts, is host-defined and discoverable — clients
-learn it from `OPTIONS` and the discovery manifest, never by guessing.
+learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never by guessing.
 
 ## Discovery
 
@@ -472,7 +471,7 @@ Clients never assume a feature; they ask.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
-OPTIONS /v1/<obj>:<verb>          # methods + accepted source languages for a resource
+OPTIONS /v1/<obj>:<verb>          # 204 with Allow: the verb's method and OPTIONS
 OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 ```
 
@@ -542,7 +541,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 |---|---|
 | `200` / `202` | success / accepted (async) |
 | `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
-| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and an undeclared call edge) |
+| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
@@ -672,7 +671,7 @@ An action `POST` that carries `Prefer: respond-async` returns `202 Accepted` wit
 
 ```sh
 GET    /operations           # the caller's own operations, oldest first
-GET    /operations/{id}      # AIP-151 fields: done, result, error, metadata
+GET    /operations/{id}      # AIP-151 fields: name, done, result or error
 DELETE /operations/{id}      # cancel
 ```
 

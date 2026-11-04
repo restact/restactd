@@ -215,7 +215,7 @@ The `calls=` list is the declared call graph; the host refuses any edge that is 
 ## Other ways to produce a component
 
 - `cargo-component`: an alternative, with a generated `bindings` module instead of the SDK. [`examples/word-count`](../../examples/word-count/src/lib.rs) and [`examples/summarize`](../../examples/summarize/src/lib.rs) use it, and `scripts/build-examples.sh` builds all the examples.
-- Any other language whose toolchain can emit a WebAssembly component for the `rest-act:plugin@0.1.0` world in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
+- Any other language whose toolchain can emit a WebAssembly component for one of the `rest-act:plugin@0.1.0` worlds in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
 - No toolchain at all: [JavaScript](javascript.md) and [Python](python.md) verbs.
 
 ## Next steps

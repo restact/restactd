@@ -78,7 +78,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build` | `cargo build -p restactd`, then `cargo build -p restact` (the client), debug |
 | `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
-| `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
+| `make run` | `RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd`, the host with the example content and the built-in site (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
@@ -93,7 +93,7 @@ Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 ```sh
 cargo build -p restactd          # or: make build
 cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
-                                      # (RESTACT_BUILTIN_SITE=1)
+                                      # and the example content (RESTACT_BUILTIN_SITE=1, RESTACT_EXAMPLES=1)
 ```
 
 Build `restactd` and `restact` with separate commands. A single `cargo build -p restactd -p restact`
@@ -225,7 +225,7 @@ executes that code on a GitHub-hosted runner with a read-only token and no secre
 
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
-subdirectory or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
+subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` compiles) or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
