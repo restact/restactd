@@ -22659,6 +22659,29 @@ async fn issue_205_meta_policy_and_provenance_under_a_faulted_anchor_are_503() {
     assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::OK);
 }
 
+/// restact#1011: the object's OWN record erroring on the `?meta=` facets is a fault (503), never
+/// "no object data" (404). A record that is absent, or that the caller may not read, stays 404.
+#[tokio::test]
+async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    fs.heal();
+    for facet in ["provenance", "policy"] {
+        let uri = format!("/v1/ws/p1?meta={facet}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
+        assert_eq!(get_as(&st, &format!("/v1/ws/nope?meta={facet}"), &alice).await.0, StatusCode::NOT_FOUND, "control absent {facet}");
+        fs.fail_get_attrs("ws/p1");
+        let before = fs.injected();
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert!(fs.injected() > before, "{facet}: the injected get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a store error on the object's own record is a fault: {b}");
+        assert!(!b.contains("injected"), "{facet}: the store error text must not reach the client: {b}");
+        fs.heal();
+        // Not readable by the caller (the anchor hides ws/p1 from bob) stays 404.
+        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "unreadable {facet}");
+    }
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;
