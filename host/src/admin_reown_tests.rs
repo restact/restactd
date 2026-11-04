@@ -199,10 +199,10 @@ impl Fx {
     /// and `acmeX:v`. Carol owns the object `acme/carols` and the verb `acme:cv`.
     async fn seed(&self) {
         for p in [&self.acme, &format!("{}/x", self.acme), &self.acmex] {
-            assert_eq!(self.put_obj("bob", p).await, StatusCode::NO_CONTENT, "bob creates {p}");
+            assert_eq!(self.put_obj("bob", p).await, StatusCode::CREATED, "bob creates {p}");
         }
         let carols = format!("{}/carols", self.acme);
-        assert_eq!(self.put_obj("carol", &carols).await, StatusCode::NO_CONTENT, "carol creates {carols}");
+        assert_eq!(self.put_obj("carol", &carols).await, StatusCode::CREATED, "carol creates {carols}");
         self.deploy_ok("bob", &self.v(), &marker(&self.tag, "v", 1), "").await;
         self.deploy_ok("bob", &self.elev(), INVOKER_JS, "&runs_as=owner&invoker=1&exec=public").await;
         self.deploy_ok("bob", &self.hook(), &marker(&self.tag, "h", 1), "").await;
@@ -263,7 +263,7 @@ impl Fx {
 
     /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
     async fn create(&self, path: &str) {
-        assert_eq!(self.put_obj("carol", path).await, StatusCode::NO_CONTENT, "carol creates {path}");
+        assert_eq!(self.put_obj("carol", path).await, StatusCode::CREATED, "carol creates {path}");
     }
 
     /// Did the marker `label` run as `who` for `object`? (Reads `who`'s own hits object.)
@@ -383,7 +383,7 @@ async fn reown_sub_token_is_403() {
         let st = gate_state(b.store.clone(), true);
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
         let mk = raw(&st, "PUT", "/v1/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(mk.status, StatusCode::NO_CONTENT, "[{}] the operator owns ws/1: {}", b.name, mk.text);
+        assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
         let mint = raw(&st, "POST", "/v1/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#).await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
@@ -539,7 +539,7 @@ async fn reown_from_anonymous_is_allowed() {
         st.store = b.store.clone();
         let anon = Arc::new(st);
         let r = raw(&anon, "PUT", &format!("/v1/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] anonymous create: {}", b.name, r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] anonymous create: {}", b.name, r.text);
 
         // The same store, now behind an auth-on host.
         let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
@@ -640,7 +640,7 @@ async fn reown_never_selects_native_verbs() {
         st.store = b.store.clone();
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
         let put = raw(&st, "PUT", &format!("/v1/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
         let before = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(before.json["owner"], json!("bob"), "[{n}] precondition: the native is bob's: {}", before.text);
 
@@ -673,7 +673,7 @@ async fn reown_skips_and_counts_secret_slots() {
     let st = with_reown_policy(st, &["sub:op"]);
 
     let put = raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
-    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+    assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     // Bob's value-less slot under the mount, written as the store holds it.
     let attrs: crate::store::Attrs =
         [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
@@ -885,7 +885,7 @@ async fn reown_unblocks_a_strict_binding_root() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let fx = Fx::with_state(with_reown_policy(Arc::new(st), &["sub:op"]), &runner, None);
-        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::NO_CONTENT, "[{n}] bob creates the root");
+        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::CREATED, "[{n}] bob creates the root");
         let route = format!("{}:av", fx.acme);
         let before = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
         assert_eq!(before.status, StatusCode::FORBIDDEN, "[{n}] strict: alice cannot deploy under bob's root: {}", before.text);

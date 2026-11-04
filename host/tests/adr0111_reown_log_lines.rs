@@ -369,7 +369,7 @@ fn paused_skip_line_is_one_escaped_record() {
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("\"paused\":true"), "precondition: the hook was moved and paused: {text}");
     // A data-plane create under the pattern resolves the paused hook.
-    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 204);
+    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 201);
     let stderr = host.stderr_when(|s| s.contains("not fired: paused by an operator reown") && s.contains(MARK));
     assert_one_escaped_record(
         &stderr,

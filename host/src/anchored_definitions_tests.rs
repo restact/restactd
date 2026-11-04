@@ -200,7 +200,7 @@ impl Node {
     }
 
     pub(crate) async fn mk(&self, who: &str, path: &str) {
-        assert_eq!(self.put_obj(who, path).await, StatusCode::NO_CONTENT, "{who} creates {path}");
+        assert_eq!(self.put_obj(who, path).await, StatusCode::CREATED, "{who} creates {path}");
     }
 
     pub(crate) async fn deploy(&self, who: &str, route: &str, label: &str, extra: &str) -> R {
@@ -444,7 +444,7 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         // 5. carol creates the name again (the new owner).
         n.mk("carol", &zz).await;
         // 6. alice creates a child under it.
-        assert_eq!(n.put_obj("alice", &format!("{zz}/1")).await, StatusCode::NO_CONTENT);
+        assert_eq!(n.put_obj("alice", &format!("{zz}/1")).await, StatusCode::CREATED);
         // 7. nothing of bob's reaches alice's object.
         let inv = n.invoke("alice", &format!("{zz}/1:x")).await;
         assert_eq!(inv.status, StatusCode::NOT_FOUND, "no inherited dispatch: {}", inv.text);
@@ -565,7 +565,7 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         }
         let d = n.delete_obj("bob", &zz).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);
-        assert_eq!(n.put_obj("carol", &zz).await, StatusCode::NO_CONTENT, "carol takes the name");
+        assert_eq!(n.put_obj("carol", &zz).await, StatusCode::CREATED, "carol takes the name");
         for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
             assert!(n.st.store.get_attrs(&key).unwrap().is_empty(), "{key} must not outlive the anchor");
         }

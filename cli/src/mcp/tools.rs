@@ -1300,7 +1300,7 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
 /// invocation surface by construction), and the data-plane reads
 /// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
-/// host response is always an empty 204 (see `put_object_success_result`/
+/// host response is always an empty 2xx (201 on create, 204 on replace; see `put_object_success_result`/
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
@@ -1427,7 +1427,7 @@ pub async fn get_object_impl(
 }
 
 /// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 204 (no representation to shape
+/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
 pub async fn put_object_impl(
     host: &HostCall<'_>,
@@ -2963,6 +2963,27 @@ mod tests {
             result.structured_content,
             Some(json!({"path": "library/book/1"}))
         );
+    }
+
+    /// restact#1017: the host answers `201 Created` to a PUT that creates the object, with an
+    /// empty body; the bridge treats it as the same success as the `204` of a replace.
+    #[tokio::test]
+    async fn put_object_impl_treats_a_201_create_as_success() {
+        let (url, handle) = mock_once(201, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/2".to_string(),
+                value: json!({"title": "Emma"}),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_ne!(result.is_error, Some(true), "a 201 create is a success");
+        assert_eq!(result.structured_content, Some(json!({"path": "library/book/2"})));
     }
 
     #[tokio::test]

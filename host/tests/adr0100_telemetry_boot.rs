@@ -780,7 +780,7 @@ fn adr0100_m6_get_sse_access_line_is_logged() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
     assert_eq!(
         host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#),
-        204,
+        201,
         "seed object PUT should succeed"
     );
     assert_eq!(
