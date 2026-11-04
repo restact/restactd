@@ -82,8 +82,8 @@
 //! GREEN, attack A25):
 //! - **STDERR_ALLOWLIST**: the fragment is a SUBSTRING of the site's own raw
 //!   source text (the macro call, or a bare handle's source line).
-//! - **STDOUT_RESIDUAL_D3**: the fragment is matched by WHITESPACE-NORMALIZED
-//!   EQUALITY against the site's whole raw source text -- literal plus every
+//! - **STDOUT_RESIDUAL_D3**: the fragment is matched by TOKEN-NORMALIZED
+//!   EQUALITY (layout and trailing commas ignored, literals kept byte for byte) against the site's whole raw source text -- literal plus every
 //!   argument, so a call spelled with the same literal but a changed,
 //!   dropped or added argument list is a new, unlisted offender rather than
 //!   a silent match.
@@ -817,8 +817,6 @@ fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
     production_print_sites_in(&host_dir().join("src"), &host_dir())
 }
 
-/// Sites of `family` not matched by any `allow` entry, plus every entry
-/// that does not match EXACTLY one site of that family.
 /// Reduce a call's source text to its tokens, so rustfmt's layout never matters to an equality
 /// check: outside a string or char literal, whitespace is dropped (kept as one space only
 /// between two identifier characters) and a trailing comma before a closing delimiter is
@@ -854,7 +852,8 @@ fn normalize_ws(s: &str) -> String {
                 Some((j + 1).min(b.len()))
             }
             b'\'' if b.get(i + 1) == Some(&b'\\') => {
-                let mut j = i + 2;
+                // Skip the escaped byte (so `'\''` ends at its closing quote), then scan to it.
+                let mut j = i + 3;
                 while j < b.len() && b[j] != b'\'' {
                     j += 1;
                 }
@@ -870,11 +869,14 @@ fn normalize_ws(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Sites of `family` not matched by any `allow` entry, plus every entry
+/// that does not match EXACTLY one site of that family.
+///
 /// (m-5) The two lists match differently. STDERR_ALLOWLIST
 /// matches a fragment as a SUBSTRING of the site's raw text (some stderr
 /// entries are deliberately partial: a bare handle reference, or a
 /// `\`-continued literal's first line). STDOUT_RESIDUAL_D3 matches by
-/// WHITESPACE-NORMALIZED EQUALITY against the site's WHOLE call text, literal
+/// TOKEN-NORMALIZED EQUALITY (layout and trailing commas ignored) against the site's WHOLE call text, literal
 /// plus every argument, so a call that keeps its literal but gains, drops or
 /// changes an argument (attack A25: a secret env var appended as a second
 /// argument) is a new, unlisted offender rather than a silent match.
@@ -1188,6 +1190,9 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
 
 #[test]
 fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_arguments() {
+    // A quote char literal must not open a string: the text after it is still compared.
+    assert_ne!(normalize_ws(r#"println!("{}", '\'')"#), normalize_ws(r#"println!("{}", '\'' , x)"#));
+    assert_eq!(normalize_ws("println!(\"{}\", '\\'' )"), normalize_ws("println!(\"{}\",'\\'',)"));
     let entry = "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
     let formatted = r#"println!("accessor dispatch: {}", if on { "on" } else { "off" })"#;
     assert_eq!(normalize_ws(entry), normalize_ws(formatted), "layout alone must not matter");

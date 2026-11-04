@@ -27,7 +27,7 @@ Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the wo
 
 ## Formatting
 
-Rust is formatted with rustfmt: run `cargo fmt --all` (and `cargo fmt --manifest-path <crate>/Cargo.toml` for `sdk/rust` and each crate under `examples/`), or run `make fmt-check` to see what would change. CI runs that check and fails a pull request that is not formatted. To have `git blame` skip the one commit that formatted the tree, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`. `.editorconfig` records the indentation for the other languages. Clippy with warnings as errors is the lint gate.
+Rust is formatted with rustfmt: run `make fmt` (it covers the workspace, `sdk/rust` and each crate under `examples/`), or run `make fmt-check` to see what would change. CI runs that check and fails a pull request that is not formatted. To have `git blame` skip the one commit that formatted the tree, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`. `.editorconfig` records the indentation for the other languages. Clippy with warnings as errors is the lint gate.
 
 ## Branch and pull request
 

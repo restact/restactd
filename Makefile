@@ -101,7 +101,7 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 	./scripts/coverage-functional.sh
 
 .PHONY: clippy
-clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
+clippy: ## Clippy across the workspace (warnings are errors); with fmt-check, one of the two style gates
 	cargo clippy --workspace --all-targets -- -D warnings
 
 .PHONY: clippy-openbao clippy-postgres
@@ -227,14 +227,17 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
-.PHONY: fmt-check format-once
+.PHONY: fmt fmt-check
+# The crates outside the Cargo workspace; the one list that fmt and fmt-check share.
+FMT_MANIFESTS = sdk/rust/Cargo.toml $(wildcard examples/*/Cargo.toml)
+
+fmt: ## Format every Rust crate with rustfmt: the workspace, sdk/rust and every examples/* crate
+	cargo fmt --all
+	@for m in $(FMT_MANIFESTS); do cargo fmt --manifest-path "$$m" || exit 1; done
+
 fmt-check: ## Fail if any Rust source is not rustfmt-formatted: the workspace, sdk/rust and every examples/* crate
 	cargo fmt --all --check
-	cargo fmt --check --manifest-path sdk/rust/Cargo.toml
-	@for m in examples/*/Cargo.toml; do cargo fmt --check --manifest-path "$$m" || exit 1; done
-
-format-once: ## Format every Rust crate with rustfmt in one commit and record it in .git-blame-ignore-revs (scripts/format-once.sh; --fmt-only formats without committing)
-	./scripts/format-once.sh
+	@for m in $(FMT_MANIFESTS); do cargo fmt --check --manifest-path "$$m" || exit 1; done
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
