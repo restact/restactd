@@ -87,9 +87,6 @@ impl Executor for WasmtimeExecutor {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_defining_route(self, route)
     }
-    fn resolve_produces(&self, route: &str) -> Option<String> {
-        WasmtimeExecutor::resolve_produces(self, route)
-    }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
     }

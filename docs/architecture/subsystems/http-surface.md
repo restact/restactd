@@ -31,7 +31,7 @@ before authentication. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
-  operations, per-verb `produces` + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
+  operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
   dispatch, lifecycle hooks under registrant authority. Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
