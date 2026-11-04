@@ -253,6 +253,9 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;

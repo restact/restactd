@@ -648,21 +648,24 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
+fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
+    let detail = host_err_text(err);
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "request timed out",
+        "detail": detail,
+    }));
+    result.content = vec![ContentBlock::text(format!("Host request timed out: {detail}"))];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
-        let detail = host_err_text(&err);
-        let mut result = CallToolResult::structured_error(json!({
-            "title": "request timed out",
-            "detail": detail,
-        }));
-        result.content = vec![ContentBlock::text(format!(
-            "Host request timed out: {detail}"
-        ))];
-        return Ok(result);
+        return Ok(timeout_tool_error(&err));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -679,6 +682,52 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         format!("host call failed: {}", host_err_text(&err)),
         None,
     ))
+}
+
+/// The protocol-error text for a discovery failure that stays a protocol error (`tools/list`,
+/// resources: a listing is not a tool call), built from the typed error's fields so
+/// "discovery failed" is said once. `host_idx` names the host in a multi-host catalog build.
+pub(crate) fn discovery_failed_text(err: &anyhow::Error, host_idx: Option<usize>) -> String {
+    let detail = match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => format!("HTTP {} body={}", failure.status, failure.body_text()),
+        None => host_err_text(err),
+    };
+    match host_idx {
+        Some(idx) => format!("discovery failed for host {idx}: {detail}"),
+        None => format!("discovery failed: {detail}"),
+    }
+}
+
+/// A discovery failure inside a TOOL call that has an answer for the caller: a deadline overrun,
+/// or any HTTP answer from the host (a problem body as a problem tool error, anything else as
+/// the usual `HTTP <status>` problem line). `Err` hands back a failure with no HTTP answer
+/// (refused, DNS, TLS), which stays a protocol error. Decided by type, never by message text.
+pub(crate) fn discovery_tool_error(err: anyhow::Error) -> Result<CallToolResult, anyhow::Error> {
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        return Ok(timeout_tool_error(&err));
+    }
+    match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => Ok(restact::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        )
+        .into_tool_error()),
+        None => Err(err),
+    }
+}
+
+/// A discovery fetch made by a tool call: the document, or the tool error to return.
+pub(crate) fn discovery_for_tool(
+    outcome: anyhow::Result<DiscoveryDoc>,
+) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
+    match outcome {
+        Ok(doc) => Ok(Ok(doc)),
+        Err(err) => match discovery_tool_error(err) {
+            Ok(result) => Ok(Err(result)),
+            Err(err) => Err(McpError::internal_error(discovery_failed_text(&err, None), None)),
+        },
+    }
 }
 
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
