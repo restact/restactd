@@ -196,10 +196,10 @@ sse_replay_checks() {
   local p="$1" A M out
   A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
-  code "[$p] alice creates rooms983/r1 (owner-only)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
+  code "[$p] alice creates rooms983/r1 (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
   code "[$p] alice re-PUTs rooms983/r1" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
   code "[$p] alice deletes rooms983/r1" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/r1"
-  code "[$p] mallory re-creates rooms983/r1" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "${B_URL}/v1/rooms983/r1"
+  code "[$p] mallory re-creates rooms983/r1" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "${B_URL}/v1/rooms983/r1"
   for cur in none 0; do
     if [ "$cur" = none ]; then out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"
     else out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"; fi
@@ -210,10 +210,10 @@ sse_replay_checks() {
   done
   # Binary re-create: a non-JSON PUT publishes no onCreate, so alice's onDelete boundary alone separates the two
   # objects. The stream must open (200, the control) and carry nothing of alice and no onDelete.
-  code "[$p] alice creates rooms983/b (owner-only)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
+  code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"
-  code "[$p] mallory re-creates rooms983/b with a binary body" 204 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/v1/rooms983/b"
+  code "[$p] mallory re-creates rooms983/b with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/v1/rooms983/b"
   local sf hc
   sf="$(mktemp "${TMPDIR:-/tmp}/sse983.XXXXXX")"
   hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/b" 2>/dev/null || true)"

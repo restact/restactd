@@ -4330,7 +4330,7 @@ async fn sse_replay_does_not_cross_an_objects_deletion() {
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
@@ -4353,7 +4353,7 @@ async fn sse_replay_does_not_cross_an_objects_deletion() {
     );
     assert_eq!(
         put_json_as(&st, "/v1/rooms/r1", &mallory, br#"{"k":"mine"}"#).await,
-        StatusCode::NO_CONTENT,
+        StatusCode::CREATED,
         "mallory re-creates the path and owns it"
     );
 
@@ -4383,7 +4383,7 @@ async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
@@ -4441,12 +4441,12 @@ async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it
     let st = auth_state_shared_bus();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
-    for body in [
+    for (i, body) in [
         &br#"{"k":"v","$policy":{"read":["owner"]}}"#[..],
         &br#"{"k":"v2","$policy":{"read":["owner"]}}"#[..],
         &br#"{"k":"v3","$policy":{"read":["owner"]}}"#[..],
-    ] {
-        assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, StatusCode::NO_CONTENT);
+    ].into_iter().enumerate() {
+        assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
     }
     st.event_bus.publish("rooms/cur", "secret-note", "{\"msg\":\"alice-private-payload\"}");
     let (hist, _rx) = st.event_bus.subscribe("rooms/cur", 0);
@@ -4458,7 +4458,7 @@ async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it
         .body(Body::empty())
         .unwrap();
     assert!(send(&st, del).await.0.is_success());
-    assert_eq!(put_json_as(&st, "/v1/rooms/cur", &mallory, br#"{"k":"mine"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rooms/cur", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
     let text = sse_replay_as(&st, "/v1/rooms/cur", &mallory, Some(&inside.to_string()), "onCreate").await;
     assert!(text.contains("event: onCreate"), "mallory sees her own onCreate: {text:?}");
     for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
@@ -4475,7 +4475,7 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
     // Control: 300 events overflow the 256-event ring; a resume from seq 1 is told what was evicted.
-    assert_eq!(put_json_as(&st, "/v1/rooms/ctl", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rooms/ctl", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
     for i in 0..300 {
         st.event_bus.publish("rooms/ctl", "n", &format!("{{\"i\":{i}}}"));
     }
@@ -4485,7 +4485,7 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     // Same eviction on alice's old incarnation, then delete + mallory re-creates.
     assert_eq!(
         put_json_as(&st, "/v1/rooms/gp", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let first = st.event_bus.publish("rooms/gp", "n", "{\"i\":-1}");
     for i in 0..300 {
@@ -4498,7 +4498,7 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
         .body(Body::empty())
         .unwrap();
     assert!(send(&st, del).await.0.is_success());
-    assert_eq!(put_json_as(&st, "/v1/rooms/gp", &mallory, br#"{"k":"mine"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rooms/gp", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
     let first_cursor = first.seq.to_string();
     for cursor in [first_cursor.as_str(), "1"] {
         let text = sse_replay_as(&st, "/v1/rooms/gp", &mallory, Some(cursor), "onCreate").await;
@@ -4518,7 +4518,7 @@ async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await,
@@ -4540,7 +4540,7 @@ async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
     assert!(send(&st, del).await.0.is_success());
     assert_eq!(
         put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (all, _rx) = st.event_bus.subscribe("rooms/keep", 0);
     let create_seq = all.iter().rev().find(|e| e.name == "onCreate").expect("new onCreate").seq;
@@ -25175,7 +25175,7 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
     Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
     let (alice, _bob) = alice_bob();
     let uri = "/v1/rooms/r983";
-    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
     bus.set_transport(Arc::new(Failing));
     let r = send(&st, raw_req("DELETE", uri, Some(&alice), "", b"", &[])).await;
     assert_eq!(status_of(&r), StatusCode::SERVICE_UNAVAILABLE, "{}", body_str(&r));

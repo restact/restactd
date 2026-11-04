@@ -331,7 +331,7 @@ curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: applic
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v2\",\"\$policy\":$PGPOL}" "$A/v1/rooms983/r1" -o /dev/null
 c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms983/r1"); [ "$c" = 204 ] || bad "983: alice's delete returned HTTP $c"
 poll_eq 404 code_of -H "Authorization: Bearer $ALICE" "$B/v1/rooms983/r1" || bad "983: the delete is not visible on B (last HTTP '$POLL_GOT')"
-c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$B/v1/rooms983/r1"); [ "$c" = 204 ] || bad "983: mallory's re-create returned HTTP $c"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$B/v1/rooms983/r1"); [ "$c" = 201 ] || bad "983: mallory's re-create returned HTTP $c"
 for cur in none 0; do
   if [ "$cur" = none ]; then o983=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' "$B/v1/rooms983/r1" 2>/dev/null || true)
   else o983=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms983/r1" 2>/dev/null || true); fi
