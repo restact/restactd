@@ -27,6 +27,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - restactd is licensed under Apache-2.0, and contributions need a Developer Certificate of Origin sign-off.
 - U+0000 is refused on every write, on every store (ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. All three stores refuse it the same way. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
 
+### Fixed
+
+- A lifecycle hook runs the definition its owner, pause state, delegation, read check, quota and fuel were checked against, and an invocation runs the definition whose kind and fuel limit were checked. A definition deployed after that lookup takes effect on the next call or write (a hook then runs under its own owner).
+
 ### Compatibility
 
 - The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.

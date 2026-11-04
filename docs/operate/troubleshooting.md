@@ -136,6 +136,8 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 
 The `Host` header names something not in `RESTACT_ALLOWED_HOSTS`. Add the name clients use, including the public name behind a proxy, and make the proxy forward the original `Host`. `/healthz` and `/readyz` are exempt.
 
+Turn on [authentication](../configuration.md#authentication--authorization) first. The allowlist stops DNS rebinding, not other machines: a caller that sends `Host: localhost` passes it.
+
 ### `401` on every write after enabling auth
 
 ```json

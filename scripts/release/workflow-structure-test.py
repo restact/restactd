@@ -554,7 +554,7 @@ def exec_pins_step(d, stub):
         files[f'assets/restact-v1.0.0-{x}.tar.gz'] = body
         lines += f'{hashlib.sha256(body).hexdigest()}  restact-v1.0.0-{x}.tar.gz\n'
     files['assets/checksums.txt'] = lines
-    return _exec_run(steps(d['jobs']['verify'])[i]['run'], files, {'VERSION': '1.0.0', 'STUB': stub})
+    return _exec_run(steps(d['jobs']['verify'])[i]['run'], files, {'VERSION': '1.0.0', 'STUB': stub, 'GITHUB_SHA': '0' * 40})
 
 
 def exec_digest_step(d, slim, full):
