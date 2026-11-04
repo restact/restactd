@@ -323,27 +323,43 @@ if grep -aq "^event: onCreate" "$SSEF" && grep -aq "^event: onChange" "$SSEF"; t
   ok "cross-node SSE on B: replayed onCreate + live onChange from A ($nev event line(s))"
 else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $nev line(s): $(grep -a '^event:' "$SSEF" | tr '\n' ' ')"; fi
 
+# 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
+# every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
+# before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
+# paths too, cross-node. Probes alice's live op from test 4 and an anonymous-OWNED row seeded
+# straight into the table (what a pre-auth database or a no-auth peer node would hold), so the
+# list and GET gates, not an empty table, are what keep it from anonymous callers.
+if [ -n "$opid" ]; then
+  anon_seed="op-0-anonseed"
+  pg_sql "INSERT INTO operations (id, owner, done, result, created_at) VALUES ('$anon_seed','anonymous',true,'leak'::bytea,extract(epoch from now())::bigint)" >/dev/null
+  seeded=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$seeded" = "1" ] && ok "seeded one anonymous-owned operation row" || bad "seeding the anonymous operation row: count=$seeded (want 1)"
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty (alice's op and the anonymous-owned row both withheld)" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
+  ag=$(code_of "$B/operations/$opid")
+  [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
+  ags=$(code_of "$B/operations/$anon_seed")
+  [ "$ags" = "404" ] && ok "anonymous op_get on B of the anonymous-owned row -> 404" || bad "anonymous op_get of the anonymous-owned row: $ags (want 404)"
+  adr=$(code_of -X DELETE "$B/operations/$opid"); adf=$(code_of -X DELETE "$B/operations/op-9999-nope"); ads=$(code_of -X DELETE "$B/operations/$anon_seed")
+  { [ "$adr" = "401" ] && [ "$adf" = "401" ] && [ "$ads" = "401" ]; } && ok "anonymous op_cancel on B -> 401 for a real, a made-up and the anonymous-owned id" || bad "anonymous op_cancel on B: real=$adr made-up=$adf anon-owned=$ads (want 401 x3)"
+  # An anonymous respond-async runs sync (200, no Location) and creates no shared-store operation.
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' \
+    "$A/v1/modules?verb=anonops:run&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "deploy anonops:run on A ($c)" || bad "deploy anonops:run: HTTP $c (want 201)"
+  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" --data-binary x "$A/v1/anonops:run" | tr -d '\r')
+  case "$(printf '%s' "$anon_h" | head -1)" in *" 200"*) ok "anonymous respond-async on A runs sync (200)";; *) bad "anonymous respond-async on A wanted 200, got: $(printf '%s' "$anon_h" | head -1)";; esac
+  printf '%s' "$anon_h" | grep -qi '^location:' && bad "anonymous respond-async on A returned a Location" || ok "anonymous respond-async on A has no Location"
+  n=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$n" = "1" ] && ok "the operations table holds only the seeded anonymous row (respond-async created none)" || bad "anonymous operation rows: $n (want 1, the seeded one)"
+  pg_sql "DELETE FROM operations WHERE id='$anon_seed'" >/dev/null
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
+fi
+
 # 6. Async op LIST + CANCEL cross-node (review E): reuse the op started on A in test 4.
 # op_list on B is owner-scoped (alice sees the op, bob doesn't); op_cancel on B routes to
 # the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
 # in-process owner-scoping unit tests, which only the integration suite can exercise.
-# 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
-# every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
-# before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
-# paths too, cross-node. Runs against alice's live op from test 4.
-if [ -n "$opid" ]; then
-  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
-  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
-  ag=$(code_of "$B/operations/$opid")
-  [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
-  adr=$(code_of -X DELETE "$B/operations/$opid"); adf=$(code_of -X DELETE "$B/operations/op-9999-nope")
-  { [ "$adr" = "401" ] && [ "$adf" = "401" ]; } && ok "anonymous op_cancel on B -> 401 for a real and a made-up id" || bad "anonymous op_cancel on B: real=$adr made-up=$adf (want 401/401)"
-  # An anonymous respond-async must not create a shared-store operation (never 202, no Location).
-  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" "$A/v1/counters/anon:increment" | tr -d '\r')
-  printf '%s' "$anon_h" | head -1 | grep -q ' 202' && bad "anonymous respond-async on A was accepted (202): an anonymous operation exists" || ok "anonymous respond-async on A is not accepted as an async operation"
-  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
-  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
-fi
 if [ -n "$opid" ]; then
   la=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('operations',[]) if o.get('name','').endswith('$opid')))" 2>/dev/null || echo 0)
   lb=$(curl -sf -m 10 -H "Authorization: Bearer $BOB" "$B/operations" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('operations',[])))" 2>/dev/null || echo 0)

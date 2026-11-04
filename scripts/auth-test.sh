@@ -665,7 +665,9 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
   env RESTACT_DATA_DIR="$OPEN" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  local up=0
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
+  [ "$up" = 1 ] || { echo "open host did not start for the anonymous-operations block; see $LOG"; exit 2; }
   code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=anonops:run&exec=public&$WALL"
   code "[$lbl] open: anonymous respond-async -> 202" 202 -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run"
   stop_host; rm -rf "$OPEN"
