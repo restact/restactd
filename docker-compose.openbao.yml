@@ -84,6 +84,9 @@ services:
       RESTACT_SECRETS_MOUNT: "ws/{ws}/secrets/{name}"
       RESTACT_SECRETS_TOKEN_FILE: /shared/token
       RESTACT_BIND: 0.0.0.0:8080
+      # This demo runs with no authentication, and the host refuses a non-loopback bind with
+      # none unless this is set. Set RESTACT_JWT_SECRET instead to demo an authenticated host.
+      RESTACT_ALLOW_UNAUTHENTICATED_BIND: "1"
     ports:
       - "8080:8080"
     volumes:

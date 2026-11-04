@@ -1406,9 +1406,29 @@ async fn serve(
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding");
     }
     let bind_setting = bind_setting();
+    // restactd#998: the opt-out from the unauthenticated-bind refusal; a bad value refuses boot.
+    let allow_unauthenticated_bind = match env_switch(origin_guard::ALLOW_UNAUTHENTICATED_BIND) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
+            std::process::exit(1);
+        }
+        // Early, by presence: with none of these set there is no authentication. A set value that
+        // cannot authenticate (a short secret, a partial OIDC set) refuses boot on its own below,
+        // with its own message; the authoritative check, on the parsed settings, follows the bind.
+        let auth_set = policy::auth_configured(
+            env_opt("RESTACT_JWT_SECRET").is_some(),
+            ["RESTACT_OIDC_ISSUER", "RESTACT_OIDC_JWKS_URL", "RESTACT_OIDC_AUDIENCE"].iter().any(|k| env_opt(k).is_some()),
+            env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some(),
+        );
+        if origin_guard::unauthenticated_bind_refused(&sa, auth_set, allow_unauthenticated_bind) {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&bind_setting));
             std::process::exit(1);
         }
     }
@@ -2083,6 +2103,7 @@ async fn serve(
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
     let state_host_configured = state.host_allowlist.is_configured();
+    let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
@@ -2210,6 +2231,14 @@ async fn serve(
     if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
+    }
+    // restactd#998, authoritative: the address bound and the authentication the host parsed.
+    if origin_guard::unauthenticated_bind_refused(&listener.local_addr()?, state_auth_configured, allow_unauthenticated_bind) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&addr));
+        std::process::exit(1);
+    }
+    if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_auth_configured {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_warning(&listener.local_addr()?));
     }
     // Report the address the OS ACTUALLY bound, via
     // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
