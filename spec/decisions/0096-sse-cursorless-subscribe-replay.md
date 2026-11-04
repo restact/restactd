@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0096 — A cursorless SSE subscribe: say what the server may do
 
-Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md) (proposed): a replay never crosses an object deletion.
+Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a replay never crosses an object deletion.
 
 - Feature token: `event-subscriptions` (unchanged; a wording clarification, not new behavior)
 

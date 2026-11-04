@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [39, 50, 96]
 summary: >-
   SSE replay keeps only the object's current incarnation: it never crosses the last onCreate/onDelete
@@ -9,9 +9,9 @@ summary: >-
 ---
 # ADR-0143 — SSE replay stops at a deletion (restactd#983)
 
-Proposed 2026-11-04. Amends ADR-0050 (the best-effort publish rule, for the deletion boundary only),
-ADR-0096 (what a replay contains) and ADR-0039 (when onDelete is recorded). Needs a maintainer's
-approval before merge. No feature token. **No `wit/` change.**
+Proposed 2026-11-04; accepted 2026-11-04 by Chris Byrd. Amends ADR-0050 (the best-effort publish
+rule, for the deletion boundary only), ADR-0096 (what a replay contains) and ADR-0039 (when onDelete
+is recorded). No feature token. **No `wit/` change.**
 
 ## Context
 
