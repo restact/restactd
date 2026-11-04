@@ -92,6 +92,9 @@ mod page_token;
 mod preconditions;
 #[cfg(test)]
 mod install_layout_tests;
+/// restact#976: WASI sleeps and polls end at the verb's wall limit.
+#[cfg(test)]
+mod wasi_wall_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
