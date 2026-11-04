@@ -174,13 +174,53 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
-/// The most body bytes `DiscoveryHttpFailure` keeps: enough for any real problem document,
-/// small enough that a proxy's error page cannot balloon an error.
-const DISCOVERY_FAILURE_BODY_CAP: usize = 64 * 1024;
+/// The most body bytes read from any non-success answer: enough for any real problem
+/// document, small enough that a proxy's error page cannot balloon an error.
+pub(crate) const PROBLEM_BODY_CAP: usize = 64 * 1024;
+
+/// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
+/// the demo verbs, the site and both runners served when measured.
+pub(crate) const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
+
+/// Read a response body, stopping once `cap` bytes are held; the rest of the stream is never
+/// read, so a host that streams forever (or never closes) cannot make the client buffer or
+/// wait without bound. Returns the bytes (exactly `cap` when cut) and whether any were left
+/// unread in the last chunk. A body of exactly `cap` bytes stops there with `false`; callers
+/// that must tell "fits" from "over" ask for `cap + 1`.
+async fn read_capped(
+    response: &mut reqwest::Response,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < cap {
+        let Some(chunk) = response.chunk().await? else { break };
+        let room = cap - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
+/// A discovery document longer than `DISCOVERY_BODY_CAP`.
+#[derive(Debug)]
+pub struct DiscoveryTooLarge {
+    pub cap: usize,
+}
+
+impl std::fmt::Display for DiscoveryTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery document exceeds {} bytes", self.cap)
+    }
+}
+
+impl std::error::Error for DiscoveryTooLarge {}
 
 /// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
 /// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
-/// a problem tool error. `body` is the raw response, capped at `DISCOVERY_FAILURE_BODY_CAP`
+/// a problem tool error. `body` is the raw response, capped at `PROBLEM_BODY_CAP`
 /// bytes so a problem document can be parsed whole; only the display text is cut to
 /// `SYNTHESIZED_DETAIL_LIMIT` characters.
 #[derive(Debug)]
@@ -327,19 +367,26 @@ impl HostClient {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
-            let body = bytes[..bytes.len().min(DISCOVERY_FAILURE_BODY_CAP)].to_vec();
+            let (body, _) = read_capped(&mut response, PROBLEM_BODY_CAP)
+                .await
+                .map_err(|err| self.classify(err))?;
             return Err(DiscoveryHttpFailure { status, content_type, body }.into());
+        }
+        let (bytes, _) = read_capped(&mut response, DISCOVERY_BODY_CAP + 1)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if bytes.len() > DISCOVERY_BODY_CAP {
+            return Err(DiscoveryTooLarge { cap: DISCOVERY_BODY_CAP }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
@@ -642,12 +689,12 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
-            bytes.extend_from_slice(&chunk);
-            if status.is_success() && bytes.len() > max_bytes {
-                return Ok(CodeReply::TooLarge { etag });
-            }
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let (bytes, _) = read_capped(&mut response, cap)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Ok(CodeReply::TooLarge { etag });
         }
         if !status.is_success() {
             return Ok(CodeReply::Problem(Problem::from_http(
@@ -727,7 +774,7 @@ impl HostClient {
             request = request.header("Idempotency-Key", key);
         }
 
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
@@ -739,7 +786,15 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        // A problem body is read bounded; a success body (verb output) is buffered whole.
+        let bytes = if status.is_success() {
+            response.bytes().await.map_err(|err| self.classify(err))?.to_vec()
+        } else {
+            read_capped(&mut response, PROBLEM_BODY_CAP)
+                .await
+                .map_err(|err| self.classify(err))?
+                .0
+        };
 
         if status.is_success() {
             // A 2xx body that isn't JSON is tolerated, not an error (draft doesn't
@@ -1111,17 +1166,12 @@ impl HostCall<'_> {
         {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let (bytes, _) = read_capped(&mut response, cap)
             .await
-            .map_err(|err| self.host.classify(err))?
-        {
-            // A problem body is small by contract; the cap guards the success body.
-            if status.is_success() && bytes.len() + chunk.len() > max_bytes {
-                return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
-            }
-            bytes.extend_from_slice(&chunk);
+            .map_err(|err| self.host.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
         if !status.is_success() {
             return Ok(BlobFetch::Problem(Problem::from_http(
@@ -1283,7 +1333,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
         // Over the cap: the kept bytes stop at the cap and the message stays short.
-        let huge = "x".repeat(DISCOVERY_FAILURE_BODY_CAP + 6 * 1024);
+        let huge = "x".repeat(PROBLEM_BODY_CAP + 6 * 1024);
         let (url, _handle) = mock_once(
             500,
             "content-type: text/plain\r\n",
@@ -1292,7 +1342,7 @@ mod tests {
         .await;
         let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
-        assert_eq!(failure.body.len(), DISCOVERY_FAILURE_BODY_CAP);
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
         assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
         assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
 
@@ -2014,7 +2064,7 @@ mod tests {
     // ---- #1062: bounded body reads --------------------------------------------------------
     //
     // For the implementer: the shared reader should cap problem bodies at a `PROBLEM_BODY_CAP`
-    // (64 KiB, replacing `DISCOVERY_FAILURE_BODY_CAP`) and discovery success at a
+    // (64 KiB, replacing `PROBLEM_BODY_CAP`) and discovery success at a
     // `DISCOVERY_BODY_CAP` (>= 8 MiB), failing with a typed `DiscoveryTooLarge { cap }`
     // ("discovery document exceeds N bytes"). These tests use the literal sizes so they compile
     // before those items exist.
