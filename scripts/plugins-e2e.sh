@@ -369,8 +369,8 @@ else
   else
     bad "sha mismatch: stdout is not empty, the binary may have run: $(cat "$BS_DIR/c2.out")"
   fi
-  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err"; then
-    ok "sha mismatch: stderr reports the mismatch"
+  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err" && grep -q 'not retried as a source build' "$BS_DIR/c2.err"; then
+    ok "sha mismatch: stderr reports the mismatch, and that it is not retried as a source build"
   else
     bad "sha mismatch: stderr does not report it: $(tail -n 3 "$BS_DIR/c2.err" | tr '\n' '|')"
   fi

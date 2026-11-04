@@ -217,8 +217,8 @@ features and runs against any compliant server.
   project's `restact` and `restactd token mint` commands, plus the plugins' `verify-discovery.sh`, preflight and installer scripts, against a live local host, plus (M5) an MCP phase that builds `restact` and
   drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
   MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
-  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
-  fallback); the pinned release tag/shas live in `restact-pins.env`, updated per the release ritual
+  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --locked --git`
+  fallback at the pinned commit); the pinned release tag, commit and shas live in `restact-pins.env`, updated per the release ritual
   in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,

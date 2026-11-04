@@ -114,7 +114,7 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 |---|---|
 | Service manifest | `GET /.well-known/restact` |
 | Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too; a verb with declared schemas has them once under `components.schemas`) |
-| Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
+| Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
 | Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |

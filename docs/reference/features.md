@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 45 tokens, and 46 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 49 tokens, and 50 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -30,6 +30,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 |---|---|---|---|
 | `composition` | A verb can call other verbs through the `compose` capability under a declared call graph and one shared budget. | **default** | [Compose verbs](../guides/composition.md) |
 | `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
+| `verb-not-deployed` | A route that resolves to no verb answers `404` with the code `verb-not-deployed`, and a verb that ran never passes that code on to its caller. | **default** | [HTTP API](../http-api.md) |
 | `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `query-input` | A function reads its input from `?input=` as well as the request body. | **default** | [HTTP API](../http-api.md) |
 | `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
@@ -71,11 +72,12 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `prop-matchers` | Object `$policy` records and property ACLs accept `prop:<name>`, which admits the subject named by the object's own property. A verb policy refuses `prop:` with `400`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `readers-matchers` | Verb policies accept `readers:<path>`, which admits whoever can read that object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `object-policy-inheritance` | A `$policy` marked `inherit: true` governs every object below it. | opt-in: `RESTACT_POLICY_INHERITANCE=1` | [Identity and authority](../concepts/identity-and-authority.md) |
+| `ancestor-creation-guard` | A write that would create an object is refused while an object at or below that path belongs to another principal. | opt-in: authentication configured, and either `RESTACT_OBJECT_BINDING` in a coupled mode (`strict`, the default under authentication, or `auto-create`) or `RESTACT_POLICY_INHERITANCE=1` | [Identity and authority](../concepts/identity-and-authority.md) |
 | `governed-creation` | A first write is refused unless a governing policy covers its path or the write carries its own `$policy`. | opt-in: `RESTACT_GOVERNED_CREATION=1`, which requires `RESTACT_POLICY_INHERITANCE=1` or the host refuses to start | [Identity and authority](../concepts/identity-and-authority.md) |
 | `caller-identity` | A verb can read its caller through the `identity` capability: subject, roles, scopes and claims. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `caller-groups` | `identity.groups()` returns the caller's groups. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `identity-invoker` | `identity.invoker()` returns the originator of an authority-switched call, for a verb deployed with `?invoker=1`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `path-scoped-tokens` | `POST /v1/tokens/sub` mints a short-lived read-only token limited to a path prefix. | opt-in: `RESTACT_JWT_SECRET` | [Add authentication](../guides/authentication.md) |
+| `path-scoped-tokens` | `POST /v1/tokens/sub` mints a short-lived read-only token limited to a path prefix. | opt-in: `RESTACT_JWT_SECRET`, with `RESTACT_SUB_TOKENS` not set to `off` | [Add authentication](../guides/authentication.md) |
 | `delegated-tokens` | A subject can grant another party bounded authority to act for it, with both identities visible. | opt-in: `RESTACT_JWT_SECRET`; `RESTACT_DELEGATION=off` turns it off | [Add authentication](../guides/authentication.md) |
 | `delegated-client-actors` | A grant's actor can be a client program redeemed through a loopback code-and-PKCE flow. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
 | `identity-actor` | `identity.actor()` returns the delegation actor that bounds the call. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
