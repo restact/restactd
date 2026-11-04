@@ -97,6 +97,62 @@ run "$BASE" HEAD; want "dependabot-named author with another email" 1
 fresh; add "bump foo" "$DB_N" "$DB_E"
 run "$BASE" HEAD; want "dependabot author without a sign-off" 1
 
+# 12. Only a Signed-off-by key counts (review 1, I-3).
+fresh; add "x"$'\n\nReviewed-by: Alice Author <alice@example.com>'
+run "$BASE" HEAD; want "a non-Signed-off-by trailer with the author's identity" 1
+
+# 13. The identity matches whole, not as a substring.
+fresh; add "x"$'\n\nSigned-off-by: Not Alice Author <alice@example.com>'
+run "$BASE" HEAD; want "sign-off name that merely contains the author's" 1
+fresh; add "x"$'\n\nSigned-off-by: Alice Author <alice@example.com.evil.test>'
+run "$BASE" HEAD; want "sign-off email that merely starts with the author's" 1
+
+# 14. Two-dot range: an unsigned commit on BASE after the fork point is not the PR's.
+fresh; add "side$SIGN"; side=$(g rev-parse HEAD)
+g reset -q --hard "$BASE"; add "base moved on, unsigned"; moved=$(g rev-parse HEAD)
+run "$moved" "$side"; want "base moved on past the fork point (two-dot range)" 0
+
+# 15. A commit reached through a merge is still checked (no --first-parent).
+fresh; add "unsigned side"; usha=$(g rev-parse HEAD)
+g reset -q --hard "$BASE"; add "main line$SIGN"
+g merge -q --no-edit --no-ff "$usha" >/dev/null 2>&1
+[ "$(g rev-list --merges "$BASE..HEAD" | wc -l)" -ge 1 ] || bad "fixture: merge commit was not created"
+run "$BASE" HEAD; want "unsigned commit merged in from a side branch" 1 "$(g rev-parse --short "$usha")"
+
+# 16. The Dependabot exemption needs the exact author, not its email alone.
+fresh; add "bump foo"$'\n\nSigned-off-by: dependabot[bot] <support@github.com>' "Someone Else" "$DB_E"
+run "$BASE" HEAD; want "dependabot noreply email under another name" 1
+
+# 17. .mailmap must not change whose sign-off is required: raw author == sign-off passes.
+fresh
+printf 'Canonical Name <canon@example.com> <alice@example.com>\n' > "$r/.mailmap"
+g add .mailmap; add "map$SIGN"; add "two$SIGN"
+run "$BASE" HEAD; want "a committed .mailmap remapping the author" 0
+
+# 18. A failing rev-list must not pass: delete a mid-range commit object.
+fresh; add "one$SIGN"; add "two$SIGN"; mid=$(g rev-parse HEAD); add "three$SIGN"
+mf="$r/.git/objects/${mid:0:2}/${mid:2}"
+if [ -f "$mf" ] && rm -f "$mf" && ! g rev-list --no-merges "$BASE..HEAD" >/dev/null 2>&1; then
+  run "$BASE" HEAD
+  if [ "$rc" != 0 ]; then ok "rev-list failure fails closed (rc $rc)"; else bad "rev-list failure passed: $out"; fi
+else
+  echo "skip rev-list failure fixture: could not provoke it deterministically"
+fi
+
+# 19. The fix hint names upstream/main, as CONTRIBUTING.md does, and never origin/main.
+fresh; add "unsigned"
+run "$BASE" HEAD; want "hint names upstream/main" 1 "upstream/main"
+printf '%s' "$out" | grep -q "origin/main" && bad "hint must not name origin/main: $out"
+
+# 20. A raw subject must not reach the log: no CR, no line that starts a workflow command.
+fresh; add "x"$'\r::error::boom'; csha=$(g rev-parse --short HEAD)
+run "$BASE" HEAD; want "subject with CR and ::" 1 "$csha"
+printf '%s' "$out" | grep -q $'\r' && bad "subject: output contains a raw CR"
+printf '%s\n' "$out" | grep -q '^::' && bad "subject: a line of output starts with ::"
+fresh; add "::add-mask::secret"
+run "$BASE" HEAD; want "subject starting with ::" 1
+printf '%s\n' "$out" | grep -q '^::' && bad "subject: a line of output starts with ::"
+
 # 10. Empty range.
 fresh; add "unsigned but outside the range"
 run HEAD HEAD; want "empty range" 0
