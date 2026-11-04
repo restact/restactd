@@ -164,7 +164,7 @@ fn a_legitimate_short_sleep_is_not_clamped() {
         rt.block_on(deploy(&st, &wasm, 4_000));
         invoke(&st, "sleep:50")
     });
-    assert_eq!(r.expect("a 50 ms sleep under a 2 s wall limit succeeds"), b"slept:50");
+    assert_eq!(r.expect("a 50 ms sleep under a 4 s wall limit succeeds"), b"slept:50");
     assert!(took >= Duration::from_millis(50), "the sleep did not actually sleep: {took:?}");
 }
 
