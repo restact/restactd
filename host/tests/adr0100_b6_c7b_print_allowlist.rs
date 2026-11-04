@@ -819,10 +819,55 @@ fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
 
 /// Sites of `family` not matched by any `allow` entry, plus every entry
 /// that does not match EXACTLY one site of that family.
-/// Collapse every run of whitespace to a single space, so a multi-line
-/// call's own source layout never matters to an equality check.
+/// Reduce a call's source text to its tokens, so rustfmt's layout never matters to an equality
+/// check: outside a string or char literal, whitespace is dropped (kept as one space only
+/// between two identifier characters) and a trailing comma before a closing delimiter is
+/// dropped. Inside a literal every byte is kept, so a changed message, a changed argument or
+/// changed spacing inside the message is still a difference.
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        // A trailing comma directly before `)`, `]` or `}` is layout (rustfmt adds and removes it).
+        if matches!(c, b')' | b']' | b'}') && out.last() == Some(&b',') {
+            out.pop();
+        }
+        if pending_space && out.last().is_some_and(|&p| is_ident_byte(p)) && is_ident_byte(c) {
+            out.push(b' ');
+        }
+        pending_space = false;
+        // A string literal, or a char literal holding a quote or an escape, is copied verbatim.
+        let lit_end = match c {
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                Some((j + 1).min(b.len()))
+            }
+            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                let mut j = i + 2;
+                while j < b.len() && b[j] != b'\'' {
+                    j += 1;
+                }
+                Some((j + 1).min(b.len()))
+            }
+            b'\'' if b.get(i + 2) == Some(&b'\'') => Some(i + 3),
+            _ => None,
+        };
+        let end = lit_end.unwrap_or(i + 1);
+        out.extend_from_slice(&b[i..end]);
+        i = end;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// (m-5) The two lists match differently. STDERR_ALLOWLIST
@@ -1139,6 +1184,22 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
     };
     let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);
     assert_eq!(offenders2.len(), 1, "a call with a new argument must be an offender, not silently matched: {offenders2:?}");
+}
+
+#[test]
+fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_arguments() {
+    let entry = "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
+    let formatted = r#"println!("accessor dispatch: {}", if on { "on" } else { "off" })"#;
+    assert_eq!(normalize_ws(entry), normalize_ws(formatted), "layout alone must not matter");
+    for changed in [
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "off" }, secret)"#,
+        r#"println!("accessor  dispatch: {}", if on { "on" } else { "off" })"#,
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "of f" })"#,
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "off" }) ; x"#,
+        r#"println!("accessor dispatch: {}", ifon { "on" } else { "off" })"#,
+    ] {
+        assert_ne!(normalize_ws(entry), normalize_ws(changed), "a real change must still differ: {changed}");
+    }
 }
 
 /// restact#478: clap must never print by itself (its `.exit()`, `.print()`, `parse()` and
