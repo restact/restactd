@@ -5723,6 +5723,19 @@ mod tests {
         assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
+    /// restact#1045: a connection that sends nothing is not a request, so it must not consume
+    /// the listener's single serve. (Pins existing behaviour.)
+    #[test]
+    fn an_empty_connection_does_not_consume_the_listeners_serve() {
+        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+        drop(std::net::TcpStream::connect(listener.addr).expect("open a bare connection"));
+        let (st, cfg) = loopback_call(listener.port);
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        let resp = dispatch(&st, &cfg, &alice(), &r).expect("the real request is still served");
+        assert_eq!(resp.status, 200);
+        assert_eq!(listener.requests().len(), 1, "only the real request is recorded");
+    }
+
     #[test]
     fn a_refused_connection_is_labelled_connection_failed() {
         let port = {

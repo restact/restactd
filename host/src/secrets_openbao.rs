@@ -616,6 +616,39 @@ mod tests {
         assert!(!msg.contains("SENTINELF"), "fragment leaked: {msg:?}");
     }
 
+    /// restact#1045: the test agents in this module must go direct. ureq 3 reads `*_PROXY` by
+    /// default, so a variable another test sets would route them through it. `test_agent()` is
+    /// the shared no-proxy agent the module's tests build their calls with.
+    #[test]
+    fn the_test_agent_ignores_proxy_environment_variables() {
+        static ENV: Mutex<()> = Mutex::new(());
+        const KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let base = start_mock_server();
+        let _restore = Restore(KEYS.iter().map(|k| (*k, std::env::var_os(k))).collect());
+        for k in KEYS {
+            std::env::set_var(k, "http://127.0.0.1:1");
+        }
+        let agent = test_agent();
+        let resp = agent
+            .get(&format!("{base}/v1/auth/token/lookup-self"))
+            .header("X-Vault-Token", MOCK_TOKEN)
+            .call()
+            .expect("the test agent must reach the local mock directly, not via a dead proxy");
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
     // --- pure parsing: URL + RFC3339 -----------------------------------------
 
     #[test]

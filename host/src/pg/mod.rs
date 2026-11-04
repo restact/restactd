@@ -812,6 +812,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// restact#1045: `connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret` removes
+    /// the opt-out, so it must put back what it found.
+    #[test]
+    fn the_connect_audit_test_restores_the_plaintext_optout() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "sentinel-1045");
+        // ENV_LOCK is not reentrant: release it around the call under test.
+        drop(_g);
+        connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret();
+        assert_eq!(
+            std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT").as_deref(),
+            Some(std::ffi::OsStr::new("sentinel-1045")),
+            "the audit test left RESTACT_PG_ALLOW_PLAINTEXT removed"
+        );
+    }
+
+    /// restact#1045: a panic in one ENV_LOCK holder must not cascade into the audit test.
+    #[test]
+    fn the_connect_audit_test_recovers_a_poisoned_env_lock() {
+        let _restore = PlaintextEnvRestore::capture();
+        let _ = std::thread::spawn(|| {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("poison ENV_LOCK on purpose (restact#1045)");
+        })
+        .join();
+        assert!(ENV_LOCK.is_poisoned(), "the setup must poison the lock");
+        let outcome = std::panic::catch_unwind(connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret);
+        ENV_LOCK.clear_poison();
+        assert!(outcome.is_ok(), "the audit test panicked on a poisoned ENV_LOCK");
+    }
+
     #[test]
     fn connect_options_default_require_then_optout_prefer() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

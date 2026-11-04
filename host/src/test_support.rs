@@ -99,4 +99,42 @@ mod tests {
         assert!(envs.iter().any(|(k, v)| *k == "RESTACT_PG_ALLOW_PLAINTEXT" && v.is_none()));
         assert!(envs.iter().all(|(k, _)| !FORWARD.iter().any(|f| *k == *f)));
     }
+
+    // --- restact#1045 gap 1: a port reservation that stays bound -------------------------------
+
+    #[test]
+    fn a_held_port_reservation_refuses_a_second_bind_on_the_same_addr() {
+        let reserved = ReservedPort::bind();
+        let addr = reserved.addr();
+        assert!(
+            std::net::TcpListener::bind(addr).is_err(),
+            "{addr} must stay bound while the reservation is held"
+        );
+    }
+
+    #[test]
+    fn a_port_reservation_is_the_exact_ipv4_loopback_addr() {
+        let reserved = ReservedPort::bind();
+        let addr = reserved.addr();
+        assert_eq!(addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0, "the OS-assigned port, not the 0 request");
+    }
+
+    #[test]
+    fn two_live_port_reservations_never_share_a_port() {
+        let a = ReservedPort::bind();
+        let b = ReservedPort::bind();
+        assert_ne!(a.addr().port(), b.addr().port());
+    }
+
+    #[test]
+    fn dropping_a_port_reservation_frees_the_addr() {
+        let addr = {
+            let reserved = ReservedPort::bind();
+            reserved.addr()
+        };
+        // The port is free again once the reservation is gone (a refused-connection test
+        // drops it deliberately and dials this exact addr).
+        std::net::TcpListener::bind(addr).expect("the port is free after the reservation drops");
+    }
 }
