@@ -14397,7 +14397,14 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(status_only(&st, anon).await, StatusCode::UNAUTHORIZED);
+    let (anon_status, _, anon_body) = send(&st, anon).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+    // restact#974: every 401 carries the one registered code, `unauthorized`.
+    let anon_body = String::from_utf8_lossy(&anon_body);
+    assert!(
+        anon_body.contains("\"restact_code\":\"unauthorized\""),
+        "{anon_body}"
+    );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let authed = Request::builder()
         .method("GET")
