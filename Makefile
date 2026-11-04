@@ -588,13 +588,17 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 	bash scripts/ci/image-structure.sh $(IMAGE_CHECK_REF)
 	bash scripts/ci/image-boot-smoke.sh $(IMAGE_CHECK_REF)
 
+# The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
+# docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
+DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
+
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
 docker-run-d: ## Run the image detached, with the built-in site and no authentication
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

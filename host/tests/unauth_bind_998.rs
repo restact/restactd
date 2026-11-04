@@ -4,13 +4,15 @@
 //!
 //! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case, so the older refusal for a
 //! non-loopback bind without an allowlist never fires first. Every case binds port 0, so no case
-//! needs a fixed port. Run with `cargo test -p restactd --test unauth_bind_998`.
+//! needs a fixed port. An IP literal is refused by the early check, before bootstrap; a host name
+//! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test unauth_bind_998`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
 use std::io::Read;
+use std::net::ToSocketAddrs;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,24 +61,14 @@ enum Backend {
     Process,
 }
 
-/// Start restactd with `env` on top of a scrubbed environment: no inherited bind, allowlist,
-/// isolation, store or authentication setting reaches it.
+/// Start restactd with `env` on top of a scrubbed environment: no RESTACT_*/OTEL_* variable from
+/// the surrounding shell reaches it.
 fn spawn(backend: Backend, env: &[(&str, &str)]) -> Proc {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
-    for v in [
-        "RESTACT_DATA_DIR",
-        "RESTACT_DATABASE_URL",
-        "RESTACT_ISOLATION",
-        "RESTACT_BIND",
-        "RESTACT_ALLOWED_HOSTS",
-        "RESTACT_JWT_SECRET",
-        "RESTACT_OIDC_ISSUER",
-        "RESTACT_OIDC_JWKS_URL",
-        "RESTACT_OIDC_AUDIENCE",
-        "RESTACT_TRUSTED_IDENTITY_HEADER",
-        OVERRIDE,
-    ] {
-        c.env_remove(v);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("RESTACT_") || k.starts_with("OTEL_") {
+            c.env_remove(k);
+        }
     }
     let data = match backend {
         Backend::InProcess => None,
@@ -191,6 +183,14 @@ fn authentication_on_boots_a_non_loopback_bind_without_the_override() {
         let mut trusted = open("0.0.0.0:0");
         trusted.push(("RESTACT_TRUSTED_IDENTITY_HEADER", "X-Restact-User"));
         serves(b, &trusted, "a trusted identity header");
+
+        let mut oidc = open("0.0.0.0:0");
+        oidc.extend([
+            ("RESTACT_OIDC_ISSUER", "http://127.0.0.1:9"),
+            ("RESTACT_OIDC_JWKS_URL", "http://127.0.0.1:9/jwks"),
+            ("RESTACT_OIDC_AUDIENCE", "unauth-bind-998"),
+        ]);
+        serves(b, &oidc, "an OIDC set");
     }
 }
 
@@ -211,4 +211,42 @@ fn a_partial_oidc_set_gets_its_own_refusal_not_the_override() {
     let err = refused(Backend::InProcess, &env, "a partial OIDC set");
     assert!(err.contains("missing RESTACT_OIDC_ISSUER"), "the OIDC refusal must win\nstderr: {err}");
     assert!(!err.contains(OVERRIDE), "a partial OIDC set is a configuration error, not an unauthenticated bind\nstderr: {err}");
+}
+
+#[test]
+fn an_empty_jwt_secret_gets_its_own_refusal_not_the_override() {
+    // Compose turns an unset `${RESTACT_JWT_SECRET}` into an empty value.
+    let mut env = open("0.0.0.0:0");
+    env.push(("RESTACT_JWT_SECRET", ""));
+    let err = refused(Backend::InProcess, &env, "an empty JWT secret");
+    assert!(err.contains("RESTACT_JWT_SECRET"), "{err}");
+    assert!(!err.contains(OVERRIDE), "an empty secret is a configuration error, not an unauthenticated bind\nstderr: {err}");
+}
+
+/// This machine's host name, when it resolves to exactly one address and that address is not
+/// loopback. A name that resolves to several is refused for its own reason (restact#555).
+fn single_non_loopback_hostname() -> Option<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?.trim().to_string();
+    let addrs: Vec<_> = (name.as_str(), 0).to_socket_addrs().ok()?.collect();
+    match addrs.as_slice() {
+        [a] if !a.ip().to_canonical().is_loopback() => Some(name),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_host_name_bind_is_refused_after_the_bind() {
+    let Some(name) = single_non_loopback_hostname() else {
+        eprintln!("skipped: this machine's host name does not resolve to exactly one non-loopback address");
+        return;
+    };
+    let bind = format!("{name}:0");
+    for b in BACKENDS {
+        let env = [("RESTACT_BIND", bind.as_str()), ("RESTACT_ALLOWED_HOSTS", "localhost")];
+        let err = refused(b, &env, &format!("{bind} with no authentication"));
+        assert!(err.contains(OVERRIDE), "{b:?} {bind}: {err}");
+        let mut ok = env.to_vec();
+        ok.push(("RESTACT_JWT_SECRET", SECRET));
+        serves(b, &ok, &format!("{bind} with a JWT secret"));
+    }
 }

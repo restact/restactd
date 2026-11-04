@@ -96,8 +96,9 @@ send no `Origin`.
   the bind, on the authentication the host parsed. Starting on the switch prints a boot warning. A
   switch value that is not a boolean is a boot error.
 - The image does not set the switch, so an image run with no authentication refuses to start until
-  the operator sets `RESTACT_JWT_SECRET` or passes the switch. `make docker-run`, `make docker-run-d`
-  and the compose demos, which run anonymous-open by design, pass it explicitly.
+  the operator sets `RESTACT_JWT_SECRET` or passes the switch. The compose demos, which run
+  anonymous-open by design, pass it explicitly. `make docker-run` and `make docker-run-d` pass it
+  only while `PORT` publishes on loopback, so `PORT=0.0.0.0:8080` is refused rather than exposed.
 
 **D3 — One cross-origin check for unsafe methods and `/mcp`.**
 

@@ -12,7 +12,9 @@
 #   (4) the #215(b) exploit: a cross-site unsafe request carrying the identity header a
 #       cookie-session proxy would forward is refused, same-origin passes.
 # Then the boot cells (one backend): a non-loopback bind without RESTACT_ALLOWED_HOSTS is
-# fatal within 15 s and never listens; with the list it boots; a bad list entry is fatal;
+# fatal within 15 s and never listens, and so is one with the list but no authentication
+# (restactd#998); with the list and a JWT secret it boots, and with the list and
+# RESTACT_ALLOW_UNAUTHENTICATED_BIND it boots with a warning; a bad list entry is fatal;
 # a lone `*` boots with a warning.
 set -u
 
@@ -108,7 +110,8 @@ done
 boot_fail() {  # $1 desc, $2 stderr needle, env assignments...
   local d="$1" needle="$2"; shift 2
   local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-transport-boot.XXXXXX")"
-  env -u RESTACT_ALLOWED_HOSTS -u RESTACT_CORS_ALLOW_ORIGIN RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
+  env -u RESTACT_ALLOWED_HOSTS -u RESTACT_CORS_ALLOW_ORIGIN -u RESTACT_JWT_SECRET -u RESTACT_OIDC_ISSUER \
+    -u RESTACT_TRUSTED_IDENTITY_HEADER -u RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
   local pid=$! t=0 listened=
   while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 150 ]; do
     [ -n "$(test_host_listeners "$PORT")" ] && listened=1
@@ -135,6 +138,8 @@ stop_host
 
 start_host RESTACT_BIND=0.0.0.0:$PORT RESTACT_ALLOWED_HOSTS=localhost RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 && {
   code "non-loopback bind with no authentication and the opt-out boots; localhost -> 200" 200 "$B/v1"
+  grep -q 'RESTACT_ALLOW_UNAUTHENTICATED_BIND is set and no authentication is configured' "$LOG" \
+    && ok "...and warns at boot" || bad "...and warns at boot: $(tail -3 "$LOG")"
 }
 stop_host
 

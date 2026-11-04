@@ -1419,14 +1419,11 @@ async fn serve(
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
             std::process::exit(1);
         }
-        // Early, by presence: with none of these set there is no authentication. A set value that
-        // cannot authenticate (a short secret, a partial OIDC set) refuses boot on its own below,
-        // with its own message; the authoritative check, on the parsed settings, follows the bind.
-        let auth_set = policy::auth_configured(
-            env_opt("RESTACT_JWT_SECRET").is_some(),
-            ["RESTACT_OIDC_ISSUER", "RESTACT_OIDC_JWKS_URL", "RESTACT_OIDC_AUDIENCE"].iter().any(|k| env_opt(k).is_some()),
-            env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some(),
-        );
+        // Early, by presence, over the variables the authentication parsers read: with none of them
+        // set at all there is no authentication. One set to anything (empty included) is an intent
+        // the parsers below either honour or refuse with their own message; the authoritative
+        // check, on the parsed settings, follows the bind.
+        let auth_set = AUTH_ENV.iter().any(|k| std::env::var_os(k).is_some());
         if origin_guard::unauthenticated_bind_refused(&sa, auth_set, allow_unauthenticated_bind) {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&bind_setting));
             std::process::exit(1);
@@ -3009,6 +3006,22 @@ fn cors_layer(
 }
 
 /// Read an optional string env var, treating unset *or* empty as absent.
+/// restactd#998: every variable whose presence `check_auth_env` or `build_oidc_config` takes as an
+/// intent to configure authentication.
+const AUTH_ENV: [&str; 11] = [
+    "RESTACT_JWT_SECRET",
+    "RESTACT_TRUSTED_IDENTITY_HEADER",
+    "RESTACT_TRUSTED_ROLES_HEADER",
+    "RESTACT_TRUSTED_SCOPES_HEADER",
+    "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_OIDC_ISSUER",
+    "RESTACT_OIDC_JWKS_URL",
+    "RESTACT_OIDC_AUDIENCE",
+    "RESTACT_OIDC_JWT_HEADER",
+    "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_JWKS_TTL_SECS",
+];
+
 fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
 }
