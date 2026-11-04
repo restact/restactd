@@ -44,6 +44,8 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_CONFORMANCE_TIMING` | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
 
+The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it.
+
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
 
 | Variable | Subject |

@@ -6184,9 +6184,46 @@ fn wait_claim_after(c: &Client, owner_auth: &str, target: &str, since: u64, secs
 /// baseline too early and counted that finishing firing as a new one (the intermittent
 /// `AUTHZ/DELEG-REGISTRATION` and `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE` failures).
 const QUIESCE_SECS: u64 = 8;
-/// The quiet window in which an illegal firing would have to show: one 10 s schedule interval
-/// plus the longest invocation.
-const QUIET_WINDOW_SECS: u64 = 16;
+/// The longest single invocation a firing can still be running for (measured under process
+/// isolation: max 4.9 s, so 6 s with margin).
+const MAX_INVOCATION_SECS: u64 = 6;
+/// The schedule interval used when the server does not state its floor (its default, 10 s).
+const DEFAULT_SCHEDULE_INTERVAL_SECS: u64 = 10;
+/// The lowest interval the delegated-schedule checks register at, whatever floor the host allows.
+const MIN_SCHEDULE_INTERVAL_SECS: u64 = 2;
+
+/// The quiet window in which an illegal firing would have to show: one full schedule interval
+/// plus the longest invocation (16 s at the default 10 s interval).
+fn quiet_window_secs(interval: u64) -> u64 {
+    interval + MAX_INVOCATION_SECS
+}
+
+/// Read the floor out of the problem detail a below-floor registration gets
+/// ("intervalSeconds=1 is below the server floor N").
+fn floor_from_detail(body: &str) -> Option<u64> {
+    let detail = serde_json::from_str::<serde_json::Value>(body).ok()?["detail"].as_str()?.to_string();
+    let tail = detail.split("server floor").nth(1)?;
+    tail.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The interval the delegated-schedule checks register at: the server's own minimum (read from
+/// the `400` that a 1 s registration of `target` gets with `hdrs`), never below
+/// [`MIN_SCHEDULE_INTERVAL_SECS`], else 10 s when the server does not state a floor. A host with
+/// the default floor therefore sees the 10 s schedules and 16 s quiet windows it always did.
+/// If the probe is accepted (a floor of 1 s or less) its schedule is deleted again.
+fn schedule_interval_secs(c: &Client, hdrs: &[(&str, &str)], target: &str) -> u64 {
+    let body = format!(r#"{{"target":"{target}","intervalSeconds":1}}"#);
+    let Ok(r) = c.anonymous().send("POST", "/v1/schedules", hdrs, Some(body.as_bytes())) else {
+        return DEFAULT_SCHEDULE_INTERVAL_SECS;
+    };
+    if r.status == 201 {
+        if let Some(id) = json_of(&r)["id"].as_str() {
+            let _ = c.anonymous().send("DELETE", &format!("/v1/schedules/{id}"), hdrs, None);
+        }
+        return MIN_SCHEDULE_INTERVAL_SECS;
+    }
+    floor_from_detail(&r.body).map_or(DEFAULT_SCHEDULE_INTERVAL_SECS, |f| f.max(MIN_SCHEDULE_INTERVAL_SECS))
+}
 
 /// Wait until every counter in `paths` has held still for [`QUIESCE_SECS`] (at most 60 s) and
 /// return the settled values. A firing claimed after the revoke is skipped by the host, so
@@ -6481,7 +6518,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // REGISTRATION: a subscription and a schedule registered under the grant fire while it is
     // live and are skipped once the grant is read-only (target is an action) and after DELETE.
-    // Timing: the schedule floor is 10 s, so this case takes about a minute.
+    // Timing: the schedule runs at the server's minimum interval (10 s by default, so about a minute
+    // and a half; 2 s under the harness) and each quiet window is that interval plus the longest invocation.
     if has_js && has_sched && has_subs {
         r.run("AUTHZ/DELEG-REGISTRATION", D, opt, |c| {
             let own = own_owner_auth("RESTACT_TOKEN_DELEG_REG", ah);
@@ -6493,7 +6531,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, ah, "dgrgb:onev", "action", "&exec=public", COUNT_SRC)?, 201)?;
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(br#"{"target":"dgrgs:tick","intervalSeconds":10}"#))?;
+                let interval = schedule_interval_secs(c, &hj, "dgrgs:tick");
+                let quiet = quiet_window_secs(interval);
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"dgrgs:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
                 let sub = any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgrg/topic","target":"dgrgb:onev"}"#))?;
                 status(&sub, 201)?;
@@ -6517,7 +6557,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     _ => unreachable!(),
                 };
                 bump(c, "2")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
                 if s2 != sn || b2 != bn {
                     return Err(format!(
@@ -6535,7 +6575,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     _ => unreachable!(),
                 };
                 bump(c, "3")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
                 if s2 != sn || b2 != bn {
                     return Err(format!("a registration fired after its grant was deleted: dgrgs {sn} -> {s2}, dgrgb {bn} -> {b2}"));
@@ -6560,7 +6600,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
-                status(&any(c).send("POST", "/v1/schedules", &hb, Some(br#"{"target":"dgds:act","intervalSeconds":10}"#))?, 201)?;
+                let interval = schedule_interval_secs(c, &hb, "dgds:act");
+                let quiet = quiet_window_secs(interval);
+                status(&any(c).send("POST", "/v1/schedules", &hb, Some(format!(r#"{{"target":"dgds:act","intervalSeconds":{interval}}}"#).as_bytes()))?, 201)?;
                 // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
                 if !wait_n(c, ah, "dgds", 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
@@ -6571,7 +6613,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 wait();
                 wait_claim_after(c, bh, "dgds:act", patched, 60)?;
                 let n1 = settled_counts(c, ah, &["dgds"])?[0];
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n1 {
                     return Err(format!("bob's schedule fired against a stamped action under a read-only grant: dgds {n1} -> {now}"));
@@ -6579,7 +6621,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Deleted: still skipped.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n1 {
                     return Err(format!("bob's schedule fired after the grant was deleted: dgds {n1} -> {now}"));
@@ -6591,7 +6633,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, "dgds")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n2 {
                     return Err(format!("bob's schedule resumed after the owner's re-save (it recorded the grant): dgds {n2} -> {now}"));
@@ -6876,14 +6918,15 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
             }
-            // A firing of a schedule registered under delegation (the schedule floor is 10 s).
+            // A firing of a schedule registered under delegation (at the server's own minimum interval).
             if has_sched {
                 let tick = format!("dgac{u}t");
                 put_obj_as(c, ah, &tick, r#"{"v":"1"}"#)?;
                 let src = r#"function invoke(i){ obj.set("seen", JSON.stringify({s: caller.subject() || null, a: caller.actor() || null})); return "ok"; }"#;
                 status(&deploy_kind(c, ah, &format!("{tick}:tick"), "action", "&exec=public", src.as_bytes())?, 201)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":10}}"#).as_bytes()))?;
+                let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"));
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
                 if !poll_body(c, ah, &tick, "seen", 30)? {
                     return Err("the schedule made under delegation never fired".into());
@@ -7030,7 +7073,23 @@ fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
-    use super::openapi_path_key;
+    use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
+
+    /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.
+    #[test]
+    fn default_interval_keeps_the_sixteen_second_window() {
+        assert_eq!(quiet_window_secs(10), 16);
+        assert_eq!(quiet_window_secs(2), 8);
+    }
+
+    #[test]
+    fn floor_is_read_from_the_problem_detail() {
+        let body = r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#;
+        assert_eq!(floor_from_detail(body), Some(10));
+        assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 2."}"#), Some(2));
+        assert_eq!(floor_from_detail(r#"{"detail":"target 'a:b' does not resolve to a deployed verb"}"#), None);
+        assert_eq!(floor_from_detail("not json"), None);
+    }
 
     /// The literal ids at the `call` sites in `src`. A first argument that is not a string
     /// literal panics: the guard could not see its id, so the call must be written with one.
