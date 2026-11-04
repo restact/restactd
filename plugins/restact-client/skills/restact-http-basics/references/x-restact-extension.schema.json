@@ -257,7 +257,7 @@
       "required": ["name", "kind"],
       "properties": {
         "name": {
-          "description": "The verb name. For an application verb this is an AIP-136 camelCase name (`^[a-z][A-Za-z0-9]*$`, not a reserved data-method name); for an accessor it is one of get/list/create/update/set/delete; for a lifecycle hook it begins with `on` (e.g. onCreate, onEnter). The applicable rule is selected by `role`.",
+          "description": "The verb name. For an application or view verb this is an AIP-136 camelCase name (`^[a-z][A-Za-z0-9]*$`, neither a reserved data-method name nor `on` followed by an uppercase letter); for an accessor it is one of get/list/create/update/set/delete; for a lifecycle hook it begins with `on` (e.g. onCreate, onEnter). The applicable rule is selected by `role`.",
           "type": "string",
           "minLength": 1
         },
@@ -346,7 +346,7 @@
       },
       "allOf": [
         {
-          "$comment": "Application verbs (the default when role is absent): AIP-136 camelCase name, never a reserved data-method name.",
+          "$comment": "Application verbs (the default when role is absent): AIP-136 camelCase name, never a reserved data-method name and never a reserved hook name (`on` followed by an uppercase letter; the core draft's reserved names).",
           "if": {
             "properties": { "role": { "const": "application" } }
           },
@@ -354,7 +354,12 @@
             "properties": {
               "name": {
                 "pattern": "^[a-z][A-Za-z0-9]*$",
-                "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
+                "not": {
+                  "anyOf": [
+                    { "enum": ["get", "list", "create", "update", "delete", "set"] },
+                    { "pattern": "^on[A-Z]" }
+                  ]
+                }
               }
             }
           }
@@ -369,7 +374,12 @@
             "properties": {
               "name": {
                 "pattern": "^[a-z][A-Za-z0-9]*$",
-                "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
+                "not": {
+                  "anyOf": [
+                    { "enum": ["get", "list", "create", "update", "delete", "set"] },
+                    { "pattern": "^on[A-Z]" }
+                  ]
+                }
               },
               "kind": { "const": "function" },
               "produces": { "const": "application/vnd.restact.ui+json" }
