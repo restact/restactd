@@ -9440,6 +9440,88 @@ async fn wasm_proposal_surface_is_pinned() {
     }
 }
 
+/// restact#1067: the cap the `invalid-component` detail's wasmtime error chain is held to
+/// (characters of the whole `detail`, prefix included). The implementation mirrors it.
+const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
+
+/// The `detail` member of an RFC 9457 problem body.
+fn refusal_detail(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    assert_eq!(v["restact_code"], "invalid-component", "{body}");
+    v["detail"].as_str().unwrap_or_else(|| panic!("no detail: {body}")).to_string()
+}
+
+/// No absolute filesystem path of this test's environment may leak into a detail.
+fn assert_no_host_paths(detail: &str, ctx: &str) {
+    let mut leaks = vec![env!("CARGO_MANIFEST_DIR").to_string(), std::env::temp_dir().display().to_string()];
+    for var in ["HOME", "CARGO_TARGET_DIR", "PWD"] {
+        if let Ok(v) = std::env::var(var) {
+            leaks.push(v);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        leaks.push(cwd.display().to_string());
+    }
+    for l in leaks.into_iter().filter(|l| l.len() > 1) {
+        assert!(!detail.contains(&l), "{ctx}: the detail leaks the host path {l}: {detail}");
+    }
+    assert!(!detail.contains("/home/") && !detail.contains("/tmp/"), "{ctx}: path-like text in the detail: {detail}");
+}
+
+/// restact#1067: a refusal for a rejected wasm feature names the feature, on every route that can
+/// produce `invalid-component` from a bad upload (POST /v1/modules, PUT /v1/<verb>/code). The
+/// rollback route replays bytes the host already accepted, so it cannot meet a refused feature.
+#[tokio::test]
+async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
+    let st = fresh_state();
+    // (probe, a substring wasmtime's validator chain carries for that proposal)
+    let probes: [(&str, &str, &str); 2] = [
+        ("exception-handling", "(core module (tag (param i32)))", "exception"),
+        ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+    ];
+    let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::link_at_deploy_tests::verb_component("")).await;
+    assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
+    for (name, extra, needle) in probes {
+        let bytes = crate::link_at_deploy_tests::verb_component(extra);
+        let (s, body) = upload(&st, "verb=dp:new&kind=function", Some("application/wasm"), &bytes).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} deploy: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "deploy/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "deploy/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("deploy/{name}"));
+
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/dp:ok/code")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(bytes.clone()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} PUT code: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "put-code/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "put-code/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("put-code/{name}"));
+    }
+}
+
+/// restact#1067: the detail is capped even when the error chain is long (wasmtime echoes an
+/// attacker-chosen 4 KiB import name into the chain: ~4.3 KB uncapped).
+#[tokio::test]
+async fn invalid_component_detail_is_capped() {
+    let st = fresh_state();
+    let label = "a".repeat(4096);
+    let extra = format!(r#"(import "[get]{label}" (func (result u32)))"#);
+    let bytes = crate::link_at_deploy_tests::verb_component(&extra);
+    let (s, body) = upload(&st, "verb=dp:cap&kind=function", Some("application/wasm"), &bytes).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let d = refusal_detail(&body);
+    assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "detail is {} chars", d.chars().count());
+    assert!(d.contains("failed to parse"), "a capped detail keeps the head of the chain: {d}");
+    assert_no_host_paths(&d, "cap");
+}
+
 #[tokio::test]
 async fn granted_memory_above_pool_slot_is_usable() {
     // A verb deployed with `?mem_mb=` above the pooling allocator's per-slot
