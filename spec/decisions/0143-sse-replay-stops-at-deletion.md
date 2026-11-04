@@ -18,7 +18,7 @@ approval before merge. No feature token. **No `wit/` change.**
 An object's events live on a topic named by its path. Delete the object, create another at the same
 path, and a cursorless or cursored subscribe replayed the first object's retained events to whoever
 could read the new one. The delete also published onDelete only after the lock was released, so a
-concurrent subscriber could replay an object that was already gone, and under PostgreSQL a failed
+re-creation could commit before the topic held any deletion boundary, and under PostgreSQL a failed
 `event_log` insert dropped the event silently (ADR-0050: no caller blocks on a publish).
 
 ## Decisions
