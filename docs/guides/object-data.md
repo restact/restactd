@@ -144,7 +144,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 {"objects":[{"path":"lib/n3","properties":2}]}
 ```
 
-The listing covers the whole store. To work on one subtree, use `obj.query` from a verb, below.
+To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). From inside a verb, use `obj.query`, below.
 
 ## Let a verb act on its object
 
