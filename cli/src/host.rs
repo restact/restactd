@@ -180,28 +180,27 @@ pub(crate) const PROBLEM_BODY_CAP: usize = 64 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
 /// the demo verbs, the site and both runners served when measured.
-pub(crate) const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
+pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
 
 /// Read a response body, stopping once `cap` bytes are held; the rest of the stream is never
 /// read, so a host that streams forever (or never closes) cannot make the client buffer or
-/// wait without bound. Returns the bytes (exactly `cap` when cut) and whether any were left
-/// unread in the last chunk. A body of exactly `cap` bytes stops there with `false`; callers
-/// that must tell "fits" from "over" ask for `cap + 1`.
+/// wait without bound. Returns at most `cap` bytes (exactly `cap` when the body is longer);
+/// callers that must tell "fits" from "over" ask for `cap + 1`.
 async fn read_capped(
     response: &mut reqwest::Response,
     cap: usize,
-) -> Result<(Vec<u8>, bool), reqwest::Error> {
+) -> Result<Vec<u8>, reqwest::Error> {
     let mut body: Vec<u8> = Vec::new();
     while body.len() < cap {
         let Some(chunk) = response.chunk().await? else { break };
         let room = cap - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
-            return Ok((body, true));
+            return Ok(body);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok((body, false))
+    Ok(body)
 }
 
 /// A discovery document longer than `DISCOVERY_BODY_CAP`.
@@ -377,12 +376,12 @@ impl HostClient {
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
-            let (body, _) = read_capped(&mut response, PROBLEM_BODY_CAP)
+            let body = read_capped(&mut response, PROBLEM_BODY_CAP)
                 .await
                 .map_err(|err| self.classify(err))?;
             return Err(DiscoveryHttpFailure { status, content_type, body }.into());
         }
-        let (bytes, _) = read_capped(&mut response, DISCOVERY_BODY_CAP + 1)
+        let bytes = read_capped(&mut response, DISCOVERY_BODY_CAP + 1)
             .await
             .map_err(|err| self.classify(err))?;
         if bytes.len() > DISCOVERY_BODY_CAP {
@@ -690,7 +689,7 @@ impl HostClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
-        let (bytes, _) = read_capped(&mut response, cap)
+        let bytes = read_capped(&mut response, cap)
             .await
             .map_err(|err| self.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
@@ -788,12 +787,11 @@ impl HostClient {
             .map(str::to_string);
         // A problem body is read bounded; a success body (verb output) is buffered whole.
         let bytes = if status.is_success() {
-            response.bytes().await.map_err(|err| self.classify(err))?.to_vec()
+            Vec::from(response.bytes().await.map_err(|err| self.classify(err))?)
         } else {
             read_capped(&mut response, PROBLEM_BODY_CAP)
                 .await
                 .map_err(|err| self.classify(err))?
-                .0
         };
 
         if status.is_success() {
@@ -1167,7 +1165,7 @@ impl HostCall<'_> {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
         let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
-        let (bytes, _) = read_capped(&mut response, cap)
+        let bytes = read_capped(&mut response, cap)
             .await
             .map_err(|err| self.host.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
@@ -2061,16 +2059,8 @@ mod tests {
         }
     }
 
-    // ---- #1062: bounded body reads --------------------------------------------------------
-    //
-    // For the implementer: the shared reader should cap problem bodies at a `PROBLEM_BODY_CAP`
-    // (64 KiB, replacing `PROBLEM_BODY_CAP`) and discovery success at a
-    // `DISCOVERY_BODY_CAP` (>= 8 MiB), failing with a typed `DiscoveryTooLarge { cap }`
-    // ("discovery document exceeds N bytes"). These tests use the literal sizes so they compile
-    // before those items exist.
+    // ---- bounded body reads (restact#1062) ------------------------------------------------
 
-    const TEST_PROBLEM_CAP: usize = 64 * 1024;
-    const TEST_DISCOVERY_CAP: usize = 8 * 1024 * 1024;
     /// The client's own request timeout in these tests; far above `PROMPT`, so a client that
     /// keeps reading fails the test at `PROMPT` instead of at its own deadline.
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -2127,14 +2117,14 @@ mod tests {
     fn oversize_problem_json() -> Vec<u8> {
         format!(
             r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#,
-            "y".repeat(TEST_PROBLEM_CAP + 4 * 1024)
+            "y".repeat(PROBLEM_BODY_CAP + 4 * 1024)
         )
         .into_bytes()
     }
 
     #[tokio::test]
     async fn discovery_failure_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
-        let body = vec![b'x'; TEST_PROBLEM_CAP + 32 * 1024];
+        let body = vec![b'x'; PROBLEM_BODY_CAP + 32 * 1024];
         let (url, server, hit) = hold_open_host(500, "text/plain", body).await;
         let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
         let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
@@ -2145,13 +2135,13 @@ mod tests {
             .unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
         assert_eq!(failure.status.as_u16(), 500);
-        assert_eq!(failure.body.len(), TEST_PROBLEM_CAP);
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
     }
 
     #[tokio::test]
     async fn discovery_success_body_over_the_cap_is_a_too_large_error_not_an_unbounded_read() {
         let mut body = br#"{"x":""#.to_vec();
-        body.resize(TEST_DISCOVERY_CAP + 64 * 1024, b'a');
+        body.resize(DISCOVERY_BODY_CAP + 64 * 1024, b'a');
         let (url, server, hit) = hold_open_host(200, "application/json", body).await;
         let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
         let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
@@ -2161,11 +2151,8 @@ mod tests {
             .expect("discover() kept reading past the discovery-body cap instead of returning")
             .unwrap_err();
         assert!(err.downcast_ref::<RequestTimedOut>().is_none(), "not a timeout: {err}");
-        let text = err.to_string();
-        assert!(
-            text.contains("exceeds") || text.contains("too large"),
-            "expected a too-large error (DiscoveryTooLarge), got: {text}"
-        );
+        let too_large = err.downcast_ref::<DiscoveryTooLarge>().expect("typed DiscoveryTooLarge");
+        assert_eq!(too_large.cap, DISCOVERY_BODY_CAP);
     }
 
     #[tokio::test]
@@ -2229,6 +2216,69 @@ mod tests {
                 assert_eq!(p.restact_code, None);
             }
             _ => panic!("expected a problem reply"),
+        }
+    }
+
+    async fn raw_response(url: &str) -> reqwest::Response {
+        let host = HostClient::with_timeout(url, None, CLIENT_TIMEOUT).unwrap();
+        host.client.get(url).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_exactly_the_cap_at_every_boundary() {
+        let cap = 5000;
+        for (len, want) in [(cap - 1, cap - 1), (cap, cap), (cap + 1, cap), (3 * cap, cap)] {
+            let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
+            let mut response = raw_response(&url).await;
+            let got = tokio::time::timeout(PROMPT, read_capped(&mut response, cap)).await;
+            server.abort();
+            if len < cap {
+                // A short body on a held-open connection would wait for more; the server
+                // never closes, so only bodies of at least `cap` bytes can finish.
+                assert!(got.is_err(), "a body shorter than the cap must keep waiting");
+            } else {
+                assert_eq!(got.expect("read_capped did not stop").unwrap().len(), want, "len {len}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_short_body_whole_when_the_stream_ends() {
+        let host = crate::testing::mock_router(|_| crate::testing::json_reply(200, &json!("ok")))
+            .await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, 100).await.unwrap(), b"\"ok\"");
+    }
+
+    fn text_reply(len: usize) -> crate::testing::Reply {
+        (200, "content-type: text/plain\r\n".to_string(), vec![b'a'; len])
+    }
+
+    #[tokio::test]
+    async fn code_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
+        for (len, fits) in [(1000, true), (1001, false)] {
+            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
+            let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+            let reply = client.with_bearer(None).verb_get_code("demo:fn", 1000).await.unwrap();
+            match (fits, reply) {
+                (true, CodeReply::Text { text, .. }) => assert_eq!(text.len(), 1000),
+                (false, CodeReply::TooLarge { .. }) => {}
+                _ => panic!("len {len}: unexpected reply"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
+        for (len, fits) in [(1000, true), (1001, false)] {
+            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
+            let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+            let got = client.with_bearer(None).get_blob_bounded("art/logo", 1000).await;
+            match (fits, got) {
+                (true, Ok(BlobFetch::Ok(blob))) => assert_eq!(blob.bytes.len(), 1000),
+                (false, Err(err)) => assert!(err.downcast_ref::<BlobTooLarge>().is_some()),
+                _ => panic!("len {len}: unexpected fetch result"),
+            }
         }
     }
 }

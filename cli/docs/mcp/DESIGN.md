@@ -122,10 +122,10 @@ problem; anything else as the usual `HTTP <status>` problem line. The client cor
 as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
 decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
 TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
-discovery document that is too large (`host::DiscoveryTooLarge`). The client core never buffers a
-body without a bound: every non-success body is read to at most 64 KiB, and a discovery document
-to at most 8 MiB, stopping at the cap without reading the rest of the stream. A request
-deadline overrun is a tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since
+discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads every
+non-success body to at most 64 KiB and a discovery document to at most 8 MiB, stopping at the cap
+without reading the rest of the stream; a 2xx answer from the other requests is still read whole.
+A request deadline overrun is a tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since
 the host is slow rather than the bridge broken.
 
 ### Request-flow trace
