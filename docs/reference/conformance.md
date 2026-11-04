@@ -41,6 +41,7 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture, with the same fallback to `counter.js`. Checks that need it are skipped when neither is available. |
 | `RESTACT_CONFORMANCE_ONLY` | A comma-separated list of check-id prefixes. Only checks whose id starts with one of them run. |
+| `RESTACT_CONFORMANCE_TIMING` | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or any other value. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
 
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.

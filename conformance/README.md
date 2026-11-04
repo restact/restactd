@@ -77,7 +77,11 @@ Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back
 that is set always wins.
 A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
 makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
-discovery is compliant. `RESTACT_CONFORMANCE_TIMING=1` appends ` [N ms]` to every check line and prints the ten slowest checks after the summary; unset, the output is unchanged. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
+discovery is compliant.
+`RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
+checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
+shows 0 ms. The output is unchanged when the variable is unset or any other value.
+`RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `CORE/OBJBIND-TOKEN`, `CORE/OBJBIND-IMPLICIT-DELETE`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,
 `AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb

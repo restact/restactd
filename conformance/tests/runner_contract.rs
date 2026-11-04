@@ -557,7 +557,14 @@ fn timing_default_output_has_no_timing_text_and_pins_the_line_format() {
         plain.dump()
     );
     // The summary is the exact shape consumers see.
-    assert!(!summary_line(&plain).is_empty(), "{}", plain.dump());
+    let sum = summary_line(&plain);
+    let shape = ["passed", "failed", "warned", "skipped"];
+    let words: Vec<&str> = sum.split(", ").collect();
+    let ok = words.len() == 4
+        && words.iter().zip(shape).all(|(w, name)| {
+            w.strip_suffix(name).and_then(|n| n.strip_suffix(' ')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+    assert!(ok, "summary must match `^\\d+ passed, \\d+ failed, \\d+ warned, \\d+ skipped$`: {sum:?}\n{}", plain.dump());
 }
 
 #[test]

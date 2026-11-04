@@ -6967,7 +6967,7 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 fn report_and_exit(records: &[Record]) {
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
-    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1");
+    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
     println!();
     for rec in records {
         let (tag, detail) = match &rec.outcome {
@@ -6996,7 +6996,7 @@ fn report_and_exit(records: &[Record]) {
         let mut slow: Vec<&Record> = records.iter().collect();
         slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
         println!("\nslowest 10 checks:");
-        for rec in slow.iter().take(10) {
+        for rec in slow.iter().filter(|r| r.ms > 0).take(10) {
             println!("{:>6} ms  {}", rec.ms, rec.id);
         }
     }
