@@ -90,6 +90,10 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+/// restact#1026: per-principal in-flight wasm cap.
+mod principal_inflight;
+#[cfg(test)]
+mod principal_inflight_http_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -2056,6 +2060,7 @@ async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
