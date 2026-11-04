@@ -253,6 +253,8 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 mod invocation_memory_tests;
