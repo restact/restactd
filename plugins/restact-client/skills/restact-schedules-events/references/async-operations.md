@@ -21,8 +21,8 @@ curl -gsS "$BASE/operations/$ID"
 route, absent from the listing. Poll with the SAME identity that made the
 original request. With auth configured an anonymous caller has no operations:
 `Prefer: respond-async` is ignored (the action runs sync), the list is empty,
-`GET` is `404` and `DELETE` is `401`. On an auth-less host anonymous op ids
-carry an unguessable suffix and "ownership" is shared.
+`GET` is `404` and `DELETE` is `401`. On an auth-less host anonymous
+"ownership" is shared. Every op id carries an unguessable random suffix.
 
 ## Idempotency (retry-safe actions)
 

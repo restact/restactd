@@ -117,7 +117,7 @@ To check it, register the 10-second schedule above, stop the host for about 35 s
 
 ## Who can see a registration
 
-Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them:
+Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them, and an anonymous caller owns none: its lists are empty and a `GET` of an id is `404`:
 
 ```sh
 curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
