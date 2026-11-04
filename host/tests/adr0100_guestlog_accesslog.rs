@@ -829,7 +829,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     // This host has RESTACT_JWT_SECRET set (needed below for the schedule +
     // sub-token sites), so auth IS configured and an anonymous mutation would
     // be refused (401) — the PUT is authenticated as alice.
-    assert_eq!(put_status, 204, "alice's authenticated PUT should succeed");
+    assert_eq!(put_status, 201, "alice's authenticated PUT should succeed");
     host.settle();
     let after = host.stderr_text();
     let new_slice = &after[before.min(after.len())..];
