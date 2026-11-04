@@ -161,6 +161,9 @@ mod paused_hook_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 mod hook_read_gate_tests;
+/// restact#984: a hook runs the definition its authority was resolved from.
+#[cfg(test)]
+mod hook_definition_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 mod publish_integrity_tests;
@@ -3806,7 +3809,7 @@ async fn delegated_principal(
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
 /// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
-fn deny_anonymous_mutation(
+pub(crate) fn deny_anonymous_mutation(
     state: &AppState,
     principal: &Principal,
     method: &Method,
@@ -3815,7 +3818,7 @@ fn deny_anonymous_mutation(
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    if mutating && principal.is_anonymous() && state.auth_configured() {
+    if mutating && state.is_anonymous_under_auth(principal) {
         return Some(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -4232,7 +4235,7 @@ fn sse_subscribe(
         if state.auth_configured() && principal.is_anonymous() {
             return problem(
                 StatusCode::UNAUTHORIZED,
-                "unauthenticated",
+                "unauthorized",
                 format!("authentication required to subscribe to '{topic}'"),
                 topic,
             );
@@ -4965,6 +4968,11 @@ async fn handle_v1_inner(
                     .and_then(|v| v.to_str().ok())
                     .map(|v| v.contains("respond-async"))
                     .unwrap_or(false);
+                // Operations are owner-scoped by the caller's label, and every
+                // anonymous caller shares "anonymous", so under configured auth an
+                // anonymous caller's preference is ignored and the action runs
+                // synchronously (like its Idempotency-Key, see `invoke_action`).
+                let want_async = want_async && !state.is_anonymous_under_auth(&principal);
                 if want_async {
                     // ADR-0100 D10 fix round (R4/I5): `start_async` returns
                     // before this branch could log — an async-accepted

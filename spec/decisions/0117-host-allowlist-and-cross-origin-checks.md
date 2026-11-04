@@ -83,8 +83,11 @@ send no `Origin`.
 - Server process only. The `RESTACT_WORKER` path never binds and never checks.
 - The image sets `ENV RESTACT_ALLOWED_HOSTS=localhost`: it binds `0.0.0.0` inside the container and
   answers to loopback names only. `make docker-run`, the image `HEALTHCHECK` and the compose files
-  (reached through published `localhost` ports) keep working unchanged. Reaching the container by any
-  other name gets the D1 `403` until the operator sets the names clients use.
+  keep working unchanged: the compose files and the documented unauthenticated `docker run` publish on `127.0.0.1`
+  (restactd#978), since a bare `-p 8080:8080` publishes on every interface. Reaching the container by
+  any other name gets the D1 `403` until the operator sets the names clients use. That `403` is not
+  access control: a remote caller that sends `Host: localhost` passes, so an unauthenticated container
+  must be published on loopback.
 - This makes the invariant `mcp_facet.rs` cited true for restactd itself.
 - Amended by restactd#998: a non-loopback bind with no authentication configured (no
   `RESTACT_JWT_SECRET`, no OIDC set, no `RESTACT_TRUSTED_IDENTITY_HEADER`) also refuses to start,

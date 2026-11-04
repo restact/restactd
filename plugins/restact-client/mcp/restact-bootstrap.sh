@@ -21,9 +21,14 @@
 #      which is how scripts/plugins-e2e.sh serves a local fixture); the pinned
 #      sha256 gates whatever any path fetched, so the override cannot run an
 #      unverified binary.
-#   3. Any failure above (no release yet, unsupported platform, download or
-#      sha mismatch) falls back to `cargo install --git` (HEAD, or the pinned
-#      tag if one exists) into the same cache dir.
+#      A sha256 mismatch is a hard failure: the download or the pin is wrong,
+#      and building from source instead would hide that.
+#   3. Any other failure above (no release yet, unsupported platform, failed
+#      download) falls back to `cargo install --locked --git`, so the build
+#      uses the committed Cargo.lock: at the pinned commit
+#      (RESTACT_MCP_RELEASE_REV), else the pinned tag, else HEAD. Each is
+#      cached under its own cargo-install/<rev|tag|head> dir, so a build of an
+#      older pin is never run once the pins move.
 #
 # stdout is the MCP stdio JSON-RPC channel — every diagnostic in this script
 # goes to stderr, and the script always ends by `exec`ing the resolved binary
@@ -89,9 +94,9 @@ detect_target() {
 }
 
 # cargo_fallback <reason> — logs why, then builds+execs restact via
-# `cargo install --git`, pinned to RESTACT_MCP_RELEASE_TAG when non-empty (else
-# plain HEAD of the default branch). Never returns; exits nonzero if cargo
-# itself is unavailable or the install fails.
+# `cargo install --locked --git`, pinned to RESTACT_MCP_RELEASE_REV when set,
+# else RESTACT_MCP_RELEASE_TAG, else plain HEAD of the default branch. Never
+# returns; exits nonzero if cargo itself is unavailable or the install fails.
 cargo_fallback() {
   local reason="$1"
   log "$reason"
@@ -100,7 +105,23 @@ cargo_fallback() {
     exit 1
   fi
 
-  local root="$CACHE_ROOT/cargo-install"
+  local rev="${RESTACT_MCP_RELEASE_REV:-}" tag="${RESTACT_MCP_RELEASE_TAG:-}" key pin
+  local args=(install --locked --git "https://github.com/$REPO")
+  if [ -n "$rev" ]; then
+    if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+      log "RESTACT_MCP_RELEASE_REV in restact-pins.env is not a 40-character commit id: $rev"
+      exit 1
+    fi
+    key="$rev" pin="commit $rev"
+    args+=(--rev "$rev")
+  elif [ -n "$tag" ]; then
+    key="$tag" pin="tag $tag"
+    args+=(--tag "$tag")
+  else
+    key="head" pin="HEAD, no release pinned yet"
+  fi
+
+  local root="$CACHE_ROOT/cargo-install/$key"
   local bin="$root/bin/restact"
   if [ -x "$bin" ]; then
     log "reusing previously cargo-installed binary at $bin"
@@ -111,14 +132,8 @@ cargo_fallback() {
   # Let cargo shell out to git so a git credential helper (gh auth setup-git,
   # keychain, ...) can authenticate a fork or private mirror.
   export CARGO_NET_GIT_FETCH_WITH_CLI=true
-  local args=(install --git "https://github.com/$REPO" --root "$root")
-  if [ -n "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
-    args+=(--tag "$RESTACT_MCP_RELEASE_TAG")
-    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
-  else
-    log "cargo install --git (HEAD, no release tag yet) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
-  fi
-  args+=(restact)
+  args+=(--root "$root" restact)
+  log "cargo install --locked --git ($pin) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
 
   if ! cargo "${args[@]}" >&2; then
     log "cargo install failed"
@@ -262,7 +277,11 @@ fi
 
 ACTUAL_SHA="$(sha256_of "$TARBALL")" || fail "cannot compute the sha256 of $ASSET"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  fail "sha256 mismatch for $ASSET (expected $EXPECTED_SHA, got $ACTUAL_SHA) — refusing to run an unverified binary"
+  rm -rf "$WORK"
+  log "sha256 mismatch for $ASSET (expected $EXPECTED_SHA, got $ACTUAL_SHA) — refusing to run an unverified binary"
+  log "the download or the pin in restact-pins.env is wrong; this is not retried as a source build"
+  log "hint: report it at https://github.com/$REPO/issues; meanwhile build restact yourself and set RESTACT_MCP_BOOTSTRAP_BIN to it"
+  exit 1
 fi
 log "sha256 verified ($ACTUAL_SHA)"
 

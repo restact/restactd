@@ -535,6 +535,12 @@ async fn list_registrations(
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
         return resp;
     }
+    // #980: with auth configured every anonymous caller shares the label
+    // "anonymous", so none of them owns a registration: an empty list, no registry read.
+    if state.is_anonymous_under_auth(&principal) {
+        return axum::Json(serde_json::json!({ noun: Vec::<serde_json::Value>::new() }))
+            .into_response();
+    }
     let owner = principal.label();
     let mut items: Vec<serde_json::Value> = state
         .regs
@@ -578,13 +584,19 @@ async fn registration_item(
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
         return resp;
     }
-    let owned = state
-        .regs
-        .live
-        .read_safe()
-        .get(&id)
-        .filter(|r| r.kind == kind && r.owner == principal.label())
-        .cloned();
+    // #980: an anonymous caller owns no registration under auth (the same 404 as a
+    // missing id), without consulting the registry. DELETE was refused 401 above.
+    let owned = if state.is_anonymous_under_auth(&principal) {
+        None
+    } else {
+        state
+            .regs
+            .live
+            .read_safe()
+            .get(&id)
+            .filter(|r| r.kind == kind && r.owner == principal.label())
+            .cloned()
+    };
     let Some(rec) = owned else {
         return problem(
             StatusCode::NOT_FOUND,
