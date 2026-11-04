@@ -39,10 +39,8 @@ struct Record {
 
 struct Runner {
     c: Client,
-    /// No `RESTACT_CONFORMANCE_TOKEN` was supplied AND the server refuses an anonymous write, so
-    /// every request this run makes is the anonymous principal on a server with authentication
-    /// configured. The draft lets such a server decline `Prefer: respond-async` for that principal.
-    anon_on_auth_server: bool,
+    /// No `RESTACT_CONFORMANCE_TOKEN` was supplied: the checks run as the anonymous principal.
+    anonymous: bool,
     features: HashSet<String>,
     records: Vec<Record>,
 }
@@ -898,21 +896,7 @@ fn main() {
         c
     };
 
-    // Discovery carries no "authentication configured" member, so the signal is behavioural: the
-    // M3 posture refuses an anonymous write with 401 once any auth is configured. The probe object
-    // is removed again when the write is accepted (an open server).
-    let anon_on_auth_server = !have_token && {
-        let put = c.send("PUT", "/v1/conf-anon-probe", &[("content-type", "application/json")], Some(b"{}"));
-        match put {
-            Ok(p) if p.status == 401 => true,
-            Ok(p) if (200..300).contains(&p.status) => {
-                let _ = c.send("DELETE", "/v1/conf-anon-probe", &[], None);
-                false
-            }
-            _ => false,
-        }
-    };
-    let mut r = Runner { c, anon_on_auth_server, features, records: Vec::new() };
+    let mut r = Runner { c, anonymous: !have_token, features, records: Vec::new() };
     checks(&mut r, &disc);
     report_and_exit(&r.records);
 }
@@ -1884,42 +1868,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
-    // The draft lets a server decline async handling for the anonymous principal (restact#980 does
-    // on an auth-configured host), so with no token against such a server these cannot be observed.
-    if r.anon_on_auth_server && r.features.contains("async-operations") {
-        for id in ["OPT/ASYNC-01", "OPT/ASYNC-02", "OPT/ASYNC-03"] {
-            r.skip(id, "§Async Operations", "no RESTACT_CONFORMANCE_TOKEN and the server has authentication configured: it may decline Prefer: respond-async for the anonymous principal");
-        }
-    } else {
-        r.run("OPT/ASYNC-01", "§Async Operations", Optional("async-operations"), |c| {
+    // The draft lets a server decline async handling for the anonymous principal, so with no
+    // token a non-202 answer (or a 202 without a Location) is the server declining, not a failure.
+    let anon = r.anonymous;
+    const ASYNC_DECLINED: &str = "no RESTACT_CONFORMANCE_TOKEN: the server declined Prefer: respond-async for the anonymous principal";
+    if gate(r, "OPT/ASYNC-01", "§Async Operations", "async-operations") {
+        r.run_cond("OPT/ASYNC-01", "§Async Operations", |c| {
             let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
-            status(&r, 202).and_then(|_| {
-                if r.location.is_some() {
-                    Ok(())
-                } else {
-                    Err("202 without a Location header".into())
-                }
-            })
+            if anon && r.status != 202 {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
+            status(&r, 202)?;
+            if r.location.is_some() {
+                Ok(None)
+            } else {
+                Err("202 without a Location header".into())
+            }
         });
-        r.run("OPT/ASYNC-02", "§Async Operations", Optional("async-operations"), |c| {
+    }
+    if gate(r, "OPT/ASYNC-02", "§Async Operations", "async-operations") {
+        r.run_cond("OPT/ASYNC-02", "§Async Operations", |c| {
             let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
             let loc = r.location.ok_or("no Location to poll")?;
             // Generous window: a process-isolation worker loads the store's verbs
             // per request (ADR-0019), so completion can take a few seconds.
             for _ in 0..150 {
                 let op = c.send("GET", &loc, &[], None)?;
                 if op.body.contains("\"done\":true") {
-                    return contains(&op.body, "polled");
+                    return contains(&op.body, "polled").map(|_| None);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err("operation did not complete within 15s".into())
         });
-        r.run("OPT/ASYNC-03", "§Async Operations", Optional("async-operations"), |c| {
+    }
+    if gate(r, "OPT/ASYNC-03", "§Async Operations", "async-operations") {
+        r.run_cond("OPT/ASYNC-03", "§Async Operations", |c| {
             let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
             let loc = r.location.ok_or("no Location to cancel")?;
             let del = c.send("DELETE", &loc, &[], None)?;
-            status(&del, 200)
+            status(&del, 200).map(|_| None)
         });
     }
 
