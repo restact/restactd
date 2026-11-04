@@ -112,6 +112,8 @@ curl http://localhost:8080/v1/audit
 
 A direct write by Bob to `audit` is refused with `403`, because only Alice may write there. A hook can never do more than its owner could do.
 
+A hook runs the definition its authority was checked against. The host looks the hook up once and uses that one definition for its owner, pause state, delegation, read check, quota and fuel, and for the run itself. A more specific hook deployed while a firing is in flight does not run in that firing; it runs on the next write, under its own owner.
+
 ## Objects the hook's owner cannot read
 
 A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`.
