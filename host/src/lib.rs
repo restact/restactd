@@ -5043,8 +5043,8 @@ mod cors_tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
-    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    // The `RESTACT_CORS_ALLOW_ORIGIN` value is a local here, so the process environment is
+    // never touched and no other test can race it.
     #[test]
     fn cors_layer_env_gated() {
         // restact#1030: the value is a local, never the process environment, so a spawned

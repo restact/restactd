@@ -5,7 +5,6 @@
 //! spawn time, so a spawned host must never see configuration it was not given explicitly.
 
 use std::process::Command;
-use std::sync::OnceLock;
 
 /// `RESTACT_*` variables a spawned host legitimately receives from the test environment (CI
 /// legs set them): the PostgreSQL backend, the runner / example artifact paths and the
@@ -28,40 +27,27 @@ const FORWARD: &[&str] = &[
 /// Proxy variables a spawned host's HTTP client would honour.
 const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 
-/// The inherited keys to strip: every `RESTACT_*` / `OTEL_*` / proxy variable in the parent's
-/// environment that is not forwarded. Only keys already present can be inherited, so removing
-/// exactly those is a complete scrub.
-fn scrubbed_keys() -> Vec<String> {
-    std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| {
-            ((k.starts_with("RESTACT_") || k.starts_with("OTEL_")) && !FORWARD.contains(&k.as_str()))
-                || PROXY.contains(&k.as_str())
-        })
+/// The subset of `inherited` names to strip: every `RESTACT_*` / `OTEL_*` / proxy name that is
+/// not forwarded. Pure, so the selection is testable on synthetic names.
+fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    inherited
+        .filter(|k| ((k.starts_with("RESTACT_") || k.starts_with("OTEL_")) && !FORWARD.contains(k)) || PROXY.contains(k))
         .collect()
 }
 
-/// `RESTACT_PG_ALLOW_PLAINTEXT` is flipped by the `pg` tests (under their own lock), so a
-/// spawned host never reads the live value: it gets the value the test process started with
-/// (PostgreSQL CI legs set it), and only when a database URL is forwarded.
-fn pg_plaintext_at_start() -> &'static Option<String> {
-    static V: OnceLock<Option<String>> = OnceLock::new();
-    V.get_or_init(|| std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").ok())
-}
-
 /// Remove every inherited `RESTACT_*`, `OTEL_*` and proxy variable that is not in [`FORWARD`]
-/// from `cmd`. Call it BEFORE setting the variables the test means the child to see.
+/// from `cmd`. A `Command` captures the parent's environment at `spawn()`, so this strips what
+/// is present when it is called (a variable a parallel test sets later is still inherited);
+/// nothing in the lib tests mutates a variable a child reads. Call it BEFORE setting the
+/// variables the test means the child to see.
 pub(crate) fn scrub_inherited_env(cmd: &mut Command) {
-    for k in scrubbed_keys() {
+    let inherited: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+    for k in keys_to_scrub(inherited.iter().map(String::as_str)) {
         cmd.env_remove(k);
     }
-    // Never inherit the live (test-mutated) value.
+    // `RESTACT_PG_ALLOW_PLAINTEXT` is flipped by the `pg` tests and no spawned child opens
+    // PostgreSQL, so never inherit the live value.
     cmd.env_remove("RESTACT_PG_ALLOW_PLAINTEXT");
-    if std::env::var_os("RESTACT_DATABASE_URL").is_some() {
-        if let Some(v) = pg_plaintext_at_start() {
-            cmd.env("RESTACT_PG_ALLOW_PLAINTEXT", v);
-        }
-    }
 }
 
 /// A `Command` for the built `restactd` binary with a scrubbed inherited environment.
@@ -75,25 +61,37 @@ pub(crate) fn host_command(bin: impl AsRef<std::ffi::OsStr>) -> Command {
 mod tests {
     use super::*;
 
-    fn env_of(cmd: &Command, key: &str) -> Option<Option<String>> {
-        cmd.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    #[test]
+    fn keys_to_scrub_strips_restact_otel_and_proxy_but_keeps_forwarded_and_unrelated() {
+        let names = [
+            "RESTACT_X_1030",
+            "RESTACT_SECRETS_URL",
+            "OTEL_X_1030",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "RESTACT_DATABASE_URL",
+            "RESTACT_JS_RUNNER_WASM",
+            "RESTACT_REQUIRE_JS",
+            "PATH",
+            "HOME",
+            "MY_RESTACT_X",
+        ];
+        let got = keys_to_scrub(names.iter().copied());
+        assert_eq!(
+            got,
+            ["RESTACT_X_1030", "RESTACT_SECRETS_URL", "OTEL_X_1030", "OTEL_EXPORTER_OTLP_ENDPOINT", "HTTP_PROXY", "https_proxy", "ALL_PROXY"]
+        );
     }
 
     #[test]
-    fn scrub_removes_unforwarded_restact_otel_and_proxy_but_keeps_forwarded() {
-        // The pure key selection, over the real environment plus names no other test touches.
-        let keys = scrubbed_keys();
-        assert!(!keys.iter().any(|k| FORWARD.contains(&k.as_str())), "forwarded keys are never scrubbed");
-        assert!(keys.iter().all(|k| k.starts_with("RESTACT_") || k.starts_with("OTEL_") || PROXY.contains(&k.as_str())));
-    }
-
-    #[test]
-    fn host_command_marks_secrets_vars_removed_when_present() {
-        // Uses a unique name so it cannot collide with any other test's variable; the
-        // set/remove is by this test only and nothing else reads `RESTACT_T1030_PROBE`.
-        std::env::set_var("RESTACT_T1030_PROBE", "x");
+    fn scrub_marks_inherited_names_removed_on_the_command() {
+        // No environment mutation: whatever the process holds, the plain-text opt-out is
+        // always marked removed, and no forwarded name is ever marked.
         let cmd = host_command("true");
-        std::env::remove_var("RESTACT_T1030_PROBE");
-        assert_eq!(env_of(&cmd, "RESTACT_T1030_PROBE"), Some(None), "an inherited RESTACT_* var is env_remove'd");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.iter().any(|(k, v)| *k == "RESTACT_PG_ALLOW_PLAINTEXT" && v.is_none()));
+        assert!(envs.iter().all(|(k, _)| !FORWARD.iter().any(|f| *k == *f)));
     }
 }

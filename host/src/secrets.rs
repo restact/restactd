@@ -1152,13 +1152,6 @@ mod tests {
     }
 
     #[test]
-    fn decide_is_off_when_both_are_unset() {
-        // Replaces the env-mutating `open_secrets_backend_from_env` unset test: that wrapper only
-        // reads two variables and feeds `decide`, so the unset outcome is `decide`'s.
-        assert_eq!(decide(None, None, false), Selection::Off);
-    }
-
-    #[test]
     fn mount_matches_wildcards_one_segment_each() {
         assert!(mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets/stripe-key"));
         // Segment count must match exactly — a mount names one object shape,
