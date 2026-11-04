@@ -1,0 +1,38 @@
+# Weekly, informational: would `cargo publish` succeed for every crate we publish (restact#529)?
+#
+# CI's lint-test packages the four workspace crates on every PR, but offline and with --no-verify
+# (`make package-check`), so it never builds a .crate from its own contents or resolves against the
+# live crates.io index; `make sdk-package-check` dry-runs restact-sdk. This workflow runs the
+# verifying, online form once a week, so a publish-breaking change (a file the build needs left out
+# of a package, a dependency yanked or missing from the index) shows up long before release day.
+# Nothing is published or uploaded, and the job needs no token beyond a read-only checkout.
+#
+# Public repository only, on a GitHub-hosted runner: the job is skipped in the private archive
+# (matched by repository id, as in ci.yml's runner routing, restact#470), so it costs no ARC
+# capacity there. A red scheduled run is the signal; GitHub notifies the workflow's owner.
+name: weekly-package
+
+on:
+  schedule:
+    - cron: '17 5 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: cargo package (verify, online) — every published crate
+    if: ${{ github.repository_id != '1255628624' }}
+    runs-on: ubuntu-latest
+    # A cold build of restactd, restact-conformance and restact from their packages, plus restact-sdk.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - name: workspace crates (restact-cwasm, restactd, restact-conformance, restact)
+        run: make package-check-verify
+      - name: restact-sdk (publish --dry-run, then the SDK examples against the unpacked crate)
+        run: make sdk-package-check

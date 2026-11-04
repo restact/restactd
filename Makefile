@@ -311,7 +311,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -329,6 +329,9 @@ check-host-wit-selftest: ## Self-test of check-host-wit.sh (edited, missing and 
 
 package-check: ## Package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
+
+package-check-verify: ## package-check, but cargo also builds each .crate and resolves against crates.io (network; the weekly workflow runs it)
+	bash scripts/release/package-check.sh --verify
 
 package-check-test: ## Fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
 	bash scripts/release/package-check-test.sh
