@@ -174,7 +174,10 @@ black-box suite rather than reaching for a unit test that can't exist.
 ## Docker
 
 The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
-host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
+host plus the example verbs. Both scripting-tier runners come from a stage that runs
+[`scripts/release/runners-inner.sh`](../scripts/release/runners-inner.sh), the same script and pins
+(`release/versions.env`, with a checksum-verified WASI SDK) as the release, so the image carries the
+release's runner bytes. The runtime image is a slim,
 non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
 override it with the names clients use.

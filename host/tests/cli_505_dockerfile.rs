@@ -1,7 +1,7 @@
 //! restact#505: the runtime image probes with `restactd healthcheck` and carries no `curl`
 //! (design cli.md 4.1: one less tool for anyone who gets code execution in the container).
-//! A static read of the repo `Dockerfile`; the builder stage keeps curl (the JS runner's WASI SDK
-//! download needs it).
+//! A static read of the repo `Dockerfile`; only the runtime stage is held to it (the build stages
+//! may use curl, e.g. the runners stage's WASI SDK download).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 fn dockerfile() -> String {
