@@ -848,7 +848,7 @@ pub(crate) mod tests {
     fn the_connect_audit_test_recovers_a_poisoned_env_lock() {
         let _ = std::thread::spawn(|| {
             let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            panic!("poison ENV_LOCK on purpose (restact#1045)");
+            panic!("poison ENV_LOCK on purpose");
         })
         .join();
         assert!(ENV_LOCK.is_poisoned(), "the setup must poison the lock");
