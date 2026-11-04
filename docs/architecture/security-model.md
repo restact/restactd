@@ -39,7 +39,7 @@ Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLO
 
 ### Authentication
 
-Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
+Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted identity, roles, groups and scopes headers are unsigned, so they are safe only when the server is reachable solely through a proxy that removes the client's copy of each one, including one the proxy does not set itself.
 
 ### Process isolation
 
@@ -78,7 +78,7 @@ The server cannot enforce these for you:
 
 - Configure authentication before exposing the server beyond loopback.
 - Terminate TLS in front of the server and set `RESTACT_ALLOWED_HOSTS` to the names clients use.
-- Keep the trusted-header mode behind a proxy that sets the header and strips client copies, or use OIDC.
+- Keep the trusted-header mode behind a proxy that removes the client's copy of every trusted header (identity, roles, groups, scopes), or use OIDC.
 - Decide who may deploy verbs, and seed collection roots before users arrive. Object ownership is first-writer-owns.
 - Set quotas and request ceilings that fit your load, and use a durable store.
 - Protect the secrets mount, the JWT secret and the compile cache key.

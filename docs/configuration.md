@@ -139,8 +139,14 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 > [!WARNING]
 > **Trusted-header mode trusts the header at face value — only enable it when restact is
-> *exclusively* reachable through a trusted proxy that sets this header and strips any client-supplied
-> copy.** With it on, restact performs **no** signature check (OIDC/JWKS verification does that): if a client can reach
+> *exclusively* reachable through a trusted proxy that removes the client's copy of every header restact
+> trusts and then sets its own.** That is this header and any `RESTACT_TRUSTED_ROLES_HEADER`,
+> `RESTACT_TRUSTED_GROUPS_HEADER` or `RESTACT_TRUSTED_SCOPES_HEADER` you configure, including one the proxy
+> does not set itself. Appending a value is not enough: restact reads the first copy of a header and
+> splits a roles, groups or scopes value into a list, so the client's entries survive whether the proxy
+> adds a second copy or joins its value onto the client's. With `RESTACT_TRUSTED_ROLES_HEADER=X-Forwarded-Roles`,
+> a signed-in user who adds `X-Forwarded-Roles: admin` to a request gets the `admin` role. With the mode
+> on, restact performs **no** signature check (OIDC/JWKS verification does that): if a client can reach
 > restact directly, it can spoof any identity by sending the header. The proxy authenticates the user
 > (Cloudflare Access, oauth2-proxy, Authelia, Keycloak, Tailscale Serve, Traefik forward-auth, …) and
 > forwards the result; restact stays vendor-neutral. When both a trusted header and a bearer token are
@@ -717,8 +723,9 @@ Before exposing a host beyond localhost:
 
 - [ ] `RESTACT_JWT_SECRET` set (auth on, so the host is no longer anonymous-only).
 - [ ] If using `RESTACT_TRUSTED_IDENTITY_HEADER`: restact is reachable *only* through the trusted
-      proxy, and that proxy **sets the header and strips any client-supplied copy** (otherwise identity
-      is spoofable). Prefer `RESTACT_OIDC_*` for a cryptographically-verified
+      proxy, and that proxy **removes the client's copy of every trusted header (identity, roles,
+      groups, scopes) before setting its own** (otherwise a client can forge any of them; appending
+      is not enough). Prefer `RESTACT_OIDC_*` for a cryptographically-verified
       forwarded token where you can — it needs no such reachability assumption.
 - [ ] If using `RESTACT_OIDC_*`: all three of `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE`
       are set (audience validation is mandatory), the JWKS URL is HTTPS, and `RESTACT_OIDC_AUDIENCE`
@@ -775,7 +782,8 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SEC
 # proxy forwards. Plug in whatever header your proxy emits — e.g.
 # X-Auth-Request-Email (oauth2-proxy), Cf-Access-Authenticated-User-Email
 # (Cloudflare Access), or Remote-User (Authelia). ONLY safe when restact is
-# reachable solely through that proxy, and the proxy strips client-supplied copies.
+# reachable solely through that proxy, and the proxy removes the client's copies of
+# both headers below before setting its own (appending is not enough).
 # The proxy forwards the public Host, so list it.
 RESTACT_BIND=127.0.0.1:8080 \
 RESTACT_ALLOWED_HOSTS=restact.example.com \
