@@ -24,8 +24,10 @@ installed the script runs `mise install` for them; without mise it lists what is
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
 `eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
-The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
-script installs with `pip` when they are absent.
+The Python gates (`openapi-validate`, `plugins-check`, and the pin guards `check-toolchain-pin`,
+`check-actions-pinned-test`, `check-image-pins-test`) need Python 3.11 or newer with PyYAML and jsonschema, which the
+script installs with `pip` when they are absent (hashed: `scripts/ci/build-requirements.txt`, then
+`scripts/ci/requirements.txt` with `--no-build-isolation`; the header of the latter has the commands).
 
 ### Formatting
 

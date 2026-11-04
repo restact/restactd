@@ -3,18 +3,20 @@
 Each value must be a `./` local path, `owner/repo[/path]@<40 lowercase hex>`, or
 `docker://...@sha256:<64 hex>`, AND must sit on a block-form `uses: <value> # vX.Y.Z` line
 (docker refs need no version comment) at the line PyYAML read it from. Anything else (flow
-mappings, quoted keys, multi-line strings, unparseable files) is refused.
+mappings, quoted keys, multi-line strings, unparseable files) is refused. A `./` or `../` path is followed to its
+action.yml/action.yaml and scanned; one that resolves outside ROOT, or has no action file and is not an existing
+workflow file, is refused (the guard cannot verify it).
 Also refused: any YAML tag, a U+FEFF after the first character and U+0085/U+2028/U+2029 anywhere (parsers
 disagree on whether they end a line), a `uses:` line no parsed value accounts for (e.g. text in a
 block scalar), and any file that cannot be decoded or parsed (reported, then the scan goes on).
-Usage: python3 -E check_actions_pinned.py ROOT FILE...   Exit 1 on any violation, 2 without PyYAML.
+Usage: python3 -E -P check_actions_pinned.py ROOT FILE...   Exit 1 on any violation, 2 without PyYAML.
 """
 import sys
 
-# -E ignores PYTHON* variables; -P (3.11+) is not used because CI's setup-python is `3.x` and
-# local Pythons may be older. So drop this script's own directory from sys.path here, before any
-# other import (stdlib included), so a sibling file such as re.py cannot shadow a module. realpath
-# on both sides, because CPython builds sys.path[0] from the resolved path of a symlinked script.
+# -E ignores PYTHON* variables and -P (3.11+, the repo's floor) keeps the script directory and cwd off
+# sys.path. Still drop this script's own directory here, before any other import (stdlib included),
+# so a sibling file such as re.py cannot shadow a module when the helper is run without -P.
+# realpath on both sides, because CPython builds sys.path[0] from the resolved path of a symlinked script.
 _here = __import__("os").path.dirname(__import__("os").path.realpath(__file__))
 sys.path[:] = [p for p in sys.path if __import__("os").path.realpath(p or ".") != _here]
 
@@ -24,7 +26,7 @@ import re
 try:
     import yaml
 except ImportError:
-    sys.stderr.write("check-actions-pinned: PyYAML is required (python3 -m pip install -r scripts/ci/requirements.txt)\n")
+    sys.stderr.write("check-actions-pinned: PyYAML is required (see the header of scripts/ci/requirements.txt for the install commands)\n")
     sys.exit(2)
 
 SHA = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
@@ -52,7 +54,7 @@ def uses_nodes(node, seen, out, keylines):
             uses_nodes(c, seen, out, keylines)
 
 
-def check(f, rel):
+def check(f, rel, locals_out):
     """Print one line per violation in file f; return True if any."""
     bad = False
     with open(f, encoding="utf-8") as fh:
@@ -93,6 +95,7 @@ def check(f, rel):
             continue
         val = v.value
         if val.startswith(("./", "../")):
+            locals_out.append((val, n))
             continue
         m = BLOCK.match(lines[n - 1]) if 0 < n <= len(lines) else None
         if SHA.match(val):
@@ -124,10 +127,14 @@ def check(f, rel):
 def main():
     root, files = sys.argv[1], sys.argv[2:]
     bad = False
-    for f in files:
+    queue, seen = list(files), set(os.path.realpath(f) for f in files)
+    realroot = os.path.realpath(root)
+    while queue:
+        f = queue.pop(0)
         rel = f[len(root):].lstrip("/") if f.startswith(root) else f
+        locs = []
         try:
-            bad = check(f, rel) or bad
+            bad = check(f, rel, locs) or bad
         except (RecursionError, MemoryError) as e:
             print(f"{rel}: refused ({type(e).__name__}: nesting or size beyond what the guard will parse)")
             bad = True
@@ -137,6 +144,32 @@ def main():
         except Exception as e:  # any other per-file failure: refuse this file, keep scanning
             print(f"{rel}: refused ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else e})")
             bad = True
+        # A local `uses: ./path` resolves against the repo root: scan the action file it points at. A path the
+        # guard cannot verify (outside the root, no action file, no such workflow) is refused, not skipped.
+        for v, n in locs:
+            d = os.path.realpath(os.path.join(root, v))
+            if d != realroot and not d.startswith(realroot + os.sep):
+                print(f"{rel}:{n}: {v} (resolves outside the repository, so its uses cannot be verified)")
+                bad = True
+                continue
+            if os.path.isfile(d) and d.endswith((".yml", ".yaml")):
+                continue  # a reusable workflow: scanned with the workflows
+            found = False
+            for name in ("action.yml", "action.yaml"):
+                cand = os.path.join(d, name)
+                if not os.path.isfile(cand):
+                    continue
+                found = True
+                real = os.path.realpath(cand)
+                if real != realroot and not real.startswith(realroot + os.sep):
+                    print(f"{rel}:{n}: {v} ({name} resolves outside the repository, so its uses cannot be verified)")
+                    bad = True
+                elif real not in seen:
+                    seen.add(real)
+                    queue.append(cand)
+            if not found:
+                print(f"{rel}:{n}: {v} (no action.yml or action.yaml there, so its uses cannot be verified)")
+                bad = True
     sys.exit(1 if bad else 0)
 
 

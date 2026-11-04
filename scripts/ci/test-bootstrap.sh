@@ -39,12 +39,31 @@ for t in $want; do
   grep -qE "^\"?([a-z]+:[a-z/-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates: every real pip install line installs the pinned requirements file, which names both packages.
-R=scripts/ci/requirements.txt
-pipn=$(code "$B" | grep -c 'pip install')
-pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirements.txt')
-{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
-  && ok "bootstrap.sh pip-installs the pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh has no real 'pip install -r $R' (or the file lacks a pin)"
+# Python gates (restactd#711): PyYAML has no wheel for the newest Pythons, so pip builds it from source. Every real
+# pip install line is hashed (--require-hashes) and installs one of the two locks: build-requirements.txt (the
+# build tools), then requirements.txt with --no-build-isolation so the build uses those hashed tools instead of
+# fetching unhashed ones. The same holds for every pip install in ci.yml.
+R=scripts/ci/requirements.txt; BR=scripts/ci/build-requirements.txt
+pip_rules() { # file -> prints the problems
+  local f="$1" lines
+  lines=$(code "$f" | grep 'pip install')
+  [ -n "$lines" ] || { echo "no pip install line"; return; }
+  printf '%s\n' "$lines" | grep -vq -e '--require-hashes' && echo "a pip install line without --require-hashes"
+  printf '%s\n' "$lines" | grep -v -e "-r $R" -e "-r $BR" | grep -q . && echo "a pip install line that installs neither lock"
+  printf '%s\n' "$lines" | grep -e "-r $R" | grep -vq -e '--no-build-isolation' && echo "a requirements.txt install without --no-build-isolation"
+  printf '%s\n' "$lines" | grep -e "-r $BR" | grep -q -e '--no-build-isolation' && echo "build-requirements.txt installed without build isolation"
+  [ "$(printf '%s\n' "$lines" | grep -c -e "-r $BR")" = "$(printf '%s\n' "$lines" | grep -c -e "-r $R")" ] \
+    || echo "build-requirements.txt installs and requirements.txt installs differ in number"
+  # Order: each requirements.txt install is preceded by its own build-requirements.txt install.
+  printf '%s\n' "$lines" | awk -v br="-r $BR" -v r="-r $R" 'index($0, br) { b++ } index($0, r) { if (++q > b) bad = 1 } END { exit !bad }' \
+    && echo "a requirements.txt install comes before its build-requirements.txt install"
+}
+pp=$(pip_rules "$B" | head -3 | tr '\n' '|')
+{ [ -z "$pp" ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
+  && ok "bootstrap.sh pip-installs the hashed build tools, then the pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh pip install lines: ${pp:-the lock lacks a pin}"
+pp=$(pip_rules "$CI" | head -3 | tr '\n' '|')
+[ -z "$pp" ] && ok "ci.yml installs the hashed build tools before every requirements.txt install, with --no-build-isolation" || bad "ci.yml pip install lines: $pp"
+grep -q '^setuptools==' "$BR" && grep -q '^cython==' "$BR" && ok "build-requirements.txt locks setuptools and cython" || bad "build-requirements.txt lacks setuptools or cython"
 
 # The script must not need root. Only lines that start with echo are ignored.
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi

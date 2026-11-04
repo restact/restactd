@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The cargo-component version is read from the "Install cargo-component (pinned)" step of ci.yml; check-toolchain-pin.sh
-# enforces that the Dockerfile and every ci.yml install carry the same version. The wasm-tools version is
+# enforces that the Dockerfile and every workflow and action install carry the same version. The wasm-tools version is
 # read from mise.toml. `bootstrap.sh --print-ci-pins` prints both, so scripts/ci/test-bootstrap.sh checks the
 # same extraction this script uses. RESTACT_BOOTSTRAP_CI_YML and RESTACT_BOOTSTRAP_MISE point the reads at
 # other files (the test's mutation copies).
@@ -126,23 +126,30 @@ done
 
 say "Python gates (PyYAML, jsonschema)"
 # openapi/scripts/validate.py needs only jsonschema's Draft202012Validator; plugins-check needs yaml.
-py_ok() { python3 -c 'import yaml; from jsonschema import Draft202012Validator' >/dev/null 2>&1; }
+py_ok() { python3 -E -P -c 'import yaml; from jsonschema import Draft202012Validator' >/dev/null 2>&1; }
 if py_ok; then
   echo "    PyYAML + jsonschema: present"
 elif ! command -v python3 >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (python3 not found; install Python 3, then re-run)"
   missing="$missing python3"
+elif ! python3 -E -P -c pass >/dev/null 2>&1; then
+  echo "    PyYAML + jsonschema: MISSING (Python 3.11 or newer is required; python3 here is older)"
+  missing="$missing python3(3.11+)"
 elif ! python3 -m pip --version >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (pip not found for python3; install pip, or the distro packages python3-yaml python3-jsonschema)"
   missing="$missing pyyaml/jsonschema"
 else
-  python3 -m pip install --user --quiet -r scripts/ci/requirements.txt 2>/dev/null \
-    || python3 -m pip install --quiet -r scripts/ci/requirements.txt 2>/dev/null || true
+  # PyYAML has no wheel for the newest Pythons, so pip builds it: the hashed build tools go in first and
+  # --no-build-isolation makes the build use them (scripts/ci/requirements.txt header).
+  { python3 -m pip install --user --quiet --require-hashes -r scripts/ci/build-requirements.txt \
+      && python3 -m pip install --user --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt; } 2>/dev/null \
+    || { python3 -m pip install --quiet --require-hashes -r scripts/ci/build-requirements.txt \
+      && python3 -m pip install --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt; } 2>/dev/null || true
   if py_ok; then
     echo "    PyYAML + jsonschema: installed"
   else
     echo "    PyYAML + jsonschema: MISSING (pip install failed or was refused, probably an externally managed Python)"
-    echo "    run: python3 -m venv .venv && .venv/bin/pip install -r scripts/ci/requirements.txt, then put .venv/bin first on PATH"
+    echo "    run: python3 -m venv .venv && .venv/bin/pip install --require-hashes -r scripts/ci/build-requirements.txt && .venv/bin/pip install --require-hashes --no-build-isolation -r scripts/ci/requirements.txt, then put .venv/bin first on PATH"
     echo "    (or: pipx/uv/distro packages python3-yaml python3-jsonschema)"
     missing="$missing pyyaml/jsonschema"
   fi

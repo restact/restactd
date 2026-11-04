@@ -186,12 +186,16 @@ jobs:
         with:
           python-version: '3.15.2'
       - uses: ./.github/actions/node-toolchain
+      # PyYAML for the pin guards (toolchain, actions, image). PyYAML has no wheel for Python 3.15 yet, so pip
+      # builds it: the build tools come from the hashed build-requirements.txt, never from the network unhashed.
+      - name: install PyYAML for the pin guards (hashed, build tools locked)
+        run: |
+          python -m pip install --quiet --require-hashes -r scripts/ci/build-requirements.txt
+          python -m pip install --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
       - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
         run: make check-toolchain-pin-selftest
-      - name: install PyYAML for the actions pin guard
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: every third-party action is pinned to a commit SHA
         run: make check-actions-pinned-test
       # shellcheck is what actionlint calls over each run: block; pinned like mise.toml.
@@ -272,9 +276,7 @@ jobs:
       - name: committed examples/*/bindings.rs match canonical wit/
         run: make check-bindings
       - name: OpenAPI x-restact validation
-        run: |
-          python -m pip install --quiet -r scripts/ci/requirements.txt
-          python openapi/scripts/validate.py
+        run: python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
@@ -504,7 +506,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.148
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes -r scripts/ci/build-requirements.txt
+          python -m pip install --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
       # would otherwise surface it as a test failure).
@@ -645,7 +649,9 @@ jobs:
         with:
           tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes -r scripts/ci/build-requirements.txt
+          python -m pip install --quiet --require-hashes --no-build-isolation -r scripts/ci/requirements.txt
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       - name: plugins e2e (client scripts + installer semantics)
