@@ -1649,7 +1649,9 @@ component (`""`, `.`). Then the disk is consulted:
 - **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
   (never created), and the target may never be a symlink (live, dangling, or pointing inside the
   root: a write never travels through a link), a directory or any non-regular file. An existing
-  file needs `overwrite: true`.
+  file needs `overwrite: true`, which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`: with it off, `get_blob` stays
+  listed and writes new files, `tools/list` omits `overwrite`, and `overwrite: true` is `invalid_params` at call time
+  (`check_get_blob_args`). A replaced file is written 0600; its original mode (an exec bit) is not carried over.
 - **Landing.** The bytes go to a temp file in the target's directory (`O_EXCL|O_NOFOLLOW`, mode
   0600), the parent is re-verified, then the temp file is renamed into place (`overwrite`) or
   hard-linked (no `overwrite`, so a file that appeared since the check is never replaced). An

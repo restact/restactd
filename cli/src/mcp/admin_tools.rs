@@ -176,6 +176,26 @@ pub(crate) fn check_deploy_args(
     Ok(())
 }
 
+/// The call-time refusal for `get_blob`'s `overwrite: true`: replacing an existing file is
+/// a local write, so it needs `RESTACT_MCP_ALLOW_DATA_WRITES` like `put_blob`. Naming it
+/// without the switch is `invalid_params`, whatever `tools/list` showed; `false` or absent is fine.
+pub(crate) fn check_get_blob_args(
+    arguments: Option<&JsonObject>,
+    gates: &Gates,
+) -> Result<(), McpError> {
+    let overwrite = arguments
+        .and_then(|a| a.get("overwrite"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if overwrite && !gates.allow_data_writes {
+        return Err(McpError::invalid_params(
+            "get_blob argument 'overwrite' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// Which gated tools the catalog lists. `any_host` answers "does at least one host
 /// advertise this feature token" (the registration tools need the host's own feature as
 /// well as the flag).
@@ -427,18 +447,24 @@ pub(crate) fn tools_for(
                 host_names,
             ));
         }
+        let mut get_props = vec![
+            ("path", string("The object's path.")),
+            ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
+            (
+                "inline",
+                boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
+            ),
+        ];
+        let description = if gates.allow_data_writes {
+            get_props.insert(2, ("overwrite", boolean("Replace an existing regular file (the replacement is written with mode 0600).")));
+            "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
+        } else {
+            "Downloads an object's binary value to a new file under RESTACT_MCP_FILE_ROOT (never replaces an existing file, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
+        };
         out.push(write_tool(
             GET_BLOB,
-            "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
-            props(&[
-                ("path", string("The object's path.")),
-                ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
-                ("overwrite", boolean("Replace an existing file.")),
-                (
-                    "inline",
-                    boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
-                ),
-            ]),
+            description,
+            props(&get_props),
             &["path", "file"],
             multi_host,
             host_names,
@@ -565,19 +591,6 @@ fn write_tool(
         host_names,
         ToolAnnotations::new().open_world(false),
     )
-}
-
-/// TEST STUB for #1012 (test-engineer): compiles, never refuses, so the tests below fail
-/// for the right reason. The implementer DELETES this and adds the real
-/// `pub(crate) fn check_get_blob_args(arguments: Option<&JsonObject>, gates: &Gates)
-/// -> Result<(), McpError>` beside `check_deploy_args`: `invalid_params` naming
-/// `RESTACT_MCP_ALLOW_DATA_WRITES` when `overwrite` is `true` and `!gates.allow_data_writes`.
-#[cfg(test)]
-pub(crate) fn check_get_blob_args(
-    _arguments: Option<&JsonObject>,
-    _gates: &Gates,
-) -> Result<(), McpError> {
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1043,6 +1043,9 @@ impl BridgeServer {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
         }
+        if name == admin_tools::GET_BLOB {
+            admin_tools::check_get_blob_args(arguments.as_ref(), &self.gates())?;
+        }
         if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
             return Ok(refused);
         }

@@ -258,7 +258,7 @@ run_overwrite_gate_round() {
   start_host "$HOSTENV" || exit 1
   # seed the blob straight on the host: put_blob is not listed with data writes off
   printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "201" ] \
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "204" ] \
     && ok "seeded art/seed on the host" || bad "could not seed art/seed on the host"
   mode_of() { stat -c '%a' "$1"; }
 
