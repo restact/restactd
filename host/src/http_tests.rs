@@ -6774,7 +6774,7 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
 // render-html must keep rendering in a browser.
 
 const VERB_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 /// A native verb of `kind` at `route` producing `produces`, public execute.
 fn register_csp_probe(exec: &WasmtimeExecutor, route: &str, kind: crate::wasm_exec::VerbKind, produces: &str) {
@@ -7816,7 +7816,11 @@ async fn binary_get_hardens_against_stored_xss() {
     let req = Request::builder().method("GET").uri("/v1/pwn").body(Body::empty()).unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(h.contains_key("content-security-policy"), "an HTML blob GET must set a CSP");
+    assert_eq!(
+        h.get("content-security-policy").and_then(|v| v.to_str().ok()),
+        Some(VERB_CSP),
+        "an HTML blob GET must carry the strict CSP incl. frame-ancestors 'self' (#1034)",
+    );
     assert_eq!(
         h.get("content-disposition").and_then(|v| v.to_str().ok()),
         Some("attachment"),
@@ -7835,7 +7839,11 @@ async fn binary_get_hardens_against_stored_xss() {
     let req = Request::builder().method("GET").uri("/v1/avatar").body(Body::empty()).unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(h.contains_key("content-security-policy"), "an image blob GET still sets a CSP");
+    assert_eq!(
+        h.get("content-security-policy").and_then(|v| v.to_str().ok()),
+        Some(VERB_CSP),
+        "an image blob GET carries the strict CSP incl. frame-ancestors 'self' (#1034)",
+    );
     assert!(
         !h.contains_key("content-disposition"),
         "an image must render inline (no forced download)",
@@ -9672,7 +9680,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
         assert!(ct.starts_with("text/html"), "content-type {ct}");
         // Hardening headers on attacker-influenced rendered HTML.
         assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
-        assert!(h.contains_key("content-security-policy"));
+        assert_eq!(h.get("content-security-policy").and_then(|v| v.to_str().ok()), Some(VERB_CSP));
         assert!(String::from_utf8_lossy(&body).contains("<h1"));
     } else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "render_html.wasm");
