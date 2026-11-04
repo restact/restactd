@@ -111,5 +111,5 @@ subscribes to its topic. For a **browser** client:
   `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
   `Last-Event-ID`). Design the client to reconnect and resume from the cursor.
 - Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
-  emitting attacker-controlled data is contained, but **don't serve such output same-origin with privileged cookies** — keep the API on its
+  emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
   own origin, or rely on bearer auth (no ambient cookie authority).

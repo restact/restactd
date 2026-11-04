@@ -301,7 +301,8 @@ of JavaScript, depending on the source) can exhaust the default and answer `429`
 deployed with a higher `fuel`.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
+response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type
+(optional parameters allowed, no comma list): anything else is `400 invalid-input`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
