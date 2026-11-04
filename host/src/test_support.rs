@@ -24,7 +24,6 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_PY",
     "RESTACT_REQUIRE_DEMO",
     "RESTACT_REQUIRE_SDK",
-    "RESTACT_BUILD_COMMIT",
 ];
 
 /// Proxy variables a spawned host's HTTP client would honour.
