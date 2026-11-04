@@ -56,5 +56,12 @@ LLM calls, slow storage), and needs a rate knob plus changes to the executor and
 
 ## Residual
 
-Anonymous callers on an authenticated host share their fate. A delegate holding grants from k
-subjects gets k times the cap. An open host is unprotected by design.
+- Anonymous callers on an authenticated host share their fate.
+- One credential plus the anonymous bucket reaches 64 + 128 = 192 of 256 slots at the defaults, so
+  two credentials plus anonymous traffic can fill the host. The cap bounds one identity, not a
+  coordinated set of them.
+- A delegate holds its grantor's bucket, so it can exhaust the grantor's slots; a delegate with
+  grants from k subjects gets k times the cap.
+- `RouteExecutor::invoke` (embedder routes) takes neither a slot nor a global permit. Tracked
+  separately.
+- An open host is unprotected by design.

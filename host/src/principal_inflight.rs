@@ -1,27 +1,42 @@
 //! restact#1026: a per-principal cap on concurrent wasm invocations.
 //!
-//! STUB (test-first): every function admits and every parser returns "disabled", so the
-//! cells in this module and in `principal_inflight_http_tests.rs` fail on behaviour. The
-//! implementer replaces the bodies (keeping the signatures) and wires the call sites.
+//! `RESTACT_MAX_WASM_INFLIGHT` bounds the host; this bounds one caller inside it, so a single
+//! identity cannot hold every permit (a verb that parks in a WASI sleep holds its permit while
+//! burning no fuel). The key is the requesting principal's label, the one the tenant quota uses.
+//! A slot is taken without waiting, BEFORE the global permit, and moves into the blocking
+//! closure so it lives for the wasm's real duration. Compose children and isolation workers
+//! never take one; schedule and subscription firings are exempt (they run one at a time).
 use crate::app_state::AppState;
 use crate::auth::Principal;
+use crate::sync::LockExt;
+use axum::http::StatusCode;
 use axum::response::Response;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Live per-principal counts plus the two caps. `None` = that bucket is not capped.
 pub(crate) struct PrincipalInflight {
-    #[allow(dead_code)]
     cap: Option<u32>,
-    #[allow(dead_code)]
     anon_cap: Option<u32>,
-    #[allow(dead_code)]
     map: Mutex<HashMap<String, u32>>,
 }
 
 /// RAII slot: decrements on drop and removes the entry at zero.
 pub(crate) struct Slot {
-    _private: (),
+    owner: Arc<PrincipalInflight>,
+    key: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.owner.map.lock_safe();
+        if let Some(n) = m.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl PrincipalInflight {
@@ -34,30 +49,107 @@ impl PrincipalInflight {
 
     /// Synchronous try-acquire. `Ok(None)` = exempt or disabled. `Err` = the 429 `quota`
     /// response (`Retry-After: 1`). Never waits.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_acquire(
         self: &Arc<Self>,
-        _state: &AppState,
-        _principal: &Principal,
+        state: &AppState,
+        principal: &Principal,
+        route: &str,
     ) -> Result<Option<Slot>, Response> {
-        Ok(None)
+        let cap = if principal.is_anonymous() {
+            if !state.is_anonymous_under_auth(principal) {
+                return Ok(None);
+            }
+            self.anon_cap
+        } else {
+            self.cap
+        };
+        let Some(cap) = cap else { return Ok(None) };
+        let key = principal.label().to_string();
+        {
+            let mut m = self.map.lock_safe();
+            let n = m.entry(key.clone()).or_insert(0);
+            if *n >= cap {
+                if *n == 0 {
+                    m.remove(&key);
+                }
+                drop(m);
+                return Err(crate::http_util::problem(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "quota",
+                    "too many of this caller's verbs are executing; retry when one finishes".to_string(),
+                    route,
+                ));
+            }
+            *n += 1;
+        }
+        Ok(Some(Slot { owner: self.clone(), key }))
     }
 
+    #[cfg(test)]
     /// Number of keys currently holding a slot (the map must hold only live principals).
     pub(crate) fn live_keys(&self) -> usize {
-        0
+        self.map.lock_safe().len()
     }
+}
+
+fn parse_cap(raw: Option<&str>, var: &str, default: u32) -> Result<Option<u32>, String> {
+    let Some(raw) = raw else { return Ok(Some(default)) };
+    let v = raw.trim();
+    if v == "off" {
+        return Ok(None);
+    }
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u32>() {
+            // `0`, `00` and the like disable the cap.
+            return Ok((n != 0).then_some(n));
+        }
+    }
+    Err(format!(
+        "{var}='{}' is not a whole number of invocations, `0` or `off`; refusing to start",
+        crate::egress::escape_field(raw)
+    ))
+}
+
+fn effective_global(global: usize) -> usize {
+    if global == 0 { 256 } else { global }
 }
 
 /// Parse `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`. `global` is `RESTACT_MAX_WASM_INFLIGHT`
 /// (0 = unbounded, treated as the 256 default). Unset: max(1, global/4). `0`/`off`: `Ok(None)`.
 /// Anything else not a whole number >= 1: `Err` naming the variable.
-pub(crate) fn parse_per_principal(_raw: Option<&str>, _global: usize) -> Result<Option<u32>, String> {
-    Ok(None)
+pub(crate) fn parse_per_principal(raw: Option<&str>, global: usize) -> Result<Option<u32>, String> {
+    let d = (effective_global(global) / 4).clamp(1, u32::MAX as usize) as u32;
+    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", d)
 }
 
 /// Parse `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS`. Unset: max(1, global/2). Otherwise as above.
-pub(crate) fn parse_anonymous(_raw: Option<&str>, _global: usize) -> Result<Option<u32>, String> {
-    Ok(None)
+pub(crate) fn parse_anonymous(raw: Option<&str>, global: usize) -> Result<Option<u32>, String> {
+    let d = (effective_global(global) / 2).clamp(1, u32::MAX as usize) as u32;
+    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS", d)
+}
+
+/// Read both caps from the environment: the boot refusal for an unusable value. Echoes the
+/// effective caps (the boot summary) and warns when an explicit per-principal value does not
+/// leave room under the global cap.
+pub(crate) fn from_env(global: usize) -> Result<PrincipalInflight, String> {
+    let per = std::env::var("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL").ok();
+    let anon = std::env::var("RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS").ok();
+    let cap = parse_per_principal(per.as_deref(), global)?;
+    let anon_cap = parse_anonymous(anon.as_deref(), global)?;
+    if let (Some(c), Some(_)) = (cap, per.as_deref()) {
+        if global != 0 && c as usize >= global {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL={c} is not below RESTACT_MAX_WASM_INFLIGHT={global}; one principal can fill the host");
+        }
+    }
+    let show = |c: Option<u32>| c.map_or_else(|| "off".to_string(), |n| n.to_string());
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        "wasm in-flight caps: per principal {}, anonymous (only when authentication is configured) {}",
+        show(cap),
+        show(anon_cap)
+    );
+    Ok(PrincipalInflight::new(cap, anon_cap))
 }
 
 #[cfg(test)]
@@ -83,7 +175,7 @@ mod tests {
     }
 
     fn take(pi: &Arc<PrincipalInflight>, st: &AppState, who: &Principal) -> Slot {
-        pi.try_acquire(st, who).expect("admitted").expect("a capped principal gets a slot")
+        pi.try_acquire(st, who, "").expect("admitted").expect("a capped principal gets a slot")
     }
 
     #[test]
@@ -92,7 +184,7 @@ mod tests {
         let pi = pi(Some(2), Some(2));
         let _a = take(&pi, &st, &p("alice"));
         let _b = take(&pi, &st, &p("alice"));
-        let refused = pi.try_acquire(&st, &p("alice")).err().expect("third is refused");
+        let refused = pi.try_acquire(&st, &p("alice"), "").err().expect("third is refused");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.headers().get("retry-after").map(|v| v.as_bytes()), Some(&b"1"[..]));
     }
@@ -102,7 +194,7 @@ mod tests {
         let st = authed();
         let pi = pi(Some(1), Some(1));
         let _a = take(&pi, &st, &p("alice"));
-        let refused = pi.try_acquire(&st, &p("alice")).err().expect("refused");
+        let refused = pi.try_acquire(&st, &p("alice"), "").err().expect("refused");
         let body = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -118,7 +210,7 @@ mod tests {
         let st = authed();
         let pi = pi(Some(1), Some(1));
         let a = take(&pi, &st, &p("alice"));
-        assert!(pi.try_acquire(&st, &p("alice")).is_err(), "at the cap");
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err(), "at the cap");
         drop(a);
         let _again = take(&pi, &st, &p("alice"));
     }
@@ -145,7 +237,7 @@ mod tests {
         let st = authed();
         let pi = pi(Some(1), Some(1));
         let _a = take(&pi, &st, &p("alice"));
-        assert!(pi.try_acquire(&st, &p("alice")).is_err());
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err());
         let _b = take(&pi, &st, &p("bob"));
     }
 
@@ -154,8 +246,8 @@ mod tests {
         let st = authed();
         let pi = pi(None, None);
         for _ in 0..1000 {
-            assert!(pi.try_acquire(&st, &p("alice")).expect("never refused").is_none(), "disabled -> no slot");
-            assert!(pi.try_acquire(&st, &Principal::anonymous()).expect("never refused").is_none());
+            assert!(pi.try_acquire(&st, &p("alice"), "").expect("never refused").is_none(), "disabled -> no slot");
+            assert!(pi.try_acquire(&st, &Principal::anonymous(), "").expect("never refused").is_none());
         }
     }
 
@@ -166,10 +258,10 @@ mod tests {
         let pi = pi(Some(1), Some(3));
         let anon = Principal::anonymous();
         let _s: Vec<Slot> = (0..3).map(|_| take(&pi, &st, &anon)).collect();
-        assert!(pi.try_acquire(&st, &anon).is_err(), "the fourth anonymous call is refused");
+        assert!(pi.try_acquire(&st, &anon, "").is_err(), "the fourth anonymous call is refused");
         // The anonymous bucket does not consume alice's slot, nor the reverse.
         let _a = take(&pi, &st, &p("alice"));
-        assert!(pi.try_acquire(&st, &p("alice")).is_err());
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err());
     }
 
     #[test]
@@ -177,10 +269,10 @@ mod tests {
         let st = authed();
         let pi = pi(Some(1), None);
         for _ in 0..50 {
-            assert!(pi.try_acquire(&st, &Principal::anonymous()).expect("admitted").is_none());
+            assert!(pi.try_acquire(&st, &Principal::anonymous(), "").expect("admitted").is_none());
         }
         let _a = take(&pi, &st, &p("alice"));
-        assert!(pi.try_acquire(&st, &p("alice")).is_err());
+        assert!(pi.try_acquire(&st, &p("alice"), "").is_err());
     }
 
     #[test]
@@ -190,7 +282,7 @@ mod tests {
         let pi = pi(Some(1), Some(1));
         for _ in 0..50 {
             assert!(
-                pi.try_acquire(&st, &Principal::anonymous()).expect("never refused on an open host").is_none(),
+                pi.try_acquire(&st, &Principal::anonymous(), "").expect("never refused on an open host").is_none(),
                 "an open host exempts anonymous callers (no slot taken)"
             );
         }
@@ -239,6 +331,15 @@ mod tests {
             assert_eq!(parse_per_principal(Some(raw), 256), Ok(None), "per-principal {raw}");
             assert_eq!(parse_anonymous(Some(raw), 256), Ok(None), "anonymous {raw}");
         }
+    }
+
+    #[test]
+    fn whitespace_and_zero_spellings_are_handled_after_trimming() {
+        for raw in ["00", " 0 ", " off ", "off\n"] {
+            assert_eq!(parse_per_principal(Some(raw), 256), Ok(None), "per-principal {raw:?}");
+            assert_eq!(parse_anonymous(Some(raw), 256), Ok(None), "anonymous {raw:?}");
+        }
+        assert_eq!(parse_per_principal(Some("007"), 256), Ok(Some(7)));
     }
 
     #[test]

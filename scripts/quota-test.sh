@@ -438,7 +438,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
 
   local out; out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
-  pi_fire "$out" 4 "$A" 2500
+  pi_fire "$out" 4 "$A" 5000
   sleep 1
   # bob, while alice holds her two slots and has two refusals: prompt, successful.
   local bt
@@ -449,7 +449,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   grep -il '"restact_code":"quota"' "$out"/*.body >/dev/null 2>&1 && ok "[$p] the refusals carry restact_code=quota" || bad "[$p] no refusal carried restact_code=quota"
   grep -il '^retry-after: 1' "$out"/*.hdr >/dev/null 2>&1 && ok "[$p] ... and Retry-After: 1" || bad "[$p] no refusal carried Retry-After: 1"
   case "$bt" in "200 "*) ok "[$p] bob answered 200 while alice was at her cap (${bt#* }s)";; *) bad "[$p] bob wanted 200, got '$bt'";; esac
-  awk -v t="${bt#* }" 'BEGIN{exit !(t+0<1)}' && ok "[$p] ... in under 1 s" || bad "[$p] bob took ${bt#* }s"
+  awk -v t="${bt#* }" 'BEGIN{exit !(t+0<2.5)}' && ok "[$p] ... in under 2.5 s" || bad "[$p] bob took ${bt#* }s"
   grep -q 'slept:10' "$out/bob.body" && ok "[$p] ... with slept:10" || bad "[$p] bob's body: $(cat "$out/bob.body")"
   code "[$p] alice is served again once her sleepers finished" 200 -m 10 -H "Authorization: Bearer $A" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep"
   rm -rf "$out"

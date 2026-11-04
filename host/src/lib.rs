@@ -1988,6 +1988,8 @@ async fn serve(
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -2060,7 +2062,7 @@ async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
-        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        principal_inflight: Arc::new(principal_inflight),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -4796,7 +4798,20 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
+            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
+            let slot = if matches!(method, Method::PUT | Method::DELETE) {
+                match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                    Ok(s) => s,
+                    Err(r) => {
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                        return r;
+                    }
+                }
+            } else {
+                None
+            };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
+                let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
                     data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
@@ -4919,6 +4934,14 @@ async fn handle_v1_inner(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
             );
+            let slot = if validates {
+                match state.principal_inflight.try_acquire(&state, &principal, &route) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -4928,6 +4951,7 @@ async fn handle_v1_inner(
                 None
             };
             let run = move || {
+                let _slot = slot;
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)

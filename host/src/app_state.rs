@@ -285,7 +285,7 @@ pub(crate) struct AppState {
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
-    /// restact#1026: the per-principal in-flight wasm cap (stub until implemented).
+    /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
 }
 

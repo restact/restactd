@@ -140,7 +140,12 @@ pub(crate) async fn invoke_op(
     // invocation runs the verb tree as a DIFFERENT principal internally, so this
     // clone is the only place the original caller's identity survives).
     let requesting_principal = principal.clone();
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -325,7 +330,12 @@ pub(crate) async fn invoke_action(
     // ADR-0083's disclosure filter runs against the REQUESTING principal — see the
     // matching comment in `invoke_op`.
     let requesting_principal = principal.clone();
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -378,6 +388,10 @@ pub(crate) fn start_async(
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(route, InvokeError::Quota(hit));
     }
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     // Register the operation behind the `SharedState` seam: id generation (an
     // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and
     // the saturation refusal (503 once the table is full of in-flight ops, keeping
@@ -412,6 +426,7 @@ pub(crate) fn start_async(
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {
+                let _slot = slot;
                 // The actor is captured at start and moves into the continuation
                 // (D6 a): the operation completes under the bounds it started
                 // with and carries the same actor, whatever the grant does later.
