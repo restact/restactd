@@ -1026,7 +1026,11 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
 /// reserved, so a verb cannot forge a boundary. In seq order, the LAST boundary decides: an `onCreate` keeps
 /// itself and everything after it; an `onDelete` drops itself and everything before it; no boundary keeps all.
 pub fn current_incarnation(events: &[Event]) -> &[Event] {
-    events
+    match events.iter().rposition(|e| e.name == "onCreate" || e.name == "onDelete") {
+        Some(i) if events[i].name == "onCreate" => &events[i..],
+        Some(i) => &events[i + 1..],
+        None => events,
+    }
 }
 
 #[cfg(test)]

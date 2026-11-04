@@ -27,6 +27,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - restactd is licensed under Apache-2.0, and contributions need a Developer Certificate of Origin sign-off.
 - U+0000 is refused on every write, on every store (#863, ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. PostgreSQL could not store it; the file and in-memory stores now match. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
 
+### Fixed
+
+- Replay on an event stream starts at the object's current incarnation, so events from before the object was deleted are never replayed.
+
 ### Compatibility
 
 - The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.

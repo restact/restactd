@@ -231,7 +231,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
-  `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
+  `?after=<id>`) to replay only events after it. Replay starts at the object's current incarnation: events
+  from before a deletion are never replayed. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,

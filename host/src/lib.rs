@@ -4273,15 +4273,16 @@ fn sse_subscribe(
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
+        // The replay starts at the object's current incarnation (restact#983). Only `onDelete` is re-gated: the open check above already made
         // the read decision for every other event on this topic, and gating each
         // retained event would multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
-                replay
-                    .into_iter()
+                crate::events::current_incarnation(&replay)
+                    .iter()
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
+                    .cloned()
                     .filter_map(event_to_sse),
             )
             .collect::<Vec<_>>(),
