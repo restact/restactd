@@ -126,7 +126,7 @@ matrix() {
     *) bad "[$p] racing conditional writers not {204,412} — got $c1 $c2";;
   esac
 
-  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 204 + the rest 412"
+  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 201 + the rest 412"
   code "[$p] create-only PUT on absent → 201"   201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
   code "[$p] create-only PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"2"}' "$B/v1/co/1"
   body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
@@ -142,8 +142,8 @@ matrix() {
   for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 201) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
   rm -rf "$cdir"
   [ "$cwin" = 1 ] && [ "$cref" = $((cn-1)) ] \
-    && ok "[$p] $cn racing create-only PUTs: one 204, $((cn-1)) × 412" \
-    || bad "[$p] racing create-only PUTs not 1×204 + $((cn-1))×412 — got $cwin×204, $cref×412"
+    && ok "[$p] $cn racing create-only PUTs: one 201, $((cn-1)) × 412" \
+    || bad "[$p] racing create-only PUTs not 1×201 + $((cn-1))×412 — got $cwin×201, $cref×412"
 
   say "[$p] DELETE and GET join the one precondition rule (restact#182)"
   code "[$p] seed dl/1"                                   201 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"

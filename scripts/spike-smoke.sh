@@ -207,7 +207,7 @@ _allow_of() { curl -gs -o /dev/null -D - "$@" | awk 'tolower($1)=="allow:"{sub(/
 _ALLOW405="$(_allow_of -X POST --data-binary x "$B/v1/nocolon")"
 _ALLOWOPT="$(_allow_of -X OPTIONS "$B/v1/nocolon")"
 if [ -n "$_ALLOW405" ] && [ "$_ALLOW405" = "$_ALLOWOPT" ]; then ok "bare path 405 Allow matches OPTIONS ($_ALLOW405)"; else bad "bare path 405 Allow '$_ALLOW405' != OPTIONS '$_ALLOWOPT'"; fi
-# restact#182: If-None-Match: * on an object PUT is create-only (first 204, then 412, object unchanged).
+# restact#182: If-None-Match: * on an object PUT is create-only (first 201, then 412, object unchanged).
 check_code "create-only PUT on an absent object -> 201" 201 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"first"}' "$B/v1/co182/smoke"
 check_code "create-only PUT on an existing object -> 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"second"}' "$B/v1/co182/smoke"
 check_nbody "refused create-only PUT left the object unchanged" "second" "$B/v1/co182/smoke"

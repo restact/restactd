@@ -24463,7 +24463,7 @@ async fn secrets_mount_put_honours_create_only_and_refuses_other_preconditions()
         }
     };
 
-    // Absent value + `*` -> 204 (created).
+    // Absent value + `*` -> 201 (created).
     let (s, b) = put(vec![("if-none-match", b"*")], "sk_first").await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let v1 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();

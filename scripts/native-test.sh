@@ -59,7 +59,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # The native verb is advertised in the discovery document like any verb.
   body "[$label] discovery advertises sys:objects" '"route":"sys:objects"' -X GET "$B/.well-known/restact"
   # Seed two objects via the data plane (anonymous-open: no auth configured). A
-  # successful bare-object PUT returns 204 No Content.
+  # bare-object PUT that creates returns 201 Created.
   code "[$label] PUT rooms/1" 201 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
   code "[$label] PUT rooms/2" 201 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
   # The native verb dispatches over GET and returns the stored object paths — proving
