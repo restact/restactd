@@ -3773,7 +3773,7 @@ pub(crate) fn deny_anonymous_mutation(
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    if mutating && principal.is_anonymous() && state.auth_configured() {
+    if mutating && state.is_anonymous_under_auth(principal) {
         return Some(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
