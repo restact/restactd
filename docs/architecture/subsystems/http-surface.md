@@ -25,7 +25,9 @@ sources:
 embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`),
 `build_router` (the route table), `custom_route_handler` (adapts embedder routes and resolves the
 request's principal ONCE, before the handler runs — ADR-0094 amendment A1), and `handle_v1`, the
-`/v1/...` dispatcher. Handlers are split per concern over the shared `AppState`
+`/v1/...` dispatcher. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
+contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
+before authentication. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async

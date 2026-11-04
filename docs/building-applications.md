@@ -129,7 +129,7 @@ identical capability cores so native and wasm behavior match:
 | `NativeCtx` method | What it does |
 |---|---|
 | `input()` | the request payload bytes |
-| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller) |
+| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)) |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |

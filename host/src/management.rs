@@ -734,6 +734,11 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
+    // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
+    if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "upload parameters may not contain U+0000".into(), "");
+    }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);

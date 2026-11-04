@@ -367,3 +367,7 @@ Tests come first and pin these cases:
 - restactd #807, #814, #815, #816, #812, #517, #798; stackumi/restact#37, #36, #45.
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
+
+## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
+
+D2's normalization also refuses a string or member name holding U+0000 (`400 invalid-input` / verb-tier `invalid-input`), because PostgreSQL cannot store it.

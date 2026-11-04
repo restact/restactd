@@ -25,6 +25,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - `restact-conformance` is a black-box test runner. It reads a server's discovery document and checks the required behavior plus each optional feature the server advertises, against any compliant server.
 - Each release publishes archives of `restactd`, `restactd-full`, `restact` and `restact-conformance` for Linux (x86-64 and arm64) and Apple-silicon macOS, a runners archive, a documentation archive, `checksums.txt`, and slim and `-full` container images at `ghcr.io/stackumi/restactd`.
 - restactd is licensed under Apache-2.0, and contributions need a Developer Certificate of Origin sign-off.
+- U+0000 is refused on every write, on every store (#863, ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. PostgreSQL could not store it; the file and in-memory stores now match. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
 
 ### Compatibility
 

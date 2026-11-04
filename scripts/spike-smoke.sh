@@ -304,6 +304,13 @@ check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
 check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
 check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
 
+say "restactd#863: U+0000 is refused on every write surface (PostgreSQL cannot hold it)"
+check_code "data-plane PUT with a U+0000 value -> 400" 400 -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
+check_body "the refusal names the U+0000 rule" "U+0000" -X PUT -H "$JA" --data-binary '{"k":"a\u0000b"}' "$B/v1/nul863/a"
+check_code "the refused PUT wrote nothing" 404 "$B/v1/nul863/a"
+check_code "GET of a URL path holding %00 -> 400" 400 "$B/v1/nul863/a%00b"
+check_code "control: U+0001 and the text backslash-u0000 are accepted -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"a\u0001b","t":"\\u0000"}' "$B/v1/nul863/ctl"
+
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"

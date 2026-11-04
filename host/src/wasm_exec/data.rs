@@ -1882,6 +1882,10 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
+        // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
+        if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
+            return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
+        }
         // ADR-0136 D2/D6: every writer's values pass the number rule here, and a `$` member stays a string.
         let incoming = incoming
             .into_iter()

@@ -416,7 +416,9 @@ pub(crate) fn start_async(
                 Ok(Ok(bytes)) => Ok(bytes),
                 Ok(Err(e)) => {
                     let (s, c, d) = invoke_error_parts(e);
-                    Err(problem_value(s, &c, d, &route_s))
+                    // #863: the recorded error is persisted (jsonb on PostgreSQL, which cannot hold
+                    // U+0000) and the caller already has its 202, so it cannot be refused: replace.
+                    Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &route_s))
                 }
                 Err(join) => Err(problem_value(
                     StatusCode::INTERNAL_SERVER_ERROR,

@@ -1402,5 +1402,83 @@ done
 stop_hosts
 
 # ============================================================================
+# Phase S (restactd#863): U+0000 parity. PostgreSQL's text/jsonb cannot hold U+0000, so the host refuses
+# it on every write surface, before any side effect, as 400 invalid-input (422 through a verb). Before the
+# fix: a data-plane value or a %00 path was a 5xx, a verb's `set` answered 200 and the write was silently
+# dropped, and an async operation whose error held U+0000 never settled.
+say "Phase S: U+0000 is refused on every write surface (restactd#863)"
+# Steps 4 and 5 deploy JS verbs; the rest need no runner and always run.
+HAVE_JS=1
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  HAVE_JS=
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase S steps 4-5 skipped (scripts/build-js-runner.sh)"; fi
+fi
+{
+  for mode in "" "RESTACT_ISOLATION=process"; do
+    lbl="${mode:-in-process}"
+    s_pass=$(( ${s_pass:-0} + 1 )); ST="nulpg$$x$(date +%s)p$s_pass"
+    truncate_all
+    start_two $mode || exit 2
+    AH=(-H "Authorization: Bearer $ALICE"); SJ='Content-Type: application/json'
+    # 1. a NUL value is a 400 (it was a store error), and the object stays absent
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"k":"a\u0000b"}' "$A/v1/$ST/v")
+    [ "$c" = 400 ] && ok "[$lbl] S: a PUT with a U+0000 value is 400" || bad "[$lbl] S: NUL value PUT: HTTP $c (want 400)"
+    c=$(code_of "${AH[@]}" "$A/v1/$ST/v"); [ "$c" = 404 ] && ok "[$lbl] S: ... and the object stays absent" || bad "[$lbl] S: refused PUT left an object (HTTP $c)"
+    # a NUL member name
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a\u0000b":"1"}' "$A/v1/$ST/n")
+    [ "$c" = 400 ] && ok "[$lbl] S: a PUT with a U+0000 member name is 400" || bad "[$lbl] S: NUL name PUT: HTTP $c (want 400)"
+    # 2. a %00 path is a 400 on PUT and GET, on both nodes, not a 5xx
+    for node in "$A" "$B"; do
+      c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"k":"v"}' "$node/v1/$ST/a%00b")
+      [ "$c" = 400 ] && ok "[$lbl] S: PUT /v1/<obj>/a%00b is 400 on $node" || bad "[$lbl] S: %00 PUT on $node: HTTP $c (want 400)"
+      c=$(code_of "${AH[@]}" "$node/v1/$ST/a%00b")
+      [ "$c" = 400 ] && ok "[$lbl] S: GET /v1/<obj>/a%00b is 400 on $node" || bad "[$lbl] S: %00 GET on $node: HTTP $c (want 400)"
+    done
+    # 3. a deploy with a NUL description is a 400
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "ok"}' \
+      "$A/v1/modules?verb=$ST/dd:v&kind=action&lang=text/javascript&exec=public&description=a%00b&$WALL")
+    [ "$c" = 400 ] && ok "[$lbl] S: a deploy with description=a%00b is 400" || bad "[$lbl] S: NUL description deploy: HTTP $c (want 400)"
+    if [ -n "$HAVE_JS" ]; then
+    # 4. the silent drop: a verb's set of a NUL value is 422 invalid-input and stores nothing
+    SETJS='function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }'
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$SETJS" \
+      "$A/v1/modules?verb=$ST/%7Bid%7D:setter&kind=action&lang=text/javascript&exec=public&object=allow&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] S: deploy the setter verb" || bad "[$lbl] S: deploy setter: HTTP $c"
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"x":"1"}' "$A/v1/$ST/o1")
+    [ "$c" = 204 ] && ok "[$lbl] S: create the bound object" || bad "[$lbl] S: create bound object: HTTP $c"
+    r=$(curl -gs -m 10 -w '\n%{http_code}' -X POST "${AH[@]}" -d '{"k":"kz","v":"a\u0000b"}' "$A/v1/$ST/o1:setter")
+    case "$r" in *$'\n'422) ok "[$lbl] S: a verb's set of a U+0000 value is 422 (it was 200, the write silently dropped)";; *) bad "[$lbl] S: NUL set via a verb: $(printf '%s' "$r" | tail -1) (want 422)";; esac
+    case "$r" in *invalid-input*) ok "[$lbl] S: ... naming invalid-input";; *) bad "[$lbl] S: ... without invalid-input: $r";; esac
+    got=$(curl -gs -m 10 "${AH[@]}" "$A/v1/$ST/o1")
+    case "$got" in *'"kz"'*) bad "[$lbl] S: the refused verb write is stored: $got";; *) ok "[$lbl] S: ... and nothing named kz is stored";; esac
+    # 5. an async operation whose error holds U+0000 settles (it stayed running forever). The JS runner
+    #    carries the thrown message into the operation's detail, so this is the live PostgreSQL proof for
+    #    C7 (op_settle writes operations.error jsonb).
+    BOOMJS='function invoke(i){ throw new Error(JSON.parse(i).m); }'
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$BOOMJS" \
+      "$A/v1/modules?verb=$ST/%7Bid%7D:boom&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] S: deploy the throwing verb" || bad "[$lbl] S: deploy boom: HTTP $c"
+    loc=$(curl -gs -m 10 -D - -o /dev/null -X POST "${AH[@]}" -H 'Prefer: respond-async' -d '{"m":"a\u0000b"}' "$A/v1/$ST/o1:boom" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+    if [ -z "$loc" ]; then bad "[$lbl] S: no operation Location from the async start"; else
+      done_=""; for _ in $(seq 1 40); do op=$(curl -gs -m 10 "${AH[@]}" "$A$loc"); case "$op" in *'"done":true'*) done_=1; break;; esac; sleep 0.25; done
+      [ -n "$done_" ] && ok "[$lbl] S: an async operation whose error held U+0000 settles" || bad "[$lbl] S: the operation never settled (got: ${op:0:300})"
+      case "$op" in *'\u0000'*) bad "[$lbl] S: the recorded error still holds U+0000: ${op:0:300}";; *) ok "[$lbl] S: ... and the recorded error holds no U+0000";; esac
+    fi
+    fi
+    # 6. controls: other control characters, the text backslash-u0000, and a binary body with a 0x00 byte
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a":"x\u0001y","t":"\\u0000"}' "$A/v1/$ST/ctl")
+    [ "$c" = 204 ] && ok "[$lbl] S: control: U+0001 and the text backslash-u0000 are stored" || bad "[$lbl] S: control PUT: HTTP $c (want 204)"
+    got=$(curl -gs -m 10 "${AH[@]}" "$B/v1/$ST/ctl")
+    case "$got" in *'"t":"\\u0000"'*) ok "[$lbl] S: ... and read back from node B";; *) bad "[$lbl] S: control read-back: $got";; esac
+    c=$(printf 'a\0b' | curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT "${AH[@]}" -H 'Content-Type: application/octet-stream' --data-binary @- "$A/v1/$ST/bin")
+    [ "$c" = 204 ] && ok "[$lbl] S: control: a binary body with a 0x00 byte is stored" || bad "[$lbl] S: binary control PUT: HTTP $c (want 204)"
+    n=$(curl -s -m 10 "${AH[@]}" "$B/v1/$ST/bin" | wc -c | tr -d ' ')
+    [ "$n" = 3 ] && ok "[$lbl] S: ... and node B reads 3 bytes back" || bad "[$lbl] S: binary read-back is $n bytes (want 3)"
+    stop_hosts
+  done
+}
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
