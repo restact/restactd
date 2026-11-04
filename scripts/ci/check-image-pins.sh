@@ -19,15 +19,17 @@
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
 # resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
 # scripts/ci/test-image-pins.sh (the self-test's own probes).
-# Usage: check-image-pins.sh [--fix] [ROOT]. Exit 1 with `file:line: <ref>` per violation.
+# Usage: check-image-pins.sh [--fix] [ROOT] (either order). Exit 1 with `file:line: <ref>` per violation.
 # --fix (`make sync-image-pins`) first rewrites every copy that is not a tracked pin to the tracked ref of the same
 # image: the one with its tag if it has a tracked tag (a new digest), else the image's only tracked ref (a Dependabot
 # bump of tag and digest). A copy with no such ref (an untracked image, or a tag matching none of several tracked
 # tags) is left for a person. Then it checks as usual, so its exit status is the guard's.
 set -u
-fix=0
-if [ "${1:-}" = --fix ]; then fix=1; shift; fi
-root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
+fix=0 root=
+for a in "$@"; do
+  if [ "$a" = --fix ]; then fix=1; else root="$a"; fi
+done
+root="${root:-$(cd "$(dirname "$0")/../.." && pwd)}"
 py="$(cat <<'PY'
 import os, re, sys
 
@@ -245,27 +247,41 @@ if is_watched is not None:
         why = (f"Dependabot tracks {', '.join(others)}; `make sync-image-pins` updates the copies" if others
                else "no file Dependabot watches carries it; add a FROM line to .github/image-pins/Dockerfile")
         bad.append(f"{rel}:{n}: {ref.split('@', 1)[0]} is not a tracked pin ({why})")
-        same = [t for t in tracked if t.split("@", 1)[0] == ref.split("@", 1)[0]]
+        same = sorted({t for t in tracked if t.split("@", 1)[0] == ref.split("@", 1)[0]})
         cands = sorted({t for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
-        new = same[0] if same else (cands[0] if len(cands) == 1 else None)
+        # One tracked digest for the copy's tag, else one tracked ref for the image; two (mid-bump) is ambiguous.
+        new = same[0] if len(same) == 1 else (cands[0] if not same and len(cands) == 1 else None)
         if new:
             fixes.setdefault(rel, {})[ref] = new
 
 if FIX:
     for rel, subs in sorted(fixes.items()):
         path = os.path.join(root, rel)
-        text = old = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8", newline="") as f:  # newline="": keep CRLF endings as they are
+            old = f.read()
+        lines = old.splitlines(keepends=True)
         for ref, new in subs.items():
-            # A whole ref only: not the tail of a longer name, though `${VAR:-` / `${VAR-` may precede it.
+            # A whole ref only: not the tail of a longer name, though `docker://`, `${VAR:-` or `${VAR-` may
+            # precede it. A line marked `image-pin: local` is never touched.
             def whole(m):
-                c = m.string[m.start() - 1] if m.start() else " "
-                ok = not re.match(r"[\w./-]", c) or (c == "-" and re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-$", m.string[:m.start()]))
+                before = m.string[:m.start()]
+                c = before[-1:] or " "
+                ok = (not re.match(r"[\w./-]", c) or before.endswith("docker://")
+                      or (c == "-" and re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-$", before)))
                 return new if ok else m.group(0)
-            text = re.sub(re.escape(ref) + r"(?![\w.-])", whole, text)
-            print(f"sync-image-pins: {rel}: {ref.split('@', 1)[0]} -> {new.split('@', 1)[0]}@{new.split('@', 1)[1][:19]}")
-        if text != old:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
+            hits = 0
+            for k, line in enumerate(lines):
+                if MARK not in line:
+                    lines[k], c = re.subn(re.escape(ref) + r"(?![0-9a-f])", whole, line)
+                    hits += c if lines[k] != line else 0
+            name_tag = ref.split("@", 1)[0]
+            if hits:
+                print(f"sync-image-pins: {rel}: {name_tag} -> {new.split('@', 1)[0]}@{new.split('@', 1)[1][:19]}")
+            else:
+                print(f"sync-image-pins: {rel}: {name_tag} has no literal copy to rewrite; left for a person")
+        if "".join(lines) != old:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write("".join(lines))
     sys.exit(0)
 
 bad = list(dict.fromkeys(bad))  # several scanners can read one ref on one line

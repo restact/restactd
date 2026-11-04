@@ -241,6 +241,21 @@ printf 'docker pull gcr.io/distroless/cc:latest@%s\n' "$DG" > "$D/scripts/s.sh";
 verdict fail "fix: a copy whose tag matches none of several tracked tags is left for a person" "gcr.io/distroless/cc:latest"
 mk; dbot "$D" '["/"]'; printf 'docker pull quay.io/skopeo/stable:v1.22.3@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
 verdict fail "fix: an untracked image is left for a person" "quay.io/skopeo/stable:v1.22.3"
+mk; trk "$D"; mkdir -p "$D/docs" "$D/.github/workflows"
+printf 'Pinned to moby/buildkit:v0.34.1@%s.\n' "$DG" > "$D/docs/x.md"
+printf 'jobs:\n  j:\n    steps:\n      - uses: docker://moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/.github/workflows/w.yml"
+printf 'B=moby/buildkit:v0.34.1@%s\r\nC=1\r\n' "$DG" > "$D/scripts/crlf.sh"
+fix "$D"; verdict pass "fix: a ref before a period, after docker://, and in a CRLF file" ""
+grep -q $'\r$' "$D/scripts/crlf.sh" && ok "fix: CRLF line endings are kept" || bad "fix: CRLF line endings were lost"
+mk; trk "$D"; printf 'FROM scratch AS s\nARG V=v0.34.1\nFROM moby/buildkit:${V}@%s AS b\n' "$DG" > "$D/Dockerfile.tool"; fix "$D"
+verdict fail "fix: a ref with no literal copy is left for a person, not reported synced" "left for a person"
+printf '%s' "$OUT" | grep -q 'Dockerfile.tool: moby/buildkit:v0.34.1 ->' && bad "fix: claimed a rewrite it did not make" || ok "fix: claims no rewrite it did not make"
+mk; dbot "$D" '["/", "/release"]'; mkdir -p "$D/release"
+printf 'FROM moby/buildkit:v0.35.0@%s AS a\n' "$DG" > "$D/Dockerfile"; printf 'FROM moby/buildkit:v0.35.0@%s AS a\n' "$DG3" > "$D/release/b.Dockerfile"
+printf 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1@%s\n' "$DG" > "$D/scripts/s.sh"; fix "$D"
+grep -qF 'v0.34.1' "$D/scripts/s.sh" && ok "fix: two tracked digests for one tag (mid-bump) is ambiguous, left alone" || bad "fix: picked one of two tracked digests"
+mk; trk "$D"; printf 'X=moby/buildkit:v0.34.1@%s # image-pin: local\nY=moby/buildkit:v0.34.1@%s\n' "$DG" "$DG" > "$D/scripts/s.sh"; "$guard" "$D" --fix >/dev/null 2>&1
+[ "$(grep -c 'v0.34.1' "$D/scripts/s.sh")" = 1 ] && ok "fix: --fix after ROOT works, and an image-pin: local line is left alone" || bad "fix: $(tr '\n' '|' < "$D/scripts/s.sh")"
 
 # The real tree.
 run "$root"
