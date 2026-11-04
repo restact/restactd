@@ -6970,6 +6970,73 @@ mod tests {
         );
     }
 
+    /// An event transport that records, for each publish, whether the object at `topic` still existed in the
+    /// store at that instant, and can be told to fail (seq 0, the PostgreSQL transport's failure signal).
+    struct BoundaryProbe {
+        store: Arc<MemStore>,
+        seen: std::sync::Mutex<Vec<(String, bool)>>,
+        fail_ondelete: bool,
+    }
+    impl crate::events::EventTransport for BoundaryProbe {
+        fn publish(&self, topic: &str, name: &str, _data: &str) -> u64 {
+            let existed = !crate::store::Store::get_attrs(&*self.store, topic).expect("probe read").is_empty();
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((name.to_string(), existed));
+            if self.fail_ondelete && name == "onDelete" {
+                return 0;
+            }
+            seen.len() as u64
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+
+    fn probed_exec(fail_ondelete: bool) -> (WasmtimeExecutor, Arc<MemStore>, Arc<BoundaryProbe>) {
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let probe = Arc::new(BoundaryProbe { store: mem.clone(), seen: Default::default(), fail_ondelete });
+        exec.event_bus().set_transport(probe.clone());
+        (exec, mem, probe)
+    }
+
+    /// restact#983 round 2: the `onDelete` boundary is on the bus BEFORE the store delete (so before the path can be
+    /// re-created). Seam: a transport that observes the store at the instant `onDelete` is published; it must still
+    /// hold the object, and `onDelete` must be published exactly once.
+    #[test]
+    fn object_delete_publishes_the_ondelete_boundary_before_the_store_delete() {
+        let (exec, _mem, probe) = probed_exec(false);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
+        exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+        let seen = probe.seen.lock().unwrap().clone();
+        let deletes: Vec<_> = seen.iter().filter(|(n, _)| n == "onDelete").collect();
+        assert_eq!(deletes.len(), 1, "exactly one onDelete per delete: {seen:?}");
+        assert!(
+            deletes[0].1,
+            "the onDelete was published AFTER the object left the store; a re-create could slip in before the boundary: {seen:?}"
+        );
+    }
+
+    /// restact#983 round 2: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
+    /// refused as a store fault and the object is untouched. (Not asserted: that no `onDelete` hook fired; the
+    /// refusal returns before `on_object_delete`, and a deterministic hook probe needs a deployed guest.)
+    #[test]
+    fn object_delete_is_refused_and_nothing_is_deleted_when_the_boundary_cannot_be_published() {
+        let (exec, mem, _probe) = probed_exec(true);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
+        let r = exec.object_delete("rooms/r1", &alice(), false, None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a boundary that cannot be recorded refuses the delete: {r:?}");
+        assert!(
+            !crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty(),
+            "the object must still exist after a refused delete"
+        );
+    }
+
     /// The inherited case (no own `$policy` at all): the pre-delete snapshot
     /// carries no `$policy` key, so `object_readable_from_snapshot` falls through
     /// to the nearest marked anchor exactly as `effective_object_policy` always

@@ -208,6 +208,19 @@ sse_replay_checks() {
     case "$out" in *"event: onDelete"*) bad "[$p] ($cur): alice's onDelete reached mallory's replay";; *) ok "[$p] ($cur): no onDelete in mallory's replay";; esac
     case "$out" in *"event: onChange"*) bad "[$p] ($cur): alice's onChange reached mallory's replay";; *) ok "[$p] ($cur): no onChange in mallory's replay";; esac
   done
+  # Binary re-create: a non-JSON PUT publishes no onCreate, so alice's onDelete boundary alone separates the two
+  # objects. The stream must open (200, the control) and carry nothing of alice and no onDelete.
+  code "[$p] alice creates rooms983/b (owner-only)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
+  code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
+  code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"
+  code "[$p] mallory re-creates rooms983/b with a binary body" 204 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/v1/rooms983/b"
+  local sf hc
+  sf="$(mktemp "${TMPDIR:-/tmp}/sse983.XXXXXX")"
+  hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/b" 2>/dev/null || true)"
+  out="$(cat "$sf")"; rm -f "$sf"
+  [ "$hc" = 200 ] && ok "[$p] binary re-create: mallory's stream opens (200)" || bad "[$p] binary re-create: stream answered '$hc' (want 200)"
+  case "$out" in *alice*) bad "[$p] binary re-create: alice's subject crossed the deletion (got: $out)";; *) ok "[$p] binary re-create: nothing of alice's in the replay";; esac
+  case "$out" in *"event: onDelete"*|*"event: onChange"*) bad "[$p] binary re-create: alice's lifecycle events reached the replay (got: $out)";; *) ok "[$p] binary re-create: no onDelete/onChange in the replay";; esac
 }
 
 say "Hook read gate: a registrant that cannot read the object is skipped (HS256, in-process)"
