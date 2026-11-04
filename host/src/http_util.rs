@@ -355,6 +355,48 @@ pub(crate) fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// The strict Content-Security-Policy on every served verb output and stored blob: no script,
+/// no framing, no navigation, inline style and remote images only.
+pub(crate) const STRICT_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+
+/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
+/// `multipart/x-mixed-replace` stream whose parts can be any of them)?
+/// A served body of such a type is forced to download rather than render inline, to
+/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
+pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    matches!(
+        base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/xml"
+            | "text/xml"
+            | "text/xsl"
+            | "multipart/x-mixed-replace"
+    ) || base.ends_with("+xml")
+}
+
+/// The one place a verb output's response headers are hardened, given its FINAL Content-Type:
+/// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
+/// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
+/// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
+/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
+/// insert these headers themselves.
+pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
+    use axum::http::HeaderValue;
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
+    let base = media_base(content_type);
+    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
+        headers.insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
 /// token characters), with optional `;` parameters? A comma-joined list (`image/png,
 /// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
@@ -374,6 +416,44 @@ pub(crate) fn is_single_media_type(ct: &str) -> bool {
 mod tests {
     use super::*;
     use crate::wasm_exec::VerbKind;
+
+    #[test]
+    fn script_capable_classifier_pins_every_listed_type() {
+        for t in [
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/xml",
+            "text/xml",
+            "text/xsl",
+            "Multipart/X-Mixed-Replace; boundary=b",
+            "application/atom+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+        ] {
+            assert!(is_script_capable_media_type(t), "{t}");
+        }
+        for t in ["application/json", "image/png", "application/octet-stream"] {
+            assert!(!is_script_capable_media_type(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn harden_fails_closed_on_a_value_that_is_not_one_media_type() {
+        let attached = |ct: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            harden_verb_output_headers(&mut h, ct);
+            assert!(h.contains_key("content-security-policy") && h.contains_key("x-content-type-options"));
+            h.contains_key("content-disposition")
+        };
+        assert!(attached("image/svg+xml,"));
+        assert!(attached("text/html,image/svg+xml,"));
+        assert!(attached("svg"));
+        assert!(attached("image/svg+xml;x=\u{e9}"));
+        assert!(attached("application/xml"));
+        assert!(!attached("text/html"));
+        assert!(!attached("TEXT/HTML; charset=utf-8"));
+        assert!(!attached("application/json"));
+    }
 
     #[test]
     fn colon_verb_reports_path_from_colon_onward() {
