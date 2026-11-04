@@ -843,6 +843,9 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
+/// The prefix of the refusal [`publish_delete_boundary`] returns; the audit tells an event-log refusal apart by it.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
 /// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
 /// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
 /// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
@@ -858,8 +861,6 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
 /// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
 /// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
 /// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
-pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
-
 fn publish_delete_boundary(
     ctx: &ExecCtx,
     object_path: &str,
