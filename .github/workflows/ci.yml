@@ -300,6 +300,8 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
+      - name: the demos publish an open host on loopback only (+ self-test)
+        run: make check-loopback-publish check-loopback-publish-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Last on purpose: an ADR typo must never hide the guard results above.
