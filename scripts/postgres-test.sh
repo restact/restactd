@@ -1483,7 +1483,7 @@ fi
 # Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
 # bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
 # (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
-# script verb's get-bytes-at. Restoring the row brings the value back.
+# script verb's get-bytes-at.
 say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
 truncate_all
 start_two || exit 2
