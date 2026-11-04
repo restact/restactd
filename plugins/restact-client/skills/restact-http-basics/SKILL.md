@@ -53,7 +53,7 @@ neither document answers.
 > **The `restact` CLI.** The commands below use `restact`, the REST:ACT command
 > line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
-> on `PATH`, install it with `cargo install --git
+> on `PATH`, install it with `cargo install --locked --git
 > https://github.com/stackumi/restactd restact`; the plugin's MCP bootstrap
 > caches the same binary under `~/.cache/restact/restact/`.
 
