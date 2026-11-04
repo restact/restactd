@@ -436,6 +436,19 @@ mod tests {
         format!("pgev{}x{n}/{tag}", std::process::id())
     }
 
+    /// restact#983: an append that PostgreSQL rejects (a NUL byte is invalid in `text`) is reported as seq 0 and
+    /// leaves nothing in the log, which `publish_delete_checked` turns into a refused delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_publish_returns_zero_and_records_nothing_when_the_append_fails() {
+        let Some(pg) = connect() else { return };
+        let t = &pg.event_transport;
+        let topic = unique_topic("failed-append");
+        assert_eq!(t.publish(&topic, "onDelete", "a\0b"), 0, "a rejected append reports 0");
+        let (rows, _missed) = t.replay(&topic, 0, 16, 1024 * 1024);
+        assert!(rows.is_empty(), "nothing was recorded: {rows:?}");
+        assert!(t.publish(&topic, "onChange", "{}") > 0, "the transport still works afterwards");
+    }
+
     /// restact#645: a subscribe reads at most the newest `max_events` rows within `max_bytes`, oldest first,
     /// and a resume whose cursor predates them is told how many rows it missed.
     #[tokio::test(flavor = "multi_thread")]

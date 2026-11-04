@@ -558,7 +558,8 @@ impl Rings {
 /// loop SELECTs the row and re-injects it via [`EventBus::publish_local`], so SSE
 /// subscribers + the subscription-delivery loop on EVERY node see it.
 pub trait EventTransport: Send + Sync {
-    /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq.
+    /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq. 0 means the event was
+    /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
     fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
@@ -729,7 +730,7 @@ impl EventBus {
         self.publish_inner(topic, name, data, Some(pre_attrs), false)
     }
 
-    /// [`Self::publish_delete`] for a deletion boundary that must be recorded before the delete proceeds
+    /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
     /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
     /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
     /// capture mode (a worker) defers to the parent's republish, so neither is an error.
@@ -762,7 +763,7 @@ impl EventBus {
         // survive a worker round-trip (the capture protocol forwards only
         // `(topic, name, data)` triples) — harmless today because `object_delete`
         // always runs in the parent process (never delegated to a worker; see
-        // `process_exec.rs`'s `object_delete`), so `publish_delete` is never called
+        // `process_exec.rs`'s `object_delete`), so `publish_delete_checked` is never called
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
@@ -1050,7 +1051,7 @@ pub fn current_incarnation(events: &[Event]) -> &[Event] {
     &events[current_incarnation_start(events)..]
 }
 
-/// The index at which [`current_incarnation`] starts, for a caller that owns the events and moves the tail.
+/// The index at which the current incarnation starts (see the test-only `current_incarnation`), for a caller that owns the events and moves the tail.
 pub fn current_incarnation_start(events: &[Event]) -> usize {
     match events.iter().rposition(|e| e.name == "onCreate" || e.name == "onDelete") {
         Some(i) if events[i].name == "onCreate" => i,

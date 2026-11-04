@@ -843,9 +843,16 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
 /// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
 /// which is the safe direction. A no-op when events are disabled.
 ///
+/// The boundary is published before the delete completes, so a delete that FAILS after it (the store
+/// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
+/// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
+/// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
+///
 /// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
 /// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
 /// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
 fn publish_delete_boundary(
     ctx: &ExecCtx,
     object_path: &str,
@@ -863,9 +870,9 @@ fn publish_delete_boundary(
         .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
         .map(|_| ())
         .map_err(|()| {
-            InvokeError::Unavailable(
-                "the event log could not record the deletion, so the object was not deleted".to_string(),
-            )
+            InvokeError::Unavailable(format!(
+                "{EVENT_LOG_REFUSAL} the deletion, so the object was not deleted"
+            ))
         })
 }
 

@@ -24922,6 +24922,34 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
 }
 
+/// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
+/// and the object survives.
+#[tokio::test]
+async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
+    struct Failing;
+    impl crate::events::EventTransport for Failing {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    let (alice, _bob) = alice_bob();
+    let uri = "/v1/rooms/r983";
+    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    bus.set_transport(Arc::new(Failing));
+    let r = send(&st, raw_req("DELETE", uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::SERVICE_UNAVAILABLE, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
+    assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
+}
+
 /// Guard: an unconditional mount DELETE by the owner still purges.
 #[tokio::test]
 async fn secrets_mount_delete_without_a_header_still_204s() {
