@@ -80,7 +80,7 @@ makes the checks needing it SKIP, naming the variable, and the run continues; an
 discovery is compliant.
 `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
-shows 0 ms. The output is unchanged when the variable is unset or any other value.
+shows 0 ms. The output is unchanged when the variable is unset or has any other value.
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `CORE/OBJBIND-TOKEN`, `CORE/OBJBIND-IMPLICIT-DELETE`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,

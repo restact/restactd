@@ -50,7 +50,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
-| `RESTACT_CONFORMANCE_TIMING` | *(unset)* | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or any other value. |
+| `RESTACT_CONFORMANCE_TIMING` | *(unset)* | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
 
 `run-conformance.sh` additionally reads `RESTACT_REPO` (an explicit repo path) and passes every
