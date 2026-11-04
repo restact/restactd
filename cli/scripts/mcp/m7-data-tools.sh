@@ -4,7 +4,8 @@
 # bundled MCP bridge were curling the host's data plane directly and never reading the OpenAPI
 # spec resource, because the bridge exposed no data-plane tools of its own and nothing steered a
 # cold-start agent to the spec. This suite deploys no JS verbs, so (like m1-resources.sh) it does
-# NOT require the js-runner.
+# NOT require the js-runner. The discovery-failure round (#460) stages a failing discovery with a
+# tiny python3 stub server, so python3 is required (exit 2 without it).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -12,6 +13,7 @@ cd "$(dirname "$0")" || exit 1
 
 require_jq
 require_host_bin
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub discovery server)"; exit 2; }
 
 # Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
 # the old by-binary-path kill took out every host/bridge on the machine.
@@ -446,6 +448,13 @@ stop_discovery_stub() {
   wait "$STUB_PID" 2>/dev/null
   STUB_PID=
 }
+# lib.sh's EXIT trap does not know the stub or its log: a failed round must not leave
+# serve_forever (or its port, or a temp file) behind.
+cleanup_discovery_stub() {
+  stop_discovery_stub
+  [ -n "${STUB_LOG:-}" ] && rm -f "$STUB_LOG"
+}
+trap 'mcp_stop; stop_host; cleanup_discovery_stub' EXIT
 
 run_discovery_http_failure_round() {
   say "M7 — an HTTP failure from discovery inside a tool call is a TOOL error, not -32603 (#460)"
@@ -482,6 +491,14 @@ run_discovery_http_failure_round() {
     printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
       && ok "$label: host_features is a tool error" \
       || bad "$label: host_features must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"shout","kind":"function","source":"return 1;"}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: deploy_verb is a tool error" \
+      || bad "$label: deploy_verb must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout"}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: invoke_verb is a tool error" \
+      || bad "$label: invoke_verb must be a tool error, not a protocol error: $BODY"
     grep -q "GET /.well-known/restact" "$STUB_LOG" \
       && ok "$label: the stub's discovery route was actually hit (intercept fired)" \
       || bad "$label: discovery never reached the stub: $(head -c 300 "$STUB_LOG")"

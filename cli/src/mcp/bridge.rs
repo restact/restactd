@@ -1218,6 +1218,35 @@ impl BridgeServer {
         }
     }
 
+    /// A call to a discovered-verb tool: the caller's own discovery picks the entry, then the
+    /// verb is invoked. Split out of `call_tool` (which needs a `RequestContext`) so it is
+    /// testable.
+    async fn call_discovered_verb_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        // The caller's own discovery, fetched for this call: the host decides per
+        // caller which verbs exist, so nothing is carried between requests.
+        // Only the host the tool name addresses is fetched: another host being down or slow
+        // cannot fail this call.
+        let targets = self.hosts_for_tool_name(name);
+        let catalog = self.refresh_catalog_for(bearer, &targets, CatalogDocs::Callee).await?;
+        let Some(entry) = catalog.by_name.get(name).cloned() else {
+            return Err(McpError::invalid_params(
+                format!(
+                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
+                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
+                     the route)"
+                ),
+                None,
+            ));
+        };
+
+        self.call_dynamic_verb_impl(&entry, arguments, bearer).await
+    }
+
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
     /// `call_tool` once every reserved built-in name has been ruled out and `entry` has
     /// been resolved from the catalog (or a refresh-and-retry). Split out from
@@ -1502,24 +1531,7 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        // The caller's own discovery, fetched for this call: the host decides per
-        // caller which verbs exist, so nothing is carried between requests.
-        // Only the host the tool name addresses is fetched: another host being down or slow
-        // cannot fail this call.
-        let targets = self.hosts_for_tool_name(name);
-        let catalog = self.refresh_catalog_for(bearer, &targets, CatalogDocs::Callee).await?;
-        let Some(entry) = catalog.by_name.get(name).cloned() else {
-            return Err(McpError::invalid_params(
-                format!(
-                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
-                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
-                     the route)"
-                ),
-                None,
-            ));
-        };
-
-        self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
+        self.call_discovered_verb_impl(name, params.arguments, bearer)
             .await
             .map(Into::into)
     }
@@ -8672,7 +8684,7 @@ mod m10_provenance_tests {
             text(&result)
         );
         assert!(
-            !text(&result).to_lowercase().contains("ask the user"),
+            !text(&result).contains("a delegation refused this call"),
             "a plain 403 is not a delegation refusal: {}",
             text(&result)
         );
@@ -8713,8 +8725,8 @@ mod m10_provenance_tests {
         }
     }
 
-    /// A `delegation-bound` 403 is the permission the session acts under, not the
-    /// user's own: the tool error must say so, on every tool that can meet it.
+    /// A `delegation-bound` 403 is a delegation's refusal, not the user's own: the
+    /// tool error must say so, on every tool that can meet it.
     #[tokio::test]
     async fn a_delegation_bound_403_becomes_the_neutral_delegation_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
@@ -8790,7 +8802,7 @@ mod m10_provenance_tests {
         .await
         .unwrap();
         assert_eq!(result.is_error, Some(true));
-        assert!(!text(&result).to_lowercase().contains("ask the user"), "{}", text(&result));
+        assert!(!text(&result).contains("a delegation refused this call"), "{}", text(&result));
     }
 
     // --- stamps pass through verbatim (green by design: pins the pass-through) ---------------
@@ -8951,6 +8963,26 @@ mod discovery_http_failure_tests {
                 "host_features",
                 bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await,
             ),
+            (
+                "deploy_verb",
+                bounded(srv.call_builtin_tool_impl(
+                    tools::DEPLOY_VERB_TOOL_NAME,
+                    args(json!({"object": "demo", "verb": "shout", "kind": "function",
+                                "source": "return 1;"})),
+                    None,
+                ))
+                .await
+                .map(|(result, _changed)| result),
+            ),
+            (
+                "invoke_verb",
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
+                    .await,
+            ),
+            (
+                "discovered-verb tool",
+                bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await,
+            ),
         ]
     }
 
@@ -8987,6 +9019,27 @@ mod discovery_http_failure_tests {
             }
             assert!(host.requests().iter().any(|r| r.path == "/.well-known/restact"));
         }
+    }
+
+    /// A problem body past the display limit keeps its `restact_code` (parsed from the raw
+    /// bytes, truncated only for display).
+    #[tokio::test]
+    async fn a_large_problem_body_from_discovery_keeps_its_code() {
+        let big = json!({"status": 401, "detail": "x".repeat(4000),
+                         "restact_code": "unauthenticated"});
+        let host = host_with_discovery((
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            big.to_string().into_bytes(),
+        ))
+        .await;
+        let srv = server(&host.url);
+        let result = srv
+            .call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, args(json!({"prefix": "notes/"})), None)
+            .await
+            .unwrap();
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["restact_code"], json!("unauthenticated"), "{sc}");
     }
 
     /// No HTTP answer at all (nothing listening) keeps today's protocol error.

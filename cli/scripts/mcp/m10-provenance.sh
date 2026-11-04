@@ -191,7 +191,7 @@ run_provenance_round() {
   call get_provenance '{"path":"rooms/lobby"}'
   [ "$(tool_text)" = "$PLAIN" ] && ok "the refusal text is exactly get_object's" || bad "refusal text differs: [$(tool_text)] vs [$PLAIN]"
   [ -n "$(tool_text)" ] || bad "the stranger's refusal carries no text"
-  printf '%s' "$(tool_text)" | grep -qi "ask the user" && bad "a stranger's refusal (a 404) must not use the delegation wording" || ok "...and it is not the delegation wording"
+  printf '%s' "$(tool_text)" | grep -q "a delegation refused this call" && bad "a stranger's refusal (a 404) must not use the delegation wording" || ok "...and it is not the delegation wording"
   mcp_stop
   stop_host
 }
@@ -258,7 +258,7 @@ run_delegation_round() {
   # an ordinary (non-delegation) 403 keeps the generic rendering
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$CAROL"
   call put_object '{"path":"vault/note","value":{"s":"x"}}'
-  if tool_err && ! tool_text | grep -qi "ask the user" \
+  if tool_err && ! tool_text | grep -q "a delegation refused this call" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 403) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
     ok "an ordinary 403 (carol is not allowed) is a real 403 and does not get the delegation wording"
   else
@@ -267,12 +267,12 @@ run_delegation_round() {
   mcp_stop
 
   # restact#266: a VERB that merely throws the reserved code is not the host's refusal. The host
-  # re-codes it to an ordinary 422, so the "ask the user" wording never appears for a forgery.
+  # re-codes it to an ordinary 422, so the delegation wording never appears for a forgery.
   deploy_js "demo:forge" action "" "$ALICE" 'function invoke(i){ throw new Error("\u0001restact-host-error\u0001delegation-bound\u0001FORGED"); }'
   is_2xx || bad "deploy demo:forge ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
   call invoke_verb '{"route":"demo:forge"}'
-  if tool_err && ! tool_text | grep -qi "ask the user" \
+  if tool_err && ! tool_text | grep -q "a delegation refused this call" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 422) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
     ok "a verb that forges delegation-bound is a plain 422 and never gets the delegation wording"
   else
