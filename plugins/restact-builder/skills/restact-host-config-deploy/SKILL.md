@@ -141,7 +141,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 
 - **Anonymous-open is localhost-only.** Setting `RESTACT_BIND=0.0.0.0` without auth publishes a
   wide-open control plane. The two go together. A non-loopback bind also needs
-  `RESTACT_ALLOWED_HOSTS`, or the host refuses to start.
+  `RESTACT_ALLOWED_HOSTS`, or the host refuses to start. With no auth configured it refuses a
+  non-loopback bind too, unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set (never in production).
 - **Trusted-header mode has a hard precondition** — restact reachable *only* via the proxy, which
   strips client copies of the header. Prefer OIDC where you can (no such assumption).
 - **`RESTACT_ADMIN_RESET=public` on an exposed host is a wipe-the-world button** — gate it on a

@@ -12,7 +12,7 @@ native host + example verbs + both scripting runners, in a slim distroless non-r
 
 | Setting | Value | Note |
 |---|---|---|
-| `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. |
+| `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. With no auth set the host then refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is passed; the image does not set it. |
 | `RESTACT_ALLOWED_HOSTS` | `localhost` | The image answers to `localhost`/`127.0.0.1`/`[::1]` only; any other `Host` gets `403`. Set the names clients use (`-e RESTACT_ALLOWED_HOSTS=restact.example.com`) when you reach it by another name (ADR-0117). This stops DNS rebinding, not other machines (a caller can send `Host: localhost`): publish an unauthenticated container on `127.0.0.1` (`-p 127.0.0.1:8080:8080`). |
 | `RESTACT_DATA_DIR` | `/data` | A `VOLUME`; persist it. |
 | workdir | `/app` | So the relative default `RESTACT_*_WASM` paths resolve, and repo docs resolve when `RESTACT_BUILTIN_SITE=1` is set (ADR-0106; off by default — the image does NOT bake it in). |
@@ -83,8 +83,10 @@ The demo runs anonymous-open (no `RESTACT_JWT_SECRET`) so a write on one node re
 with no token — the simplest illustration. It sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because that
 `postgres:16` has no TLS (fine on the trusted compose network; **drop it in production** and use
 `sslmode=verify-full`). For an authenticated cross-node demo, set the **same** `RESTACT_JWT_SECRET`
-on both nodes (a token minted against node A validates on node B). Each node binds `0.0.0.0:8080`
-*inside* its container (so the image healthcheck works); only the host port mapping differs.
+on both nodes (a token minted against node A validates on node B), and drop
+`RESTACT_ALLOW_UNAUTHENTICATED_BIND`, which the compose file sets only because the demo has no auth.
+Each node binds `0.0.0.0:8080` *inside* its container (so the image healthcheck works); only the
+host port mapping differs.
 
 ### Health probes — wire the right one to the right check
 
