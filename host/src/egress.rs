@@ -3562,7 +3562,7 @@ pub(crate) struct Prepared {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
@@ -3631,7 +3631,7 @@ mod tests {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
         RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
     }
-    fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
+    pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
     }
     fn clear_resolver_override() {
