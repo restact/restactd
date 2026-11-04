@@ -5,7 +5,7 @@
 //! burning no fuel). The key is the requesting principal's label, the one the tenant quota uses.
 //! A slot is taken without waiting, BEFORE the global permit, and moves into the blocking
 //! closure so it lives for the wasm's real duration. Compose children and isolation workers
-//! never take one; schedule and subscription firings are exempt (they run one at a time).
+//! never take one; schedule and subscription firings are exempt (their loops bound how many run at once).
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::sync::LockExt;

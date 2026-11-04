@@ -41,9 +41,12 @@ make every other caller wait or get 503.
    the replay check), asynchronous start (before the operation exists), data-plane PUT and DELETE,
    source validation, module upload.
 6. **Exempt.** Compose children and process-isolation workers run inside the root invocation and
-   take no slot. Schedule and subscription firings run one at a time, so they hold at most two
-   permits host-wide, and a refusal would silently skip a firing. Any new site that runs guest code
-   concurrently must take a slot keyed by its billed principal.
+   take no slot. Schedule and subscription firings are exempt too: the firing loops bound their own
+   concurrency, so registrations hold at most a fixed number of global permits (two today, one per
+   loop; a firing pool raises it to its pool size), and a refusal would silently skip a firing
+   rather than tell a caller to retry. Whoever changes how many firings run at once updates that
+   number here. Any other site that runs guest code concurrently must take a slot keyed by its
+   billed principal.
 7. **Scope.** The cap is per node. Both stores and both executor backends behave the same, since the
    gate sits above the executor.
 
