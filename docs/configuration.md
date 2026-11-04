@@ -581,8 +581,9 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 > Declared properties follow their `acl`/`final`; the reserved `@`/`$` namespaces are unaddressable;
 > shared properties aren't writable via the data plane; per-object size + `RESTACT_QUOTA_CALLS` bound
 > growth. Verbs that emit `text/html` (e.g. `render-html`) render
-> attacker-controlled data: the host sends `nosniff` + a strict CSP, but don't serve such output
-> same-origin with privileged cookies.
+> attacker-controlled data. Every verb response carries `nosniff` + a strict CSP, and a
+> script-capable non-HTML type (`image/svg+xml`, `application/xhtml+xml`, any XML type) is also served
+> as an attachment; still, don't serve such output same-origin with privileged cookies.
 
 ### Log hygiene
 

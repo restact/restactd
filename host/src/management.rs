@@ -829,6 +829,16 @@ async fn upload_module_inner(
                 &p.verb,
             );
         }
+        // Exactly one media type (#977): a list or a slash-less value could be read by a
+        // browser as a script-capable type the host's classifier did not see.
+        if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
+                &p.verb,
+            );
+        }
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
     // Runs-as-owner (ADR-0044): an explicit setuid-style opt-in by the uploader

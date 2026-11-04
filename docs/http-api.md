@@ -167,8 +167,8 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   media.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
-  a served blob carries the same restrictive `Content-Security-Policy` as a verb's HTML output, and a
-  **script-capable** type (`text/html`, `image/svg+xml`, any `*+xml`) is additionally served
+  a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
+  **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
   Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
@@ -302,7 +302,8 @@ of JavaScript, depending on the source) can exhaust the default and answer `429`
 deployed with a higher `fuel`.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
+response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type
+(optional parameters allowed, no comma list): anything else is `400 invalid-input`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
@@ -312,8 +313,9 @@ since it never has the grant `deny` would withhold.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
-> HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens such
-> responses with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy`, but the
+> HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens every verb
+> response with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy` (and serves
+> a script-capable non-HTML type such as SVG or XML as `Content-Disposition: attachment`), but the
 > **verb must still** escape raw HTML *and* allow-list URL schemes (reject `javascript:`/`data:` in
 > links/images) — see [`render-html`](../examples/render-html/) for the reference. Don't serve such
 > output same-origin with privileged cookies.
