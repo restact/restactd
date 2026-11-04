@@ -129,7 +129,7 @@ curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 
 Anonymous callers get `401 authentication required` instead, since there is no identity to refuse.
 
-Share the verb with anyone who has the `viewer` role. Policies are lists of matchers; the common ones are `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>` and `claim:<k>=<v>` are available:
+Share the verb with anyone who has the `viewer` role. Policies are lists of matchers; the common ones are `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>` and `claim:<k>=<v>`:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
@@ -147,7 +147,7 @@ curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 {"subject":"bob","anon":false,"roles":["viewer"],"scopes":[],"groups":[]}
 ```
 
-Carol has a token with no roles (mint one with `CAROL=$(restactd token mint --sub carol)`), so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
+Carol has a token with no roles (mint one with `CAROL=$(cargo run -q -p restactd -- token mint --sub carol)`), so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
 
 Objects carry the same kind of policy. Alice creates a note only she can read:
 

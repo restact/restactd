@@ -212,7 +212,8 @@ page; a different prefix, or none, is the same `400`. Send `prefix` only when di
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
 index, and path order is byte order, the same as on the in-memory and file stores.
 
-The `filter=`/`read_mask=` refinement is the **`object-query`** feature; `GET /v1` itself
+The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
+`key=value` is `400 invalid-filter`); `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
 `verb-object-query`), or by composing a native query verb the platform exposes (e.g.
@@ -244,7 +245,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
-  `widget/{id}:notify`, never the concrete route. - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
+  `widget/{id}:notify`, never the concrete route.
+- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch).

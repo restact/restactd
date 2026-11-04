@@ -116,7 +116,7 @@ only reach capabilities its WIT world *imports*.
   host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
   bridges the host capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
   verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
-  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `compose`, `obj` and `caller` bridged to the matching imports.
+  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `compose`, `publish`, `obj`, `caller` and `llm` bridged to the matching imports.
 
 ### Composition
 

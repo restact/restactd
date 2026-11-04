@@ -51,7 +51,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_OPERATOR` | The operator named for the re-own checks. |
 | `RESTACT_TOKEN_GROUPS` | Subject `gina` with a `groups` claim that includes `builders`. |
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
-| `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the per-window write quota. |
+| `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check. |
 
 ## How checks are gated
