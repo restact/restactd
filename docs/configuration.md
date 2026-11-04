@@ -280,8 +280,10 @@ credential into a request to an allowlisted destination.
 | `RESTACT_SECRETS_TOKEN_FILE` | *(unset)* | Path to a file holding the OpenBao token. Required when `RESTACT_SECRETS_URL` selects OpenBao; the token is never read from an inline variable. |
 
 The numeric variables fall back to their default when the value does not parse. The three
-`RESTACT_QUOTA_EGRESS_*` tallies are charged to the real caller, including for an `llm` completion made by a verb that runs as its owner, and reset together when `RESTACT_QUOTA_WINDOW_SECS` expires, and they
-are kept in-process per node (never in PostgreSQL), so on a cluster each cap is effectively N×.
+`RESTACT_QUOTA_EGRESS_*` tallies are charged to the principal who made the request (for a
+lifecycle hook, schedule or subscription, its registrant), also when an `llm` completion runs in a
+verb deployed with `runs_as=owner`. They reset together when `RESTACT_QUOTA_WINDOW_SECS` expires
+and are kept in-process per node (never in PostgreSQL), so on a cluster each cap is effectively N×.
 
 ### Observability
 
