@@ -6,7 +6,7 @@ The source is in [`conformance/`](../../conformance/). The suite is the executab
 
 ## Run it against restactd
 
-From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends: the in-process executor and the per-request process-isolation worker.
+From a checkout, one script builds the host, the runner and the fixture verbs, then runs the suite against both executor backends, the in-process executor and the per-request process-isolation worker, and then two object-binding legs, `strict` in-process and `auto-create` under process isolation. `RESTACT_CONFORMANCE_LEGS` (`inproc`, `iso`, `objbind` or `all`) picks the legs, and `RESTACT_CONFORMANCE_PORT` sets the port the host binds.
 
 ```sh
 ./scripts/conformance-test.sh
@@ -38,8 +38,9 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_BASE_URL` | The server to test. Default `http://127.0.0.1:8080`. |
 | `RESTACT_CONFORMANCE_TOKEN` | A bearer token for the default client, which deploys the fixtures and drives most checks. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
-| `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one exits with status 2 if the variable is unset (with no such directory) or the file is unreadable. |
+| `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture, with the same fallback to `counter.js`. Checks that need it are skipped when neither is available. |
+| `RESTACT_CONFORMANCE_ONLY` | A comma-separated list of check-id prefixes. Only checks whose id starts with one of them run. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
 
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
@@ -50,6 +51,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_OPERATOR` | The operator named for the re-own checks. |
 | `RESTACT_TOKEN_GROUPS` | Subject `gina` with a `groups` claim that includes `builders`. |
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
+| `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check. |
 
 ## How checks are gated
@@ -83,9 +85,9 @@ The runner prints the target and the advertised features to stderr, then one lin
 | `WARN` | A should-level check did not match. |
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
 
-The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start. A skipped or warned check does not change the exit status.
+The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.
 
-The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `IDENT/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
+The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 
 ## Limits
 

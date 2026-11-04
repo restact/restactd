@@ -40,7 +40,8 @@ anyhow = "1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
-which handles `--help` and `--version` and then calls `restactd::run_default()`.
+which runs a subcommand such as `token mint` or `healthcheck` when one is given and otherwise
+calls `restactd::run_default()`.
 
 See `references/embedding-example.rs` for a minimal `main.rs` (one native verb + one custom
 route) and `references/hostbuilder.md` for the full distilled API.
@@ -111,7 +112,8 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are
   free — they collide only if `.with_builtin_site()` is on.
 - **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
-  demo native verb (`sys:objects`), a native query verb, and a demo route
+  demo native verbs (`sys:objects`, `sys:query`, the accessor `notes/{id}:get` and the action
+  `ctr/{id}:bump`) and a demo route
   (`/.well-known/demo-webfinger`) — exercise it before writing your own.
 
 ## Related skills

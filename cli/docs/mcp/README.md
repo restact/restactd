@@ -130,7 +130,8 @@ Unset keeps the default; an empty value is an error.
   that defaults to the first entry.
 - `RESTACT_MCP_ALLOW_PLAINTEXT`: by default the bridge refuses to send a token to a non-loopback
   `http://` URL. That covers `RESTACT_MCP_BEARER` and, under `RESTACT_MCP_LISTEN`, every client's own
-  header. Turn this on to allow it. Every URL must still be `http` or `https` with a host and no
+  header. Turn this on to allow it for the URLs named by `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS`.
+  A context follows its own `allow-plaintext` setting, and `RESTACT_URL` and `--url` are never covered. Every URL must still be `http` or `https` with a host and no
   credentials, query or fragment.
 - `RESTACT_MCP_PAGE_SIZE`: sent as `pageSize` on the listing behind `resources/list`. Unset leaves
   the server's default. With `RESTACT_MCP_HOSTS` set, `resources/list` fetches each server's full

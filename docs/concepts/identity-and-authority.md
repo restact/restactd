@@ -16,17 +16,17 @@ A verb executes as the principal that called it. Its effective authority is the 
 - what the verb declared it needs (its imports and call graph),
 - what the target's policy allows.
 
-A verb therefore cannot do anything the caller could not do directly. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
+A verb therefore cannot do anything the caller could not do directly, unless it is deployed to run as its owner. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
 
-A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups` and individual token claims. That lets it key data per user or record an audit line. It cannot change them.
+A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, and `actor` (the delegation actor, when one bounds the call). That lets it key data per user or record an audit line. It cannot change them.
 
 ### Running as the owner
 
-A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
+A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. Inside it `subject` is the owner; `invoker`, available only to a verb deployed with `?invoker=1`, returns the subject that started the call tree. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions (`read`, `write`, `execute`, `manage`) to lists of matchers. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`; managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -37,6 +37,8 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `group:<g>` | principals in a group |
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
+| `prop:<name>` | the subject stored in the named property of the object (object policies and property ACLs; admits no one on an object with no data) |
+| `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
 A new verb defaults to `owner` for `execute`, `read` and `write`, so on a host with authentication only its deployer can run it until the policy is widened (for example `{"execute":"public"}` on `…:verb/policy`). The first writer of an object becomes its owner, and a verb's deployer owns the verb. Object-level `$policy` sets a baseline `read`, `write` and `delete` rule for an object, and property ACLs can narrow it. A property can also be declared write-once. For per-instance rules, `prop:<name>` admits the subject named by that object's own `<name>` value. The routes for editing policies are in the [HTTP API](../http-api.md).
 

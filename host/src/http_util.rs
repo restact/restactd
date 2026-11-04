@@ -113,6 +113,8 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
+        Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.
@@ -230,7 +232,7 @@ fn restact_status(code: &str) -> StatusCode {
         // `DeployError::Io` handling uses (`management.rs`'s
         // `store_error_problem`), reached here via `InvokeError::Refused` on
         // the object-data plane's cascade delete (`wasm_exec/data.rs`).
-        "script-runtime" | "script-frame" | "trap" | "store-error" => {
+        "script-runtime" | "script-frame" | "trap" | "store-error" | "internal" => {
             StatusCode::INTERNAL_SERVER_ERROR
         } // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -353,6 +355,48 @@ pub(crate) fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// The strict Content-Security-Policy on every served verb output and stored blob: no script,
+/// no framing, no navigation, inline style and remote images only.
+pub(crate) const STRICT_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+
+/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
+/// `multipart/x-mixed-replace` stream whose parts can be any of them)?
+/// A served body of such a type is forced to download rather than render inline, to
+/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
+pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    matches!(
+        base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/xml"
+            | "text/xml"
+            | "text/xsl"
+            | "multipart/x-mixed-replace"
+    ) || base.ends_with("+xml")
+}
+
+/// The one place a verb output's response headers are hardened, given its FINAL Content-Type:
+/// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
+/// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
+/// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
+/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
+/// insert these headers themselves.
+pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
+    use axum::http::HeaderValue;
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
+    let base = media_base(content_type);
+    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
+        headers.insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
 /// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
 /// token characters), with optional `;` parameters? A comma-joined list (`image/png,
 /// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
@@ -374,6 +418,44 @@ mod tests {
     use crate::wasm_exec::VerbKind;
 
     #[test]
+    fn script_capable_classifier_pins_every_listed_type() {
+        for t in [
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/xml",
+            "text/xml",
+            "text/xsl",
+            "Multipart/X-Mixed-Replace; boundary=b",
+            "application/atom+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+        ] {
+            assert!(is_script_capable_media_type(t), "{t}");
+        }
+        for t in ["application/json", "image/png", "application/octet-stream"] {
+            assert!(!is_script_capable_media_type(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn harden_fails_closed_on_a_value_that_is_not_one_media_type() {
+        let attached = |ct: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            harden_verb_output_headers(&mut h, ct);
+            assert!(h.contains_key("content-security-policy") && h.contains_key("x-content-type-options"));
+            h.contains_key("content-disposition")
+        };
+        assert!(attached("image/svg+xml,"));
+        assert!(attached("text/html,image/svg+xml,"));
+        assert!(attached("svg"));
+        assert!(attached("image/svg+xml;x=\u{e9}"));
+        assert!(attached("application/xml"));
+        assert!(!attached("text/html"));
+        assert!(!attached("TEXT/HTML; charset=utf-8"));
+        assert!(!attached("application/json"));
+    }
+
+    #[test]
     fn colon_verb_reports_path_from_colon_onward() {
         assert_eq!(colon_verb("docs/1:summarize"), ":summarize");
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
@@ -392,6 +474,18 @@ mod tests {
         assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
         let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
         assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
+    }
+
+    /// restact#999: a callee's dangling-ref fault reaches its caller as the code `internal`
+    /// (the composed `InvocationError`). When the caller propagates it, the request is a 500,
+    /// not the 422 an unknown code falls back to.
+    #[test]
+    fn restact_status_maps_internal_to_500() {
+        assert_eq!(restact_status("internal"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "internal".into(), message: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+        // The sibling propagated code stays 503.
+        assert_eq!(restact_status("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
