@@ -26,7 +26,7 @@ import re
 try:
     import yaml
 except ImportError:
-    sys.stderr.write("check-actions-pinned: PyYAML is required (python3 -m pip install --require-hashes -r scripts/ci/requirements.txt)\n")
+    sys.stderr.write("check-actions-pinned: PyYAML is required (see the header of scripts/ci/requirements.txt for the install commands)\n")
     sys.exit(2)
 
 SHA = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")

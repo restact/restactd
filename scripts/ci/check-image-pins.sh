@@ -20,7 +20,7 @@
 #     key accounts for (a compose file written by a `run:` heredoc) is checked by its text.
 # Outside a Dockerfile a `${VAR:-default}` / `${VAR:=default}` ref (nested too) is checked by its default.
 # One name:tag must carry one digest everywhere; `docker.io/library/x:t` and `library/x:t` are `x:t`.
-# Needs PyYAML (`python3 -m pip install --require-hashes -r scripts/ci/requirements.txt`), found in the user
+# Needs PyYAML (scripts/ci/requirements.txt), found in the user
 # site too (`python3 -E -P`, Python 3.11+).
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` outside a Dockerfile, a line
 # carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
@@ -33,7 +33,7 @@ import os, re, sys
 try:
     import yaml
 except ImportError:
-    print("check-image-pins: PyYAML is required (python3 -m pip install --require-hashes -r scripts/ci/requirements.txt)", file=sys.stderr)
+    print("check-image-pins: PyYAML is required (see the header of scripts/ci/requirements.txt for the install commands)", file=sys.stderr)
     sys.exit(2)
 
 root = sys.argv[1]
