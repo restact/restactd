@@ -887,6 +887,8 @@ struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
     max_memory: usize,
+    /// Store-wide linear-memory and table totals (the limiter below bounds the SUM, not each one).
+    tally: LimitTally,
     oom: bool,
     // Shared execution context (engine, linker, pre-cache, registry).
     ctx: ExecCtx,
@@ -1806,41 +1808,74 @@ impl WasiView for HostState {
     }
 }
 
-/// Max elements a single guest table may grow to (MOD-D2). Tables live in host
+/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
 /// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
 /// for legitimate verbs (function/element tables rarely exceed thousands).
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+/// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
+///
+/// A component can hold many core instances, each with a memory and tables of its own, so comparing
+/// each against the cap on its own would let one invocation hold N times the verb's `memory_bytes`.
+/// Each frame (a compose callee included) has its own store, so the bound is per frame, like fuel's
+/// per-frame wall; across a compose tree the total is bounded by depth x cap.
+#[derive(Default)]
+struct LimitTally {
+    mem: usize,
+    /// The growth the last approved `memory_growing` added, backed out if the grow then fails.
+    mem_pending: usize,
+    tables: usize,
+    tables_pending: usize,
+}
+
 impl wasmtime::ResourceLimiter for HostState {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if desired > self.max_memory {
+        // Memories never shrink, so `desired >= current`; the initial allocation arrives with
+        // `current == 0`. Saturating so a hostile size cannot wrap the sum.
+        let delta = desired.saturating_sub(current);
+        if self.tally.mem.saturating_add(delta) > self.max_memory {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.mem += delta;
+            self.tally.mem_pending = delta;
             Ok(true)
         }
     }
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        // Approved but not performed (e.g. past the memory's own declared maximum): release it.
+        self.tally.mem = self.tally.mem.saturating_sub(self.tally.mem_pending);
+        self.tally.mem_pending = 0;
+        Ok(())
+    }
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        // MOD-D2: bound table growth too. A table's elements live in host memory
-        // OUTSIDE the linear-memory limiter, so an unconditional `Ok(true)` let a
-        // guest grow a funcref/externref table toward exhaustion (and the on-demand
-        // allocator fallback has no pool cap). Refuse past `MAX_TABLE_ELEMENTS`.
-        if desired > MAX_TABLE_ELEMENTS {
+        // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
+        // linear-memory limiter, so the elements of ALL the store's tables together are held to
+        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        let delta = desired.saturating_sub(current);
+        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.tables += delta;
+            self.tally.tables_pending = delta;
             Ok(true)
         }
+    }
+    fn table_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.tally.tables = self.tally.tables.saturating_sub(self.tally.tables_pending);
+        self.tally.tables_pending = 0;
+        Ok(())
     }
 }
 
@@ -3874,6 +3909,7 @@ fn invoke_core_resolved(
                 wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
+                tally: LimitTally::default(),
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
@@ -4121,6 +4157,7 @@ fn invoke_native(
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: dv.limits.memory_bytes,
+        tally: LimitTally::default(),
         oom: false,
         ctx: ctx.clone(),
         pool: pool.clone(),
@@ -4887,6 +4924,7 @@ mod llm_call_site_tests {
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
@@ -5076,6 +5114,7 @@ mod script_blob_read_tests {
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),

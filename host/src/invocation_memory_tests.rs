@@ -172,3 +172,50 @@ fn a_single_memory_past_the_cap_is_still_refused() {
     assert_oom("single-initial", &verb(1, 300, 0), 16 * MIB); // ~18.75 MiB
 }
 
+
+/// A verb with `n` table-owning core instances whose `invoke` grows each table by `grow` elements,
+/// trapping on refusal (`table.grow` yields -1).
+fn table_verb(n: usize, grow: usize) -> Vec<u8> {
+    let mut wat = String::from(
+        r#"(component
+  (core module $tab
+    (table (export "t") 1 funcref)
+    (func (export "grow") (param i32) (result i32) ref.null func local.get 0 table.grow))
+"#,
+    );
+    for i in 0..n {
+        wat += &format!("  (core instance $m{i} (instantiate $tab))\n");
+    }
+    wat += "  (core module $drv\n";
+    for i in 0..n {
+        wat += &format!("    (import \"m{i}\" \"grow\" (func $g{i} (param i32) (result i32)))\n");
+    }
+    wat += r#"    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32)
+"#;
+    for i in 0..n {
+        wat += &format!(
+            "      (if (i32.eq (call $g{i} (i32.const {grow})) (i32.const -1)) (then unreachable))\n"
+        );
+    }
+    wat += "      i32.const 0))\n  (core instance $d (instantiate $drv\n";
+    for i in 0..n {
+        wat += &format!("    (with \"m{i}\" (instance $m{i}))\n");
+    }
+    wat += r#"  ))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $d "invoke") (memory (core memory $d "memory")) (realloc (core func $d "realloc")))))"#;
+    wat::parse_str(&wat).expect("fixture is valid WAT")
+}
+
+/// Tables are bounded in total too: three tables of ~60k elements (each under the per-table cap, 180k
+/// together) are refused, while one of them alone fits.
+#[test]
+fn many_tables_each_under_the_cap_but_together_over_it_are_refused() {
+    assert_oom("tables", &table_verb(3, 59_999), 64 * MIB);
+    assert_ok("tables-within", &table_verb(1, 59_999), 64 * MIB);
+}
