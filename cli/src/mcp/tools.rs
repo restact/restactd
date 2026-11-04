@@ -3542,6 +3542,42 @@ mod tests {
         }
     }
 
+    fn get_blob_overwrite_state(allow_data_writes: bool) -> (bool, String) {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_data_writes,
+            file_root: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let tool = find_tool(&catalog, "get_blob");
+        let listed = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key("overwrite"));
+        (listed, tool.description.clone().unwrap_or_default().to_string())
+    }
+
+    /// #1012: with data writes off get_blob is listed but offers no `overwrite`, and its
+    /// description does not promise it; with them on, both are unchanged.
+    #[test]
+    fn get_blob_hides_overwrite_when_data_writes_are_off() {
+        let (listed, description) = get_blob_overwrite_state(false);
+        assert!(!listed, "overwrite must not be in get_blob's inputSchema");
+        assert!(
+            !description.contains("overwrite"),
+            "description must not promise overwrite: {description}"
+        );
+    }
+
+    #[test]
+    fn get_blob_offers_overwrite_when_data_writes_are_on() {
+        let (listed, description) = get_blob_overwrite_state(true);
+        assert!(listed, "overwrite must be in get_blob's inputSchema");
+        assert!(description.contains("overwrite"), "{description}");
+    }
+
     #[test]
     fn registrations_flag_adds_exactly_the_registration_tools() {
         let doc = rich_doc();

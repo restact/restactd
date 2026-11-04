@@ -3425,7 +3425,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel) = delegation::with_invoke_actor(req.actor, || {
+        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
@@ -3453,6 +3453,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 outcome: None,
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
+                ran_produces,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -3471,6 +3472,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     outcome: Some(outcome),
                     hook_usage,
                     unlinkable,
+                    ran_produces,
                 }
             }
         };

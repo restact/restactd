@@ -8219,7 +8219,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Measure one frame's cost K for `burn N` under a generous (default) budget.
     exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[]))
         .expect("deploy solo");
-    let (r, k) = exec.invoke_metered(
+    let (r, k, _) = exec.invoke_metered(
         "burn:solo",
         Some(VerbKind::Action),
         &anon,
@@ -8248,7 +8248,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
     // its K from the ~0.5K remaining, so the tree fails rather than overspending.
     let input = format!("burncall {n} burn:b burn {n}").into_bytes();
-    let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r, consumed, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r.is_err(),
         "two K-sized frames must not both run under a ~1.5K budget: {r:?}"
@@ -8265,7 +8265,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // reserve/lend/reclaim, `a` reclaims only ~0.5K after `b` returns, so its own
     // K-sized burn traps and the tree is bounded.
     let input = format!("callburn {n} burn:b burn {n}").into_bytes();
-    let (r2, consumed2) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r2, consumed2, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r2.is_err(),
         "compose-before-burn must not let both frames run: {r2:?}"
@@ -28897,6 +28897,121 @@ async fn openapi_operator_component_under_a_generated_name_survives() {
     let st = with_openapi_base(fresh_state(), base);
     deploy_demo(&st, &q, &c).await;
     assert_eq!(oa_doc(&st).await["components"]["schemas"][&name], mine);
+}
+
+// =========================================================================
+// #1014: a response's headers come from the definition that RAN
+// =========================================================================
+
+type AfterRunHook = Box<dyn FnOnce() + Send>;
+
+fn after_run_hooks() -> &'static std::sync::Mutex<Vec<(String, AfterRunHook)>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<Vec<(String, AfterRunHook)>>> =
+        std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+/// The `#[cfg(test)]` seam `invoke::produced_response_with_read_set` calls on entry: it
+/// runs (once) the hook registered for `route`, i.e. between the verb's run and the
+/// response-header lookup. Keyed by route so parallel tests never fire each other's hook.
+pub(crate) fn after_run_seam(route: &str) {
+    let hook = {
+        let mut g = after_run_hooks().lock().unwrap();
+        g.iter().position(|(r, _)| route.starts_with(r.as_str())).map(|i| g.remove(i).1)
+    };
+    if let Some(h) = hook {
+        h();
+    }
+}
+
+/// Run a router-level deploy from the seam (a sync context inside the request task):
+/// a scoped thread with its own runtime drives the same HTTP deploy path.
+fn seam_deploy(st: Arc<AppState>, query: String, token: String, media: &'static str, src: String) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (s, b) = rt.block_on(upload_src_as(&st, &query, &token, media, &src));
+        assert_eq!(s, StatusCode::CREATED, "seam deploy: {b}");
+    })
+    .join()
+    .expect("seam deploy thread");
+}
+
+/// Deploy `p<tag>:show` declaring `ran_ct`, then arrange for the seam to deploy the more
+/// specific `p<tag>/b/{id}:show` declaring `swap_ct` after the run, and GET the specific
+/// route. Returns (seam fired, status, headers, body).
+async fn swap_between_run_and_headers(
+    tag: &str,
+    ran_ct: &str,
+    ran_body: &str,
+    swap_ct: &str,
+) -> (bool, StatusCode, HeaderMap, Vec<u8>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let st = auth_state();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let enc = |c: &str| c.replace('/', "%2F");
+    let (s, b) = upload_src_as(
+        &st,
+        &format!("verb=p{tag}:show&kind=function&lang=text/javascript&produces={}", enc(ran_ct)),
+        &alice,
+        "text/javascript",
+        &format!("function invoke(i){{ return {ran_body:?}; }}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let (f2, st2, alice2) = (fired.clone(), st.clone(), alice.clone());
+    let q = format!(
+        "verb=p{tag}/b/%7Bid%7D:show&kind=function&lang=text/javascript&produces={}",
+        enc(swap_ct)
+    );
+    let route = format!("p{tag}/b/1:show");
+    after_run_hooks().lock().unwrap().push((
+        format!("p{tag}/"),
+        Box::new(move || {
+            seam_deploy(st2, q, alice2, "text/javascript", r#"function invoke(i){ return "SWAPPED"; }"#.into());
+            f2.store(true, Ordering::SeqCst);
+        }),
+    ));
+    let (status, headers, body) = send(
+        &st,
+        Request::builder()
+            .uri(format!("/v1/{route}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    (fired.load(Ordering::SeqCst), status, headers, body)
+}
+
+#[tokio::test]
+async fn a_response_carries_the_media_type_of_the_definition_that_ran() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (#1014)");
+        return;
+    }
+    let (fired, status, h, body) =
+        swap_between_run_and_headers("1014a", "application/json", "{\"ran\":\"original\"}", "text/html").await;
+    assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(String::from_utf8_lossy(&body), "{\"ran\":\"original\"}", "the body is the function that ran");
+    assert_verb_output_hardened("application/json", &h, "the ran definition's type, not the one deployed afterwards");
+}
+
+#[tokio::test]
+async fn an_html_response_keeps_its_html_type_when_a_json_definition_is_deployed_after_the_run() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (#1014)");
+        return;
+    }
+    let (fired, status, h, body) =
+        swap_between_run_and_headers("1014b", "text/html", "<p>original</p>", "application/json").await;
+    assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(String::from_utf8_lossy(&body), "<p>original</p>");
+    assert_verb_output_hardened("text/html", &h, "the ran definition's type, not the one deployed afterwards");
 }
 
 // =========================================================================

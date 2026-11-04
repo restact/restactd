@@ -150,7 +150,9 @@ pub(crate) async fn invoke_op(
         })
     })
     .await;
-    let override_ct = reqctx.response_content_type();
+    #[cfg(test)]
+    crate::http_tests::after_run_seam(route);
+    let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
             // A function (GET) is safe + cacheable: emit a strong `ETag` over the
@@ -190,9 +192,8 @@ pub(crate) async fn invoke_op(
                 }
                 let mut resp = produced_response_with_read_set(
                     state,
-                    route,
                     bytes,
-                    override_ct.as_deref(),
+                    chosen.clone(),
                     Some((&reqctx, &requesting_principal)),
                 );
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
@@ -216,9 +217,8 @@ pub(crate) async fn invoke_op(
             }
             produced_response_with_read_set(
                 state,
-                route,
                 bytes,
-                override_ct.as_deref(),
+                chosen,
                 Some((&reqctx, &requesting_principal)),
             )
         }
@@ -286,8 +286,19 @@ pub(crate) async fn invoke_action(
     // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
     // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
     match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(bytes) => {
-            return produced_response_with_read_set(state, route, bytes, None, None)
+        IdemOutcome::Replay(stored) => {
+            return match decode_replay(stored) {
+                Some((ct, bytes)) => produced_response_with_read_set(state, bytes, ct, None),
+                None => {
+                    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+                    problem(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "host-error",
+                        "the stored result for this Idempotency-Key is unreadable".to_string(),
+                        route,
+                    )
+                }
+            };
         }
         IdemOutcome::InProgress => {
             return problem(
@@ -325,16 +336,17 @@ pub(crate) async fn invoke_action(
         })
     })
     .await;
-    let override_ct = reqctx.response_content_type();
+    #[cfg(test)]
+    crate::http_tests::after_run_seam(route);
+    let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
-            state.shared.idem_commit(&ck, bytes.clone());
+            state.shared.idem_commit(&ck, encode_replay(chosen.as_deref(), &bytes));
             claim.committed = true;
             produced_response_with_read_set(
                 state,
-                route,
                 bytes,
-                override_ct.as_deref(),
+                chosen,
                 Some((&reqctx, &requesting_principal)),
             )
         }
@@ -590,8 +602,38 @@ async fn cancel_operation_inner(
     }
 }
 
-/// A successful invocation response carrying the resolved verb's declared output
-/// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
+/// The media type a fresh invocation's response is served with: a per-invocation Content-Type the
+/// verb negotiated (ADR-0053) wins over the `produces` of the definition that RAN. Never a lookup
+/// made after the run.
+fn response_media_type(reqctx: &crate::request::RequestContext) -> Option<String> {
+    reqctx.response_content_type().or_else(|| reqctx.ran_produces())
+}
+
+/// A stored idempotent result: the media type the original response was served with (a 4-byte
+/// big-endian length, 0 for none), then the output bytes.
+fn encode_replay(chosen: Option<&str>, bytes: &[u8]) -> Vec<u8> {
+    let ct = chosen.unwrap_or("").as_bytes();
+    let mut out = Vec::with_capacity(4 + ct.len() + bytes.len());
+    out.extend_from_slice(&u32::try_from(ct.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(ct);
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Split a stored idempotent result back into its media type and bytes; `None` when the record
+/// does not parse (the caller answers 500 rather than serving it as data).
+fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
+    let parsed = stored.get(..4).and_then(|h| {
+        let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        let ct = stored.get(4..4usize.checked_add(n)?)?;
+        let ct = if ct.is_empty() { None } else { Some(std::str::from_utf8(ct).ok()?.to_string()) };
+        Some((ct, 4 + n))
+    });
+    parsed.map(|(ct, at)| (ct, stored[at..].to_vec()))
+}
+
+/// A successful invocation response carrying the chosen media type
+/// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
 ///
 /// `read_set` is `Some((request context, REQUESTING principal))` for a fresh
@@ -604,14 +646,10 @@ async fn cancel_operation_inner(
 /// `read_set_headers` below for the bounds/disclosure/coarsening logic.
 fn produced_response_with_read_set(
     state: &Arc<AppState>,
-    route: &str,
     bytes: Vec<u8>,
-    override_ct: Option<&str>,
+    chosen: Option<String>,
     read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
-    // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
-    // the deploy-time `produces`.
-    let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
     // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
@@ -763,6 +801,20 @@ fn common_ancestor(paths: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_stored_idempotent_result_replays_with_the_type_it_was_served_with() {
+        for ct in [Some("text/html"), Some("application/json; charset=utf-8"), None] {
+            let (got, bytes) = decode_replay(encode_replay(ct, b"body")).expect("a well-formed record parses");
+            assert_eq!((got.as_deref(), bytes.as_slice()), (ct, &b"body"[..]));
+        }
+        let whole = encode_replay(Some("text/html"), b"body");
+        assert_eq!(decode_replay(whole[..3].to_vec()), None, "a record cut inside the length is an error");
+        assert_eq!(decode_replay(whole[..6].to_vec()), None, "a record cut inside the type is an error");
+        assert_eq!(decode_replay(vec![0, 0, 0, 9, 1]), None, "an oversized length is an error");
+        assert_eq!(decode_replay(vec![0xff, 0xff, 0xff, 0xff]), None, "a maximal length is an error");
+        assert_eq!(decode_replay(vec![0, 0, 0, 2, 0xff, 0xfe]), None, "a non-UTF-8 type is an error");
+    }
 
     /// The async-operation id's suffix is load-bearing: it is what stops a
     /// sequential id from being a handle onto another caller's work. The
