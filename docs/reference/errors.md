@@ -57,6 +57,26 @@ Success and cache responses are not errors, but you will see them next to these:
 
 An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded.
 
+## An invalid component
+
+A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the engine's own explanation in `detail`, so you can see which feature was refused:
+
+```json
+{"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":"","status":400,"title":"Bad Request","type":"about:blank"}
+```
+
+The host pins the WebAssembly features it accepts, and a newer proposal does not turn on by itself when a dependency is upgraded. An upload that uses one of these is refused:
+
+| Refused feature | Typical source |
+|---|---|
+| exception handling | C and C++ built with `-fwasm-exceptions`; Rust built with `-C target-feature=+exception-handling` |
+| garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
+| wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
+| component-model async | a component that lifts or lowers with the `async` canonical option |
+| newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
+
+The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters removed, cut to 512 characters with a trailing `…` when longer. It never names a path on the host. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
+
 ## Resource limits
 
 A verb runs under three limits. Each has its own status so a client can tell which one it hit.

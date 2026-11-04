@@ -116,6 +116,10 @@ Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in
 (wit-bindgen 0.63) and carries the `export_verb!`-driven export macro, so the wasip2 target
 componentizes the cdylib directly.
 
+A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
+`exceptions proposal not enabled`). The host refuses exception handling, GC, wide arithmetic and
+component-model async; build without them (no `-C target-feature=+exception-handling` or `+wide-arithmetic`).
+
 ## Gotchas
 
 - **`default-features = false` on wit-bindgen.** The SDK's Cargo.toml sets this deliberately

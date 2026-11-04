@@ -1335,7 +1335,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
-            format!("not a valid WebAssembly component: {e}"),
+            format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
             &p.verb,
         ),
         Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
@@ -1853,7 +1853,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidComponent(e))) => problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-component",
-                    format!("not a valid WebAssembly component: {e}"),
+                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
                     route,
                 ),
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
@@ -2175,7 +2175,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidComponent(e))) => problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-component",
-                    format!("not a valid WebAssembly component: {e}"),
+                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
                     route,
                 ),
                 Some(Err(DeployError::DisallowedImport(b))) => problem(

@@ -693,7 +693,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
         let component = self
             .compile(bytes)
-            .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+            .map_err(|e| DeployError::invalid_component("", &e))?;
         let imports = self.import_names(&component);
         Ok((component, imports))
     }
