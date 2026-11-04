@@ -9680,7 +9680,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
         assert!(ct.starts_with("text/html"), "content-type {ct}");
         // Hardening headers on attacker-influenced rendered HTML.
         assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
-        assert!(h.contains_key("content-security-policy"));
+        assert_eq!(h.get("content-security-policy").and_then(|v| v.to_str().ok()), Some(VERB_CSP));
         assert!(String::from_utf8_lossy(&body).contains("<h1"));
     } else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "render_html.wasm");
