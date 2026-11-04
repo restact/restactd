@@ -1300,7 +1300,7 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
 /// invocation surface by construction), and the data-plane reads
 /// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
-/// host response is always an empty 204 (see `put_object_success_result`/
+/// host response is always an empty 2xx (201 on create, 204 on replace; see `put_object_success_result`/
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
@@ -1427,7 +1427,7 @@ pub async fn get_object_impl(
 }
 
 /// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 204 (no representation to shape
+/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
 pub async fn put_object_impl(
     host: &HostCall<'_>,
