@@ -46,6 +46,8 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
   topic, [ADR-0048](0048-durable-checkpoints-and-host-events.md)).
 - Per-tenant caps: `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32) → `429`.
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
+  (2026-11-04: on an auth-configured host an anonymous caller also owns no registrations: the
+  list is empty and an item `GET` is `404`, neither reading the registry.)
 - **Topic read gate** ([ADR-0110](0110-verb-subscriptions-read-gate.md), feature
   `verb-subscriptions-read-gate`): registration refuses a topic the requester cannot read with
   `404 not-found` (`403 forbidden` when only the subject-only registrant is refused).

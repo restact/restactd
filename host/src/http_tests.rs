@@ -14549,6 +14549,225 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
     );
 }
 
+// ---- anonymous callers and async operations (#980) ------------------------
+//
+// With auth configured, every anonymous caller shares ONE owner namespace, so an
+// anonymous async operation would be listable, pollable and cancellable by every
+// other anonymous caller. The decided rules: an anonymous `Prefer: respond-async`
+// is ignored (sync result, no operation); anonymous list is empty; anonymous GET
+// of an id is 404; anonymous DELETE is the M3 401 before the id is looked up.
+
+/// POST `demo:run` with `echo hi`, optionally as `token`, optionally async.
+async fn demo_run(
+    st: &Arc<AppState>,
+    token: Option<&str>,
+    respond_async: bool,
+) -> (StatusCode, HeaderMap, String) {
+    let mut b = Request::builder().method("POST").uri("/v1/demo:run");
+    if respond_async {
+        b = b.header("prefer", "respond-async");
+    }
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, h, body) = send(st, b.body(Body::from(&b"echo hi"[..])).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&body).to_string())
+}
+
+async fn op_request(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+) -> (StatusCode, String) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, _, body) = send(st, b.body(Body::empty()).unwrap()).await;
+    (s, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn anonymous_respond_async_is_ignored_when_auth_is_configured() {
+    // #980 rule 1: the action runs synchronously and creates no operation.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s0, _, b0) = demo_run(&st, None, false).await;
+    assert_eq!(s0, StatusCode::OK, "plain anonymous sync call: {b0}");
+
+    let (s, h, b) = demo_run(&st, None, true).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "anonymous respond-async must run sync (200), not 202: {b}"
+    );
+    assert!(
+        h.get(header::LOCATION).is_none(),
+        "no Location for an ignored respond-async: {h:?}"
+    );
+    assert_eq!(b, b0, "the body is the ordinary sync result");
+
+    // …and nothing was created: the store holds no operation owned by anyone.
+    // (The HTTP list is itself gated, so inspect the store through the seam.)
+    assert!(
+        st.shared.op_list("anonymous").is_empty(),
+        "respond-async created an anonymous-owned operation"
+    );
+    assert!(
+        st.shared.op_list("alice").is_empty(),
+        "respond-async created an operation for alice"
+    );
+}
+
+#[tokio::test]
+async fn anonymous_operation_probes_are_empty_404_and_401_when_auth_is_configured() {
+    // #980 rules 2-4, probing a REAL operation id that alice started.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s, _, b) = demo_run(&st, Some(&alice), true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "alice's async start: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let id = v["callId"].as_str().unwrap().to_string();
+
+    // Seed an anonymous-OWNED operation directly (as a pre-auth database or a
+    // no-auth peer node would hold) and settle it with a result: the gates, not an
+    // empty store, must be what keeps it from every anonymous caller.
+    let anon_id = match st.shared.op_create("anonymous") {
+        crate::shared_state::OpCreate::Created(id) => id,
+        _ => panic!("op_create(anonymous) saturated"),
+    };
+    st.shared.op_settle(&anon_id, Ok(b"anon-secret".to_vec()));
+    assert!(
+        st.shared.op_get(&anon_id, "anonymous").is_some(),
+        "the seeded anonymous operation exists in the store"
+    );
+
+    // Rule 2: anonymous list is empty and never carries alice's id.
+    let (s, body) = op_request(&st, "GET", "/operations", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.replace(' ', ""), r#"{"operations":[]}"#, "{body}");
+
+    // Rule 3: anonymous GET of a real and of a made-up id are both 404.
+    let (s, _) = op_request(&st, "GET", &format!("/operations/{id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of a real id");
+    let (s, _) = op_request(&st, "GET", "/operations/op-9999-nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of a made-up id");
+    let (s, b) = op_request(&st, "GET", &format!("/operations/{anon_id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous GET of an anonymous-owned id: {b}");
+    assert!(!b.contains("anon-secret"), "{b}");
+
+    // Rule 4: anonymous DELETE is 401 before the id is looked up: the same for a
+    // real id and a made-up one (no existence oracle).
+    let (s_real, b_real) = op_request(&st, "DELETE", &format!("/operations/{id}"), None).await;
+    assert_eq!(s_real, StatusCode::UNAUTHORIZED, "real id: {b_real}");
+    let (s_fake, b_fake) = op_request(&st, "DELETE", "/operations/op-9999-nope", None).await;
+    assert_eq!(s_fake, StatusCode::UNAUTHORIZED, "made-up id: {b_fake}");
+    let (s_anon, b_anon) = op_request(&st, "DELETE", &format!("/operations/{anon_id}"), None).await;
+    assert_eq!(s_anon, StatusCode::UNAUTHORIZED, "anonymous-owned id: {b_anon}");
+
+    // The refused DELETE did not cancel alice's operation; she still sees it.
+    let (s, _) = get_as(&st, &format!("/operations/{id}"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "alice's op survives the anonymous DELETE");
+}
+
+#[tokio::test]
+async fn authenticated_async_flow_is_unchanged_by_the_anonymous_rules() {
+    // #980 rule 5: alice starts, polls, lists and cancels her own op; bob stays scoped out.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run&exec=public", &alice, &demo).await;
+
+    let (s, h, b) = demo_run(&st, Some(&alice), true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert!(h.get(header::LOCATION).is_some());
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let id = v["callId"].as_str().unwrap().to_string();
+
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
+    let (_, list) = get_as(&st, "/operations", &alice).await;
+    assert!(list.contains(&id), "alice lists her op: {list}");
+    let (_, blist) = get_as(&st, "/operations", &bob).await;
+    assert!(!blist.contains(&id), "bob does not: {blist}");
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &bob).await.0, StatusCode::NOT_FOUND);
+    let (s, _) = op_request(&st, "DELETE", &format!("/operations/{id}"), Some(&bob)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "bob cannot cancel alice's op");
+    let (s, _) = op_request(&st, "DELETE", &format!("/operations/{id}"), Some(&alice)).await;
+    assert_eq!(s, StatusCode::OK, "alice cancels her own op");
+}
+
+#[tokio::test]
+async fn anonymous_respond_async_still_accepted_when_no_auth_is_configured() {
+    // #980 rule 5: an auth-less host is intentionally open; anonymous async keeps working.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run", &demo).await;
+    let (s, h, b) = demo_run(&st, None, true).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let loc = h.get(header::LOCATION).expect("Location").to_str().unwrap().to_string();
+    assert_eq!(get(&st, &loc).await.0, StatusCode::OK);
+    let (s, _) = op_request(&st, "DELETE", &loc, None).await;
+    assert_eq!(s, StatusCode::OK, "anonymous cancel works on an open host");
+}
+
+#[tokio::test]
+async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
+    // #980 (registrations): rows owned by "anonymous" (written before auth was
+    // enabled) are not listable or readable by an anonymous caller on an auth host;
+    // DELETE is the M3 401. A no-auth host keeps serving them.
+    use crate::sync::RwLockExt;
+    fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
+        let rec = crate::store::RegistrationRecord {
+            id: id.into(),
+            kind: kind.into(),
+            owner: "anonymous".into(),
+            target: "demo:run".into(),
+            interval_seconds: if kind == "schedule" { Some(60) } else { None },
+            topic: if kind == "subscription" { Some("t".into()) } else { None },
+            event: None,
+            created_at_unix: 0,
+            last_fired_unix: 0,
+            grant: None,
+        };
+        st.regs.store.put_registration(&rec).unwrap();
+        st.regs.live.write_safe().insert(rec.id.clone(), rec);
+    }
+    let st = auth_state();
+    seed(&st, "sch-anon", "schedule");
+    seed(&st, "sub-anon", "subscription");
+    for (noun, id, key) in [
+        ("schedules", "sch-anon", "schedules"),
+        ("subscriptions", "sub-anon", "subscriptions"),
+    ] {
+        let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
+        let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item GET: {body}");
+        let (s, _) = op_request(&st, "GET", &format!("/v1/{noun}/no-such"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} made-up id");
+        let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{noun} DELETE: {body}");
+    }
+    assert!(st.regs.live.read_safe().contains_key("sch-anon"), "the refused DELETE removed nothing");
+
+    // Control: an open host still serves them.
+    let open = fresh_state();
+    seed(&open, "sch-anon", "schedule");
+    let (_, body) = op_request(&open, "GET", "/v1/schedules", None).await;
+    assert!(body.contains("sch-anon"), "{body}");
+    let (s, _) = op_request(&open, "GET", "/v1/schedules/sch-anon", None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
 // =========================================================================
 // Verb self-path — `object.path()` / `obj.path()` (ADR-0080, feature
 // `object-self-path`)
