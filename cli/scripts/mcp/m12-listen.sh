@@ -363,10 +363,74 @@ run_capacity_round() {
   stop_host
 }
 
+# A listening bridge shares its file root and fallback bearer with every local process, loopback
+# included, so it refuses to start with either unless RESTACT_MCP_ALLOW_SHARED_LISTENER acknowledges it.
+# The refusal is black-boxed against its own control: the acknowledged bridge DOES open the port, so a
+# closed port in the refused case proves the refusal and not a wrong port or a bridge that never ran.
+run_shared_listener_round() {
+  say "restact#985 — a listener sharing a file root or fallback bearer refuses to start without RESTACT_MCP_ALLOW_SHARED_LISTENER"
+  start_host || exit 1
+  local port=$((HTTP_PORT)) url root log pid rc _ up
+  url="http://127.0.0.1:$port/mcp"
+  root=$(mktemp -d "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  local part
+  for part in "RESTACT_MCP_FILE_ROOT=$root" "RESTACT_MCP_BEARER=shared-fallback-token"; do
+    test_host_kill_port "$port" 'restact'
+    log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+    env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$part" "$VBIN" mcp >"$log" 2>&1 &
+    pid=$!
+    up=0
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+      bad "${part%%=*} + LISTEN with no acknowledgement: the bridge stayed up (port open: $up)"
+    else
+      wait "$pid"; rc=$?
+      if [ "$rc" -ne 0 ] && [ "$up" = 0 ] && grep -q 'RESTACT_MCP_ALLOW_SHARED_LISTENER' "$log"; then
+        if grep -q 'shared-fallback-token' "$log"; then
+          bad "${part%%=*} refusal echoed the bearer value"
+        else
+          ok "${part%%=*} + LISTEN with no acknowledgement: exit $rc, port never opened, message names RESTACT_MCP_ALLOW_SHARED_LISTENER"
+        fi
+      else
+        bad "${part%%=*} + LISTEN with no acknowledgement: exit $rc, port open $up, log: $(head -c 300 "$log")"
+      fi
+    fi
+    rm -f "$log"
+
+    # Control: the same configuration acknowledged opens the port (the intercept above is the refusal).
+    test_host_kill_port "$port" 'restact'
+    log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+    env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$part" \
+      RESTACT_MCP_ALLOW_SHARED_LISTENER=1 "$VBIN" mcp >"$log" 2>&1 &
+    pid=$!
+    up=0
+    for _ in $(seq 1 100); do
+      kill -0 "$pid" 2>/dev/null || break
+      curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+      sleep 0.1
+    done
+    if [ "$up" = 1 ]; then ok "${part%%=*} + LISTEN + RESTACT_MCP_ALLOW_SHARED_LISTENER=1: the port opens"
+    else bad "${part%%=*} + LISTEN acknowledged: the port never opened: $(head -c 300 "$log")"; fi
+    if grep -q 'restact mcp: warning: this listener shares' "$log" && ! grep -q 'shared-fallback-token' "$log"; then
+      ok "${part%%=*} acknowledged: startup warns that the listener is shared, with no value echoed"
+    else bad "${part%%=*} acknowledged: no shared-listener warning (or a value echoed): $(head -c 300 "$log")"; fi
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$log"
+  done
+  rm -rf "$root"
+  stop_host
+}
+
 run_listen_round
 run_filter_round
 run_legacy_round
 run_http_round
 run_capacity_round
+run_shared_listener_round
 
 summary
