@@ -2010,4 +2010,175 @@ mod tests {
             BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
         }
     }
+
+    // ---- #1062: bounded body reads --------------------------------------------------------
+    //
+    // For the implementer: the shared reader should cap problem bodies at a `PROBLEM_BODY_CAP`
+    // (64 KiB, replacing `DISCOVERY_FAILURE_BODY_CAP`) and discovery success at a
+    // `DISCOVERY_BODY_CAP` (>= 8 MiB), failing with a typed `DiscoveryTooLarge { cap }`
+    // ("discovery document exceeds N bytes"). These tests use the literal sizes so they compile
+    // before those items exist.
+
+    const TEST_PROBLEM_CAP: usize = 64 * 1024;
+    const TEST_DISCOVERY_CAP: usize = 8 * 1024 * 1024;
+    /// The client's own request timeout in these tests; far above `PROMPT`, so a client that
+    /// keeps reading fails the test at `PROMPT` instead of at its own deadline.
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    /// A raw TCP host: answers one request with `status` and `content_type`, no Content-Length,
+    /// streams `body`, then holds the connection open without closing. A client that reads to
+    /// end-of-body never returns; one that stops at its cap does. Returns the base URL and the
+    /// server task (abort it when done), and an `Arc` flag set once the first request was read,
+    /// so a test can assert the server was reached rather than pass vacuously.
+    async fn hold_open_host(
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hit.clone();
+        let task = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let head = format!("HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            for piece in body.chunks(8 * 1024) {
+                if sock.write_all(piece).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sock.flush().await;
+            // Hold the connection open: no more bytes, no close.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        (url, task, hit)
+    }
+
+    /// A syntactically complete problem+json object a little longer than the cap, with the
+    /// code last so only an uncapped read can see it.
+    fn oversize_problem_json() -> Vec<u8> {
+        format!(
+            r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#,
+            "y".repeat(TEST_PROBLEM_CAP + 4 * 1024)
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let body = vec![b'x'; TEST_PROBLEM_CAP + 32 * 1024];
+        let (url, server, hit) = hold_open_host(500, "text/plain", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the problem-body cap instead of returning")
+            .unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.status.as_u16(), 500);
+        assert_eq!(failure.body.len(), TEST_PROBLEM_CAP);
+    }
+
+    #[tokio::test]
+    async fn discovery_success_body_over_the_cap_is_a_too_large_error_not_an_unbounded_read() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(TEST_DISCOVERY_CAP + 64 * 1024, b'a');
+        let (url, server, hit) = hold_open_host(200, "application/json", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the discovery-body cap instead of returning")
+            .unwrap_err();
+        assert!(err.downcast_ref::<RequestTimedOut>().is_none(), "not a timeout: {err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("exceeds") || text.contains("too large"),
+            "expected a too-large error (DiscoveryTooLarge), got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).verb_get_code("demo:fn", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("verb_get_code kept reading a problem body past the cap").unwrap() {
+            CodeReply::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                // The capped prefix is not whole JSON, so the late code is never seen.
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).get_blob_bounded("art/logo", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("get_blob_bounded kept reading a problem body past the cap").unwrap() {
+            BlobFetch::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                assert_eq!(p.restact_code, None);
+            }
+            BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(500, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("invoke kept reading a problem body past the cap").unwrap() {
+            Invocation::Problem(p) => {
+                assert_eq!(p.status, Some(500));
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
 }
