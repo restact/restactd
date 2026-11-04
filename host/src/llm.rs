@@ -2729,6 +2729,72 @@ mod tests {
         assert!(!by_subject.contains_key("alice"), "alice (the acting principal) was never charged");
     }
 
+    const OK_BODY: &str = r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+    /// [`executor_with`] with ADR-0094 D6 egress-call cap `cap` installed.
+    fn executor_with_egress_cap(port: u16, cap: u64) -> Arc<WasmtimeExecutor> {
+        let mut exec = executor_with(port, &[]);
+        Arc::get_mut(&mut exec)
+            .expect("sole owner of the fresh executor")
+            .set_egress_quota_caps(Some(cap), None, None);
+        exec
+    }
+
+    /// Billing rule (ADR-0044 rule 4, ADR-0095 D6.5): under a switched frame
+    /// (acting = owner `alice`, billed = real caller `bob`) the egress ledger
+    /// debit lands on `bob`, never on the owner.
+    #[test]
+    fn egress_debit_lands_on_the_billed_caller_not_the_acting_owner() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
+        assert_eq!(listener.requests().len(), 1, "the call reached the provider");
+        let q = exec.ctx().quotas();
+        assert_eq!(q.egress_usage("bob").0, 1, "the billed caller was debited");
+        assert_eq!(q.egress_usage("alice"), (0, 0, 0), "the acting owner's ledger is untouched");
+    }
+
+    /// A caller already at their own egress cap is refused (`quota`) before
+    /// dispatch even though the acting owner is far under it.
+    #[test]
+    fn egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        exec.ctx().quotas().debit_egress("bob", 1, 1);
+        let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect_err("bob is over his own egress cap");
+        assert_eq!(err.code, egress::QUOTA);
+        assert!(err.detail.contains("rule quota"), "got {}", err.detail);
+        assert!(listener.requests().is_empty(), "the refusal never reached the provider");
+    }
+
+    /// An owner over the egress cap must NOT block a caller who is under it
+    /// (the owner's ledger is not the caller's).
+    #[test]
+    fn egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        exec.ctx().quotas().debit_egress("alice", 1, 1);
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect("bob is under his own cap; alice's usage is irrelevant");
+        assert_eq!(listener.requests().len(), 1);
+        assert_eq!(exec.ctx().quotas().egress_usage("bob").0, 1);
+    }
+
+    /// Guard: an unswitched frame (acting == billed) still gates and debits
+    /// that one principal.
+    #[test]
+    fn egress_quota_unswitched_frame_gates_and_debits_the_one_principal() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("first call");
+        assert_eq!(exec.ctx().quotas().egress_usage("alice").0, 1, "debited");
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("alice is now at her cap");
+        assert_eq!(err.code, egress::QUOTA);
+        assert_eq!(listener.requests().len(), 1, "the second call never reached the provider");
+    }
+
     /// The tier ladder's Tier-0 rung: `Usage.meter_tier == 0` and
     /// `estimated_usd_micros` stays `None` — never a usd figure — and the
     /// ledger row reconciles at zero.
