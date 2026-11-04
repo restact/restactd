@@ -418,6 +418,25 @@ mod tests {
     use crate::wasm_exec::VerbKind;
 
     #[test]
+    fn strict_csp_is_pinned_exactly_with_frame_ancestors_self() {
+        assert_eq!(
+            STRICT_CSP,
+            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        );
+    }
+
+    #[test]
+    fn strict_csp_has_exactly_one_frame_ancestors_directive_and_it_is_self() {
+        // frame-ancestors never falls back to default-src, so it must be explicit (#1034).
+        let fa: Vec<&str> = STRICT_CSP
+            .split(';')
+            .map(str::trim)
+            .filter(|d| d.split_whitespace().next() == Some("frame-ancestors"))
+            .collect();
+        assert_eq!(fa, vec!["frame-ancestors 'self'"], "policy: {STRICT_CSP}");
+    }
+
+    #[test]
     fn script_capable_classifier_pins_every_listed_type() {
         for t in [
             "text/html",

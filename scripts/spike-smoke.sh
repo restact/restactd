@@ -935,7 +935,7 @@ check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.w
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
 # #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
 # download; text/html in any case stays inline. Same word-count component, different `produces`.
-CSP977='default-src '"'"'none'"'"'; style-src '"'"'unsafe-inline'"'"'; img-src http: https:; base-uri '"'"'none'"'"'; form-action '"'"'none'"'"
+CSP977='default-src '"'"'none'"'"'; style-src '"'"'unsafe-inline'"'"'; img-src http: https:; base-uri '"'"'none'"'"'; form-action '"'"'none'"'"'; frame-ancestors '"'"'self'"'"'
 csp977_cell() { # <route-suffix> <produces (url-encoded)> <want-attachment: yes|no> <label>
   local r="csp977:$1" q="$2" att="$3" label="$4" hdrs
   check_code "deploy $r ($label) -> 201" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=$r&kind=function&produces=$q&$WALL"
