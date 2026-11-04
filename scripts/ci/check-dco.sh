@@ -24,11 +24,14 @@ norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+
 db_author="dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
 db_signoff="dependabot[bot] <support@github.com>"
 
+# Fail closed: a rev-list failure aborts here (set -e), never reads as an empty range.
+commits=$(git rev-list --no-merges "$base..$head")
+
 total=0; bad=0
 while IFS= read -r sha; do
   [ -n "$sha" ] || continue
   total=$((total + 1))
-  author=$(norm "$(git log -1 --format='%aN <%aE>' "$sha")")
+  author=$(norm "$(git log -1 --format='%an <%ae>' "$sha")")
   ok=0
   while IFS= read -r line; do
     line=$(norm "$line")
@@ -39,12 +42,13 @@ while IFS= read -r sha; do
   if [ "$ok" = 0 ]; then
     [ "$bad" = 0 ] && echo "check-dco: commits without a Signed-off-by matching their author:" >&2
     bad=$((bad + 1))
-    echo "  $(git log -1 --format='%h %s' "$sha")" >&2
+    subj=$(git log -1 --format='%s' "$sha" | tr -d '[:cntrl:]')
+    echo "  $(git log -1 --format='%h' "$sha") $subj" >&2
   fi
-done < <(git rev-list --no-merges "$base..$head")
+done <<<"$commits"
 
 if [ "$bad" -gt 0 ]; then
-  echo "check-dco: $bad of $total commit(s) unsigned. Fix with: git rebase --signoff \$(git merge-base HEAD origin/main) and force-push" >&2
+  echo "check-dco: $bad of $total commit(s) unsigned. Fix with: git rebase --signoff \$(git merge-base HEAD upstream/main) and force-push (see CONTRIBUTING.md, Licence and sign-off)" >&2
   exit 1
 fi
 echo "check-dco: all $total commit(s) in $base..$head are signed off"

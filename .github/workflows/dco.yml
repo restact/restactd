@@ -4,6 +4,8 @@ name: DCO
 
 on:
   pull_request:
+    # edited: a retargeted base re-runs the check.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read

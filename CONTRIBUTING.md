@@ -28,4 +28,5 @@ and force-push the branch.
 
 A check on each pull request verifies that every commit, merge commits aside, carries a
 `Signed-off-by:` line matching its author's name and email. Dependabot's own sign-off is accepted. If
-the check fails, run the `git rebase --signoff` command above and force-push.
+the check fails, run the `git rebase --signoff` command above and force-push. Set `user.name` and
+`user.email` to the identity the commits are authored with, so the sign-off matches.

@@ -38,7 +38,7 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 
 ## Licence and sign-off
 
-restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
+restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository. A check on each pull request verifies that every commit, merge commits aside, carries a `Signed-off-by:` line matching its author's name and email; Dependabot's own sign-off is accepted. If it fails, run the rebase command above and force-push. Set `user.name` and `user.email` to the identity the commits are authored with, so the sign-off matches.
 
 ## Tests are the source of truth
 

@@ -394,13 +394,13 @@ cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, ex
 check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_*
 	python3 scripts/check-env-namespaces.py
 
-.PHONY: check-dco-selftest
-check-dco-selftest: ## Self-test of the DCO sign-off check (scripts/ci/check-dco.sh): unsigned, mismatched, merge and Dependabot cases
-	./scripts/ci/test-check-dco.sh
-
 .PHONY: check-env-namespaces-selftest
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not
 	./scripts/check-env-namespaces-selftest.sh
+
+.PHONY: check-dco-selftest
+check-dco-selftest: ## Self-test of the DCO sign-off check (scripts/ci/check-dco.sh): unsigned, mismatched, merge and Dependabot cases
+	./scripts/ci/test-check-dco.sh
 
 .PHONY: check-seeded-docs
 check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
