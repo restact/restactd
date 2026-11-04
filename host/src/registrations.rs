@@ -1324,6 +1324,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
 mod fairness_tests;
 
 #[cfg(test)]
+mod outcome_tests;
+
+#[cfg(test)]
 mod r3_i1_tests {
     use super::*;
     use crate::http_tests::{mk_state, with_regs};
