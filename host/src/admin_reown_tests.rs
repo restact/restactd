@@ -1487,7 +1487,7 @@ impl Executor for ConflictExec {
         self.inner.object_readable_from_snapshot(p, attrs, who)
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
-    fn object_owner(&self, p: &str) -> Option<String> { self.inner.object_owner(p) }
+    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
     fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(p, who, raw)
     }

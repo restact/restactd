@@ -59,8 +59,9 @@ impl NativeCtx {
         self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()))
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
-    pub fn get_at(&mut self, path: &str, name: &str) -> Option<String> {
-        self.get_value_at(path, name).map(|v| crate::store::value_text(&v))
+    /// A store fault is `unavailable`, never `None` (which is absent or not readable).
+    pub fn get_at(&mut self, path: &str, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value_at(path, name)?.map(|v| crate::store::value_text(&v)))
     }
     /// Write a string property on ANOTHER object by path (`object.set-at`), ACL-gated.
     pub fn set_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
@@ -77,8 +78,10 @@ impl NativeCtx {
         self.inner.set_value(name.to_string(), v)
     }
     /// [`Self::get_at`] with the stored JSON type.
-    pub fn get_value_at(&mut self, path: &str, name: &str) -> Option<serde_json::Value> {
-        self.inner.get_at_value(path.to_string(), name.to_string())
+    pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner
+            .get_at_value(path.to_string(), name.to_string())
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {

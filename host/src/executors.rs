@@ -492,7 +492,9 @@ pub trait Executor: Send + Sync {
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
-    fn object_owner(&self, object_path: &str) -> Option<String>;
+    ///
+    /// `Err` is a store fault (`Unavailable`): never read it as "absent" (restact#1082).
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the

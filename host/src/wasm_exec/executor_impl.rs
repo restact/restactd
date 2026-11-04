@@ -316,7 +316,7 @@ impl Executor for WasmtimeExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_owner(self, object_path)
     }
     fn object_policy(

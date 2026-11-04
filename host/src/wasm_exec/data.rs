@@ -353,7 +353,7 @@ impl WasmtimeExecutor {
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
-    pub fn object_owner(&self, object_path: &str) -> Option<String> {
+    pub fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.ctx.object_owner(object_path)
     }
 
@@ -1379,19 +1379,32 @@ impl ExecCtx {
     /// an existing object's unset declared properties — it never resurrects a
     /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
     /// with the `GET /v1` listing on what exists.
+    ///
+    /// Lossy by signature: a store fault is logged and reads as `None`. A caller that must tell a
+    /// fault from "absent" uses [`read_object_checked`](Self::read_object_checked) (restact#1011).
     pub(crate) fn read_object(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> Option<crate::store::Attrs> {
+        self.read_object_checked(object_path, principal).ok().flatten()
+    }
+
+    /// [`read_object`](Self::read_object) that reports a store fault: `Err` is `Unavailable`
+    /// (503), never "absent". Absent and read-denied are `Ok(None)`.
+    pub(crate) fn read_object_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         // Reserved internal keys (e.g. `@shared/<def>`) are not addressable
         // objects; reading one directly would bypass the declaring property's
         // ACL (ADR-0023 / review C1+C2).
         if !is_addressable_object_path(object_path) {
-            return None;
+            return Ok(None);
         }
-        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
-        self.read_object_from_attrs(object_path, &attrs, principal)
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        Ok(self.read_object_from_attrs(object_path, &attrs, principal))
     }
 
     /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
@@ -2342,11 +2355,18 @@ impl ExecCtx {
     /// verb that spams `shape` burns its own budget — keep it off any unmetered
     /// path. Fine at reference scale; a prefix-scoped store query would replace the
     /// full scan if object counts grow.
-    pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
+    ///
+    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
+    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    pub(crate) fn object_shape_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
         let properties = if is_addressable_object_path(object_path) {
-            let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+            let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
             self.read_object_from_attrs_held(object_path, &attrs, principal)
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
@@ -2370,7 +2390,8 @@ impl ExecCtx {
         // child set is an unmetered I/O amplification (cheap guest call → O(children)
         // host reads). `take` stops the per-child reads once the cap is reached; a
         // truncated result is acceptable (shape is advisory enumeration).
-        let children: Vec<String> = self
+        let mut children: Vec<String> = Vec::new();
+        for p in self
             .object_paths()
             .into_iter()
             .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
@@ -2378,28 +2399,43 @@ impl ExecCtx {
             // per-child `read_object`, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
             // reads regardless of how many candidates are read-denied.
             .take(MAX_SHAPE_CHILDREN)
-            .filter(|p| match self.read_object(p, principal) {
+        {
+            let keep = match self.read_object_checked(&p, principal)? {
                 Some(readable) if !readable.is_empty() => true,
                 Some(_) => self
                     .store
-                    .get_attrs(p)
-                    .ok()
-                    .and_then(|a| a.str_of("$owner").map(String::from))
+                    .get_attrs(&p)
+                    .map_err(|e| store_fault(&p, "read", &e))?
+                    .str_of("$owner")
                     .map(|o| o == principal.label())
                     .unwrap_or(false),
                 None => false,
-            })
-            .collect();
+            };
+            if keep {
+                children.push(p);
+            }
+        }
         // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
         // One store read per distinct `readers:` path for this call (fail closed as before).
         let ctx_readers: &dyn crate::policy::ReadersResolver = self;
         let readers = crate::discovery::RequestReaders::new(ctx_readers);
         let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
-        ObjShape {
+        Ok(ObjShape {
             properties,
             children,
             verbs,
-        }
+        })
+    }
+
+    /// [`object_shape_checked`](Self::object_shape_checked) read as lossy: a store fault is an
+    /// empty shape. Test fixtures only; every production caller uses the checked form.
+    #[cfg(test)]
+    pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
+        self.object_shape_checked(object_path, principal).unwrap_or_else(|_| ObjShape {
+            properties: Vec::new(),
+            children: Vec::new(),
+            verbs: Vec::new(),
+        })
     }
 
     /// `object.get-at` (ADR-0033): read one property on a (possibly FOREIGN) object
@@ -2416,22 +2452,31 @@ impl ExecCtx {
     /// stored data): inheritance enriches an existing object, it never reads a value
     /// off a FOREIGN phantom path that the data plane (`GET /v1/<path>`) would 404
     /// (ADR-0031 existence semantics — no inheritance oracle past the existence gate).
-    pub(crate) fn object_get_at(
+    ///
+    /// `Err` is a store fault on the target's record or the `@shared/<def>` record
+    /// (`Unavailable`, 503), never "no value" (restact#1011); absent and not-readable are `Ok(None)`.
+    pub(crate) fn object_get_at_checked(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
-    ) -> Option<serde_json::Value> {
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
-            return None;
+            return Ok(None);
         }
         // The target's attrs are loaded BEFORE the ACL gate: a `prop:` matcher in
         // the property's ACL resolves against THIS concrete object's instance
         // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
-        // elsewhere (that branch now costs one extra attrs read; a read error
-        // fails closed to None either way).
-        let attrs = self.store.get_attrs(path).ok()?;
+        // elsewhere (that branch now costs one extra attrs read).
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
         self.object_get_at_in(path, name, principal, &attrs, false)
+    }
+
+    /// [`object_get_at_checked`](Self::object_get_at_checked) read as lossy: a store fault is no
+    /// value. Test fixtures only; every production caller uses the checked form.
+    #[cfg(test)]
+    pub(crate) fn object_get_at(&self, path: &str, name: &str, principal: &Principal) -> Option<serde_json::Value> {
+        self.object_get_at_checked(path, name, principal).ok().flatten()
     }
 
     /// `object_get_at` over a SUPPLIED attrs view: the store-loaded map (above)
@@ -2445,12 +2490,12 @@ impl ExecCtx {
         principal: &Principal,
         attrs: &crate::store::Attrs,
         pending_create: bool,
-    ) -> Option<serde_json::Value> {
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path)
             || is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
-            return None;
+            return Ok(None);
         }
         // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
         // invocation read-your-writes branch, which also funnels here) is an
@@ -2459,7 +2504,7 @@ impl ExecCtx {
         // against the REQUESTING principal, which may differ from `principal` here
         // under `runs_as=owner` (ADR-0044).
         observe_read(path);
-        match self.registry.resolve_property(path, name) {
+        Ok(match self.registry.resolve_property(path, name) {
             Some((p, decl_owner, def_path)) => {
                 if p.scope == PropScope::Shared {
                     // `shared` state is single-valued component-private state on the
@@ -2469,18 +2514,18 @@ impl ExecCtx {
                     // grant — the ACL only narrows, so it cannot be a way around a
                     // read-denied object.
                     if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
-                        return None;
+                        return Ok(None);
                     }
                     if !self.object_read_allowed(path, attrs, principal) {
-                        return None;
+                        return Ok(None);
                     }
                     let key = format!("@shared/{def_path}");
-                    return self.store.get_attrs(&key).ok()?.get(name).cloned();
+                    return Ok(self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?.get(name).cloned());
                 }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
                 // same whole-object baseline the data plane's `read_object` applies).
                 if !self.object_read_allowed(path, attrs, principal) {
-                    return None;
+                    return Ok(None);
                 }
                 let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
                 match attrs.get(name) {
@@ -2512,11 +2557,11 @@ impl ExecCtx {
             // undeclared property, hence no existence oracle here either.
             None => {
                 if !self.object_read_allowed(path, attrs, principal) {
-                    return None;
+                    return Ok(None);
                 }
                 attrs.get(name).cloned()
             }
-        }
+        })
     }
 
     /// The holder-gated inherited value for a bound `get` of `name` when the
@@ -3068,7 +3113,7 @@ impl ExecCtx {
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
-                let observed = self.object_get_at_in(object_path, name, principal, current, false);
+                let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
@@ -6502,7 +6547,7 @@ mod tests {
         let mut b = BTreeMap::new();
         b.insert("body".to_string(), serde_json::Value::from("legit".to_string()));
         exec.object_put("ws/new2", &bob(), b, None).expect("editor admitted to create");
-        assert_eq!(exec.object_owner("ws/new2").as_deref(), Some("bob"), "creator owns the new object");
+        assert_eq!(exec.object_owner("ws/new2").unwrap().as_deref(), Some("bob"), "creator owns the new object");
     }
 
     #[test]
@@ -6547,7 +6592,7 @@ mod tests {
         a.insert("body".to_string(), serde_json::Value::from("whatever".to_string()));
         exec.object_put("zzz/never/seen", &bob(), a, None)
             .expect("gate off: an ungoverned bare create is unconditionally admitted");
-        assert_eq!(exec.object_owner("zzz/never/seen").as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner("zzz/never/seen").unwrap().as_deref(), Some("bob"));
     }
 
     #[test]
@@ -6568,7 +6613,7 @@ mod tests {
             other => panic!("expected Forbidden (403), got {other:?}"),
         }
         assert!(
-            exec.object_owner("zzz/never/seen").is_none(),
+            exec.object_owner("zzz/never/seen").unwrap().is_none(),
             "the refused create must not exist"
         );
     }
@@ -6583,7 +6628,7 @@ mod tests {
         let mut a = BTreeMap::new();
         a.insert("$policy".to_string(), serde_json::Value::from(policy_json(true, &["owner"], &["owner"], &["owner"])));
         exec.object_put("ws2", &bob(), a, None).expect("self-anchoring create is admitted");
-        assert_eq!(exec.object_owner("ws2").as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner("ws2").unwrap().as_deref(), Some("bob"));
         // A subsequent policy-less descendant is governed by ws2 (marked anchor).
         let (anchor, _) = exec.ctx.nearest_marked_anchor("ws2/child").expect("walk").expect("ws2 is now an anchor");
         assert_eq!(anchor, "ws2");
@@ -6601,7 +6646,7 @@ mod tests {
         let mut a = BTreeMap::new();
         a.insert("$policy".to_string(), serde_json::Value::from(policy_json(false, &["public"], &["owner"], &["owner"])));
         exec.object_put("plain", &bob(), a, None).expect("unmarked self-anchoring create is admitted");
-        assert_eq!(exec.object_owner("plain").as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner("plain").unwrap().as_deref(), Some("bob"));
         assert!(
             exec.ctx.nearest_marked_anchor("plain/child").expect("walk").is_none(),
             "an UNMARKED self-anchoring record governs only itself, not a subtree"
@@ -6625,7 +6670,7 @@ mod tests {
         let mut b = BTreeMap::new();
         b.insert("body".to_string(), serde_json::Value::from("legit".to_string()));
         exec.object_put("ws/new2", &bob(), b, None).expect("editor admitted to create under the gate too");
-        assert_eq!(exec.object_owner("ws/new2").as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner("ws/new2").unwrap().as_deref(), Some("bob"));
     }
 
     #[test]
@@ -6755,7 +6800,7 @@ mod tests {
             serde_json::Value::from(policy_json(true, &["owner"], &["owner"], &["owner"])),);
         exec.object_put("ws2", &bob(), create, None)
             .expect("first-writer-owns still admits creating a marked anchor from scratch");
-        assert_eq!(exec.object_owner("ws2").as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner("ws2").unwrap().as_deref(), Some("bob"));
     }
 
     /// (e) An UNMARKED stored `$policy` is unaffected by this ADR — a write-
@@ -6869,14 +6914,14 @@ mod tests {
             matches!(err, InvokeError::Forbidden(_)),
             "read-only carol's create-if-absent under a governed tree is creation-gated (Forbidden), got {err:?}"
         );
-        assert!(exec.object_owner("ws/new").is_none(), "the denied CAS created nothing");
+        assert!(exec.object_owner("ws/new").unwrap().is_none(), "the denied CAS created nothing");
 
         // The admitted editor bob's create-if-absent passes the same gate, becomes
         // the object's own owner, and commits the value.
         exec.ctx
             .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob())
             .expect("admitted editor bob may create-if-absent under the governed tree");
-        assert_eq!(exec.object_owner("ws/new").as_deref(), Some("bob"), "creator owns it");
+        assert_eq!(exec.object_owner("ws/new").unwrap().as_deref(), Some("bob"), "creator owns it");
         assert_eq!(exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()), Some("[\"a\"]"));
 
         // --- Leg 2: CAS on a governed EXISTING object obeys inherited write policy. ---
@@ -7364,7 +7409,7 @@ mod tests {
         exec.set_secrets_backend(MockBackend::new());
         exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("D6.1: a mediated creation self-anchors under the gate");
-        assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("bob"));
+        assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("bob"));
     }
 
     /// D6.2: under a MARKED anchor governing the mount, creating a secret is a
@@ -7390,11 +7435,11 @@ mod tests {
             matches!(err, InvokeError::Forbidden(_)),
             "D6.2: an editor admitted to write may not CREATE a secret under a governed workspace, got {err:?}"
         );
-        assert!(exec.object_owner(MOUNT_PATH).is_none(), "the refused create must not exist");
+        assert!(exec.object_owner(MOUNT_PATH).unwrap().is_none(), "the refused create must not exist");
         // The anchor's OWNER may.
         exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("D6.2: the anchor owner may create");
-        assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
+        assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("alice"));
     }
 
     /// Slots born BEFORE the fix: a policy-less object with `$owner` (what a

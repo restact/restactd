@@ -1193,7 +1193,7 @@ impl Executor for ProcessExecutor {
         // to answer in-process, exactly like `object_directly_readable` above.
         self.inner.object_readable_from_snapshot(object_path, attrs, principal)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
     fn object_policy(

@@ -458,6 +458,16 @@ fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) ->
     }
 }
 
+/// The gate's answer to a store fault: 503, with a fixed message (the store error is in the log).
+fn binding_gate_unavailable() -> GateDecision {
+    GateDecision::Reject {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "unavailable",
+        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
+            .to_string(),
+    }
+}
+
 fn object_binding_gate_decide(
     binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
@@ -482,13 +492,25 @@ fn object_binding_gate_decide(
     // `object_owner` is `Some` iff the object exists (every object carries `$owner`),
     // so one read answers both existence and ownership. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
-    match exec.object_owner(&obj) {
+    //
+    // A store fault reading the record is neither: it refuses 503 in every coupled mode, for the
+    // owner and the rollback exemption alike, and never reaches the create (restact#1082).
+    let owner = match exec.object_owner(&obj) {
+        Ok(o) => o,
+        Err(_) => return binding_gate_unavailable(),
+    };
+    match owner {
         Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // A non-owner who may not read the object is answered as for an absent one.
         Some(_) if !exec.object_directly_readable(&obj, principal) => {
+            // A denial that came from the store failing is not "cannot read": answering it as
+            // absent would let auto-create attempt a create over an object that exists.
+            if exec.object_governance_fault(&obj) {
+                return binding_gate_unavailable();
+            }
             GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
         }
         Some(_) => GateDecision::Reject {
