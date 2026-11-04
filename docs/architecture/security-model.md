@@ -31,7 +31,7 @@ A verb executes with the caller's authority, never more. Verbs that call verbs p
 
 ### Anonymous mutation
 
-Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only.
+Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
 
 ### Request admission
 
