@@ -4474,6 +4474,10 @@ impl WasmtimeExecutor {
         // down the tree (E-3).
         #[cfg(test)]
         crate::hook_definition_tests::after_kind_check();
+        // The response's media type is the RAN definition's, never a later lookup's.
+        if let Some(r) = crate::request::current() {
+            r.record_ran_produces(dv.produces.clone());
+        }
         let (result, consumed) = run_tree(
             &self.ctx,
             route,
@@ -4498,27 +4502,29 @@ impl WasmtimeExecutor {
         result
     }
 
-    /// Like [`invoke`](Self::invoke), but returns `(result, fuel_consumed)` and
+    /// Like [`invoke`](Self::invoke), but returns `(result, fuel_consumed, produces)` and
     /// does NOT touch quota. The process-isolation worker uses this to run the
     /// tree and report consumption back to the parent, which owns the quota
     /// ledger (the worker's own quota state is fresh and meaningless). Resolution
     /// and the method/kind check still apply; on an early error consumption is 0.
+    /// `produces` is the declared `produces` of the definition that ran, or `None`
+    /// when it declares none or nothing ran; the worker sends it back to the parent.
     pub fn invoke_metered(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
-            Err(e) => return (Err(e), 0),
+            Err(e) => return (Err(e), 0, None),
         };
         let dv = resolved.0.clone();
         if let Some(req) = required {
             if dv.kind != req {
-                return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
+                return (Err(InvokeError::MethodMismatch(dv.kind)), 0, None);
             }
         }
         #[cfg(test)]
@@ -4536,7 +4542,7 @@ impl WasmtimeExecutor {
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
         self.ctx.guest_log_limiter.flush_drops();
-        result
+        (result.0, result.1, dv.produces.clone())
     }
 }
 

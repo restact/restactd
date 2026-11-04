@@ -8219,7 +8219,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Measure one frame's cost K for `burn N` under a generous (default) budget.
     exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[]))
         .expect("deploy solo");
-    let (r, k) = exec.invoke_metered(
+    let (r, k, _) = exec.invoke_metered(
         "burn:solo",
         Some(VerbKind::Action),
         &anon,
@@ -8248,7 +8248,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
     // its K from the ~0.5K remaining, so the tree fails rather than overspending.
     let input = format!("burncall {n} burn:b burn {n}").into_bytes();
-    let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r, consumed, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r.is_err(),
         "two K-sized frames must not both run under a ~1.5K budget: {r:?}"
@@ -8265,7 +8265,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // reserve/lend/reclaim, `a` reclaims only ~0.5K after `b` returns, so its own
     // K-sized burn traps and the tree is bounded.
     let input = format!("callburn {n} burn:b burn {n}").into_bytes();
-    let (r2, consumed2) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    let (r2, consumed2, _) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
     assert!(
         r2.is_err(),
         "compose-before-burn must not let both frames run: {r2:?}"
@@ -28768,19 +28768,11 @@ async fn a_response_carries_the_media_type_of_the_definition_that_ran() {
     assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(String::from_utf8_lossy(&body), "{\"ran\":\"original\"}", "the body is the function that ran");
-    assert_eq!(
-        h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-        Some("application/json"),
-        "Content-Type must be the ran definition's, not the one deployed afterwards"
-    );
-    assert!(
-        !h.contains_key("content-security-policy"),
-        "a definition deployed after the run must not add the HTML CSP"
-    );
+    assert_verb_output_hardened("application/json", &h, "the ran definition's type, not the one deployed afterwards");
 }
 
 #[tokio::test]
-async fn an_html_response_keeps_its_csp_when_a_json_definition_is_deployed_after_the_run() {
+async fn an_html_response_keeps_its_html_type_when_a_json_definition_is_deployed_after_the_run() {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (#1014)");
         return;
@@ -28790,13 +28782,5 @@ async fn an_html_response_keeps_its_csp_when_a_json_definition_is_deployed_after
     assert!(fired, "the after-run seam never fired: the test would pass vacuously (status {status}: {})", String::from_utf8_lossy(&body));
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(String::from_utf8_lossy(&body), "<p>original</p>");
-    assert!(
-        h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("text/html")),
-        "Content-Type must be the ran definition's text/html: {:?}",
-        h.get(header::CONTENT_TYPE)
-    );
-    assert!(
-        h.contains_key("content-security-policy"),
-        "an HTML response from the ran definition must keep its CSP"
-    );
+    assert_verb_output_hardened("text/html", &h, "the ran definition's type, not the one deployed afterwards");
 }
