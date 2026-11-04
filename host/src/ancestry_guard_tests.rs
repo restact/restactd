@@ -284,19 +284,19 @@ async fn a_json_create_above_a_foreign_descendant_is_refused() {
             let st = state(b.store.clone(), cfg, None);
             let t = tag();
             let (x, child) = (format!("{t}/a"), format!("{t}/a/b"));
-            assert_eq!(put_json(&st, "alice", &child).await.status, StatusCode::NO_CONTENT, "[{n}] control: alice creates the descendant");
+            assert_eq!(put_json(&st, "alice", &child).await.status, StatusCode::CREATED, "[{n}] control: alice creates the descendant");
             let r = put_json(&st, "bob", &x).await;
             assert_claim(&r, &x, &format!("[{n}] bob creates above alice's object"));
             assert!(!exists(&st, &x), "[{n}] a refused create stores nothing");
             // The owner of the descendant may create above it, and so may anyone where nothing foreign lies below.
-            assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::NO_CONTENT, "[{n}] the descendant's owner creates the ancestor");
-            assert_eq!(put_json(&st, "bob", &format!("{t}/free")).await.status, StatusCode::NO_CONTENT, "[{n}] control: nothing below");
+            assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::CREATED, "[{n}] the descendant's owner creates the ancestor");
+            assert_eq!(put_json(&st, "bob", &format!("{t}/free")).await.status, StatusCode::CREATED, "[{n}] control: nothing below");
             // The writer's own descendants are not foreign.
-            assert_eq!(put_json(&st, "bob", &format!("{t}/m/n")).await.status, StatusCode::NO_CONTENT);
-            assert_eq!(put_json(&st, "bob", &format!("{t}/m")).await.status, StatusCode::NO_CONTENT, "[{n}] own descendants never block");
+            assert_eq!(put_json(&st, "bob", &format!("{t}/m/n")).await.status, StatusCode::CREATED);
+            assert_eq!(put_json(&st, "bob", &format!("{t}/m")).await.status, StatusCode::CREATED, "[{n}] own descendants never block");
             // A sibling sharing the name prefix is not below X.
-            assert_eq!(put_json(&st, "alice", &format!("{t}/pq/z")).await.status, StatusCode::NO_CONTENT);
-            assert_eq!(put_json(&st, "bob", &format!("{t}/p")).await.status, StatusCode::NO_CONTENT, "[{n}] 'p' is not above 'pq/z'");
+            assert_eq!(put_json(&st, "alice", &format!("{t}/pq/z")).await.status, StatusCode::CREATED);
+            assert_eq!(put_json(&st, "bob", &format!("{t}/p")).await.status, StatusCode::CREATED, "[{n}] 'p' is not above 'pq/z'");
         }
     }
 }
@@ -345,7 +345,7 @@ async fn the_guard_is_off_when_its_premise_is_gone() {
             } else {
                 raw(&st, "PUT", &format!("/v1/{t}/a"), None, Some("application/json"), r#"{"k":"v"}"#).await
             };
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] guard off (auth {}): {}", cfg.auth, r.text);
         }
     }
 }
@@ -363,7 +363,7 @@ async fn a_blob_create_above_a_foreign_descendant_is_refused() {
             assert_claim(&r, &x, &format!("[{n}] a non-JSON PUT"));
             assert!(!exists(&st, &x), "[{n}] no blob record stored");
             assert!(!r.text.contains("raw-bytes"));
-            assert_eq!(put_blob(&st, "bob", &format!("{t}/blob-free")).await.status, StatusCode::NO_CONTENT, "[{n}] control");
+            assert_eq!(put_blob(&st, "bob", &format!("{t}/blob-free")).await.status, StatusCode::CREATED, "[{n}] control");
         }
     }
 }
@@ -381,7 +381,7 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
             assert_claim(&r, &x, &format!("[{n}] a mount slot above a foreign object"));
             assert!(!exists(&st, &x), "[{n}] no slot stored");
             let free = format!("ws/{w}/secrets/s2");
-            assert_eq!(put_secret(&st, "bob", &free).await.status, StatusCode::NO_CONTENT, "[{n}] control: a free slot");
+            assert_eq!(put_secret(&st, "bob", &free).await.status, StatusCode::CREATED, "[{n}] control: a free slot");
         }
     }
 }
@@ -458,7 +458,7 @@ async fn a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call() {
                 let st = state(b.store.clone(), cfg.atomic(atomic), Some(&runner));
                 let t = tag();
                 // Pattern verbs anchored at an object that exists (so strict deploys), run on instances that do not.
-                assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::NO_CONTENT);
+                assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::CREATED);
                 for (name, src) in [("mk", BOUND_SET.to_string()), ("try", BOUND_SET_CAUGHT.to_string())] {
                     let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:{name}&kind=action&exec=public"), &src).await;
                     assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {name}: {}", r.text);
@@ -508,7 +508,7 @@ async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
         let t = tag();
-        assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::CREATED);
         let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:set&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
@@ -798,7 +798,7 @@ async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded
         let r = put_json(&node_b, "bob", &x).await;
         assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of a definition node B has not loaded"));
         assert!(!exists(&node_b, &x), "[{n}] nothing stored");
-        assert_eq!(put_json(&node_b, "alice", &x).await.status, StatusCode::NO_CONTENT, "[{n}] control: the definition's owner may create it");
+        assert_eq!(put_json(&node_b, "alice", &x).await.status, StatusCode::CREATED, "[{n}] control: the definition's owner may create it");
     }
 }
 
@@ -824,7 +824,7 @@ async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {
         let r = put_json(&st, "bob", &x).await;
         assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of alice's definition"));
         assert!(!exists(&st, &x), "[{n}] nothing stored");
-        assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::NO_CONTENT, "[{n}] the definition's owner may create its anchor");
+        assert_eq!(put_json(&st, "alice", &x).await.status, StatusCode::CREATED, "[{n}] the definition's owner may create its anchor");
         // The same holds for a definition anchored deeper below X.
         let r = put_json(&st, "bob", &y).await;
         assert_claim(&r, &y, &format!("[{n}] bob creates above a deeper orphan"));
@@ -842,7 +842,7 @@ async fn under_implicit_binding_a_foreign_pattern_does_not_refuse_creation() {
         let r = deploy_js(&st, "alice", &format!("verb={x}/{{id}}:v&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let r = put_json(&st, "bob", &x).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] definitions only count under a coupled mode: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] definitions only count under a coupled mode: {}", r.text);
         assert_not_claim(&r, &format!("[{n}]"));
     }
 }
@@ -875,14 +875,14 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
             assert!(!exists(&st, &x), "[{n}] nothing stored by any refused attempt");
             // The operator, on a direct request, with the signal: admitted, owned by the operator.
             let r = call(&st, "PUT", &mk(&x), Some("op"), &hdr, Some("application/json"), body).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] the operator with the signal: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] the operator with the signal: {}", r.text);
             assert_eq!(owner_of(&st, &x).as_deref(), Some("op"), "[{n}] the exempt create is the operator's own object");
             // The blob site honours the same rule.
             let xb = format!("{t}/x2");
             let r = call(&st, "PUT", &mk(&xb), Some("op"), &[], Some("application/octet-stream"), "raw").await;
             assert_claim(&r, &xb, &format!("[{n}] blob, no signal"));
             let r = call(&st, "PUT", &mk(&xb), Some("op"), &hdr, Some("application/octet-stream"), "raw").await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] blob with the signal: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] blob with the signal: {}", r.text);
             // A verb frame is never exempt, whoever invokes it and whatever header rides the request.
             // (Its own namespace: the anchor object must be created by alice, above nothing foreign.)
             let v = tag();
@@ -890,7 +890,7 @@ async fn the_operator_exemption_needs_the_request_signal_and_a_direct_request() 
                 // Strict needs the anchor object first.
                 let r = deploy_js(&st, "alice", &format!("verb={v}/{{id}}:mk&kind=action&exec=public"), BOUND_SET).await;
                 assert_eq!(r.status, StatusCode::CONFLICT, "pre-deploy: anchor absent under strict: {}", r.text);
-                assert_eq!(put_json(&st, "alice", &v).await.status, StatusCode::NO_CONTENT);
+                assert_eq!(put_json(&st, "alice", &v).await.status, StatusCode::CREATED);
             }
             let r = deploy_js(&st, "alice", &format!("verb={v}/{{id}}:mk&kind=action&exec=public"), BOUND_SET).await;
             assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
@@ -913,7 +913,7 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
         let t = tag();
-        assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(put_json(&st, "alice", &t).await.status, StatusCode::CREATED);
         let r = deploy_js(&st, "alice", &format!("verb={t}/{{id}}:set&kind=action&exec=public"), BOUND_SET).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
         let x = format!("{t}/5");
@@ -1026,10 +1026,10 @@ async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_sign
             seed(&st, &format!("{t}/s/c"), Some("alice"));
             // Control: the operator's own full bearer with the signal is exempt.
             let r = put_with_bearer(&st, &token("op"), &format!("{t}/ctl")).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: no foreign descendant: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: no foreign descendant: {}", r.text);
             seed(&st, &format!("{t}/e/c"), Some("alice"));
             let r = put_with_bearer(&st, &token("op"), &format!("{t}/e")).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: the operator with the signal is exempt: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: the operator with the signal is exempt: {}", r.text);
 
             if let Some(dt) = delegated_op_token(&st, "op", "bob") {
                 let x = format!("{t}/d");
@@ -1066,7 +1066,7 @@ async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
         let x = format!("{t}/x");
         seed(&st, &format!("{x}/c"), Some("alice"));
         let r = call(&st, "PUT", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] the exempt create: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] the exempt create: {}", r.text);
         let mut seen = String::new();
         for _ in 0..100 {
             seen = st.store.get_attrs(&mk).expect("get_attrs").str_of("r").map(String::from).unwrap_or_default();

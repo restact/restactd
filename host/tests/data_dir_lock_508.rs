@@ -732,7 +732,7 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
             .header("Content-Type", "application/json")
             .send("{\"a\":\"1\"}"),
     );
-    assert_eq!(put.0, 204);
+    assert_eq!(put.0, 201);
     let (code, body) = a.post("/admin/checkpoint", "");
     assert_eq!(code, 200, "{body}");
     let snap = serde_json::from_str::<serde_json::Value>(&body).unwrap()["snapshot"]

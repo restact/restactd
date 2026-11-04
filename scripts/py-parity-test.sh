@@ -220,9 +220,9 @@ path_matrix() {
   exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
 
   say "[$p] the returned string is a real ADDRESS (get_at / query / set_at)"
-  code "[$p] seed note/n1"           204 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
-  code "[$p] seed note/n1/blocks/b1" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
-  code "[$p] seed note/n1/blocks/b2" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
+  code "[$p] seed note/n1"           201 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
+  code "[$p] seed note/n1/blocks/b1" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
+  code "[$p] seed note/n1/blocks/b2" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
   dep "[$p] deploy note/{id}:addr" 'note/%7Bid%7D:addr' function "$ADDR"
   body "[$p] get_at(self) reads the bound object's own property" '"title":"hello"' "$B/v1/note/n1:addr"
   body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/v1/note/n1:addr"
@@ -240,7 +240,7 @@ path_matrix() {
   dep "[$p] deploy acc/{id}:get" 'acc/%7Bid%7D:get' function "$WHERE"
   exact "[$p] GET /v1/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/v1/acc/x1"
   dep "[$p] deploy hk/{id}:onCreate" 'hk/%7Bid%7D:onCreate' action "$HOOK"
-  code "[$p] PUT hk/z1 (fires onCreate)" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
+  code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
   body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/v1/hookwitness"
 }
 
@@ -261,7 +261,7 @@ query_matrix() {
   qbody  "[$p] exhausted page has cursor null"   '"cursor":null'        q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$owner in a row's properties"  '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'             q:one '{"prefix":"t/rows/","limit":50}'
-  code "[$p] seed a sibling tree" 204 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
   qbody "[$p] ascending starts at 0000"  '{"n":12,"uniq":12,"pages":1,"first":"t/rows/0000","last":"t/rows/0011"}' q:walk '{"prefix":"t/rows/","order_by":"ord","limit":50}'
   qbody "[$p] descending reverses"       '"first":"t/rows/0011","last":"t/rows/0000"' q:walk '{"prefix":"t/rows/","order_by":"ord","descending":true,"limit":50}'
@@ -414,7 +414,7 @@ typed_matrix() {
   local p="$1" g
   say "[$p] typed property values: str -> text, everything else -> json, None refused"
   dep "[$p] deploy pty/{id}:t" 'pty/%7Bid%7D:t' action "$PT"
-  code "[$p] seed pty/1" 204 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"f":1.5,"s":"abc","sn":"5","b":true,"l":[1,2],"d":{"a":[1]},"z":{"z":1,"a":2}}' "$B/v1/pty/1"
+  code "[$p] seed pty/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"n":5,"f":1.5,"s":"abc","sn":"5","b":true,"l":[1,2],"d":{"a":[1]},"z":{"z":1,"a":2}}' "$B/v1/pty/1"
   py() { curl -gs -X POST --data "$1" "$B/v1/pty/1:t"; }
   pyx() { local d="$1" w="$2" in="$3" g; g="$(py "$in")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
   pyc() { code "$1" "$2" -X POST --data "$3" "$B/v1/pty/1:t"; }
@@ -622,8 +622,8 @@ else
 
   # query ACL parity: a non-owner neither sees the row nor gets an oracle through a predicate.
   dep "alice deploys q:one" 'q:one' function "$Q_ONE" '&exec=public'
-  code "alice seeds vault/1" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
-  code "alice seeds vault/3" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  code "alice seeds vault/1" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
+  code "alice seeds vault/3" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
   qbody  "owner's query sees s1"            '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
   qnbody "non-owner's query hides s1"       '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"
   qnbody "and the private path"             'vault/1'       q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"

@@ -1572,7 +1572,7 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
     ]);
 
-    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 204, "create");
+    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 201, "create");
     assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-2"}"#), 204, "rotate");
     assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
     assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
@@ -1606,7 +1606,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 204);
+    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 201);
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
@@ -1694,7 +1694,7 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         "X-User",
         "mallory principal=root outcome=ok",
     );
-    assert_eq!(status, 204, "the create itself must still succeed");
+    assert_eq!(status, 201, "the create itself must still succeed");
     host.settle();
 
     let stderr = host.stderr_text();
