@@ -49,7 +49,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   start_host "$@" || return
   # A tiny PNG-ish payload (binary, with a NUL + CR to ensure it is not valid JSON).
   printf '\x89PNG\r\n\x1a\nhello-\x00-avatar' > "$TMP/avatar.png"
-  code "[$label] PUT binary avatar (image/png)" 204 \
+  code "[$label] PUT binary avatar (image/png)" 201 \
        -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/users/alice/avatar"
   hdr  "[$label] GET avatar serves image/png" "image/png" -X GET "$B/v1/users/alice/avatar"
   hdr  "[$label] GET avatar carries an ETag" "etag:" -X GET "$B/v1/users/alice/avatar"
@@ -77,7 +77,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   code "[$label] unlabelled JSON PUT is refused" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
   body "[$label] the unlabelled PUT is an invalid-input problem" 'invalid-input' -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
   code "[$label] the refused unlabelled PUT wrote nothing" 404 -X GET "$B/v1/nolabel660/a"
-  code "[$label] the same body labelled application/json merges" 204 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+  code "[$label] the same body labelled application/json merges" 201 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
   curl -gs "$B/v1/users/alice/avatar" -o "$TMP/back2.png"
   if cmp -s "$TMP/avatar2.png" "$TMP/back2.png"; then
     ok "[$label] overwrite serves the new bytes"
@@ -89,7 +89,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   code "[$label] PUT over the blob cap → 413" 413 \
        -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/big.bin" "$B/v1/users/alice/big"
   # A JSON PUT to a different object still works (the binary branch is Content-Type-gated).
-  code "[$label] JSON PUT still works" 204 \
+  code "[$label] JSON PUT still works" 201 \
        -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
 
   # ADR-0053 verb capability: an UPLOADED verb reads the bound object's binary value
@@ -98,7 +98,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   if [ -n "$OP" ]; then
     # A fresh, known-length payload so the reported length is deterministic.
     printf 'PNGDATA12345' > "$TMP/known.png"   # 12 bytes
-    code "[$label] PUT known avatar (12 bytes)" 204 \
+    code "[$label] PUT known avatar (12 bytes)" 201 \
          -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/known.png" "$B/v1/users/carol/avatar"
     code "[$label] deploy users/carol/avatar:probe (action)" 201 \
          -X POST --data-binary @"$OP" "$B/v1/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
@@ -175,19 +175,19 @@ script_matrix() {  # script_matrix <label> <js|py> [extra env...]
   head -c 3000 /dev/urandom > "$TMP/rand.bin"
 
   # Stored values (alice owns them): at the cap, one over, a private pair, a JSON object, 12 MiB.
-  code "$P PUT blob at the cap"      204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/v1/media/atcap"
-  code "$P PUT blob one byte over"   204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/v1/media/over"
-  code "$P PUT 12 MiB blob"          204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/v1/media/big12"
-  code "$P PUT random 3000 B blob"   204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/v1/media/rand"
-  code "$P PUT JSON object"          204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
+  code "$P PUT blob at the cap"      201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/v1/media/atcap"
+  code "$P PUT blob one byte over"   201 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/v1/media/over"
+  code "$P PUT 12 MiB blob"          201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/v1/media/big12"
+  code "$P PUT random 3000 B blob"   201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/v1/media/rand"
+  code "$P PUT JSON object"          201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
   for pv in "private-small:3000" "private-over:$((CAP+1))"; do
     local pn="${pv%%:*}" pl="${pv##*:}"; mkblob "$pl"
-    code "$P PUT \$policy read=alice on media/$pn" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/$pn"
+    code "$P PUT \$policy read=alice on media/$pn" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/$pn"
     code "$P PUT blob onto media/$pn"              204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$pl" "$B/v1/media/$pn"
   done
 
   # Authenticated hosts bind strictly: a verb must sit on an object its deployer owns.
-  code "$P PUT tools/x (alice's host object for the readers)" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  code "$P PUT tools/x (alice's host object for the readers)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
   # Deploy: an unbound reader (tools/x:rdat), bound readers, a catching pair, a function, a raw returner.
   local U="$B/v1/modules"
   code "$P deploy tools/x:rdat"          201 "${A[@]}" -X POST -H "$ct" --data-binary "$at"       "$U?verb=tools/x:rdat&kind=action&lang=$L&$DEP"
@@ -274,9 +274,9 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   tok="$(mint alice)"
   start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
   printf 'PRE-MOUNT-PNG-BYTES' > "$TMP/pre.png"
-  code "[$label] (no mount yet) PUT binary at the future slot" 204 -X PUT -H "Authorization: Bearer $tok" \
+  code "[$label] (no mount yet) PUT binary at the future slot" 201 -X PUT -H "Authorization: Bearer $tok" \
        -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$slot"
-  code "[$label] (no mount yet) PUT binary at a non-mount path" 204 -X PUT -H "Authorization: Bearer $tok" \
+  code "[$label] (no mount yet) PUT binary at a non-mount path" 201 -X PUT -H "Authorization: Bearer $tok" \
        -H 'Content-Type: image/png' --data-binary @"$TMP/pre.png" "$B/v1/$other"
   body "[$label] (no mount yet) the slot serves its bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$slot"
   KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_SECRETS_URL="file:$sfile" \
@@ -324,7 +324,7 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   local obj=users/dave/avatar other=tools
   printf 'PNGDATA12345' > "$TMP/dave.png"
   local sha f; sha="$(sha256sum "$TMP/dave.png" | cut -d' ' -f1)"
-  code "[$label] PUT the binary value" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/v1/$obj"
+  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/v1/$obj"
   f="$(find "$DATA" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "[$label] could not find the blob file for $sha under the data dir"; return; fi
   cp "$f" "$TMP/dave.blob"
@@ -379,7 +379,7 @@ fault_matrix "process-isolation" RESTACT_ISOLATION=process
 say "Storage quota — RESTACT_QUOTA_STORAGE_BYTES bounds cumulative blob bytes"
 start_host RESTACT_QUOTA_STORAGE_BYTES=1500 || true
 head -c 1000 /dev/zero > "$TMP/k1.bin"
-code "[quota] 1st blob (1000B, under 1500 cap) -> 204" 204 \
+code "[quota] 1st blob (1000B, under 1500 cap) -> 201" 201 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
 code "[quota] 2nd blob (→2000B, over cap) -> 429" 429 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
@@ -397,7 +397,7 @@ else
   ok "[quota] storage 429 carries no Retry-After (waiting never helps)"
 fi
 # A JSON PUT is unaffected by the storage cap (storage ≠ compute/calls).
-code "[quota] JSON PUT unaffected by storage cap -> 204" 204 \
+code "[quota] JSON PUT unaffected by storage cap -> 201" 201 \
      -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/store/json"
 
 say "Results: $PASS passed, $FAIL failed"

@@ -126,6 +126,8 @@ pub struct Resp {
     /// Every `Vary` header value, joined with `, `.
     pub vary: Option<String>,
     pub body: String,
+    /// The raw response body, for payloads that are not UTF-8 (`body` is its lossy UTF-8 decoding).
+    pub body_bytes: Vec<u8>,
 }
 
 impl Client {
@@ -219,8 +221,9 @@ impl Client {
         let cache_control = hdr("cache-control");
         let vary_values: Vec<&str> = resp.headers().get_all("vary").iter().filter_map(|v| v.to_str().ok()).collect();
         let vary = if vary_values.is_empty() { None } else { Some(vary_values.join(", ")) };
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, body })
+        let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, body, body_bytes })
     }
 }
 

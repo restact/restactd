@@ -86,7 +86,7 @@ ckpt_matrix() {
   code "[$label] OPTIONS answers when configured" 204 -X OPTIONS "$B/admin/checkpoint"
 
   # Durable value BEFORE the snapshot.
-  code "[$label] probe write lands" 204 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
+  code "[$label] probe write lands" 201 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
     --data-binary '{"v":"before"}' "$B/v1/ck/probe"
 
   # SSE listener on the host topic (background), then checkpoint.

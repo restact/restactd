@@ -266,7 +266,7 @@ impl World {
         r.extend(read);
         let body = json!({"k": "v", "$policy": {"read": r, "write": ["owner"], "delete": ["owner"]}});
         let (s, _, b) = self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "{}: PUT {path}: {}", self.backend, String::from_utf8_lossy(&b));
+        assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "{}: PUT {path}: {s} {}", self.backend, String::from_utf8_lossy(&b));
     }
 }
 
