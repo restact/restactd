@@ -40,7 +40,7 @@ records the indentation for the other languages (four spaces for Python and WIT,
 YAML and JSON, tabs in the Makefile). Clippy with `-D warnings` and `make fmt-check` are the two style gates.
 
 Branches cut before the format commit (its sha is in `.git-blame-ignore-revs`) take it in once:
-`git merge <sha>^`, resolve any conflicts, `make fmt`, commit, then `git merge -s ours <sha>` and
+`git merge <sha>^`, resolve any conflicts and commit, run `make fmt` until `make fmt-check` passes (or `scripts/format-once.sh --fmt-only`), commit, then `git merge -s ours <sha>` and
 `git merge origin/main`. The formatted files stay yours and later `main` commits merge cleanly.
 
 ### How long `make ci` takes

@@ -1193,6 +1193,8 @@ fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_argument
     // A quote char literal must not open a string: the text after it is still compared.
     assert_ne!(normalize_ws(r#"println!("{}", '\'')"#), normalize_ws(r#"println!("{}", '\'' , x)"#));
     assert_eq!(normalize_ws("println!(\"{}\", '\\'' )"), normalize_ws("println!(\"{}\",'\\'',)"));
+    // A space and a tab char literal right after an escaped quote stay distinct.
+    assert_ne!(normalize_ws("println!(\"{}{}\", ('\\'',' '))"), normalize_ws("println!(\"{}{}\", ('\\'','\t'))"));
     let entry = "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
     let formatted = r#"println!("accessor dispatch: {}", if on { "on" } else { "off" })"#;
     assert_eq!(normalize_ws(entry), normalize_ws(formatted), "layout alone must not matter");
