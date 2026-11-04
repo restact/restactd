@@ -1570,5 +1570,78 @@ rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
+# Phase T: schedules and subscriptions record their last firing outcome across nodes (restact#1002).
+# A failing schedule and a failing subscription show lastOutcome=error with a code from the fixed
+# vocabulary on BOTH nodes, the streak counts once per firing (the claim winner writes, so two nodes do
+# not double it), the guest's own message is in no column of the row, a row written before outcomes
+# existed (no outcome members) still loads and renders, and an ok streak does not rewrite the row
+# (xmin, which every UPDATE changes, stays put) while a failing one does.
+say "Phase T: last firing outcome of schedules and subscriptions (restact#1002)"
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase T needs docker or psql on PATH to inspect the store directly"
+else
+  truncate_all
+  start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=0 RESTACT_PG_RESYNC_INTERVAL_SECS=3 || exit 2
+  TH="Authorization: Bearer $ALICE"
+  TJ='Content-Type: application/json'
+  deploy_t() { hreq -X POST -H "$TH" -H 'Content-Type: text/javascript' --data-binary "$2" "$A/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; setup_ok "Phase T setup: deploy $1"; }
+  deploy_t outt:boom 'function invoke(i){ throw new Error("SECRET-BOOM-TEXT-9c1e"); }' || exit 2
+  deploy_t outt:fine 'function invoke(i){ return "ok"; }' || exit 2
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:boom/code" || bad "T setup: outt:boom did not propagate to B"
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:fine/code" || bad "T setup: outt:fine did not propagate to B"
+  tjson() { curl -s -m 10 -H "$TH" "$1" | python3 -c "import sys,json
+v=json.load(sys.stdin)
+print($2)" 2>/dev/null; }
+  # A row written before outcomes existed: only the original members, inserted straight into the table.
+  pg_sql "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('sch-0-legacy', '{\"id\":\"sch-0-legacy\",\"kind\":\"schedule\",\"owner\":\"alice\",\"target\":\"outt:fine\",\"interval_seconds\":86400,\"created_at_unix\":1,\"last_fired_unix\":4000000000}', 'schedule', 86400, 4000000000)" >/dev/null
+  poll_eq "schedule" tjson "$B/v1/schedules/sch-0-legacy" "v['kind']" \
+    && ok "T: a row from before outcomes loads and renders on node B" || bad "T: the legacy row is not served by node B (got '$POLL_GOT')"
+  [ "$(tjson "$B/v1/schedules/sch-0-legacy" "v.get('lastOutcome')")" = None ] \
+    && ok "T: ... with no outcome yet" || bad "T: the legacy row shows an outcome it never had"
+
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","intervalSeconds":1}' "$A/v1/schedules"
+  setup_ok "Phase T setup: failing schedule" || exit 2
+  tsch=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/1"; setup_ok "Phase T setup: bellt/1" || exit 2
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/2"; setup_ok "Phase T setup: bellt/2" || exit 2
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","topic":"bellt/1","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: failing subscription" || exit 2
+  tbad=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:fine","topic":"bellt/2","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: ok subscription" || exit 2
+  tok=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+
+  # The failing schedule: error on both nodes, a code from the vocabulary, a streak that counts once per firing.
+  for n in "$A" "$B"; do
+    poll_eq error tjson "$n/v1/schedules/$tsch" "v.get('lastOutcome')" \
+      && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
+  done
+  code=$(tjson "$A/v1/schedules/$tsch" "v['lastError']['code']")
+  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  f1=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']")
+  d=$((f2 - f1))
+  [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \
+    || bad "T: the streak went $f1 -> $f2 over 4s at a 1s interval (single-fire is ~4; ~8 means both nodes counted)"
+  # Nothing of the guest's text is in any column of any row.
+  n=$(pg_sql "SELECT count(*) FROM registrations r WHERE r::text LIKE '%SECRET-BOOM%'")
+  [ "$n" = 0 ] && ok "T: the guest's message is in no column of the registrations table" || bad "T: the guest's message reached the registrations table (rows=$n)"
+
+  # The failing subscription records on a delivery; the ok subscription records once and then stops writing.
+  xmin() { pg_sql "SELECT xmin FROM registrations WHERE id = '$1'"; }
+  put_t() { curl -s -m 10 -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/v1/$1"; }
+  put_t bellt/1 1; put_t bellt/2 1; sleep 3
+  xb1=$(xmin "$tbad"); xo1=$(xmin "$tok")
+  for i in 2 3 4; do put_t bellt/1 $i; put_t bellt/2 $i; sleep 1.5; done
+  sleep 2
+  xb2=$(xmin "$tbad"); xo2=$(xmin "$tok")
+  poll_eq 4 tjson "$A/v1/subscriptions/$tbad" "v['consecutiveFailures']" \
+    && ok "T: the failing subscription counted its four failed deliveries" || bad "T: the failing subscription's streak is '$POLL_GOT' (want 4)"
+  [ "$xb1" != "$xb2" ] && ok "T: a failing subscription rewrites its row on every failure (xmin $xb1 -> $xb2)" || bad "T: the failing subscription's row never changed (xmin $xb1)"
+  [ "$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")" = ok ] && ok "T: the ok subscription shows lastOutcome=ok" || bad "T: the ok subscription shows '$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")'"
+  [ -n "$xo1" ] && [ "$xo1" = "$xo2" ] && ok "T: an ok streak did not rewrite the row (xmin stayed $xo1)" || bad "T: the ok subscription's row was rewritten during an ok streak (xmin $xo1 -> $xo2)"
+  stop_hosts
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
