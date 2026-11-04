@@ -514,3 +514,27 @@ impl QuotaStore for PgQuotaStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// #1025: a cancelled running operation's `error` on PostgreSQL is the same full
+    /// problem value the in-memory backend stores. Needs `RESTACT_DATABASE_URL`
+    /// (skips without it unless `RESTACT_TEST_REQUIRE_PG` is set).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_cancelled_operation_error_is_the_full_problem_value() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP pg_cancelled_operation_error_is_the_full_problem_value: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let pg = {
+            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+            crate::pg::connect(&url).expect("connect postgres")
+        };
+        crate::shared_state::tests::assert_cancelled_error_shape(pg.shared.as_ref());
+    }
+}

@@ -367,6 +367,14 @@ if [ -n "$opid" ]; then
   cb=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
   ca=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
   { [ "$cb" = "404" ] && [ "$ca" = "200" ]; } && ok "op_cancel on B is owner-scoped cross-node (bob 404, alice 200)" || bad "op_cancel cross-node: bob=$cb (want 404) alice=$ca (want 200)"
+  # #1025: the cancelled op's stored error is the same full problem value the in-memory backend
+  # stores (problem_value(200, "cancelled", ...)), read back from the shared row on the other node.
+  cerr=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations/$opid" | python3 -c '
+import sys, json
+e = json.load(sys.stdin).get("error") or {}
+print(",".join(sorted(e)), e.get("type"), e.get("title"), e.get("status"), e.get("detail"), e.get("restact_code"))' 2>/dev/null)
+  cwant="detail,restact_code,restact_verb,status,title,type about:blank OK 200 operation cancellation requested cancelled"
+  [ "$cerr" = "$cwant" ] && ok "cancelled op error on B carries the full problem members" || bad "cancelled op error shape on B: '$cerr' (want '$cwant')"
 else
   bad "async op LIST/CANCEL: no op id captured in test 4"
 fi
