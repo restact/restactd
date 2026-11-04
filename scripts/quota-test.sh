@@ -352,6 +352,45 @@ say "Object-count cap: process isolation"
 objects_matrix "objects-iso" RESTACT_ISOLATION=process
 grep -q 'per-request worker process' "$LOG" || true
 
+# --- WASI host calls end at the verb's wall limit (restact#976) ---------------------------
+# A verb parked in a WASI import (sleep(Duration::MAX) = subscribe-duration + a blocking poll) is
+# out of reach of fuel and epoch interruption. It must end at the verb's own wall limit with the
+# wall-limit status (408 timeout), well before the worker kill (RESTACT_WORKER_TIMEOUT_MS, left
+# at 60 s here, so the kill cannot satisfy the cell), and must not hold the host's single wasm
+# in-flight permit (RESTACT_MAX_WASM_INFLIGHT=1): the next call runs.
+CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
+( cd examples/clock-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "clock-probe-sdk build failed"; exit 2; }
+under() { # under <desc> <max-seconds> <curl-args...>: the call answered within that many seconds
+  local d="$1" max="$2"; shift 2
+  local t; t="$(curl -gs -m 30 -o /dev/null -w '%{time_total}' "$@")"
+  awk -v t="$t" -v m="$max" 'BEGIN{exit !(t+0<m+0)}' && ok "$d (${t}s)" || bad "$d - wanted < ${max}s, took ${t}s"
+}
+wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-wasi-wall.XXXXXX")"
+  env RESTACT_DATA_DIR="$data" RESTACT_MAX_WASM_INFLIGHT=1 RESTACT_WORKER_TIMEOUT_MS=60000 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
+  code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=1500"
+  body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/v1/wl:probe"
+  for mode in sleep:max poll:never; do
+    code "[$p] $mode -> 408 (the wall-limit status)" 408 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
+    under "[$p] $mode ended near the wall limit, not at the worker kill" 8 -X POST --data-binary "$mode" "$B/v1/wl:probe"
+    body "[$p] the next call runs (the in-flight permit was released)" "slept:10" -m 10 -X POST --data-binary 'sleep:10' "$B/v1/wl:probe"
+  done
+  # SIGKILL: a host with a verb still parked in a WASI call (the regression) ignores a graceful stop.
+  kill -9 "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$data"
+}
+
+say "WASI sleeps end at the wall limit: in-process backend"
+wasi_wall_matrix "wasi-wall-inproc"
+say "WASI sleeps end at the wall limit: process isolation"
+wasi_wall_matrix "wasi-wall-iso" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
