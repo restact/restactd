@@ -178,8 +178,8 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
   read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
   check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
-  with the escaped path, never sent. Absent and unreadable objects stay `404` (the read gate runs
-  first, so a fault is no existence oracle). A verb's `get-bytes` / `get-bytes-at` fail the invocation
+  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.

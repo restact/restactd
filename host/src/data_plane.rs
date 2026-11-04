@@ -750,7 +750,7 @@ pub(crate) fn meta_op(
 pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
     invoke_error_to_problem(
         object_path,
-        InvokeError::Internal("the stored value is damaged".to_string()),
+        InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()),
     )
 }
 

@@ -35,6 +35,9 @@ impl ReownVerbOutcome {
 
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
 
+/// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
+pub const DAMAGED_VALUE: &str = "the stored value is damaged";
+
 /// A bare object's representation for one data-plane GET: its binary value, its
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
@@ -430,6 +433,14 @@ pub trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)>;
+
+    /// `object_get_blob` that reports a store fault (`Unavailable`, 503) or a dangling or corrupt
+    /// `$blob` reference (`Internal`, 500) as `Err` (restact#999).
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError>;
 
     /// ADR-0083 half 1 disclosure filter: could `principal` read `object_path`
     /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A

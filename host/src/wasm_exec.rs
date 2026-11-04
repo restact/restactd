@@ -3368,7 +3368,7 @@ fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
+pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     match e {
         InvokeError::Timeout => ie("timeout", "sub-verb wall-clock deadline exceeded".into()),
         InvokeError::OutOfMemory => ie("memory-limit", "sub-verb memory limit exceeded".into()),
@@ -3413,8 +3413,6 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
-/// `oom` flag directly so it is independent of the concrete `Store` state type.
 /// The host error a `get-bytes`/`get-bytes-at` store fault traps the guest with; carries the
 /// `InvokeError` the request is answered with (restact#999).
 #[derive(Debug)]
@@ -3428,6 +3426,8 @@ impl std::fmt::Display for BlobReadTrap {
 
 impl std::error::Error for BlobReadTrap {}
 
+/// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
+/// `oom` flag directly so it is independent of the concrete `Store` state type.
 fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
     if oom {
         return InvokeError::OutOfMemory;

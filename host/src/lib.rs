@@ -661,8 +661,14 @@ impl RouteExecutor {
         self.inner.object_put(path, principal, incoming, None)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
-    pub fn object_get_blob(&self, path: &str, principal: &Principal) -> Option<(String, Vec<u8>)> {
-        self.inner.object_get_blob(path, principal)
+    /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
+    /// `Err`; an absent or unreadable object is `Ok(None)`.
+    pub fn object_get_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        self.inner.object_get_blob_checked(path, principal).map_err(wasm_exec::invoke_error_to_ie)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,

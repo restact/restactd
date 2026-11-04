@@ -6498,7 +6498,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
     // A native FUNCTION reads the blob via `get_bytes` and reports its type + size.
     let handler: crate::wasm_exec::NativeHandler =
         std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-            let (ct, bytes) = ctx.get_bytes("media/logo").unwrap_or_default();
+            let (ct, bytes) = ctx.get_bytes("media/logo").ok().flatten().unwrap_or_default();
             let out = serde_json::json!({ "type": ct, "size": bytes.len() });
             Ok(serde_json::to_vec(&out).unwrap_or_default())
         });

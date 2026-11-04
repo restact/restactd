@@ -232,7 +232,7 @@ fn restact_status(code: &str) -> StatusCode {
         // `DeployError::Io` handling uses (`management.rs`'s
         // `store_error_problem`), reached here via `InvokeError::Refused` on
         // the object-data plane's cascade delete (`wasm_exec/data.rs`).
-        "script-runtime" | "script-frame" | "trap" | "store-error" => {
+        "script-runtime" | "script-frame" | "trap" | "store-error" | "internal" => {
             StatusCode::INTERNAL_SERVER_ERROR
         } // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)

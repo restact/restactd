@@ -154,6 +154,16 @@ impl WasmtimeExecutor {
         self.ctx.object_get_blob(path, principal)
     }
 
+    /// `object_get_blob` that reports a store fault (503) or a dangling or corrupt ref (500)
+    /// as `Err` instead of reading it as no value (restact#999).
+    pub fn object_get_blob_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.ctx.object_get_blob_checked(path, principal)
+    }
+
     /// ADR-0083 half 1 disclosure filter: could `principal` read `path` directly
     /// right now (a `GET /v1/<path>` would `200`, not `404`)? Used at response-
     /// header emission time (`invoke.rs`) to filter an invocation's raw, host-
@@ -2124,10 +2134,25 @@ impl ExecCtx {
         self.object_get_blob_capped(path, principal, usize::MAX).ok().flatten()
     }
 
+    /// `object_get_blob` that reports a fault: `Err` is a store fault (`Unavailable`, 503) or a
+    /// dangling or corrupt `$blob` reference (`Internal`, 500); absent and unreadable are `Ok(None)`.
+    pub(crate) fn object_get_blob_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        match self.object_get_blob_capped(path, principal, usize::MAX) {
+            Ok(v) => Ok(v),
+            Err(BlobReadError::Fault(e)) => Err(e),
+            // `usize::MAX` is never exceeded.
+            Err(BlobReadError::OverCap) => Ok(None),
+        }
+    }
+
     /// `object_get_blob` with a size cap (ADR-0126 D2). The order is the uncapped read's:
     /// addressable path, record the read, attrs, absent, read gate, `$blob`; only then the
-    /// size, so a refusal is no existence or size oracle. `Err(())` means the value is over
-    /// `cap`: `$blob-size` is checked before the blob is read, the real length after (a
+    /// size, so a refusal is no existence or size oracle. `BlobReadError::OverCap` means the value
+    /// is over `cap`: `$blob-size` is checked before the blob is read, the real length after (a
     /// missing or understated `$blob-size`), and the bytes are dropped. A store error is
     /// `BlobReadError::Fault` (503 for I/O, 500 for a dangling or corrupt ref, restact#999); only
     /// errors differ from before, so each authorization decision above is unchanged.
@@ -2152,6 +2177,13 @@ impl ExecCtx {
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
         if !self.object_read_allowed(path, &attrs, principal) {
+            // A denial caused by an unresolvable governing policy is a store fault, as on the
+            // data plane (`object_get_repr`, restact#205); a resolved denial is no value.
+            if matches!(self.effective_object_policy(path, &attrs).source, PolicySource::Unresolvable) {
+                return Err(BlobReadError::Fault(InvokeError::Unavailable(
+                    "the governing policy could not be resolved".to_string(),
+                )));
+            }
             return Ok(None);
         }
         // A secrets-mount slot never serves binary content, whatever it stored before the mount.
@@ -3965,7 +3997,7 @@ pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io
         ),
         why,
     ));
-    InvokeError::Internal("the stored value is damaged".to_string())
+    InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string())
 }
 
 /// `sets` with each name in `removals` added as an empty member, so the authority gates see a
