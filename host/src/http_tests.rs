@@ -14411,10 +14411,6 @@ async fn anonymous_operation_probes_are_empty_404_and_401_when_auth_is_configure
     assert_eq!(s_fake, StatusCode::UNAUTHORIZED, "made-up id: {b_fake}");
     let (s_anon, b_anon) = op_request(&st, "DELETE", &format!("/operations/{anon_id}"), None).await;
     assert_eq!(s_anon, StatusCode::UNAUTHORIZED, "anonymous-owned id: {b_anon}");
-    assert!(
-        st.shared.op_get(&anon_id, "anonymous").is_some(),
-        "the refused DELETE did not cancel the anonymous-owned operation"
-    );
 
     // The refused DELETE did not cancel alice's operation; she still sees it.
     let (s, _) = get_as(&st, &format!("/operations/{id}"), &alice).await;

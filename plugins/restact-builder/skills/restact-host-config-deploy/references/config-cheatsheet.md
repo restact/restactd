@@ -33,6 +33,8 @@ same set.
 
 **M3 posture:** once ANY auth is configured, an anonymous caller may not MUTATE (deploy,
 management writes, data-plane PUT/PATCH/DELETE → `401`); reads + public action invocation stay open.
+An anonymous caller then also owns no async operations, schedules or subscriptions (`respond-async`
+ignored, lists empty, item `404`).
 OIDC requires **outbound HTTPS to the JWKS host on 443** (a blocked fetch fails closed → all OIDC
 tokens `401`).
 

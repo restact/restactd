@@ -129,6 +129,8 @@ curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
 
 Bob's listing leaves out Alice's schedules. A `GET` or `DELETE` by id on one of them answers `404` for Bob.
 
+Delete any anonymous registrations, such as the ones made earlier in this guide, before you turn authentication on. They keep firing, and once auth is on no caller can list or delete them.
+
 ## Limits and the kill switches
 
 | Variable | Default | Effect |
