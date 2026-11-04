@@ -112,7 +112,7 @@ cover verbs that render or transform their object's data and read inherited or s
   `text/html` stays inline under the CSP; a blob's `text/html` is an attachment. Deploy refuses a
   `produces` that is not a single ASCII media type (`400 invalid-input`).
   Amended 2026-11-04 (#1034): the CSP ends in `frame-ancestors 'self'`, which does not fall back to
-  `default-src`. Only a page on the host's own origin (the built-in docs page) may frame a verb
+  `default-src`. Only a page on the host's own origin (such as the built-in docs page) may frame a verb
   response or a blob; every other origin is refused. A cross-origin client shows rendered HTML
   through a `srcdoc` or `blob:` frame (ADR-0091), which response headers do not reach.
 

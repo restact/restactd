@@ -329,8 +329,10 @@ since it never has the grant `deny` would withhold.
 > output same-origin with privileged cookies.
 >
 > The policy's `frame-ancestors 'self'` lets only a page on the host's own origin frame a verb
-> response or a served blob; an `<iframe>` on any other origin is refused. An app on its own origin
-> that shows rendered HTML fetches it and displays it in a sandboxed `srcdoc` or `blob:` frame.
+> response or a served blob; an `<iframe>` on any other origin is refused. An app served from a
+> different origin than the host fetches the HTML and shows it in a `srcdoc` or `blob:` frame. The
+> host's CSP does not reach that frame, so give it a `sandbox` attribute **without**
+> `allow-same-origin`; the frame then has an opaque origin and cannot touch the app's page.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
