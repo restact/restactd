@@ -174,10 +174,13 @@ secs() { # secs <desc> <min-seconds> <curl-args...>: the call took at least that
 timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at its time limit is still charged
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" Ca="Authorization: Bearer $(mint carol)"
-  # The fuel ceiling is lifted far above anything 20s of wall clock can burn (the default 100G is
+  # The fuel ceiling is lifted far above anything 8s of wall clock can burn (the default 100G is
   # ~11s of QuickJS on a fast CPU), so the wall clock, not the instruction budget, ends the spin.
-  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=20000 RESTACT_WORKER_TIMEOUT_MS=20000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
-  local TW='wall_ms=20000&fuel=100000000000000'
+  # Measured (restact#877): 8s of the spin burns over 16x the 2G quota cap at half a CPU and over
+  # 4x at a quarter, so the debit trips the cap with a wide margin on a shared runner. The floor
+  # is 7s, not 8s: process isolation stops the wasm 5% (400ms) before the worker timeout.
+  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=8000 RESTACT_WORKER_TIMEOUT_MS=8000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
+  local TW='wall_ms=8000&fuel=100000000000000'
   local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
   local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
@@ -189,11 +192,11 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
 
-  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 18 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
+  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 7 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
   code "[$p] a hook cut off at its time limit is charged to its registrant: bob's next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] ... and alice, who only wrote, is not charged for it" 200 -X POST -H "$A" --data-binary two "$B/v1/poke:go"
 
-  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 18 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
+  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 7 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
   code "[$p] an invocation cut off at its time limit is charged to its caller: carol's next call is 429" 429 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
   rm -rf "$HQ_DATA"
 }
