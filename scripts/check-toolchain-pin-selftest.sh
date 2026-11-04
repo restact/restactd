@@ -161,7 +161,7 @@ extra_cc fail "a workflow that does not parse is refused"            .github/wor
 # `python3 -E -P`, not `-I`. The shadow yaml in a throwaway HOME's user site records that it was imported, then
 # hands over to the real PyYAML (found through REAL_USERSITE when that is where it lives).
 has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
-if ! has_user_site; then echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"
+if ! has_user_site; then if [ -n "${CI:-}" ]; then bad "user-site PyYAML: CI is set but this python3 has no user site (CI is not a venv)"; else echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"; fi
 else
 tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$tmp/home$n"
 real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"

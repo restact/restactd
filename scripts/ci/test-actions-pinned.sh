@@ -209,7 +209,7 @@ else bad "missing reusable workflow: wanted non-zero naming gone.yml; rc=$RC out
 # bootstrap.sh's `pip install --user`). The shadow `yaml` below sits in a throwaway HOME's user site, which comes
 # before the real site-packages, records that it was imported, then hands over to the real PyYAML.
 has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
-if ! has_user_site; then echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"
+if ! has_user_site; then if [ -n "${CI:-}" ]; then bad "user-site PyYAML: CI is set but this python3 has no user site (CI is not a venv)"; else echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"; fi
 else
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/home$n"
 printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"

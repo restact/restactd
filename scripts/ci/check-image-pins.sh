@@ -28,6 +28,8 @@
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` outside a Dockerfile, a line
 # carrying `# image-pin: local` (an image built earlier in the same job; a `\` continuation is one line),
 # and scripts/ci/test-image-pins.sh (the self-test's own probes). Anything else it cannot resolve is a finding.
+# Accepted residuals (deliberate obfuscation a line scanner cannot see): `echo "docker pull x:1" | sh`, ANSI-C
+# quoting (`$'...'`), and `d=docker; $d pull x:1`.
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
@@ -262,21 +264,28 @@ def compose(rel, text):
         for m in IMG_FLOW.finditer(line):
             check(rel, n, m.group(1))
 
-CONTROL = {";", "&&", "||", "|", "&", ";;", "|&", ")", "<", ">", ">>"}
+CONTROL = {";", "&&", "||", "|", "&", ";;", "|&", ")"}
+
+def is_redir(t):
+    return t is not None and set(t) <= set("<>&|") and ("<" in t or ">" in t)
 # A `docker` word inside a string that echo or printf opened and has not closed (no $( or backtick yet) is prose.
 ECHOED = re.compile(r"(?:^|[\s;&|{(])(?:echo|printf)(?:\s+-[A-Za-z]+)*\s+(?:\"[^\"$`]*|'[^']*)$")
 
 def shell_tokens(tail):
-    """Words of the rest of a command line: quoted arguments with spaces are one word; control operators are words.
-    An unclosed quote falls back to a plain whitespace split."""
+    """Words of the rest of a command line: a quoted argument with spaces is one word; control operators and
+    redirections are words. A quote the tail leaves open is closed by appending `"` or `'` (it is the enclosing
+    quote of `sh -c "..."`, or an apostrophe in a comment) and a None word marks the end; None for the whole
+    result means nothing tokenizes."""
     tail = tail.replace("$(", " $(")
-    try:
-        lex = shlex.shlex(tail, posix=True, punctuation_chars=";&|<>")
-        lex.whitespace_split = True
-        lex.commenters = ""
-        return list(lex)
-    except ValueError:
-        return tail.split()
+    for close in ("", '"', "'"):
+        try:
+            lex = shlex.shlex(tail + close, posix=True, punctuation_chars=";&|<>")
+            lex.whitespace_split = True
+            lex.commenters = ""
+            return list(lex) + ([None] if close else [])
+        except ValueError:
+            continue
+    return None
 
 def shellish(rel, text):
     for n, line in logical_lines(text):
@@ -295,8 +304,10 @@ def shellish(rel, text):
             if ECHOED.search(line[:m.start()]):
                 continue
             toks = shell_tokens(line[m.end():])
+            if toks is None:
+                bad.append(f"{rel}:{n}: <docker arguments that do not tokenize>"); continue
             i = 0
-            while i < len(toks) and toks[i].startswith("-"):  # docker's global options
+            while i < len(toks) and toks[i] is not None and toks[i].startswith("-"):  # docker's global options
                 i += 2 if toks[i] in GLOBAL_OPTS else 1
             if i < len(toks) and toks[i] in ("container", "image"):
                 i += 1
@@ -306,8 +317,14 @@ def shellish(rel, text):
             i += 1
             while i < len(toks):
                 t = toks[i]
+                if t is None:  # a quote stays open past the end of the line and no image came before it
+                    bad.append(f"{rel}:{n}: <docker arguments continue past the end of the line>"); break
                 if t in CONTROL:
                     break
+                if is_redir(t):  # a redirection and its target can sit anywhere in a simple command
+                    i += 2; continue
+                if t.isdigit() and i + 1 < len(toks) and is_redir(toks[i + 1]):  # 2>/dev/null
+                    i += 3; continue
                 if t.startswith("-"):
                     i += 2 if (t in opts) else 1; continue
                 check(rel, n, t.rstrip(")`;\"'"))

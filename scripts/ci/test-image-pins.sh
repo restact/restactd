@@ -235,7 +235,7 @@ wf_ fail "workflow container: image on the next line, tag only"       "node:20" 
 # guard runs `python3 -E -P`, not `-I` (which disables the user site). The shadow yaml records that IT was
 # imported by the guard's own interpreter, then hands over to the real PyYAML.
 has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
-if ! has_user_site; then echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"
+if ! has_user_site; then if [ -n "${CI:-}" ]; then bad "user-site PyYAML: CI is set but this python3 has no user site (CI is not a venv)"; else echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"; fi
 else
 mk; mkdir -p "$tmp/home$n"; printf 'FROM rust:1.99.1-bookworm@%s AS b\n' "$DG" > "$D/Dockerfile"
 real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"  # where the caller's own PyYAML may live
@@ -356,6 +356,35 @@ script_ pass "echo of a message mentioning docker create"            ""         
 script_ pass "echo -n of a message mentioning docker pull"           ""            'echo -n "docker pull postgres:16 failed"'
 script_ pass "printf of a message mentioning docker pull"            ""            "printf 'docker pull postgres:16 failed\\n'"
 script_ pass "quoted pinned image"                                   ""            "docker run --rm \"postgres:16@$DG\" true"
+
+# An unclosed quote must not hide the image: the tail is re-lexed with a closing quote appended, and a quote that
+# stays open past the end of the line (with no image seen) is a finding.
+script_ fail "release build shape: --user \"\$(id -u):\$(id -g)\" then a multi-line bash -c '"  "rust:1-bookworm" "$(printf 'docker run --rm --platform $plat --user "$(id -u):$(id -g)" \\\n  -v "$ROOT:/src:ro" -e HOME=/work/home \\\n  -w /src rust:1-bookworm bash -c '"'"'\n    set -e\n    true\n  '"'"'')"
+script_ fail 'docker run -e "X= $Y" img true # it'"'"'s'              "postgres:16" 'docker run --rm -e "X= $Y" postgres:16 true # it'"'"'s'
+script_ fail 'docker run -e "X= " floating # it'"'"'s'                  "evil.example/img:latest" 'docker run -e "X= " evil.example/img:latest # it'"'"'s'
+script_ fail "sh -c \"docker run -e 'X= ' img\" (enclosing double quote)" "evil.example/img:latest" "sh -c \"docker run -e 'X= ' evil.example/img:latest\""
+script_ fail "sh -c \"docker run --rm -e 'X= \$Y' img\""              "postgres:16" "sh -c \"docker run --rm -e 'X= \$Y' postgres:16\""
+script_ fail 'CID="$(docker run -d -e '"'"'X= '"'"' img)"'              "postgres:16" 'CID="$(docker run -d -e '"'"'X= '"'"' postgres:16)"'
+wf_ fail "YAML-quoted run: with a single-quoted value holding a space" "postgres:16" "$(printf 'jobs:\n  j:\n    steps:\n      - run: "docker run --rm -e '"'"'X= $Y'"'"' postgres:16"')"
+script_ fail "a quote open across a plain newline, no image before it" "continue past the end of the line" "$(printf 'docker run --rm -e "MSG=hello\nworld" postgres:16 true')"
+script_ pass "a pinned image after an apostrophe in a trailing comment" "" "docker run --rm -e \"X= \$Y\" postgres:16@$DG true # it's"
+
+# Redirections can sit anywhere in a simple command; they and their targets are not the image.
+script_ fail "docker run --rm >/dev/null postgres:16"       "postgres:16" 'docker run --rm >/dev/null postgres:16 true'
+script_ fail "docker pull -q > /dev/null busybox:1"         "busybox:1"   'docker pull -q > /dev/null busybox:1'
+script_ fail "docker run -i --rm < in.sql postgres:16"      "postgres:16" 'docker run -i --rm < in.sql postgres:16 psql'
+script_ fail "docker run --rm >>log postgres:16"            "postgres:16" 'docker run --rm >>log postgres:16 true'
+script_ fail "docker run --rm &>/dev/null postgres:16"      "postgres:16" 'docker run --rm &>/dev/null postgres:16 true'
+script_ fail "docker run --rm 2>&1 postgres:16"             "postgres:16" 'docker run --rm 2>&1 postgres:16 true'
+script_ fail "docker run --rm 2>/dev/null postgres:16"      "postgres:16" 'docker run --rm 2>/dev/null postgres:16 true'
+script_ pass "pinned image with >/dev/null 2>&1 after it"   ""            "docker run --rm postgres:16@$DG true >/dev/null 2>&1"
+script_ pass "pinned image after a redirection"             ""            "docker run --rm >/dev/null postgres:16@$DG true"
+script_ pass "pinned image after 2>/dev/null"               ""            "docker run --rm 2>/dev/null postgres:16@$DG true"
+script_ fail "docker run --rm && docker pull: the && ends the first command" "busybox:1" 'docker run --rm && docker pull busybox:1'
+script_ pass "docker run --rm && a pinned docker pull: the && is not an image" "" "docker run --rm && docker pull busybox:1@$DG"
+script_ pass "docker run --rm ; (no image) reports nothing for the operator" "" 'docker run --rm ;'
+# The finding prints the image without a trailing quote, paren or backtick.
+script_ fail 'CID="$(docker create postgres:16)" is reported as postgres:16, not postgres:16)"' "postgres:16" 'CID="$(docker create postgres:16)"'
 
 # The real tree.
 run "$root"
