@@ -493,6 +493,11 @@ async fn list_operations_inner(
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, "/operations") {
         return resp;
     }
+    // Anonymous callers share one label, so under configured auth they own no
+    // operations: nothing to list, and the store is not consulted.
+    if state.is_anonymous_under_auth(&principal) {
+        return json_response(StatusCode::OK, serde_json::json!({ "operations": [] }));
+    }
     let mine: Vec<serde_json::Value> = state
         .shared
         .op_list(principal.label())
@@ -537,6 +542,9 @@ async fn get_operation_inner(
             &id,
         )
     };
+    if state.is_anonymous_under_auth(&principal) {
+        return not_found();
+    }
     match state.shared.op_get(&id, principal.label()) {
         Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
         None => not_found(),
@@ -567,6 +575,13 @@ async fn cancel_operation_inner(
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
+    // Anonymous callers own no operations under configured auth: the M3 401,
+    // before the store is consulted.
+    if let Some(resp) =
+        crate::deny_anonymous_mutation(&state, &principal, &axum::http::Method::DELETE)
+    {
         return resp;
     }
     // ADR-0109 D5: cancelling an operation is a change, refused to a read-only

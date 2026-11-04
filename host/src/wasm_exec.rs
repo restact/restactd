@@ -5007,6 +5007,34 @@ mod llm_call_site_tests {
         assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
     }
+
+    /// Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the
+    /// billed principal. Under a `runs_as=owner` frame (principal alice, invoker bob) with bob
+    /// already at the egress cap, the call is refused `quota` before any connection, even though
+    /// alice (the acting owner) is under the cap.
+    #[test]
+    fn a_switched_frame_gates_the_egress_quota_on_the_invoker() {
+        let listener = CountingListener::start();
+        let mut exec = executor_with(listener.port());
+        Arc::get_mut(&mut exec)
+            .expect("sole owner of the fresh executor")
+            .set_egress_quota_caps(Some(1), None, None);
+        exec.ctx().quotas().debit_egress("bob", 1, 1);
+        let mut state = frame(&exec, VerbKind::Action, true);
+        state.invoker = Principal {
+            subject: Some("bob".into()),
+            ..Default::default()
+        };
+        let err = state
+            .complete_inner(false, one_message_req())
+            .expect_err("bob is over his own egress cap");
+        assert_eq!(err.code, "quota");
+        assert_eq!(
+            listener.connections(),
+            0,
+            "the refused call must not reach the provider"
+        );
+    }
 }
 
 /// ADR-0126 (restact#559): a script frame's `get-bytes`/`get-bytes-at` refuse a value over a
