@@ -707,8 +707,14 @@ fn open_openbao_backend(_url: String) -> Option<Arc<dyn SecretsBackend>> {
 /// boot check has already exited on any misconfiguration, so a clean
 /// `Some`/`None` pair is the only outcome a live process ever observes.
 pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
-    match (env_opt("RESTACT_SECRETS_URL"), env_opt("RESTACT_SECRETS_MOUNT")) {
-        (Some(_), Some(mount)) => Some(mount),
+    secrets_mount_pattern(env_opt("RESTACT_SECRETS_URL").as_deref(), env_opt("RESTACT_SECRETS_MOUNT").as_deref())
+}
+
+/// The pure half of [`secrets_mount_pattern_from_env`]: the mount pattern when BOTH values are
+/// set, `None` otherwise (restact#1030: tests call this, never mutating the process environment).
+pub(crate) fn secrets_mount_pattern(url: Option<&str>, mount: Option<&str>) -> Option<String> {
+    match (url, mount) {
+        (Some(_), Some(mount)) => Some(mount.to_string()),
         _ => None,
     }
 }
@@ -1132,46 +1138,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_secrets_backend_from_env_is_none_when_unset() {
-        // Isolated from the process environment on purpose: clear both vars (they
-        // are unset by default in this test process) rather than relying on
-        // ambient state.
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert!(open_secrets_backend_from_env().is_none());
-    }
-
     // ---- ADR-0087 D4-D8 (tranche c): the mediated mount's pure/standalone pieces ----
 
     #[test]
-    fn secrets_mount_pattern_from_env_is_both_or_neither() {
-        // A single consolidated test (not several `#[test]` fns) — cargo test runs
-        // functions in parallel within one process, and every other case here
-        // mutates the SAME two process-global env vars `open_secrets_backend_from_env`
-        // also reads; interleaving would flake. Sequential steps within one
-        // function have no such race.
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "both unset");
+    fn secrets_mount_pattern_is_both_or_neither() {
+        // Pure: no process-environment mutation (restact#1030), so it cannot race a spawned
+        // host or another test.
+        let m = "ws/{ws}/secrets/{name}";
+        assert_eq!(secrets_mount_pattern(None, None), None, "both unset");
+        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), None), None, "url only (partial)");
+        assert_eq!(secrets_mount_pattern(None, Some(m)), None, "mount only (partial)");
+        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), Some(m)), Some(m.to_string()), "both set");
+    }
 
-        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "url only (partial)");
-        std::env::remove_var("RESTACT_SECRETS_URL");
-
-        std::env::set_var("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "mount only (partial)");
-
-        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
-        assert_eq!(
-            secrets_mount_pattern_from_env(),
-            Some("ws/{ws}/secrets/{name}".to_string()),
-            "both set"
-        );
-
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "cleaned up back to unset");
+    #[test]
+    fn decide_is_off_when_both_are_unset() {
+        // Replaces the env-mutating `open_secrets_backend_from_env` unset test: that wrapper only
+        // reads two variables and feeds `decide`, so the unset outcome is `decide`'s.
+        assert_eq!(decide(None, None, false), Selection::Off);
     }
 
     #[test]
