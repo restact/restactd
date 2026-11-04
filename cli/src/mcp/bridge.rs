@@ -8504,9 +8504,9 @@ mod m10_provenance_tests {
     use restact::testing::{bounded, json_reply, mock_router, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
-    /// What the bridge must say for a bound-delegation refusal, never "you may not".
-    const BOUND_WORDING: &str =
-        "the permission this session acts under does not allow this; ask the user";
+    /// What the bridge must say for a bound-delegation refusal (neutral: a delegation
+    /// refused; the host's detail says which), never "you may not" or "ask the user".
+    const BOUND_WORDING: &str = "a delegation refused this call";
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
@@ -8698,7 +8698,7 @@ mod m10_provenance_tests {
     /// A `delegation-bound` 403 is the permission the session acts under, not the
     /// user's own: the tool error must say so, on every tool that can meet it.
     #[tokio::test]
-    async fn a_delegation_bound_403_becomes_the_ask_the_user_tool_error() {
+    async fn a_delegation_bound_403_becomes_the_neutral_delegation_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
         for (tool, a) in [
@@ -8712,6 +8712,7 @@ mod m10_provenance_tests {
             let said = text(&result).to_lowercase();
             assert!(said.contains(BOUND_WORDING), "{tool}: {said}");
             assert!(!said.contains("you may not"), "{tool}: never 'you may not': {said}");
+            assert!(!said.contains("ask the user"), "{tool}: neutral wording: {said}");
             let structured = result.structured_content.clone().unwrap_or(Value::Null);
             assert_eq!(
                 structured["restact_code"],
@@ -8836,5 +8837,150 @@ mod m10_provenance_tests {
         let body = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(body["history"][0]["deployedVia"], json!("bob"), "{body}");
         assert!(body["history"][1].get("deployedVia").is_none(), "{body}");
+    }
+}
+
+/// stackumi/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
+/// host sent) is a TOOL error, never a JSON-RPC -32603; a failure with no HTTP answer (a
+/// refused connection) keeps the protocol error. Written BEFORE the fix (TDD).
+#[cfg(test)]
+mod discovery_http_failure_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, mock_router, MockHost, Reply};
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A host whose discovery answers `reply` and which answers any other route 200 `{}`.
+    async fn host_with_discovery(reply: Reply) -> MockHost {
+        mock_router(move |req| {
+            if req.path == "/.well-known/restact" {
+                reply.clone()
+            } else {
+                restact::testing::json_reply(200, &json!({}))
+            }
+        })
+        .await
+    }
+
+    fn problem_401() -> Reply {
+        (
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            json!({"status": 401, "restact_code": "unauthenticated",
+                   "detail": "a bearer token is required here"})
+            .to_string()
+            .into_bytes(),
+        )
+    }
+
+    fn plain(status: u16, body: &str) -> Reply {
+        (status, "content-type: text/plain\r\n".to_string(), body.as_bytes().to_vec())
+    }
+
+    /// Every `discover_for_tool` user the issue names, as (label, run) over a server.
+    async fn run_all(srv: &BridgeServer) -> Vec<(&'static str, Result<CallToolResult, McpError>)> {
+        vec![
+            (
+                "list_objects{prefix}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::LIST_OBJECTS_TOOL_NAME,
+                    args(json!({"prefix": "notes/"})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "put_object{if_match}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::PUT_OBJECT_TOOL_NAME,
+                    args(json!({"path": "notes/a", "value": {"k": "v"}, "if_match": "\"e\""})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "host_features",
+                bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_problem_answer_from_discovery_is_a_problem_tool_error() {
+        let host = host_with_discovery(problem_401()).await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let result = result.unwrap_or_else(|e| panic!("{label}: protocol error {e:?}"));
+            assert_eq!(result.is_error, Some(true), "{label}");
+            let said = text(&result);
+            assert!(said.contains("a bearer token is required here"), "{label}: {said}");
+            let sc = result.structured_content.clone().unwrap_or(Value::Null);
+            assert_eq!(sc["restact_code"], json!("unauthenticated"), "{label}: {sc}");
+        }
+        // positive control: the intercept fired (discovery was asked every time)
+        assert!(
+            host.requests().iter().any(|r| r.path == "/.well-known/restact"),
+            "discovery must have been requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status() {
+        for status in [500u16, 503] {
+            let host = host_with_discovery(plain(status, "upstream melted")).await;
+            let srv = server(&host.url);
+            for (label, result) in run_all(&srv).await {
+                let result =
+                    result.unwrap_or_else(|e| panic!("{status} {label}: protocol error {e:?}"));
+                assert_eq!(result.is_error, Some(true), "{status} {label}");
+                let said = text(&result);
+                assert!(said.contains(&status.to_string()), "{status} {label}: {said}");
+            }
+            assert!(host.requests().iter().any(|r| r.path == "/.well-known/restact"));
+        }
+    }
+
+    /// No HTTP answer at all (nothing listening) keeps today's protocol error.
+    #[tokio::test]
+    async fn a_refused_discovery_connection_stays_a_protocol_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let srv = server(&url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
+        }
     }
 }

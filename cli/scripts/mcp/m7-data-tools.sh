@@ -403,7 +403,96 @@ run_etag_round() {
   stop_host
 }
 
+# stackumi/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
+# never fails discovery, so a stub stands in (python3; killed by the recorded PID only).
+M7_STUB_PORT="${M7_STUB_PORT:-18197}"
+
+# start_discovery_stub <status> <problem|plain>: /healthz 200, /.well-known/restact -> <status>.
+# Every request path is logged to $STUB_LOG, so "discovery was asked" is asserted, not assumed.
+start_discovery_stub() {
+  python3 - "$M7_STUB_PORT" "$STUB_LOG" "$1" "$2" <<'PY' >/dev/null 2>&1 &
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+LOG, STATUS, KIND = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(LOG, "a") as f:
+            f.write("GET " + self.path + "\n")
+        if self.path.startswith("/healthz"):
+            code, body, ct = 200, b"ok", "text/plain"
+        elif self.path.startswith("/.well-known/restact"):
+            if KIND == "problem":
+                code, ct = STATUS, "application/problem+json"
+                body = json.dumps({"status": STATUS, "restact_code": "unauthenticated",
+                                   "detail": "stub: a bearer token is required here"}).encode()
+            else:
+                code, body, ct = STATUS, b"stub upstream melted", "text/plain"
+        else:
+            code, body, ct = 404, b'{"status":404}', "application/problem+json"
+        self.send_response(code)
+        self.send_header("content-type", ct)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  STUB_PID=$!
+  for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$M7_STUB_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+}
+stop_discovery_stub() {
+  [ -n "${STUB_PID:-}" ] || return 0
+  kill "$STUB_PID" 2>/dev/null
+  wait "$STUB_PID" 2>/dev/null
+  STUB_PID=
+}
+
+run_discovery_http_failure_round() {
+  say "M7 — an HTTP failure from discovery inside a tool call is a TOOL error, not -32603 (#460)"
+  STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/m7-data-tools.XXXXXX")
+  local kind status label
+  for spec in "401 problem" "503 plain"; do
+    status=${spec% *}; kind=${spec#* }
+    : >"$STUB_LOG"
+    start_discovery_stub "$status" "$kind"
+    mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M7_STUB_PORT"
+    # control: list_objects without a prefix never needs discovery, so it was already a tool error
+    mcp_req tools/call '{"name":"list_objects","arguments":{}}'
+    label="discovery $status ($kind)"
+    printf '%s' "$BODY" | jq -e '(has("error") | not)' >/dev/null 2>&1 \
+      && ok "$label: list_objects {} is not a protocol error (control)" \
+      || bad "$label: list_objects {} came back as a protocol error: $BODY"
+    mcp_req tools/call '{"name":"list_objects","arguments":{"prefix":"notes/"}}'
+    if printf '%s' "$BODY" | jq -e --arg s "$status" '(has("error") | not) and .result.isError == true
+        and ([.result.content[]?.text] | join(" ") | contains($s))' >/dev/null 2>&1; then
+      ok "$label: list_objects {prefix} is a tool error naming the status"
+    else
+      bad "$label: list_objects {prefix} must be a tool error naming $status, not a protocol error: $BODY"
+    fi
+    if [ "$kind" = problem ]; then
+      printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "unauthenticated"' >/dev/null 2>&1 \
+        && ok "$label: the host's problem rides along as structured content" \
+        || bad "$label: the problem body was not relayed: $BODY"
+    fi
+    mcp_req tools/call '{"name":"put_object","arguments":{"path":"notes/a","value":{"k":"v"},"if_match":"\"e\""}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: put_object {if_match} is a tool error" \
+      || bad "$label: put_object {if_match} must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"host_features","arguments":{}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: host_features is a tool error" \
+      || bad "$label: host_features must be a tool error, not a protocol error: $BODY"
+    grep -q "GET /.well-known/restact" "$STUB_LOG" \
+      && ok "$label: the stub's discovery route was actually hit (intercept fired)" \
+      || bad "$label: discovery never reached the stub: $(head -c 300 "$STUB_LOG")"
+    mcp_stop
+    stop_discovery_stub
+  done
+  rm -f "$STUB_LOG"
+}
+
 run_data_tools_round
+run_discovery_http_failure_round
 run_etag_round
 run_ancestor_claim_round
 run_write_gate_round

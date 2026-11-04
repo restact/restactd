@@ -92,22 +92,39 @@ mod tests {
             .unwrap_or_default()
     }
 
+    const BOUND_PREFIX: &str = "REST:ACT problem: delegation-bound (HTTP 403): \
+         a delegation refused this call";
+
     #[test]
     fn delegation_wording_needs_the_403_status() {
         let line = first_text(&bound_problem(409, Some("x")));
-        assert!(!line.contains("ask the user"), "{line}");
+        assert!(!line.contains("a delegation refused this call"), "{line}");
         let line = first_text(&bound_problem(403, Some("x")));
-        assert!(line.contains("ask the user"), "{line}");
+        assert!(line.contains("a delegation refused this call"), "{line}");
+    }
+
+    #[test]
+    fn delegation_wording_is_neutral_and_never_says_ask_the_user() {
+        for detail in [Some("grant is read-only"), None, Some("")] {
+            let line = first_text(&bound_problem(403, detail));
+            assert!(!line.to_lowercase().contains("ask the user"), "{line}");
+            assert!(!line.contains("the permission this session"), "{line}");
+        }
     }
 
     #[test]
     fn delegation_wording_appends_the_host_detail_and_omits_an_empty_one() {
         let line = first_text(&bound_problem(403, Some("grant is read-only")));
-        assert!(line.ends_with("Host detail: grant is read-only"), "{line}");
+        assert_eq!(
+            line,
+            format!(
+                "{BOUND_PREFIX}; the host's detail says which one. \
+                 Host detail: grant is read-only"
+            )
+        );
         for none in [None, Some("")] {
             let line = first_text(&bound_problem(403, none));
-            assert!(line.contains("ask the user"), "{line}");
-            assert!(!line.contains("Host detail"), "{line}");
+            assert_eq!(line, format!("{BOUND_PREFIX} (the host gave no detail)."));
         }
     }
 }
