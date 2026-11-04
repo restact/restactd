@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0039 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
 
+Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md) (proposed): onDelete is recorded inside the delete's critical section, before the store delete.
+
 Later extensions: a hook paused by an operator reown is not fired, and resolution stops at it rather than unmasking an ancestor's hook ([ADR-0111](0111-ownership-is-fixed-admin-reown.md) D4); a stamped hook is skipped once its delegation no longer allows it, and hook code is owner-only ([ADR-0109](0109-delegated-tokens.md) D6(c)); SSE frames always carry a `data:` line ([ADR-0066](0066-sse-frame-must-always-carry-a-data-line.md)); cursorless subscribe replay is clarified by [ADR-0096](0096-sse-cursorless-subscribe-replay.md); schedules and registered subscriptions are [ADR-0045](0045-schedules-and-subscriptions.md). [ADR-0120](0120-event-and-hook-integrity.md) skips a hook whose registrant cannot read the object (D8), refuses the lifecycle names to `event.publish` (D1), and adds a host-set `$publisher` member to every event's data (D3 to D5); the hook payload itself is unchanged.
 
 ## Context
