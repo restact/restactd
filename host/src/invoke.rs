@@ -597,11 +597,19 @@ fn produced_response_with_read_set(
     // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
     // the deploy-time `produces`.
     let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
-    let ct = match chosen.and_then(|c| HeaderValue::from_str(&c).ok()) {
-        Some(hv) => hv,
-        None => return octet_response(StatusCode::OK, bytes),
+    // Classify the CHOSEN string (lossy for non-ASCII bytes), never a re-parse of the header:
+    // a value `to_str()` refuses must not read as "no type" to the hardening.
+    let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
+    let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
+        Ok(hv) => {
+            let s = String::from_utf8_lossy(hv.as_bytes()).into_owned();
+            (hv, s)
+        }
+        Err(_) => (
+            HeaderValue::from_static("application/octet-stream"),
+            "application/octet-stream".to_string(),
+        ),
     };
-    let ct_str = ct.to_str().unwrap_or("").to_string();
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;

@@ -1760,6 +1760,23 @@ async fn upload_invalid_produces_is_rejected() {
 }
 
 #[tokio::test]
+async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
+    // #977: a list or a non-ASCII value could be read by a browser as a script-capable type.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    for q in [
+        "image%2Fsvg%2Bxml%2C",
+        "text%2Fhtml%2Cimage%2Fsvg%2Bxml%2C",
+        "image%2Fsvg%2Bxml%3Bx%3D%C3%A9",
+        "svg",
+    ] {
+        let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
+        assert!(body.contains("invalid-input"), "produces={q}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn upload_unsupported_source_language_is_415() {
     let st = fresh_state();
     let (s, body) = upload(
@@ -6791,6 +6808,7 @@ fn assert_verb_output_hardened(ct: &str, h: &HeaderMap, ctx: &str) {
         || base == "image/svg+xml"
         || base == "application/xml"
         || base == "text/xml"
+        || base == "text/xsl"
         || base.ends_with("+xml");
     if script_capable {
         assert_eq!(disp, Some("attachment"), "{ctx}: script-capable {ct:?} must be forced to download");
@@ -6806,6 +6824,9 @@ const CSP_TYPES: &[&str] = &[
     "text/html; charset=utf-8",
     "Text/Html;charset=UTF-8",
     "application/atom+xml",
+    "application/xml",
+    "text/xml",
+    "text/xsl",
     "application/json",
     "text/html",
 ];
@@ -6870,7 +6891,18 @@ async fn verb_csp_977_idempotent_replay_keeps_the_hardening() {
     // builder; it must carry the CSP + attachment too, not only the first run.
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    register_csp_probe(&exec, "idem:go", crate::wasm_exec::VerbKind::Action, "image/svg+xml");
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.produces = Some("image/svg+xml".to_string());
+    let counter = runs.clone();
+    let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(move |_ctx| {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--run {n}--></svg>").into_bytes())
+    });
+    exec.register_native_verb("idem:go", spec, h);
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let alice = tok("alice");
     let post = |st: Arc<AppState>, alice: String| async move {
@@ -6888,8 +6920,56 @@ async fn verb_csp_977_idempotent_replay_keeps_the_hardening() {
     assert_verb_output_hardened("image/svg+xml", &h1, "first run");
     let (s2, h2, b2) = post(st.clone(), alice.clone()).await;
     assert_eq!(s2, StatusCode::OK);
-    assert_eq!(b1, b2, "vacuity: the second response is the replayed stored bytes");
+    assert_eq!(b1, b2, "the second response is the stored bytes");
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "vacuity: the handler ran once, so the second is a replay");
     assert_verb_output_hardened("image/svg+xml", &h2, "idempotent replay");
+}
+
+#[tokio::test]
+async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
+    // The default (no `produces`) exits through the same helper: nosniff + CSP, inline octet-stream.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Function,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(b"<svg/>".to_vec()));
+    exec.register_native_verb("noprod:out", spec, h);
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/noprod:out").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_verb_output_hardened("application/octet-stream", &h, "no produces");
+}
+
+#[tokio::test]
+async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
+    // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
+    // that is not exactly one media type is an attachment under the CSP.
+    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "svg"].iter().enumerate() {
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        );
+        spec.produces = Some("application/json".to_string());
+        let ct2 = ct.to_string();
+        let h: crate::wasm_exec::NativeHandler = std::sync::Arc::new(move |ctx| {
+            ctx.set_content_type(&ct2);
+            Ok(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec())
+        });
+        exec.register_native_verb(&format!("mal{i}:out"), spec, h);
+        let st = mk_state(Arc::new(exec), None, Default::default());
+        let (s, h) = get_headers(&st, &format!("/v1/mal{i}:out")).await;
+        assert_eq!(s, StatusCode::OK, "{ct}");
+        assert_eq!(h.get("content-security-policy").and_then(|v| v.to_str().ok()), Some(VERB_CSP), "{ct}");
+        assert_eq!(
+            h.get("content-disposition").and_then(|v| v.to_str().ok()),
+            Some("attachment"),
+            "{ct:?} must be an attachment"
+        );
+    }
 }
 
 #[tokio::test]

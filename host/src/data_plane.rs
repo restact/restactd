@@ -186,10 +186,10 @@ pub(crate) fn data_plane_op(
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
                     // object policy is public-read; the site + API are same-origin).
-                    // Harden EXACTLY like the verb output path (invoke.rs): a restrictive
-                    // CSP neutralizes inline script in an HTML/SVG blob, and a
-                    // script-capable type is forced to download (`Content-Disposition:
-                    // attachment`). Images still display inline.
+                    // Same CSP const and classifier as the verb output path (invoke.rs), but
+                    // stricter on HTML: every script-capable type, text/html included, is an
+                    // attachment here (a verb's text/html stays inline under the CSP for the
+                    // docs pages and render-html). Images still display inline.
                     resp.headers_mut().insert(
                         "content-security-policy",
                         HeaderValue::from_static(crate::http_util::STRICT_CSP),
