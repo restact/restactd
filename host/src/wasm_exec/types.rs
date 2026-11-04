@@ -634,6 +634,60 @@ impl std::fmt::Display for InvokeError {
 mod tests {
     use super::*;
 
+    /// restact#1067 review I1: the detail drops every character that can reorder, hide or split
+    /// text in a log or a client, and keeps ordinary text including non-ASCII letters.
+    #[test]
+    fn invalid_component_detail_drops_format_and_control_characters() {
+        let mut hostile = String::new();
+        let ranges: [(u32, u32); 9] = [
+            (0x202A, 0x202E),
+            (0x2066, 0x2069),
+            (0x200B, 0x200F),
+            (0x2060, 0x2060),
+            (0xFEFF, 0xFEFF),
+            (0xE0000, 0xE007F),
+            (0x2028, 0x2029),
+            (0x00, 0x1F),
+            (0x7F, 0x9F),
+        ];
+        for (lo, hi) in ranges {
+            for cp in lo..=hi {
+                hostile.push('x');
+                hostile.push(char::from_u32(cp).unwrap());
+            }
+        }
+        let e = format!("import name `caf\u{e9} \u{65e5}\u{672c}{hostile}end`");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("lead: ", &e) else {
+            panic!("not InvalidComponent")
+        };
+        for c in m.chars() {
+            let cp = c as u32;
+            let bad = c.is_control()
+                || matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200B..=0x200F | 0x2060 | 0xFEFF | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+            assert!(!bad, "U+{cp:04X} survived: {m:?}");
+        }
+        assert!(m.contains("caf\u{e9} \u{65e5}\u{672c}"), "ordinary text lost: {m:?}");
+        assert!(m.starts_with("lead: ") && m.contains("end"), "{m:?}");
+    }
+
+    /// restact#1067 review I2: a cut that lands inside a multi-byte character is still a valid
+    /// string, ends with the ellipsis, and the whole detail respects the cap (counted in chars,
+    /// as the helper counts them).
+    #[test]
+    fn invalid_component_detail_cut_inside_a_multibyte_char() {
+        for ch in ['\u{20ac}', '\u{65e5}', '\u{1F600}'] {
+            let e: String = std::iter::repeat(ch).take(2000).collect();
+            let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &e) else {
+                panic!("not InvalidComponent")
+            };
+            let total = INVALID_COMPONENT_LEAD.chars().count() + m.chars().count();
+            assert!(total <= INVALID_COMPONENT_DETAIL_CAP, "{ch:?}: {total} chars over the cap");
+            assert!(m.ends_with('\u{2026}'), "{ch:?}: no ellipsis");
+            assert!(std::str::from_utf8(m.as_bytes()).is_ok());
+            assert!(m.chars().count() > 100, "{ch:?}: over-trimmed");
+        }
+    }
+
     #[test]
     fn call_allowed_exact_and_wildcard() {
         let allowed: std::collections::HashSet<String> =
