@@ -728,6 +728,25 @@ impl EventBus {
         self.publish_inner(topic, name, data, Some(pre_attrs), false)
     }
 
+    /// [`Self::publish_delete`] for a deletion boundary that must be recorded before the delete proceeds
+    /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
+    /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
+    /// capture mode (a worker) defers to the parent's republish, so neither is an error.
+    pub fn publish_delete_checked(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+    ) -> Result<Event, ()> {
+        let capturing = self.capture.lock_safe().is_some();
+        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), false);
+        if !capturing && ev.seq == 0 && self.transport.get().is_some() {
+            return Err(());
+        }
+        Ok(ev)
+    }
+
     fn publish_inner(
         &self,
         topic: &str,
@@ -1026,11 +1045,21 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
 /// reserved, so a verb cannot forge a boundary. In seq order, the LAST boundary decides: an `onCreate` keeps
 /// itself and everything after it; an `onDelete` drops itself and everything before it; no boundary keeps all.
 pub fn current_incarnation(events: &[Event]) -> &[Event] {
+    &events[current_incarnation_start(events)..]
+}
+
+/// The index at which [`current_incarnation`] starts, for a caller that owns the events and moves the tail.
+pub fn current_incarnation_start(events: &[Event]) -> usize {
     match events.iter().rposition(|e| e.name == "onCreate" || e.name == "onDelete") {
-        Some(i) if events[i].name == "onCreate" => &events[i..],
-        Some(i) => &events[i + 1..],
-        None => events,
+        Some(i) if events[i].name == "onCreate" => i,
+        Some(i) => i + 1,
+        None => 0,
     }
+}
+
+/// Whether `events` hold a lifecycle boundary (`onCreate`/`onDelete`).
+pub fn has_incarnation_boundary(events: &[Event]) -> bool {
+    events.iter().any(|e| e.name == "onCreate" || e.name == "onDelete")
 }
 
 #[cfg(test)]

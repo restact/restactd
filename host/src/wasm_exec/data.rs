@@ -628,6 +628,8 @@ impl WasmtimeExecutor {
                 if let Some(pre) = pending_pre.take() {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
+                // restact#983: the onDelete boundary is recorded before anything is removed.
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), Arc::new(attrs.clone()))?;
                 pre_step(&attrs)?;
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
@@ -671,6 +673,8 @@ impl WasmtimeExecutor {
             }
             if !cascade {
                 // (the cascade branch above already ran it, after its own gates)
+                // restact#983: the onDelete boundary is recorded before anything is removed.
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), Arc::new(attrs.clone()))?;
                 pre_step(&attrs)?;
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the

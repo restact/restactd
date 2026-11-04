@@ -29,7 +29,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
-- Replay on an event stream starts at the object's current incarnation, so events from before the object was deleted are never replayed.
+- Replay on an event stream never includes events from before the object was last deleted. A delete is refused with `503` when the event log cannot record it.
 
 ### Compatibility
 
