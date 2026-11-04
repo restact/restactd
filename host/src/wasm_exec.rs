@@ -4735,6 +4735,10 @@ mod llm_call_site_tests {
         addr: std::net::SocketAddr,
         count: Arc<AtomicUsize>,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Set by `Drop` before its wake-up connect (restact#1033).
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
+        _keep_bound: std::net::TcpListener,
     }
 
     impl CountingListener {
@@ -4749,16 +4753,22 @@ mod llm_call_site_tests {
             let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
+                if stop_w.load(Ordering::SeqCst) {
+                    return;
+                }
                 count_w.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle) }
+            Self { addr, count, handle: Some(handle), stop, _keep_bound: keep_bound }
         }
 
         fn port(&self) -> u16 {
@@ -4772,12 +4782,37 @@ mod llm_call_site_tests {
 
     impl Drop for CountingListener {
         fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
+            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
+            // then connect (the port is still ours via `_keep_bound`).
+            self.stop.store(true, Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
         }
+    }
+
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = CountingListener::start();
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     struct FakeSecretsBackend {
