@@ -260,7 +260,7 @@ fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
 fn dp_props(c: &Client, route_q: &str, props_json: &str) -> Result<(), String> {
     let path = format!("/v1/{route_q}/props");
     let h = &[("content-type", "application/json")];
-    stored(&c.send("PUT", &path, h, Some(props_json.as_bytes()))?)
+    status(&c.send("PUT", &path, h, Some(props_json.as_bytes()))?, 204)
 }
 
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
@@ -1214,11 +1214,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // replaces an existing object answers 200 or 204. The draft gives PUT its RFC 9110 meaning.
     r.run("OPT/DATAPLANE-CREATE-201", "§Object data", Optional("data-plane"), |c| {
         let j = &[("content-type", "application/json")];
-        let first = c.send("PUT", "/v1/conf-create201/1", j, Some(br#"{"v":"1"}"#))?;
+        let path = format!("/v1/conf-create201/j{}", run_uid());
+        let first = c.send("PUT", &path, j, Some(br#"{"v":"1"}"#))?;
         if first.status != 201 {
             return Err(format!("a PUT that creates the object must answer 201, got {}: {}", first.status, truncate(&first.body)));
         }
-        let second = c.send("PUT", "/v1/conf-create201/1", j, Some(br#"{"v":"2"}"#))?;
+        let second = c.send("PUT", &path, j, Some(br#"{"v":"2"}"#))?;
         if ![200, 204].contains(&second.status) {
             return Err(format!("a PUT that replaces the object must answer 200 or 204, got {}", second.status));
         }
@@ -1227,11 +1228,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/DATAPLANE-CREATE-201-BLOB", "§Object data", Optional("binary-values"), |c| {
         // A binary representation follows the same rule.
         let b = &[("content-type", "application/octet-stream")];
-        let first = c.send("PUT", "/v1/conf-create201/blob", b, Some(b"abc"))?;
+        let path = format!("/v1/conf-create201/b{}", run_uid());
+        let first = c.send("PUT", &path, b, Some(b"abc"))?;
         if first.status != 201 {
             return Err(format!("a binary PUT that creates the object must answer 201, got {}", first.status));
         }
-        let second = c.send("PUT", "/v1/conf-create201/blob", b, Some(b"abcd"))?;
+        let second = c.send("PUT", &path, b, Some(b"abcd"))?;
         if ![200, 204].contains(&second.status) {
             return Err(format!("a binary PUT that replaces the object must answer 200 or 204, got {}", second.status));
         }
@@ -1991,7 +1993,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&got, 200).and_then(|_| contains(&got.body, "hooked"))
         });
         // A hook that traps must NOT fail the triggering write (fire-and-observe):
-        // the create still succeeds (204) and the object persists.
+        // the create still succeeds (201) and the object persists.
         r.run("OPT/HOOK-NO-FAIL-TRIGGER", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
             let hook = br#"function invoke(i){ throw new Error("boom"); }"#;
             dp_deploy(c, "confhookfail/%7Bid%7D:onCreate", hook)?;
@@ -2485,7 +2487,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {
         let r = c.send("OPTIONS", "/v1/conf:wc/code", &[], None)?;
         let allow = r.allow.clone().unwrap_or_default();
-        stored(&r)
+        status(&r, 204)
             .and_then(|_| contains(&allow, "PUT"))
             .and_then(|_| contains(&allow, "DELETE"))
     });

@@ -31,6 +31,18 @@ async fn put(st: &Arc<AppState>, who: &str, uri: &str, ctype: &str, body: &str, 
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
+async fn get(st: &Arc<AppState>, who: &str, uri: &str) -> String {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 async fn delete(st: &Arc<AppState>, who: &str, uri: &str) -> StatusCode {
     let req = Request::builder()
         .method("DELETE")
@@ -161,10 +173,31 @@ async fn a_refused_put_is_never_201() {
         let uri = format!("/v1/{t}/mine");
         assert_eq!(put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0, StatusCode::CREATED, "[{n}] seed");
         let (s, body) = put(&st, "bob", &uri, "application/json", r#"{"k":"theft"}"#, &[]).await;
-        assert!(s.is_client_error(), "[{n}] a non-owner's overwrite is refused, not 201/204: {s} {body}");
+        assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] a non-owner's overwrite is refused, not 201/204: {body}");
+        let stored = get(&st, "alice", &uri).await;
+        assert!(stored.contains(r#""k":"v""#) && !stored.contains("theft"), "[{n}] alice's value is unchanged: {stored}");
         let (s, body) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#""not an object""#, &[]).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
         let (s, _) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#"{"k":"v"}"#, &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] the refused write left the path absent, so this PUT creates");
+    }
+}
+
+/// A PUT to an ancestor of an existing object: a path that holds no stored data of its own
+/// is created by its first PUT, even though descendants already exist beneath it.
+#[tokio::test]
+async fn a_put_to_the_ancestor_of_an_existing_object() {
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        let child = format!("/v1/{t}/parent/child");
+        let (s, body) = put(&st, "alice", &child, "application/json", r#"{"k":"v"}"#, &[]).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] the child create: {body}");
+        let parent = format!("/v1/{t}/parent");
+        let (s, body) = put(&st, "alice", &parent, "application/json", r#"{"p":"1"}"#, &[]).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] the ancestor held no data of its own: {body}");
+        let (s, body) = put(&st, "alice", &parent, "application/json", r#"{"p":"2"}"#, &[]).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] its second PUT replaces: {body}");
     }
 }

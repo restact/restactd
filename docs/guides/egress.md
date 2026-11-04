@@ -146,7 +146,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://localhost:8080/v1/ws/1/secrets/key
 ```
 
-Both answer `204`. Reading the secret back returns metadata only:
+The first creates the secret and answers `201`; the second replaces it and answers `204`. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key

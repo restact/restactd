@@ -129,7 +129,7 @@ curl -gs -X POST -H 'Content-Type: text/javascript' --data-binary @boom.js \
 curl -i -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' http://localhost:8080/v1/flaky/1
 ```
 
-The `PUT` still answers `204 No Content` and `GET /v1/flaky/1` returns `{"k":"v"}`. The host log has the reason:
+The `PUT` still answers `201 Created` and `GET /v1/flaky/1` returns `{"k":"v"}`. The host log has the reason:
 
 ```text
 [hook flaky/1:onCreate] not fired: script-error: Error: boom …

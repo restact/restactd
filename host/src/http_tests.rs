@@ -26759,23 +26759,24 @@ async fn unlabelled_json_put_is_415_and_writes_nothing() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         // A new object stays absent.
-        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/new", None, br#"{"k":"v"}"#).await;
+        let (s, body) = put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/new"), None, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
         assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
         assert!(body.contains("application/json"), "[{n}] the detail asks for application/json: {body}");
         assert_eq!(
-            get_as(&st, "/v1/nolabel660/new", &crate::grants_tests::token("alice")).await.0,
+            get_as(&st, &format!("/v1/nolabel660{t}/new"), &crate::grants_tests::token("alice")).await.0,
             StatusCode::NOT_FOUND,
             "[{n}] nothing was written"
         );
         // An existing object keeps its old value.
         let (s, body) =
-            put_typed_as_alice(&st, "/v1/nolabel660/old", Some("application/json"), br#"{"k":"old"}"#).await;
+            put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), Some("application/json"), br#"{"k":"old"}"#).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
-        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/old", None, br#"{"k":"new"}"#).await;
+        let (s, body) = put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), None, br#"{"k":"new"}"#).await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
-        let (s, got) = get_as(&st, "/v1/nolabel660/old", &crate::grants_tests::token("alice")).await;
+        let (s, got) = get_as(&st, &format!("/v1/nolabel660{t}/old"), &crate::grants_tests::token("alice")).await;
         assert_eq!(s, StatusCode::OK, "[{n}]");
         assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
     }
@@ -26787,8 +26788,9 @@ async fn labelled_json_puts_still_merge() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         for (i, ct) in ["application/json", "application/merge-patch+json", "text/json"].iter().enumerate() {
-            let uri = format!("/v1/labelled660/o{i}");
+            let uri = format!("/v1/labelled660{t}/o{i}");
             let (s, body) = put_typed_as_alice(&st, &uri, Some(ct), br#"{"k":"v"}"#).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] {ct}: {body}");
             let (s, got) = get_as(&st, &uri, &crate::grants_tests::token("alice")).await;
@@ -26804,12 +26806,13 @@ async fn binary_put_with_a_type_still_stores_a_blob() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         let (s, body) =
-            put_typed_as_alice(&st, "/v1/blob660/x", Some("application/octet-stream"), &[1, 2, 3]).await;
+            put_typed_as_alice(&st, &format!("/v1/blob660{t}/x"), Some("application/octet-stream"), &[1, 2, 3]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
         let req = Request::builder()
             .method("GET")
-            .uri("/v1/blob660/x")
+            .uri(format!("/v1/blob660{t}/x"))
             .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")))
             .body(Body::empty())
             .unwrap();

@@ -116,7 +116,7 @@ verb_cells() {
   body  "[$p] ...the stored policy is intact" '"write"' -H "$AH" "$B/v1/$o?meta=policy"
 
   # Authority: a reader without write is forbidden; a non-reader gets the free-path answer.
-  code "[$p] seed $p/ro (public read, owner write)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/ro"
+  code "[$p] seed $p/ro (public read, owner write)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/ro"
   code "[$p] seed $p/hidden (owner only)" 201 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
   g="$(run_probe "$BH" "$o" "rmat $p/ro a")"
   want  "[$p] a reader without write is forbidden" 'ERR:forbidden' "$g"
@@ -126,8 +126,8 @@ verb_cells() {
   body  "[$p] ...nor from ro" '"a":"1"' -H "$AH" "$B/v1/$p/ro"
 
   # Default level: a buffered remove is discarded on a trap, a foreign remove-at is not.
-  code "[$p] seed $p/t1" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t1"
-  code "[$p] seed $p/t2" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t2"
+  code "[$p] seed $p/t1" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t1"
+  code "[$p] seed $p/t2" 201 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t2"
   c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary $'rm a\nrmat '"$p/t2"$' a\nfail' "$B/v1/$p/t1:wrun")"
   case "$c" in 2??) bad "[$p] a script ending in fail must not answer success (got $c)";; *) ok "[$p] a script ending in fail is an error (HTTP $c)";; esac
   body  "[$p] the buffered bound remove was discarded" '"a":"1"' -H "$AH" "$B/v1/$p/t1"

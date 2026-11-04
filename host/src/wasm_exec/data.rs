@@ -207,7 +207,7 @@ impl WasmtimeExecutor {
     /// authorization gates (RFC 9110 13.2.1: a caller who may not write gets `403`,
     /// never a `412` that would reveal whether the object exists), so the check and
     /// the write it guards are one atomic compare-and-swap (ADR-0061): two racing
-    /// conditional PUTs resolve to one `NO_CONTENT` and one `PreconditionFailed`
+    /// conditional PUTs resolve to one success and one `PreconditionFailed`
     /// (412), and `If-None-Match: *` is a create-only write.
     pub fn object_put(
         &self,
