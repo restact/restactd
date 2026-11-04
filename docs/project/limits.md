@@ -10,7 +10,7 @@ restactd is not a general function-as-a-service platform, a container runtime or
 
 The memory and filesystem stores belong to a single host process; two nodes must not share a data directory. To run several nodes behind a load balancer, use PostgreSQL. Even then the storage quota and the egress quotas are counted in each process, so with N nodes the effective cap is N times the configured value. Fuel and call quotas are shared through the database.
 
-Two other things to plan for with several nodes: every node needs the same authentication settings, and you back up PostgreSQL with the database's own tools, because the checkpoint endpoint cannot restore into it. The memory store writes a checkpoint dump, but only a filesystem checkpoint can be restored.
+Two other things to plan for with several nodes: every node needs the same authentication settings, and you back up PostgreSQL with the database's own tools, because the checkpoint endpoint and `restactd checkpoint` are refused on PostgreSQL. The memory store writes a checkpoint dump, but only a filesystem checkpoint can be restored.
 
 The details are in [Storage and scaling](../operate/storage.md).
 
@@ -31,7 +31,7 @@ The operator still has to set up authentication, TLS in front of the server, the
 
 With `RESTACT_ISOLATION=process`, each verb invocation runs in its own worker process, so one invocation cannot read another's memory or the host's. The worker is the same binary and opens the same store, and it applies the same limits and the same capability checks.
 
-It costs a process spawn and an engine start for every invocation, because there is no worker pool, and it needs a durable store. Without one, the host prints a warning and runs verbs in-process. It does not replace the sandbox.
+It costs a process spawn and an engine start for every invocation, because there is no worker pool, and it needs a durable store: set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or the host refuses to start. It does not replace the sandbox.
 
 It also leaves things exposed. The worker opens the same store with the same credentials, runs as the same operating-system user and has no syscall filtering. A Wasmtime escape inside a worker is cut off from other invocations' memory, but not from the store, the database credentials or anything else that user can read.
 
