@@ -69,8 +69,9 @@ from invoking it directly.
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
   a restart resumes the cadence with **at most one catch-up firing, never a burst** of missed
   intervals. The first firing is one interval after registration (registering is not itself an
-  invocation). Firings are serialized within a sweep (a slow target delays later schedules by at
-  most its wall ceiling — acceptable at reference scale).
+  invocation). Claims are taken in the sweep; the firings run in a shared pool
+  (see the 2026-11-04 amendment below, which replaces the original rule that firings are serialized
+  within a sweep).
 - **Subscriptions:** the event bus gains a **global tap** (a broadcast over every non-captured
   publish; worker-captured events reach it on parent republish, so isolation works for free). The
   delivery loop matches **exact topic** (+ the optional event-name filter; no ancestor-prefix
@@ -106,6 +107,24 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
   target's capability writes is charged to its registrant when the worker's response returns.
 - Coverage: `scripts/schedule-test.sh` (black-box, both backends) and conformance
   `REG/SCHEDULE-CRUD` + `REG/SUBSCRIPTION-FIRES` gated on the tokens.
+
+## Amendment (2026-11-04): firings run in a bounded per-owner-fair pool
+
+**Proposed; it takes effect on a maintainer's acceptance.** The original text serialized the
+firings of a sweep and of a delivery as acceptable at reference scale. It lets one owner's target
+that runs to its wall limit delay every other owner's firings and stall the subscription loop, so
+the event tap lags. The rule becomes:
+
+- The loops still claim synchronously (the schedule `last_fired` advance, the subscription read
+  gate, min gap and `claim_subscription_fire`), so the cluster-wide single-fire guarantee is
+  unchanged. They then hand the firing to a pool and return without awaiting it.
+- The pool is keyed by the registrant's principal label. An owner has at most one firing in flight,
+  run in FIFO order, so one subscription's deliveries stay in event order. At most four firings are
+  in flight host-wide, and when a slot frees the next owner with queued work is served round-robin.
+- Each owner's queue holds at most 64 pending firings. Past that the new firing is dropped with a
+  warning naming the registration; queued firings are never refused, they wait.
+- A firing re-checks that its registration still exists when it runs, so one deleted while queued
+  does not run. Firings stay outside the per-principal in-flight cap.
 
 [ADR-0014]: 0014-events-triggers-scheduling.md
 [ADR-0039]: 0039-lifecycle-hooks-and-events.md

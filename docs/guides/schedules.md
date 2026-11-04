@@ -107,6 +107,8 @@ A subscription sends the event that fired it. `data` is the event body as a JSON
 
 The host keeps a timer for each schedule and runs its target through the normal invoke path, including limits and quotas. A subscription is delivered from the same stream that feeds server-sent events: every data-plane write publishes an event on the object's path, and the host runs each subscription registered for that topic.
 
+Firings do not wait on each other across owners. The host runs at most one firing per registrant at a time, in the order they were claimed (so one subscription sees its events in order), and at most four firings at once across the host, serving registrants in turn. A registrant's slow target therefore delays only that registrant's later firings. Each registrant can have 64 firings waiting; past that, new firings are dropped and logged.
+
 Both kinds of firing run as the person who registered them. They carry that person's subject and nothing else, so a target must be executable by the registrant's subject alone. Registering a target the registrant cannot execute is refused with `403`, because the registration would never fire.
 
 ## Restarts
