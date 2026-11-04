@@ -25,3 +25,7 @@ change, or otherwise have the right to submit it under the project's licence. `g
 the line. To sign off the commits already on your branch, run
 `git rebase --signoff $(git merge-base HEAD upstream/main)` (where `upstream` is this repository)
 and force-push the branch.
+
+A check on each pull request verifies that every commit, merge commits aside, carries a
+`Signed-off-by:` line matching its author's name and email. Dependabot's own sign-off is accepted. If
+the check fails, run the `git rebase --signoff` command above and force-push.
