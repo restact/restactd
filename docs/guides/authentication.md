@@ -305,7 +305,7 @@ A subject from OIDC or the trusted identity header that starts with a reserved p
 ## Check your setup
 
 - A request without a token can read but not write. Verify with the `PUT` shown in step 1.
-- `RESTACT_BIND` defaults to loopback. Set `0.0.0.0:8080` only when something in front of restactd enforces authentication, or when `RESTACT_JWT_SECRET` or OIDC is set. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` (the host names clients use), or the host refuses to start.
+- `RESTACT_BIND` defaults to loopback. Set `0.0.0.0:8080` only when `RESTACT_JWT_SECRET`, OIDC or `RESTACT_TRUSTED_IDENTITY_HEADER` (for a proxy in front that authenticates) is set: with none of them the host refuses a non-loopback bind unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` (the host names clients use), or the host refuses to start.
 - Store `RESTACT_JWT_SECRET` in your secret manager and rotate it like any signing key. Whoever holds it can mint a token for any subject.
 
 ## Next steps
