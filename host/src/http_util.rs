@@ -113,6 +113,8 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
+        Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.

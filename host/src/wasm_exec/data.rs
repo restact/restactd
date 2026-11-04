@@ -2119,6 +2119,8 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)> {
+        // Lossy by signature (`Option`): a fault is logged by the capped read and reads as no
+        // value here. The verb imports and the data plane use the typed forms (restact#999).
         self.object_get_blob_capped(path, principal, usize::MAX).ok().flatten()
     }
 
@@ -2126,13 +2128,15 @@ impl ExecCtx {
     /// addressable path, record the read, attrs, absent, read gate, `$blob`; only then the
     /// size, so a refusal is no existence or size oracle. `Err(())` means the value is over
     /// `cap`: `$blob-size` is checked before the blob is read, the real length after (a
-    /// missing or understated `$blob-size`), and the bytes are dropped.
+    /// missing or understated `$blob-size`), and the bytes are dropped. A store error is
+    /// `BlobReadError::Fault` (503 for I/O, 500 for a dangling or corrupt ref, restact#999); only
+    /// errors differ from before, so each authorization decision above is unchanged.
     pub(crate) fn object_get_blob_capped(
         &self,
         path: &str,
         principal: &Principal,
         cap: usize,
-    ) -> std::result::Result<Option<(String, Vec<u8>)>, ()> {
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
         if !is_addressable_object_path(path) {
             return Ok(None);
         }
@@ -2141,7 +2145,7 @@ impl ExecCtx {
         // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
         // blob here?" depends on `path` even when today's answer is no.
         observe_read(path);
-        let Ok(attrs) = self.store.get_attrs(path) else { return Ok(None) };
+        let attrs = self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)))?;
         if attrs.is_empty() {
             return Ok(None);
         }
@@ -2161,12 +2165,19 @@ impl ExecCtx {
             .unwrap_or_else(|| "application/octet-stream".to_string());
         if let Some(size) = attrs.str_of("$blob-size").and_then(|s| s.parse::<usize>().ok()) {
             if size > cap {
-                return Err(());
+                return Err(BlobReadError::OverCap);
             }
         }
-        let Some(bytes) = self.store.get_blob(sha).ok().flatten() else { return Ok(None) };
+        let bytes = match self.store.get_blob(sha) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, None))),
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))))
+            }
+            Err(e) => return Err(BlobReadError::Fault(store_fault(path, "read", &e))),
+        };
         if bytes.len() > cap {
-            return Err(());
+            return Err(BlobReadError::OverCap);
         }
         Ok(Some((ct, bytes)))
     }
@@ -2228,7 +2239,10 @@ impl ExecCtx {
             );
             match get_result {
                 Ok(a) => a,
-                Err(_) => return ObjectRepr::Fault,
+                Err(e) => {
+                    let _ = store_fault(path, "read", &e);
+                    return ObjectRepr::Fault;
+                }
             }
         };
         if attrs.is_empty() {
@@ -2263,7 +2277,20 @@ impl ExecCtx {
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             match self.store.get_blob(sha) {
                 Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
-                _ => ObjectRepr::Absent,
+                // Past the read gate the object exists and the caller may read it, so a ref the
+                // store cannot serve is a fault, never "absent" (restact#999).
+                Ok(None) => {
+                    let _ = blob_integrity_fault(path, sha, None);
+                    ObjectRepr::Integrity
+                }
+                Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                    let _ = blob_integrity_fault(path, sha, Some(&e));
+                    ObjectRepr::Integrity
+                }
+                Err(e) => {
+                    let _ = store_fault(path, "read", &e);
+                    ObjectRepr::Fault
+                }
             }
         } else {
             // JSON: the per-property ACL filter on the attrs we already loaded.
@@ -3913,6 +3940,32 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         ));
     }
     InvokeError::Unavailable(format!("the object store could not be {what}"))
+}
+
+/// Why a capped binary read produced no bytes (restact#999): the value is over the cap, or the
+/// store faulted (an I/O error, or a `$blob` reference that is dangling or corrupt).
+pub(crate) enum BlobReadError {
+    OverCap,
+    Fault(InvokeError),
+}
+
+/// restact#999: a `$blob` reference the store cannot honour: its bytes are missing (`cause` is
+/// `None`) or fail content-address verification. The caller gets a fixed `500` message; the log
+/// names the escaped path and the sha.
+pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io::Error>) -> InvokeError {
+    let why = match cause {
+        Some(e) => e.to_string(),
+        None => "the store holds no such blob".to_string(),
+    };
+    emit_fault_record((
+        format!(
+            "binary object '{}' references blob {} that cannot be served: {why}",
+            crate::egress::escape_field(path),
+            crate::egress::escape_field(sha)
+        ),
+        why,
+    ));
+    InvokeError::Internal("the stored value is damaged".to_string())
 }
 
 /// `sets` with each name in `removals` added as an empty member, so the authority gates see a

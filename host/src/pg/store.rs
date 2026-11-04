@@ -391,12 +391,9 @@ impl Store for PgStore {
             if let Some(ref b) = row {
                 let actual = sha256_hex(b);
                 if actual != key {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "blob {key} failed content-address verification (db hash {actual})"
-                        ),
-                    ));
+                    return Err(crate::store::blob_integrity_error(format!(
+                        "blob {key} failed content-address verification (db hash {actual})"
+                    )));
                 }
             }
             Ok(row)
