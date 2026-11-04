@@ -372,6 +372,7 @@ if [ -n "$opid" ]; then
   # leaves a done op alone, so seed an in-flight row with the same owner, cancel it on B and
   # read the shared row back.
   cseed="op-0-cancelseed"
+  pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null   # a row left by an aborted run would already be done
   pg_sql "INSERT INTO operations (id, owner, done, created_at) SELECT '$cseed', owner, false, extract(epoch from now())::bigint FROM operations WHERE id='$opid'" >/dev/null
   cc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$cseed")
   [ "$cc" = "200" ] && ok "alice cancels the seeded in-flight op on B (200)" || bad "cancel of the seeded in-flight op on B: $cc (want 200)"
