@@ -4,7 +4,7 @@ A verb can reach only what it imports, and it can spend only what its budget all
 
 ## Capabilities
 
-Every verb is a WebAssembly component built for a WIT world. The world lists the host interfaces the component imports, and the host links nothing else. No world offers sockets, and the WASI filesystem interface is linked with no directories, so a verb has no way to read a file or open a connection. At upload the host inspects the component's imports and refuses any it does not offer: a component importing `wasi:sockets` is rejected with `403 disallowed-import`.
+Every verb is a WebAssembly component built for a WIT world. The world lists the host interfaces the component imports, and the host links nothing else. No world offers sockets, and the WASI filesystem interface is linked with no directories, so a verb has no way to read a file or open a connection. A verb's `wasi:random` call returns at most 64 KiB, and a larger request traps. A verb holds at most 10,000 live WASI handles. At upload the host inspects the component's imports and refuses any it does not offer: a component importing `wasi:sockets` is rejected with `403 disallowed-import`.
 
 The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every verb that imports them. Others are gated, meaning the host links them only for verbs that import them and then checks each call.
 

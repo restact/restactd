@@ -3587,7 +3587,9 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
+    state.table.set_max_capacity(clocks::MAX_LIVE_HANDLES_PER_STORE);
     let mut store = Store::new(engine, state);
+    store.set_max_component_handles(clocks::MAX_LIVE_HANDLES_PER_STORE);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {

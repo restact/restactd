@@ -116,6 +116,8 @@ fn served_len(r: Result<Vec<u8>, InvokeError>, what: &str) -> u32 {
 fn assert_refused(r: Result<Vec<u8>, InvokeError>, what: &str) {
     match r {
         Err(InvokeError::Trap(_)) => {}
+        // Under process isolation the worker's trap reaches the parent as a `Remote` with code `trap`.
+        Err(InvokeError::Remote { code, .. }) if code == "trap" => {}
         other => panic!("{what}: expected the host to refuse with a trap, got {other:?}"),
     }
 }
