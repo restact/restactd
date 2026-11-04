@@ -328,6 +328,12 @@ since it never has the grant `deny` would withhold.
 > **verb must still** escape raw HTML *and* allow-list URL schemes (reject `javascript:`/`data:` in
 > links/images) — see [`render-html`](../examples/render-html/) for the reference. Don't serve such
 > output same-origin with privileged cookies.
+>
+> The policy's `frame-ancestors 'self'` lets only a page on the host's own origin frame a verb
+> response or a served blob; an `<iframe>` on any other origin is refused. An app served from a
+> different origin than the host fetches the HTML and shows it in a `srcdoc` or `blob:` frame. The
+> host's CSP does not reach that frame, so give it a `sandbox` attribute **without**
+> `allow-same-origin`; the frame then has an opaque origin and cannot touch the app's page.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
@@ -558,7 +564,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
+| `408` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
