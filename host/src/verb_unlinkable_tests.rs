@@ -320,12 +320,11 @@ impl Drop for Host {
 
 impl Host {
     fn start(dir: &std::path::Path, isolated: bool, secret: Option<&str>) -> Host {
-        let reserved = crate::test_support::ReservedPort::bind();
-        let port = reserved.addr().port();
         let errlog = dir.join("host.stderr");
+        let outlog = dir.join("host.stdout");
         let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let mut cmd = crate::test_support::host_command(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", dir)
             .env("RESTACT_JS_RUNNER_WASM", js)
             .env("RESTACT_OBJECT_BINDING", "implicit")
@@ -334,7 +333,7 @@ impl Host {
             .env_remove("RESTACT_WORKER")
             .env_remove("RESTACT_DATABASE_URL")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&outlog).unwrap())
             .stderr(std::fs::File::create(&errlog).unwrap());
         if isolated {
             cmd.env("RESTACT_ISOLATION", "process");
@@ -342,10 +341,25 @@ impl Host {
         if let Some(sec) = secret {
             cmd.env("RESTACT_JWT_SECRET", sec);
         }
-        // The child must bind the port itself, so the reservation is held until the last moment.
-        drop(reserved);
         let child = cmd.spawn().expect("spawn restactd");
-        let mut host = Host { child, port, errlog };
+        let mut host = Host { child, port: 0, errlog };
+        // The host binds port 0 itself and prints the real address once it is serving, so no
+        // reserved-then-released port is ever dialled.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            let out = std::fs::read_to_string(&outlog).unwrap_or_default();
+            if let Some(port) = out.lines().find_map(|l| l.strip_prefix("REST:ACT host on http://")).and_then(|a| a.trim().rsplit(':').next()?.parse::<u16>().ok()) {
+                host.port = port;
+                break;
+            }
+            if std::time::Instant::now() >= deadline || matches!(host.child.try_wait(), Ok(Some(_))) {
+                let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
+                let tail: Vec<&str> = log.lines().rev().take(40).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                panic!("the host never printed its address (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         // Boot compiles the JS runner in an unoptimised host: ~2.4 s idle, ~28 s on four saturated
         // CPUs (measured), and CI's slower node ran this suite at twice its usual wall time. The
         // window only bounds a host that never comes up, so it is generous; an exited host fails at once.

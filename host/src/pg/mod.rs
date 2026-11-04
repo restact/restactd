@@ -813,16 +813,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Restores the opt-out under `ENV_LOCK` when dropped (never declare it after a held guard).
+    struct RestoreUnderLock(Option<PlaintextEnvRestore>);
+    impl Drop for RestoreUnderLock {
+        fn drop(&mut self) {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.take();
+        }
+    }
+
     /// restact#1045: `connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret` removes
-    /// the opt-out, so it must put back what it found.
+    /// the opt-out, so it must put back what it found. Every read and write of the variable is
+    /// under `ENV_LOCK`, which is released only around the call under test (it takes the lock itself).
     #[test]
     fn the_connect_audit_test_restores_the_plaintext_optout() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = PlaintextEnvRestore::capture();
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "sentinel-1045");
-        // ENV_LOCK is not reentrant: release it around the call under test.
-        drop(_g);
+        let _restore = {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let r = RestoreUnderLock(Some(PlaintextEnvRestore::capture()));
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "sentinel-1045");
+            r
+        };
         connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT").as_deref(),
             Some(std::ffi::OsStr::new("sentinel-1045")),
@@ -830,10 +842,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// restact#1045: a panic in one ENV_LOCK holder must not cascade into the audit test.
+    /// restact#1045: a panic in one ENV_LOCK holder must not cascade into the audit test. The audit
+    /// test restores the variable under its own lock, so this test touches no environment.
     #[test]
     fn the_connect_audit_test_recovers_a_poisoned_env_lock() {
-        let _restore = PlaintextEnvRestore::capture();
         let _ = std::thread::spawn(|| {
             let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             panic!("poison ENV_LOCK on purpose (restact#1045)");

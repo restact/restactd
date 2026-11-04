@@ -607,13 +607,12 @@ mod tests {
 
     #[test]
     fn map_ureq_err_transport_arm_never_leaks_userinfo_query_or_fragment() {
-        // Held until just before the dial so the port is closed when dialled, not handed to another test.
-        let reserved = crate::test_support::ReservedPort::bind();
-        let closed = reserved.addr().port();
+        // Held (bound, never listening) through the dial: the port refuses and no other test gets it.
+        let reserved = crate::test_support::ClosedPort::bind();
+        let closed = reserved.port();
         let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
         let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
         let agent = test_agent();
-        drop(reserved);
         let err = agent.get(&dial_url).call().expect_err("a closed port must fail to connect");
         let io_err = map_ureq_err(err, &base_url);
         let msg = io_err.to_string();
@@ -624,28 +623,11 @@ mod tests {
 
     /// restact#1045: the test agents in this module must go direct. ureq 3 reads `*_PROXY` by
     /// default, so a variable another test sets would route them through it. `test_agent()` is
-    /// the shared no-proxy agent the module's tests build their calls with.
+    /// the no-proxy agent the transport test dials with.
     #[test]
     fn the_test_agent_ignores_proxy_environment_variables() {
-        static ENV: Mutex<()> = Mutex::new(());
-        const KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (k, v) in self.0.drain(..) {
-                    match v {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let base = start_mock_server();
-        let _restore = Restore(KEYS.iter().map(|k| (*k, std::env::var_os(k))).collect());
-        for k in KEYS {
-            std::env::set_var(k, "http://127.0.0.1:1");
-        }
+        let _env = crate::test_support::ProxyEnv::route_all_to("http://127.0.0.1:1");
         let agent = test_agent();
         let resp = agent
             .get(&format!("{base}/v1/auth/token/lookup-self"))

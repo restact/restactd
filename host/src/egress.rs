@@ -5738,13 +5738,12 @@ mod tests {
 
     #[test]
     fn a_refused_connection_is_labelled_connection_failed() {
-        // Hold the reservation through setup and free it just before the dial, so the port is
-        // closed when dialled and no other test was handed it meanwhile (restact#1045).
-        let reserved = crate::test_support::ReservedPort::bind();
-        let port = reserved.addr().port();
-        let (st, cfg) = loopback_call(port);
+        // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
+        // dual-stack socket holds the port on every loopback address and refuses the connect, and it
+        // stays held through the dial (restact#1045).
+        let closed = crate::test_support::ClosedPort::bind();
+        let (st, cfg) = loopback_call(closed.port());
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        drop(reserved);
         let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
         assert!(e.to_string().contains("ConnectionFailed"), "{e}");
     }
@@ -5754,27 +5753,10 @@ mod tests {
         // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
         // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
         // absolute-form request) rather than failing by accident against a dead port.
-        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct Restore(Vec<(&'static str, Option<String>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (k, v) in self.0.drain(..) {
-                    match v {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let origin = Listener::start(ok_reply("{}"), 1);
         let proxy = Listener::start(ok_reply("{}"), 1);
         let (st, cfg) = loopback_call(origin.port);
-        let keys = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
-        let _restore = Restore(keys.iter().map(|k| (*k, std::env::var(k).ok())).collect());
-        for k in keys {
-            std::env::set_var(k, format!("http://127.0.0.1:{}", proxy.port));
-        }
+        let _env = crate::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
         dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
         let seen = origin.requests();
@@ -6943,9 +6925,22 @@ mod tests {
         stop: Arc<std::sync::atomic::AtomicBool>,
         /// Keeps the port bound until `Drop` (restact#1033).
         _keep_bound: std::net::TcpListener,
+        /// What the server side saw of the one connection: `Some(Ok)` once the handshake and the
+        /// request completed, `Some(Err(text))` when the handshake failed (the client's alert),
+        /// `None` when nothing connected. A refused or misrouted dial leaves `None`, so a test
+        /// that asserts it proves the TLS handshake was really attempted (restact#1045).
+        outcome: Arc<std::sync::Mutex<Option<Result<(), String>>>>,
     }
 
     impl TlsListener {
+        /// Wait for the serving thread and report what it saw.
+        fn server_saw(&mut self) -> Option<Result<(), String>> {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.outcome.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
         fn start(cert_name: &str) -> Self {
             use std::io::{Read, Write};
             let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()])
@@ -6960,11 +6955,17 @@ mod tests {
                 )
                 .expect("server config");
             let cfg = Arc::new(cfg);
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            // Bind where the call will go: `tls_call` dials `localhost` and the production
+            // resolver pins the FIRST address, which may be `::1` (same as `Listener::build`).
+            use std::net::ToSocketAddrs as _;
+            let bind_to = "localhost:0".to_socket_addrs().expect("resolve localhost").next().expect("an address");
+            let listener = std::net::TcpListener::bind(bind_to).expect("bind");
             let addr = listener.local_addr().expect("addr");
             let port = addr.port();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_w = stop.clone();
+            let outcome = Arc::new(std::sync::Mutex::new(None));
+            let outcome_w = outcome.clone();
             let keep_bound = listener.try_clone().expect("clone the listening socket");
             let handle = std::thread::spawn(move || {
                 let Ok((mut sock, _)) = listener.accept() else {
@@ -6980,9 +6981,11 @@ mod tests {
                 let mut buf = [0u8; 8192];
                 // A handshake failure ends here, which is the point of the
                 // wrong-name case: nothing is ever served.
-                if tls.read(&mut buf).is_err() {
+                if let Err(e) = tls.read(&mut buf) {
+                    *outcome_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(e.to_string()));
                     return;
                 }
+                *outcome_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(()));
                 let body = r#"{"tls":"ok"}"#;
                 let _ = tls.write_all(
                     format!(
@@ -7000,6 +7003,7 @@ mod tests {
                 handle: Some(handle),
                 stop,
                 _keep_bound: keep_bound,
+                outcome,
             }
         }
     }
@@ -7061,10 +7065,16 @@ mod tests {
         // underlying reason (a handshake this host refuses to complete); the
         // NAME argument is that `TlsListener` presents a certificate for the
         // wrong name at all, proven by construction, not by parsing `e.detail`.
-        let origin = TlsListener::start("evil.example.net");
+        let mut origin = TlsListener::start("evil.example.net");
         let (st, cfg) = tls_call(origin.port, true);
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("the handshake must fail");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+        // A refused connect would give the same code: the server must have accepted the
+        // connection and seen the client abandon the handshake, never complete it.
+        match origin.server_saw() {
+            Some(Err(_)) => {}
+            other => panic!("the TLS handshake was never attempted or completed: {other:?}"),
+        }
     }
 
     #[test]
@@ -7074,11 +7084,17 @@ mod tests {
         // trusted root. There is no option in this host to accept it — the grep
         // guard test asserts that over the source, and this asserts it over the
         // wire.
-        let origin = TlsListener::start("localhost");
+        let mut origin = TlsListener::start("localhost");
         let (st, cfg) = tls_call(origin.port, true);
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
         assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
+        // ConnectionFailed alone is also what a refused connect gives; the server must have
+        // accepted the connection and seen the client abandon the handshake.
+        match origin.server_saw() {
+            Some(Err(_)) => {}
+            other => panic!("the TLS handshake was never attempted or completed: {other:?}"),
+        }
     }
 
     #[test]

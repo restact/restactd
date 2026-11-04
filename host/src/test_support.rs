@@ -43,6 +43,77 @@ impl ReservedPort {
     }
 }
 
+/// A port that refuses connections and stays reserved while the guard lives: one socket that is
+/// bound but never `listen()`ed, so the kernel answers a connect with RST and no bind (std or
+/// `:0`) can take the port. It is dual-stack (`[::]:0`) so `127.0.0.1`, `::1` and therefore
+/// `localhost` are all held; where AF_INET6 is unavailable it holds IPv4 loopback only. Keep it
+/// in a named binding THROUGH the dial (restact#605, restact#1045).
+pub(crate) struct ClosedPort {
+    port: u16,
+    _socket: socket2::Socket,
+}
+
+impl ClosedPort {
+    pub(crate) fn bind() -> Self {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let dual = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).ok().and_then(|s| {
+            s.set_only_v6(false).ok()?;
+            let any: SocketAddr = "[::]:0".parse().ok()?;
+            s.bind(&any.into()).ok()?;
+            Some(s)
+        });
+        let socket = dual.unwrap_or_else(|| {
+            let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+            s.bind(&addr.into()).expect("bind an ephemeral port to hold it closed");
+            s
+        });
+        let port = socket.local_addr().expect("local_addr").as_socket().expect("inet addr").port();
+        Self { port, _socket: socket }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const PROXY_KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
+const NO_PROXY_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
+/// Points every proxy variable at `proxy_url` and clears `NO_PROXY` (ureq 3 honours it, so a
+/// covering value would hide a missing `.proxy(None)`), under one process-wide lock shared by every
+/// test that sets them. Restores the previous values on drop, even on panic.
+pub(crate) struct ProxyEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProxyEnv {
+    pub(crate) fn route_all_to(proxy_url: &str) -> Self {
+        let _lock = PROXY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = PROXY_KEYS.iter().chain(NO_PROXY_KEYS.iter()).map(|k| (*k, std::env::var_os(k))).collect();
+        for k in PROXY_KEYS {
+            std::env::set_var(k, proxy_url);
+        }
+        for k in NO_PROXY_KEYS {
+            std::env::remove_var(k);
+        }
+        Self { saved, _lock }
+    }
+}
+
+impl Drop for ProxyEnv {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.drain(..) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 /// Proxy variables a spawned host's HTTP client would honour.
 const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 
@@ -57,8 +128,8 @@ fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
 /// Remove every inherited `RESTACT_*`, OpenTelemetry and proxy variable that is not in [`FORWARD`]
 /// from `cmd`. A `Command` captures the parent's environment at `spawn()`, so this strips what
 /// is present when it is called (a variable a parallel test sets later is still inherited);
-/// the lib tests mutate only variables a child does not act on (the egress proxy test sets the
-/// proxy variables, and no lib-test child makes an outbound HTTP call). Call it BEFORE setting the
+/// the lib tests mutate only variables a child does not act on (the proxy tests set the
+/// proxy variables via [`ProxyEnv`], and no lib-test child makes an outbound HTTP call). Call it BEFORE setting the
 /// variables the test means the child to see.
 pub(crate) fn scrub_inherited_env(cmd: &mut Command) {
     let inherited: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
