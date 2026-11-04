@@ -656,10 +656,16 @@ pub(crate) fn fire_hook(
     if !ctx.hooks_enabled {
         return;
     }
-    let (dv, def) = match ctx.registry.resolve_def(object_path, hook) {
-        Some(x) => x,
-        None => return,
+    // The ONE resolution: every check below and the run itself use this same definition, so a
+    // more specific hook deployed meanwhile never runs under this registrant's authority.
+    // A non-addressable object path (the data plane cannot write one) resolves to `NotFound`
+    // and no hook fires, as `invoke_core` would have refused it anyway.
+    let resolved = match resolve_route_def(&ctx.registry, object_path, hook) {
+        Ok(x) => x,
+        Err(_) => return,
     };
+    let dv = resolved.0.clone();
+    let def = resolved.1.clone();
     // ADR-0111 D4: a hook paused by an operator reown is not fired, and resolution does not
     // continue past it (that would unmask an ancestor's hook). Checked FIRST and
     // unconditionally (ADR-0111 D8 item 3); the stamp check below follows it.
@@ -741,13 +747,15 @@ pub(crate) fn fire_hook(
         );
         return;
     }
+    #[cfg(test)]
+    crate::hook_definition_tests::after_lookup();
     let route = format!("{object_path}:{hook}");
     let input = serde_json::to_vec(&payload).unwrap_or_default();
     // MIN-3: restore the depth on drop (incl. a panic during `run_tree`), so a leaked
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -3599,7 +3607,7 @@ fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
 }
 
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
-/// Used for both the request root and every composed sub-invocation. Returns
+/// Used for every composed sub-invocation (a root resolves first and calls `run_tree`). Returns
 /// `VerbNotDeployed` exactly when `route` itself does not resolve (D3).
 #[allow(clippy::too_many_arguments)]
 fn invoke_core(
@@ -3651,7 +3659,7 @@ fn invoke_core_resolved(
     // except that a switch into STAMPED code takes the stamp's actor (D6 c).
     actor: &Option<String>,
     caller: CallerCtx,
-    // Resolved by `invoke_core` (the ancestor walk, draft §Resolution): the DEFINITION, its
+    // Resolved by `invoke_core`, or by the root before `run_tree` (the ancestor walk, draft §Resolution): the DEFINITION, its
     // definition path (the pattern, e.g. `counters/{id}`, which a `shared` data property's single
     // value is stored against) and the route rendered from the registry entry's OWN verb field.
     // The concrete `route` is the call-stack identity, so two distinct target objects sharing one
@@ -4393,7 +4401,8 @@ impl WasmtimeExecutor {
         // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
         // `route`, rendered from the registry entry's own verb field, never
         // re-spliced from the local `verb` token.
-        let (dv, _def_path, route_pattern) = resolve_route_def(&self.ctx.registry, object_path, verb)?;
+        let resolved = resolve_route_def(&self.ctx.registry, object_path, verb)?;
+        let (dv, route_pattern) = (resolved.0.clone(), resolved.2.clone());
         // ADR-0100 D4: the "verb arm" `restact.policy` span — the
         // request-root execute-policy decision, D4's tree parent of the root
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
@@ -4463,6 +4472,8 @@ impl WasmtimeExecutor {
         // also covers every composed sub-invocation against this caller. The
         // root starts with the full capability grant; attenuation narrows it
         // down the tree (E-3).
+        #[cfg(test)]
+        crate::hook_definition_tests::after_kind_check();
         let (result, consumed) = run_tree(
             &self.ctx,
             route,
@@ -4470,6 +4481,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            resolved,
         );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
@@ -4499,15 +4511,18 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
         let (object_path, verb) = split_route(route);
-        let dv = match resolve_route_def(&self.ctx.registry, object_path, verb) {
-            Ok((d, _, _)) => d,
+        let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
+            Ok(r) => r,
             Err(e) => return (Err(e), 0),
         };
+        let dv = resolved.0.clone();
         if let Some(req) = required {
             if dv.kind != req {
                 return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
             }
         }
+        #[cfg(test)]
+        crate::hook_definition_tests::after_kind_check();
         let result = run_tree(
             &self.ctx,
             route,
@@ -4515,6 +4530,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            resolved,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -4535,6 +4551,8 @@ fn run_tree(
     principal: &Principal,
     // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
     actor: Option<String>,
+    // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
+    resolved: (Arc<DeployedVerb>, String, String),
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
@@ -4553,22 +4571,14 @@ fn run_tree(
     // firing) the caller here is already the synthesized registrant (rule 3) —
     // either way, `invoker` and `principal` are the SAME value at the root, and
     // `invoke_core` never re-derives `invoker` from anything but this call.
-    let result = invoke_core(
-        ctx,
-        route,
-        input,
-        &pool,
-        &llm_calls,
-        &delegation_refusal,
-        &call_stack,
-        principal,
-        principal,
-        &actor,
-        CallerCtx {
-            caps: CapSet::all(),
-            kind: None,
-        },
-    );
+    let root = CallerCtx {
+        caps: CapSet::all(),
+        kind: None,
+    };
+    let result = invoke_core_resolved(
+        ctx, route, input, &pool, &llm_calls, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
+    )
+    .map_err(rewrite_not_deployed);
     // restact#266: the only place a guest-returned `delegation-bound` is judged.
     let result = gate_guest_delegation_bound(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));

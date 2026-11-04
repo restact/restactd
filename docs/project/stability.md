@@ -15,7 +15,7 @@ An optional behaviour is advertised as a token in `service.features`, and a new 
 ## What can change before 1.0
 
 - The HTTP management and admin routes.
-- The shape of verb descriptors, except the fields the draft requires: `name`, `kind`, and `runsAs` when a verb runs as its owner. Other descriptor fields can change.
+- The shape of verb descriptors, except the fields the draft requires: `route`, the verb's `name` and `kind`, `binding`, `callGraph` and `capabilities` where the verb declares them, and `runsAs` when a verb runs as its owner. Other descriptor fields can change.
 - The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
 - Environment variable names and defaults in [Configuration](../configuration.md).
 
