@@ -294,6 +294,37 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
     }
 }
 
+/// `:policy` and `:props` writes at an instance path shadow-write a NEW registration too (ADR-0108
+/// D11): at the cap they are refused 429 and store nothing; with room they create it; and a policy
+/// write on an existing route at the cap still succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn vq_policy_and_props_writes_at_a_new_wildcard_instance_path_are_checked() {
+    for (n, store, _d) in stores() {
+        let st = state(store, Some(2), None);
+        assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
+        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] 2nd"));
+        let pol = get(&st, "alice", "/v1/cap/7:v/policy").await;
+        assert_eq!(pol.status, StatusCode::OK, "[{n}] setup: the instance path resolves the definition's policy: {}", pol.text);
+        let r = call(&st, "PUT", "/v1/cap/7:v/policy", "alice", Some("application/json"), &[], pol.text.clone().into_bytes()).await;
+        assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] a policy shadow-write creation at the cap"));
+        let r = call(
+            &st,
+            "PUT",
+            "/v1/cap/8:v/props",
+            "alice",
+            Some("application/json"),
+            &[],
+            br#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#.to_vec(),
+        )
+        .await;
+        assert_verb_quota(&st, &r, "cap/8:v", &format!("[{n}] a props shadow-write creation at the cap"));
+        // A policy write on an existing route at the cap still succeeds.
+        let own = get(&st, "alice", "/v1/q:a1/policy").await;
+        let r = call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes()).await;
+        assert_ok(&r, &format!("[{n}] policy write on an existing route at the cap"));
+    }
+}
+
 // ---- boot deploys are exempt ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
