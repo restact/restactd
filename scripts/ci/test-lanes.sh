@@ -109,7 +109,7 @@ check_lanes() {
       k="${kv%%=*}"; p="${kv#*=}"
       case "$p" in ''|*[!0-9]*) err "bad port in LANE_PORTS: $kv"; continue ;; esac
       ports="$ports $p"
-      for q in 8080 8087 9180; do
+      for q in 8080 9180; do
         if [ "$q" -ge "$p" ] && [ "$q" -le $((p+3)) ]; then err "lane $k block $p..$((p+3)) hits reserved port $q"; fi
       done
       if [ "$((p+3))" -ge 18080 ] && [ "$p" -le 18196 ]; then err "lane $k block hits the fixed 18080-18196 mcp ports"; fi

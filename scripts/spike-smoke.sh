@@ -133,7 +133,14 @@ say "Starting host"
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
 test_host_preflight
-LOG="${TMPDIR:-/tmp}/restact-spike.log"
+# The delegation section's second host binds RESTACT_TEST_PORT+1 (or RESTACT_SPIKE_DELEG_PORT);
+# check that port now too, so a foreign holder fails the run here rather than minutes in (restact#596).
+DPORT="${RESTACT_SPIKE_DELEG_PORT:-$((RESTACT_TEST_PORT + 1))}"
+DPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_DELEG_PORT:-}" ] && DPORT_KNOB=RESTACT_SPIKE_DELEG_PORT
+test_host_kill_port "$DPORT"
+test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"
+# Temp files carry the port, so runs on different RESTACT_TEST_PORTs never share one (restact#596).
+LOG="${TMPDIR:-/tmp}/restact-spike-$RESTACT_TEST_PORT.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
 # /openapi.json alongside the live generated parts — exercised below.
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
@@ -556,7 +563,7 @@ if [ -f "$RUNNER" ]; then
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGJS="${TMPDIR:-/tmp}/restact-big.js"
+  BIGJS="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
   check_code "js oversized source -> 422"            422 -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big&kind=function&lang=text/javascript"
   check_body "js oversized source -> invalid-source" "invalid-source" -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big2&kind=function&lang=text/javascript"
@@ -643,7 +650,7 @@ if [ -f "$PYRUNNER" ]; then
   check_code_any "py deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGPY="${TMPDIR:-/tmp}/restact-big.py"
+  BIGPY="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.py"
   python3 -c "print('def invoke(i): return i  #' + 'x'*270000)" > "$BIGPY"
   check_code "py oversized source -> 422"            422 -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big&kind=function&lang=text/x-python"
   check_body "py oversized source -> invalid-source" "invalid-source" -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big2&kind=function&lang=text/x-python"
@@ -797,8 +804,8 @@ check_body "shared visible on other instance" "G" -gX POST --data-binary 'get gl
 # Review: data-plane GET applies per-property read ACL (greeting public, secret hidden).
 check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1"
 # Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
-python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big.json"
-check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big.json" "$B/v1/things/big"
+python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json"
+check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
@@ -1061,13 +1068,13 @@ check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/v1/no:such"
 # The ADR's four spike assertions (exchange, revocation, read-only, stamp). Delegation
 # needs a signing secret, which the anonymous host above does not have, so this section
 # starts a SECOND host with RESTACT_JWT_SECRET on its own port (RESTACT_SPIKE_DELEG_PORT,
-# default 8087, never :8080) and stops it by PID. Skips without openssl or python3.
+# default RESTACT_TEST_PORT+1, so one RESTACT_TEST_PORT per session keeps parallel runs apart;
+# restact#596) and stops it by PID. Skips without openssl or python3.
 echo
 say "Delegated tokens (ADR-0109)"
 if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
   echo "  (skip) delegated tokens — openssl and python3 are required"
 else
-  DPORT="${RESTACT_SPIKE_DELEG_PORT:-8087}"
   DB="http://127.0.0.1:$DPORT"
   DSECRET="spike-deleg-secret-$$-padding-to-32-bytes"
   d_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -1080,8 +1087,9 @@ else
     printf '%s.%s.%s' "$h" "$p" "$sig"
   }
   DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
-  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg.log"
+  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg-$DPORT.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
+  test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
   RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
