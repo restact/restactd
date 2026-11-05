@@ -2968,6 +2968,16 @@ impl rest_act::plugin::object::Host for HostState {
         self.read_blob(&path)
     }
 
+    fn set_bytes(&mut self, _content_type: String, _data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        // STUB (#227): the host implementation lands after the failing tests.
+        Err(ie("internal", "set-bytes: not implemented".into()))
+    }
+
+    fn set_bytes_at(&mut self, _path: String, _content_type: String, _data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        // STUB (#227): the host implementation lands after the failing tests.
+        Err(ie("internal", "set-bytes-at: not implemented".into()))
+    }
+
     fn query(
         &mut self,
         prefix: String,
