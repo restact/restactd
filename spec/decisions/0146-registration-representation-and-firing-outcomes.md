@@ -56,8 +56,8 @@ On a store shared by several nodes the row decides: a node sends every outcome, 
 and an `ok` over a stored `ok` is the only one skipped. The residual is that a late result from an older firing can
 land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that reason.
 
-**D7. The feature token.** None is advertised yet. The token `registration-outcomes` lands with the
-strict-bodies/runAt change, pending the spec PR. Until then a host that records nothing is indistinguishable from one
+**D7. The feature token.** None is advertised yet. The token `registration-outcomes`, which the events draft
+defines, lands with the strict request-body change. Until then a host that records nothing is indistinguishable from one
 that has not recorded a firing yet, so a client treats every member as optional.
 
 ## Consequences
