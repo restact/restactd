@@ -3561,6 +3561,12 @@ pub(crate) struct Prepared {
     pub(crate) principal: Principal,
 }
 
+/// The per-thread resolver pin, for the llm tests' listeners (restact#888). Re-exported rather
+/// than making `tests` itself `pub(crate)`: the ADR-0100 source scans strip only a
+/// `#[cfg(test)]` + `mod` block, so a `pub(crate) mod` would read as production code.
+#[cfg(test)]
+pub(crate) use tests::set_resolver_override;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3631,7 +3637,7 @@ mod tests {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
         RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
     }
-    fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
+    pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
     }
     fn clear_resolver_override() {
@@ -5248,7 +5254,7 @@ mod tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        crate::test_support::assert_port_released(addr);
     }
 
     enum Reply {

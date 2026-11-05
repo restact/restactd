@@ -49,6 +49,10 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   gotchas"). On pathfinder the k3d load balancer owns `:8080`; run local hosts on another port.
 - If the task needs a spec change (draft or registry via a PR to stackumi/restact, WIT, x-restact schema) or contradicts an
   accepted ADR, stop and escalate to the orchestrator — never work around the standard.
+- **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
+  when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
+  review-finding labels (`C.7a`, `fix round 1`, `SEC-H1`), and one line per dependency in a manifest. Keep the why of a
+  security check, shortened. See CONTRIBUTING.md "Comments".
 
 ## Definition of done
 

@@ -54,6 +54,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -221,6 +224,8 @@ mod secret_slot_path_tests;
 #[cfg(test)]
 mod put_create_tests;
 #[cfg(test)]
+mod cron_tests;
+#[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
@@ -241,6 +246,10 @@ mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+mod core_rules_1092_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -3654,7 +3663,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }

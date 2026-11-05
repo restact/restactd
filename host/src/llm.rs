@@ -1383,12 +1383,14 @@ mod tests {
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
-            // Bound on the address family the host's own resolver pins for "localhost", which
-            // is `::1` before `127.0.0.1` on some hosts: a listener hardcoded to `127.0.0.1:0`
-            // would see nothing and `send()` would report a bare connect failure.
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
+            // address (restact#888): two lookups of "localhost" can disagree on which of `::1` /
+            // `127.0.0.1` comes first under concurrent load, and the call then dials the family
+            // nothing listens on. Every test here calls `complete` on its own thread, after its
+            // latest `Listener::start`.
+            let server = crate::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
                 let Some(mut sock) = incoming.next() else {
                     return;
                 };
@@ -1436,6 +1438,7 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
+            crate::egress::set_resolver_override(vec![server.addr]);
             Self { server, seen }
         }
 
@@ -1468,7 +1471,7 @@ mod tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        crate::test_support::assert_port_released(addr);
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
@@ -1877,7 +1880,12 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
+        // restact#888: another thread that reaches the `audit` callsite first can
+        // cache `Interest::never` for the whole process; keep the registry in
+        // many-dispatcher mode and rebuild the cache inside the scope.
+        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             audit(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
         });
 
@@ -2497,7 +2505,7 @@ mod tests {
         );
         let exec = executor_with(listener.port(), &[]);
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
-        assert_eq!(err.code, LLM_UPSTREAM_ERROR);
+        assert_eq!(err.code, LLM_UPSTREAM_ERROR, "{err:?}");
     }
 
     // ---- (8) response bounded at the D6 cap --------------------------------

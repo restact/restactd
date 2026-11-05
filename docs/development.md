@@ -230,7 +230,7 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel, PostgreSQL and plugin end-to-end jobs, and the MCP bridge suites inside the `suites` job,
+The otel and PostgreSQL jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
@@ -266,7 +266,7 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
-| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI runs `plugins-e2e` as a job of its own). |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
@@ -278,6 +278,17 @@ under lanes is moved to another lane or given a looser wall-clock margin, never 
 
 To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
 (`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
+
+### Dependabot image bumps
+
+Every container image is pinned by tag and digest, and Dependabot bumps the pins it can read: the
+`FROM` lines of the Dockerfiles, the compose files' `image:` lines, and
+[`.github/image-pins/Dockerfile`](../.github/image-pins/Dockerfile), a never-built list of the images
+pinned only in scripts, the Makefile and workflows. The same pins are copied into those places and
+into these docs, and `check-image-pins` (in the static job) requires every copy to match a tracked
+pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
+on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
+A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
 
 ## Conventions & constraints
 
