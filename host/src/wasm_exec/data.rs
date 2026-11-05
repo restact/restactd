@@ -4325,9 +4325,9 @@ fn max_blob_bytes() -> usize {
         .unwrap_or(8 * 1024 * 1024)
 }
 
-/// The per-object size caps, applied to the candidate post-merge map (shared by
-/// `write_object_props` and the atomic-invocation buffered/commit paths).
-/// The object-size caps (keys and bytes) over the attribute map about to be stored.
+/// The object-size caps (keys and bytes) over the attribute map about to be stored: the
+/// candidate post-merge map, shared by `write_object_props` and the atomic-invocation
+/// buffered/commit paths.
 /// The host-owned provenance record (ADR-0109 D10) is excluded from BOTH counts: it is
 /// stamped after this check at every write site, so counting it here would let one write
 /// store an object whose NEXT write is refused (the stored map would already exceed the

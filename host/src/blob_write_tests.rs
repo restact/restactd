@@ -652,6 +652,7 @@ async fn sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry() {
                     } else {
                         fx.run(who, "run", &home, &format!("setbytesat {target} image/png matrix"))
                     };
+                    assert_eq!(out.len(), 1, "[{n}] {label}: one answer per command: {out:?}");
                     assert_eq!(line_code(&out[0]), want, "[{n}] {label}: the verb answers as the PUT does: {out:?}");
                     if want == "ok" {
                         assert!(fx.blob_ref(&target).is_some(), "[{n}] {label}: an allowed write is stored");
