@@ -304,11 +304,14 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
-check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest
+sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest Dependabot tracks (after a Dependabot image PR), then check
+	bash scripts/ci/check-image-pins.sh --fix
+
+check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
@@ -363,6 +366,10 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
+
+# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
+# extends the list do not conflict.
+STATIC_GATES += check-c4
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
@@ -479,6 +486,10 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 remove-test: build ## Removing an object property: a null PUT member and the verb tier remove/remove-at (Wasm, JS, Python) (authority, final, $policy, restart), both backends (ADR-0127)
 	./scripts/remove-test.sh
 
+.PHONY: attested-codes-test
+attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/408/429 keep theirs, both backends
+	./scripts/attested-codes-test.sh
+
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh
@@ -507,7 +518,7 @@ bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes) + the mcp bridge suites
+suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -671,7 +682,7 @@ c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/worksp
 	node docs-site/scripts/gen-c4.mjs --out $(C4_DSL)
 
 .PHONY: check-c4
-check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (no Docker; not in make ci)
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (Node only, no Docker; one of the static gates)
 	node docs-site/scripts/gen-c4.mjs --check
 
 .PHONY: c4-validate

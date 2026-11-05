@@ -104,7 +104,7 @@ See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
-A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). If the code is one of the reserved codes above, the host uses that code's status. Any other code becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
 
 ## Related
 

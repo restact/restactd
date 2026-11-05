@@ -1144,13 +1144,6 @@ impl Executor for ProcessExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         self.inner.object_put_blob_origin(object_path, principal, content_type, bytes, pre, origin)
     }
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        self.inner.object_get_blob(object_path, principal)
-    }
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -1174,7 +1167,7 @@ impl Executor for ProcessExecutor {
     }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         // A policy check over already-committed shared-store state, not verb
-        // execution — safe to answer in-process, exactly like `object_get_blob`.
+        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {

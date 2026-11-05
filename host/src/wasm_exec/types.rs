@@ -172,6 +172,14 @@ pub fn is_lifecycle_hook(verb: &str) -> bool {
     matches!(verb, HOOK_ON_CREATE | HOOK_ON_CHANGE | HOOK_ON_DELETE)
 }
 
+/// Is `verb` a lifecycle-hook NAME (#1092; draft §Addressing)? Every `on` + ASCII uppercase
+/// letter + anything name: legal as an action, refused as a function, tagged `lifecycle-hook`
+/// in discovery. Deliberately broader than [`is_lifecycle_hook`], which stays the three CRUD
+/// hooks the host fires (and the only ones that gain firing, owner elevation and the root gate).
+pub fn is_hook_name(verb: &str) -> bool {
+    verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -566,6 +574,9 @@ pub enum InvokeError {
     /// the host's own resolution; a verb that ran never passes it up (`invoke_core` answers it
     /// `not-found`).
     VerbNotDeployed,
+    /// A request the host refuses as malformed with the data plane's own `400 invalid-input` (a body
+    /// the secrets mount cannot take). Minted by the host in the parent only.
+    BadRequest(String),
     /// The guest returned a structured error.
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
@@ -636,6 +647,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),

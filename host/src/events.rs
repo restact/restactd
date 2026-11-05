@@ -558,7 +558,8 @@ impl Rings {
 /// loop SELECTs the row and re-injects it via [`EventBus::publish_local`], so SSE
 /// subscribers + the subscription-delivery loop on EVERY node see it.
 pub trait EventTransport: Send + Sync {
-    /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq.
+    /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq. 0 means the event was
+    /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
     fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
@@ -718,6 +719,7 @@ impl EventBus {
     /// (`delete_pre_attrs` is `#[serde(skip)]`): it is consulted by a subtree
     /// delivery's per-connection read-gate at render time (`lib.rs`), never
     /// persisted, and never reaches the wire.
+    #[cfg(test)]
     pub fn publish_delete(
         &self,
         topic: &str,
@@ -726,6 +728,25 @@ impl EventBus {
         pre_attrs: std::sync::Arc<crate::store::Attrs>,
     ) -> Event {
         self.publish_inner(topic, name, data, Some(pre_attrs), false)
+    }
+
+    /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
+    /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
+    /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
+    /// capture mode (a worker) defers to the parent's republish, so neither is an error.
+    pub fn publish_delete_checked(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+    ) -> Result<Event, ()> {
+        let capturing = self.capture.lock_safe().is_some();
+        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), false);
+        if !capturing && ev.seq == 0 && self.transport.get().is_some() {
+            return Err(());
+        }
+        Ok(ev)
     }
 
     fn publish_inner(
@@ -742,7 +763,7 @@ impl EventBus {
         // survive a worker round-trip (the capture protocol forwards only
         // `(topic, name, data)` triples) — harmless today because `object_delete`
         // always runs in the parent process (never delegated to a worker; see
-        // `process_exec.rs`'s `object_delete`), so `publish_delete` is never called
+        // `process_exec.rs`'s `object_delete`), so `publish_delete_checked` is never called
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
@@ -1022,9 +1043,87 @@ fn load_durable(store: &dyn Store) -> VecDeque<Event> {
         .unwrap_or_default()
 }
 
+/// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
+/// reserved, so a verb cannot forge a boundary. In seq order, the LAST boundary decides: an `onCreate` keeps
+/// itself and everything after it; an `onDelete` drops itself and everything before it; no boundary keeps all.
+#[cfg(test)]
+pub fn current_incarnation(events: &[Event]) -> &[Event] {
+    &events[current_incarnation_start(events)..]
+}
+
+/// The index at which the current incarnation starts (see the test-only `current_incarnation`), for a caller that owns the events and moves the tail.
+pub fn current_incarnation_start(events: &[Event]) -> usize {
+    match events.iter().rposition(|e| e.name == "onCreate" || e.name == "onDelete") {
+        Some(i) if events[i].name == "onCreate" => i,
+        Some(i) => i + 1,
+        None => 0,
+    }
+}
+
+/// Whether `events` hold a lifecycle boundary (`onCreate`/`onDelete`).
+pub fn has_incarnation_boundary(events: &[Event]) -> bool {
+    events.iter().any(|e| e.name == "onCreate" || e.name == "onDelete")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ev(seq: u64, name: &str) -> Event {
+        Event { seq, topic: "rooms/r1".into(), name: name.into(), data: "{}".into(), ..Default::default() }
+    }
+    fn seqs(evs: &[Event]) -> Vec<u64> {
+        evs.iter().map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn incarnation_no_boundary_keeps_everything() {
+        let evs = [ev(1, "note"), ev(2, "say"), ev(3, "onChange")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![1, 2, 3]);
+        assert!(current_incarnation(&[]).is_empty());
+    }
+
+    #[test]
+    fn incarnation_create_only_keeps_everything() {
+        let evs = [ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn incarnation_delete_then_create_drops_the_earlier_owner() {
+        let evs = [
+            ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note"), ev(4, "onDelete"),
+            ev(5, "onCreate"), ev(6, "onChange"),
+        ];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![5, 6]);
+    }
+
+    #[test]
+    fn incarnation_create_lands_before_the_old_delete() {
+        // The new onCreate was published before the old onDelete: the delete is the last boundary, so
+        // the new incarnation's own create is dropped with the old history (the safe side).
+        let evs = [ev(1, "onCreate"), ev(2, "onChange"), ev(3, "onCreate"), ev(4, "onDelete")];
+        assert!(seqs(current_incarnation(&evs)).is_empty());
+    }
+
+    #[test]
+    fn incarnation_delete_without_create_yet_leaves_nothing_of_the_old() {
+        let evs = [ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete")];
+        assert!(seqs(current_incarnation(&evs)).is_empty());
+        // Events published after the delete (the new object, create not yet published) survive.
+        let evs = [ev(1, "onCreate"), ev(2, "onDelete"), ev(3, "note")];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![3]);
+    }
+
+    #[test]
+    fn incarnation_two_cycles_keep_only_the_last() {
+        let evs = [
+            ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete"),
+            ev(4, "onCreate"), ev(5, "note"), ev(6, "onDelete"),
+            ev(7, "onCreate"), ev(8, "onChange"),
+        ];
+        assert_eq!(seqs(current_incarnation(&evs)), vec![7, 8]);
+    }
 
     #[test]
     fn publish_assigns_monotonic_seq_and_rings() {

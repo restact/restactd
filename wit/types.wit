@@ -1,0 +1,26 @@
+package rest-act:plugin@0.1.0;
+
+/// Types shared across the host/guest boundary.
+interface types {
+    /// Severity of a log record.
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// A structured, machine-readable error. The host maps this onto an HTTP
+    /// status + an RFC 9457 Problem Details response.
+    record invocation-error {
+        /// Stable machine code, e.g. "invalid-input", "not-found".
+        code: string,
+        /// Human-readable detail (safe to surface to callers).
+        message: string,
+    }
+
+    /// Opaque request/response payloads. Encoding (JSON by default, or a
+    /// negotiated binary form) is carried at the HTTP layer, not here.
+    type payload = list<u8>;
+}

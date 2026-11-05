@@ -276,13 +276,6 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put_blob_origin(self, object_path, principal, content_type, bytes, pre, origin)
     }
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        WasmtimeExecutor::object_get_blob(self, object_path, principal)
-    }
     fn object_get_blob_checked(
         &self,
         object_path: &str,

@@ -173,7 +173,7 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     assert!((200..300).contains(&host.put(&obj, r#"{"k":"v"}"#)), "PUT {obj}");
     assert_eq!(host.get(&obj), 200, "GET {obj}");
     let inv = format!("/v1/c7bdef/{SENTINEL}:touch");
-    assert_eq!(host.post(&inv, ""), 200, "POST {inv}");
+    assert_eq!(host.post(&inv, ""), 503, "POST {inv}: the unreadable shared scope fails the commit");
 
     let persist_marker = "object-data persist skipped for '@shared/c7bdef/";
     let stderr = stderr_when(&host, |t| {
