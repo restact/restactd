@@ -26,18 +26,19 @@
 //! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
 //! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
 //! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
-//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
-//! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
+//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`], …).
+//! Everything else stays crate-private and may churn (0.x).
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+
+pub(crate) use executors::Executor;
 
 mod admin;
 mod admin_reown;
@@ -149,6 +150,7 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+#[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
@@ -674,6 +676,25 @@ pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
 }
 
+/// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
+/// wording a composing guest sees.
+fn route_error(e: wasm_exec::InvokeError) -> InvocationError {
+    let (_, code, message) = http_util::invoke_error_parts(e);
+    InvocationError { code, message }
+}
+
+/// The data plane's `invalid-input` for a path no client can address.
+fn check_addressable(path: &str) -> Result<(), InvocationError> {
+    if is_addressable_object_path(path) {
+        Ok(())
+    } else {
+        Err(InvocationError {
+            code: "invalid-input".into(),
+            message: "object path is empty or uses the reserved '@' namespace".into(),
+        })
+    }
+}
+
 impl RouteExecutor {
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
@@ -690,10 +711,11 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
-    ) -> Result<bool, wasm_exec::InvokeError> {
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None)
+        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -703,7 +725,7 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
     ) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
-        self.inner.object_get_blob_checked(path, principal).map_err(wasm_exec::invoke_error_to_ie)
+        self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
@@ -715,8 +737,9 @@ impl RouteExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes, None)
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
+        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -734,14 +757,15 @@ impl RouteExecutor {
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
+    /// The route takes no leading slash (`"things/x:verb"`).
     pub fn invoke(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> Result<Vec<u8>, wasm_exec::InvokeError> {
-        self.inner.invoke(route, required, principal, input)
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
