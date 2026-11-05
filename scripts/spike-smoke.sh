@@ -229,6 +229,33 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 # is honored exactly as a fresh deploy.
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# restactd#577: the registration routes (ADR-0045) take Allow from one list: OPTIONS answers 204, a
+# method-mismatch 405 carries the same string, and HEAD behaves as GET (200 empty / 404).
+_REGJ='Content-Type: application/json'
+check_code "reg topic PUT (setup for #577)" 201 -X PUT -H "$_REGJ" --data '{"v":1}' "$B/v1/reg577topic"
+_SCHED="$(curl -gs -X POST -H "$_REGJ" --data '{"target":"text:wc","intervalSeconds":3600}' "$B/v1/schedules")"
+_SCHED_ID="$(printf '%s' "$_SCHED" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+_SUB="$(curl -gs -X POST -H "$_REGJ" --data '{"topic":"reg577topic","target":"text:wc"}' "$B/v1/subscriptions")"
+_SUB_ID="$(printf '%s' "$_SUB" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$_SCHED_ID" ] && ok "#577 setup: schedule registered ($_SCHED_ID)" || bad "#577 setup: schedule not registered: $_SCHED"
+[ -n "$_SUB_ID" ] && ok "#577 setup: subscription registered ($_SUB_ID)" || bad "#577 setup: subscription not registered: $_SUB"
+for _R in "schedules::$_SCHED_ID" "subscriptions::$_SUB_ID"; do
+  _KIND="${_R%%::*}"; _RID="${_R##*::}"
+  for _P in "/v1/$_KIND" "/v1/$_KIND/$_RID"; do
+    check_code "#577 OPTIONS $_P -> 204" 204 -X OPTIONS "$B$_P"
+    _AO="$(_allow_of -X OPTIONS "$B$_P")"
+    for _M in PUT PATCH; do
+      _A4="$(_allow_of -X $_M --data-binary x "$B$_P")"
+      check_code "#577 $_M $_P -> 405" 405 -X $_M --data-binary x "$B$_P"
+      if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#577 $_M $_P 405 Allow matches OPTIONS ($_AO)"; else bad "#577 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
+    done
+    # axum's own 405 (also what OPTIONS gets today) omits OPTIONS, so this keeps the equality above from passing vacuously.
+    case "$_AO" in *HEAD*OPTIONS*|*OPTIONS*HEAD*) ok "#577 $_P Allow lists HEAD and OPTIONS ($_AO)";; *) bad "#577 $_P Allow lacks HEAD/OPTIONS ('$_AO')";; esac
+  done
+  check_code "#577 HEAD /v1/$_KIND -> 200" 200 -I "$B/v1/$_KIND"
+  check_code "#577 HEAD /v1/$_KIND/<owned id> -> 200" 200 -I "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<missing id> -> 404" 404 -I "$B/v1/$_KIND/no-such-id-577"
+done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
 check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus&$WALL"
