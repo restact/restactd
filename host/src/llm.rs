@@ -1364,46 +1364,34 @@ mod tests {
         }
     }
 
-    // ---- a tiny loopback stub (mirrors egress.rs's own `Listener`, kept
-    // minimal since this module cannot reach that one's test-private items)
+    // ---- a tiny loopback stub (its own handler: egress.rs's `Listener` is test-private
+    // there, and this one reads until `Content-Length` is satisfied)
 
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct Listener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         seen: Arc<Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect (restact#1033).
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
-        _keep_bound: std::net::TcpListener,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
-            use std::net::ToSocketAddrs as _;
-            // Bind on the same address family the host's own resolver will pin
-            // for "localhost" — which is `::1` before `127.0.0.1` on some
-            // hosts. A listener hardcoded to `127.0.0.1:0` then connects
-            // nothing there and `send()` reports a bare connect failure; this
-            // mirrors `egress.rs`'s own `Listener::build`.
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
+            // Bound on the address family the host's own resolver pins for "localhost", which
+            // is `::1` before `127.0.0.1` on some hosts: a listener hardcoded to `127.0.0.1:0`
+            // would see nothing and `send()` would report a bare connect failure.
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
                 // A single `read()` can return only the headers when ureq
                 // writes the headers and body as two separate syscalls — a
                 // real race under loopback, not a hypothetical: it flaked a
@@ -1448,13 +1436,7 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
-            Self {
-                addr,
-                seen,
-                handle: Some(handle),
-                stop,
-                _keep_bound: keep_bound,
-            }
+            Self { server, seen }
         }
 
         fn port(&self) -> u16 {
@@ -1463,18 +1445,6 @@ mod tests {
 
         fn requests(&self) -> Vec<String> {
             self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        }
-    }
-
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
-            // then connect (the port is still ours via `_keep_bound`).
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
         }
     }
 
