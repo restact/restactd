@@ -1364,11 +1364,12 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         // narrowing makes the racing write drop rather than land.
                         // An unresolvable policy is a store fault, not a narrowing: failing
                         // visibly commits nothing, where a silent drop would hide the corruption.
-                        ctx.require_existing_resolved(&d.object_path, &fresh, false)?;
+                        let stored = (!fresh.is_empty()).then(|| ctx.effective_object_policy(&d.object_path, &fresh));
+                        if let Some(s) = &stored {
+                            s.require_resolved()?;
+                        }
                         let object_vetoed = fresh.contains_key("$owner")
-                            && !ctx
-                                .effective_object_policy(&d.object_path, &fresh)
-                                .allows_write(principal);
+                            && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
                         let acl_vetoed = match &prop {
                             Some((p, _, _)) if p.scope != PropScope::Shared => {
                                 let acl_owner = data::acl_owner_of(
@@ -1728,8 +1729,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                if let Err(e) = ctx
-                    .check_creation_gate(op, &merged, principal, incoming.contains_key("$policy"))
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, principal, &authz)
+                    .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
+                    // An unresolvable policy is a store fault, answered before the grant rules in the
+                    // JSON core's order and returned as such rather than as a discarded write.
+                    .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
                     .and_then(|()| {
                         data::check_object_write(
                             &ctx.registry,
@@ -1768,6 +1772,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     }
                     if matches!(&e, InvokeError::Quota(_)) {
                         log_object_cap_discard(&format!("creating {}", p.key));
+                        return Err(e);
+                    }
+                    if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
                     // ADR-0100 D10 (2026-09-24, P-1, round-1 fix

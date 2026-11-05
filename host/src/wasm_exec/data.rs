@@ -2830,30 +2830,22 @@ impl ExecCtx {
     /// A stored object whose governing policy cannot be resolved is a store fault for every
     /// caller, readers and non-readers alike, so it is answered before the hidden or forbidden
     /// rule. Only instance-scope writes reach it: shared state writes no object.
-    fn bound_policy_resolved(
+    fn bound_policy<'a>(
         &self,
         object_path: &str,
-        instance_attrs: &crate::store::Attrs,
+        instance_attrs: &'a crate::store::Attrs,
         pending_create: bool,
-    ) -> Result<(), Deny> {
-        match self.require_existing_resolved(object_path, instance_attrs, pending_create) {
-            Err(InvokeError::Unavailable(detail)) => Err(Deny::Refused { code: "unavailable".to_string(), detail }),
-            _ => Ok(()),
+    ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
+        let stored = !pending_create && !instance_attrs.is_empty();
+        let eff = (stored || instance_attrs.contains_key("$owner"))
+            .then(|| self.effective_object_policy(object_path, instance_attrs));
+        if let (true, Some(e)) = (stored, &eff) {
+            e.require_resolved().map_err(|err| match err {
+                InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
+                other => Deny::Forbidden(other.to_string()),
+            })?;
         }
-    }
-
-    /// `Unavailable` when the object stored at `path` (`attrs`, non-empty and not a creation
-    /// still being staged) has a governing policy that cannot be resolved.
-    pub(crate) fn require_existing_resolved(
-        &self,
-        path: &str,
-        attrs: &crate::store::Attrs,
-        pending_create: bool,
-    ) -> std::result::Result<(), InvokeError> {
-        if pending_create || attrs.is_empty() {
-            return Ok(());
-        }
-        self.effective_object_policy(path, attrs).require_resolved()
+        Ok(eff)
     }
 
     /// Creation admission for a bound write, decided AT THE CALL so the guest sees the
@@ -2973,10 +2965,7 @@ impl ExecCtx {
                     decl_owner
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                    self.bound_policy_resolved(object_path, instance_attrs, pending_create)?;
-                    let eff = instance_attrs
-                        .contains_key("$owner")
-                        .then(|| self.effective_object_policy(object_path, instance_attrs));
+                    let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
                     if !data_member_object_grant(
                         instance_attrs,
                         eff.as_ref(),
@@ -3016,10 +3005,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                self.bound_policy_resolved(object_path, instance_attrs, pending_create)?;
-                let eff = instance_attrs
-                    .contains_key("$owner")
-                    .then(|| self.effective_object_policy(object_path, instance_attrs));
+                let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
                 let write_allowed =
                     data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
