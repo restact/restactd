@@ -30001,6 +30001,17 @@ async fn adv_verb_read_gate(st: Arc<AppState>, t: &str) {
     assert_eq!(w, None);
     let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&bob), &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "a caller holding verb read is told");
+
+    // Manage without read: the verb's owner whose own read list excludes them is still told.
+    adv_put_obj(&st, &format!("{t}vg2"), &alice, r#"{"a":"1"}"#).await;
+    let route2 = format!("{t}vg2:get");
+    let w = adv_deploy_ok(&st, &format!("verb={route2}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "control: the owner is told");
+    adv_put_policy(&st, &route2, Some(&alice), r#"{"read":["sub:carol"]}"#).await;
+    let (s, _) = get_as(&st, &format!("/v1/{route2}/policy"), &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "control: the owner no longer holds verb read");
+    let w = adv_deploy_ok(&st, &format!("verb={route2}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "manage without read is told");
 }
 
 macro_rules! adv_case {
@@ -30127,7 +30138,15 @@ async fn accessor_advisory_store_fault_is_silent() {
 
     // A fault on the anchor above a readable C is silent too.
     fs.heal();
-    adv_put_obj(&st, "ws/mid", &alice, r#"{"a":"1"}"#).await;
+    // C carries its own unmarked policy, so its gate needs no ancestor walk and only the anchor
+    // read itself can trip on the fault.
+    adv_put_obj(
+        &st,
+        "ws/mid",
+        &alice,
+        r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
     let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:get&kind=function", a, &demo).await;
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: the walk past C works unfaulted");
     fs.fail_get_attrs("ws");
