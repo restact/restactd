@@ -427,6 +427,7 @@ pub(crate) fn is_worker() -> bool {
 ///
 /// Held for the lifetime of the worker's request handling; dropping it exits
 /// the span.
+#[doc(hidden)]
 pub struct WorkerRootGuard {
     #[cfg(feature = "otel")]
     _entered: Option<tracing::span::EnteredSpan>,
@@ -434,6 +435,7 @@ pub struct WorkerRootGuard {
     _noop: (),
 }
 
+#[doc(hidden)]
 pub fn enter_worker_root() -> WorkerRootGuard {
     #[cfg(feature = "otel")]
     {
