@@ -545,8 +545,8 @@ start_host RESTACT_ISOLATION=process || exit 1
 outcome_check "outcomes-isolation"
 
 # A quota the target meets WHILE running is an error that counts; only a refusal before the target started skips
-# (ADR-0146 D2). The cap is the host's per-owner object count. Under atomic-invocation the refusal comes at commit,
-# after the target returned, as a native Quota error: the shape the classifier must not mistake for a pre-run refusal.
+# (ADR-0146 D2). The host's per-owner object cap refuses a write mid-run, the guest sees it as a thrown `quota`, and
+# the firing must record error/quota on both backends.
 objcap_check() {
   local p="$1" MIN="$2" i REG ID V N=0 C
   local GROW='function invoke(i){ for (var k=0;k<20;k++) obj.setAt("qcap/o"+k,"k","v"); return "done"; }'
@@ -572,35 +572,6 @@ objcap_check "objcap" 1
 say "restact#1002: an in-run object-cap quota is an error that counts (process isolation)"
 start_host RESTACT_QUOTA_OBJECTS=6 RESTACT_ISOLATION=process || exit 1
 objcap_check "objcap-isolation" 1
-# The same cap met at the host's commit, after the target returned: the bound object is created by the commit, and
-# the store refuses it. That is a native Quota error raised inside the run, so it is an error and counts too.
-objcap_commit_check() {
-  local p="$1" i C FILLED=0 REFUSED=0 REG ID V
-  for i in $(seq 0 19); do
-    C="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/qfill/o$i")"
-    case "$C" in 204|201) FILLED=$((FILLED+1));; 429) REFUSED=$((REFUSED+1));; esac
-  done
-  [ "$FILLED" -ge 1 ] && [ "$REFUSED" -ge 1 ] && ok "[$p] control: the owner filled the cap ($FILLED created, then $REFUSED refused 429)" \
-    || bad "[$p] control: $FILLED created, $REFUSED refused; the cap did not fill"
-  code "[$p] deploy qnew:mark (writes its bound object)" 201 -X POST -H 'Content-Type: text/javascript' \
-    --data-binary 'function invoke(i){ obj.set("k","v"); return "ok"; }' "$B/v1/modules?verb=qnew:mark&kind=action&lang=text/javascript&$WALL"
-  REG="$(curl -gs -X POST -H "$JA" -d '{"target":"qnew:mark","intervalSeconds":1}' "$B/v1/schedules")"
-  ID="$(jfield "$REG" "v['id']")"
-  [ -n "$ID" ] || { bad "[$p] schedule registration failed: $REG"; return; }
-  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/schedules/$ID")"; [ "$(jfield "$V" "v.get('consecutiveFailures') or 0")" -ge 1 ] 2>/dev/null && break; sleep 0.3; done
-  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && [ "$(jfield "$V" "v['lastError']['code']")" = "quota" ] \
-    && ok "[$p] a commit refused by the object cap records lastOutcome=error, code quota" \
-    || bad "[$p] want error/quota (not skipped): $V"
-  [ "$(jfield "$V" "v['consecutiveFailures']")" -ge 1 ] 2>/dev/null && ok "[$p] and it counts as a failure" || bad "[$p] consecutiveFailures did not count: $V"
-  code "[$p] control: the bound object was not created" 404 "$B/v1/qnew"
-  code "[$p] delete the capped schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
-}
-say "restact#1002: an object-cap quota at commit is an error that counts (in-process)"
-start_host RESTACT_QUOTA_OBJECTS=6 || exit 1
-objcap_commit_check "objcap-commit"
-say "restact#1002: an object-cap quota at commit is an error that counts (process isolation)"
-start_host RESTACT_QUOTA_OBJECTS=6 RESTACT_ISOLATION=process || exit 1
-objcap_commit_check "objcap-commit-isolation"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

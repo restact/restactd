@@ -3465,6 +3465,20 @@ mod tests {
         );
     }
 
+    /// The parent-side root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
+    #[test]
+    fn the_process_parent_root_quota_gate_marks_its_refusal_pre_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(None, Some(0));
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a zero calls cap refuses before dispatch");
+        assert!(matches!(&err, InvokeError::Quota(h) if h.pre_run), "got {err:?}");
+    }
+
     // ---- restact#1014: the response type is the ran definition's, carried back by the worker ----
 
     /// Run `pe.invoke` for the request root inside a request context and return what it recorded.
