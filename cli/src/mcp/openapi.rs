@@ -548,7 +548,12 @@ async fn fetch_and_parse_as(
     bearer: Option<&str>,
     timeout: std::time::Duration,
 ) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = restact::host::http_client_for(Some(url), timeout)?;
+    // A request carrying the bearer follows no redirect.
+    let client = if bearer.is_some() {
+        restact::host::http_client_no_redirect(Some(url), timeout)?
+    } else {
+        restact::host::http_client_for(Some(url), timeout)?
+    };
     let mut request = client.get(url);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);

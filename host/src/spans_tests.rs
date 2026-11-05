@@ -3160,14 +3160,10 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
 
     let (layer, _guard) = install_capture();
     let t0 = crate::store::now_unix();
-    // A bare `#[tokio::test]` body enters no
-    // span of its own, so a mutation that dropped `parent: None` from
-    // `schedule_fire_span()` (letting it inherit ambient-current instead)
-    // had NOTHING to inherit and stayed undetected. Enter a real,
-    // CAPTURABLE span first — the same `restact.test_probe` target/pattern
-    // `spawn_blocking_carries_the_calling_span_into_the_blocking_closure`
-    // above uses, held across the `.await` on the same `current_thread`
-    // guarantee documented there — so that mutation becomes observable.
+    // The pool runs the firing in its own task, so it inherits no ambient span whatever the
+    // facade does; the facade itself is pinned by
+    // `firing_spans_have_no_parent_inside_an_entered_ambient_span` below. This keeps the
+    // end-to-end shape: one root span per tick, with an ambient span entered around the sweep.
     let ambient = tracing::info_span!(target: "restact.test_probe", "schedule_fire_ambient_probe");
     let ambient_id = ambient.id().expect("span id");
     let fired = {
@@ -3175,6 +3171,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
         crate::registrations::fire_due_schedules(&st, t0 + 10).await
     };
     assert_eq!(fired, 1, "expected exactly one due schedule to fire");
+    st.regs.firings_idle().await;
 
     let fires = layer.spans_named("restact.schedule.fire");
     assert_eq!(fires.len(), 1, "one root restact.schedule.fire span per tick; captured: {:?}", layer.spans());
@@ -3185,6 +3182,22 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
         ambient_id.into_u64(),
         fires[0].parent
     );
+}
+
+/// The facade mints both firing spans as ROOTS: inside an entered ambient span neither has a
+/// parent (a recording layer sees the parent at `on_new_span`).
+#[test]
+fn firing_spans_have_no_parent_inside_an_entered_ambient_span() {
+    let (layer, _guard) = install_capture();
+    let ambient = tracing::info_span!(target: "restact.test_probe", "firing_ambient_probe");
+    let _entered = ambient.enter();
+    let _sched = crate::telemetry::facade::schedule_fire_span();
+    let _sub = crate::telemetry::facade::subscription_deliver_span();
+    for name in ["restact.schedule.fire", "restact.subscription.deliver"] {
+        let spans = layer.spans_named(name);
+        assert_eq!(spans.len(), 1, "{name} was not recorded; captured: {:?}", layer.spans());
+        assert_eq!(spans[0].parent, None, "{name} inherited the ambient span");
+    }
 }
 
 /// Subscription delivery (`deliver_event` ->
@@ -3217,14 +3230,8 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         data: "{}".to_string(),
         ..Default::default()
     };
-    // The SAME defect the schedule_fire_span pin above fixed — a bare
-    // `#[tokio::test]` body enters no span
-    // of its own, so a mutation that dropped `parent: None` from
-    // `subscription_deliver_span()` had NOTHING to inherit and stayed
-    // undetected. Enter a real, CAPTURABLE span first (the same
-    // `restact.test_probe` pattern `schedule_fire_span_is_a_root_span_per_
-    // tick` above uses), held across the `.await`, so that mutation becomes
-    // observable.
+    // As above: the pool task inherits no ambient span, and the facade is pinned by
+    // `firing_spans_have_no_parent_inside_an_entered_ambient_span`.
     let ambient =
         tracing::info_span!(target: "restact.test_probe", "subscription_deliver_ambient_probe");
     let ambient_id = ambient.id().expect("span id");
@@ -3233,6 +3240,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         crate::registrations::deliver_event(&st, &ev).await
     };
     assert_eq!(fired, 1, "expected exactly one matching subscription to fire");
+    st.regs.firings_idle().await;
 
     let delivers = layer.spans_named("restact.subscription.deliver");
     assert_eq!(

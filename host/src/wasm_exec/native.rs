@@ -212,15 +212,9 @@ impl NativeCtx {
                 &self.inner.principal,
             )
             .map_err(|e| match e {
-                crate::PageTokenError::Refused => InvocationError {
-                    code: "invalid-input".into(),
-                    message: e.to_string(),
-                },
-                crate::PageTokenError::StoreUnavailable => InvocationError {
-                    code: "unavailable".into(),
-                    message: e.to_string(),
-                },
-                _ => InvocationError { code: "internal".into(), message: e.to_string() },
+                crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+                crate::PageTokenError::StoreUnavailable => ie("unavailable", e.to_string()),
+                _ => ie("internal", e.to_string()),
             })
     }
 

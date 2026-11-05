@@ -118,7 +118,7 @@ guards its descendants. C5 applies only when none holds one.
 | B1 | Unbound `/:verb` | resolves at the root only; `verb-not-deployed` when the root has none, even if `a:verb` exists |
 | B2 | Bound literal `a/b:verb` | the walk `a/b`, `a`, root |
 | B3 | Entity `counters/{id}:incr` | resolves for every `counters/<x>`, stored or not, readable or not, so the code says nothing about instances |
-| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (draft §Object Binding) |
+| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (Objects draft §Object Binding) |
 | P1 | Execute denied | `401` / `403` (H7, C7) |
 | P2 | `read` denied on `code`/`meta`, execute allowed | the verb runs |
 | P3 | Bound to an object the caller may not read | resolution ignores objects; the verb runs or is refused by execute policy, and its reads of that object answer `not-found` |

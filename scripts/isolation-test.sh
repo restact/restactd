@@ -54,6 +54,15 @@ body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma
 code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/v1/docs:summarize"
 
+say "Hook names (#1092): the kind rule holds under process isolation"
+code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk1092:onFoo&kind=action&$WALL"
+code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:online&kind=function&$WALL"
+body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/hk1092:online"
+# ?input= reaches a function in the worker (query-input is a core token).
+body "?input= feeds a function in the worker" "3" -X GET "$B/v1/hk1092:online?input=alpha%20beta%20gamma"
+
 say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
 code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/v1/modules?verb=ops/{id}:probe&kind=action&$WALL"
