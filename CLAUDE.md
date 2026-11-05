@@ -2,8 +2,9 @@
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
-The specification (draft, concepts, presentation verbs, registries) is the separate repo
-stackumi/restact (named restact-specs until 2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
+The specification (the core draft, four extension drafts (Objects, Events, Delegation, Connectors), the
+Presentation draft, concepts, registries) is the separate repo stackumi/restact (named restact-specs until
+2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
 agent files write it as `restact-specs/<file>`.
 
@@ -161,6 +162,7 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
+- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
 - **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
   configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
   restactd is reachable solely through a proxy that removes the client's copy of every one of those

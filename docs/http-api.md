@@ -236,7 +236,7 @@ PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`tex
 index, and path order is byte order, the same as on the in-memory and file stores.
 
 The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
-`key=value` is `400 invalid-filter`); `GET /v1` itself
+`key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
 `verb-object-query`), or by composing a native query verb the platform exposes (e.g.
@@ -585,7 +585,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | oversized module or input |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
-| `429` | quota / rate / fuel budget exhausted |
+| `429` | quota / rate / fuel budget exhausted, or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
 | `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
