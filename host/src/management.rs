@@ -749,7 +749,7 @@ async fn upload_module_inner(
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "module-too-large",
+            "payload-too-large",
             format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
             &p.verb,
         );

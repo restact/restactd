@@ -2608,7 +2608,33 @@ pub(crate) fn build_router_rooted(
         .layer(axum::extract::DefaultBodyLimit::max(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
+        // axum's body-limit rejection is a bare text 413; answer it as the problem document every
+        // other request-size refusal is.
+        .layer(axum::middleware::from_fn(body_limit_problem_middleware))
         .with_state(state)
+}
+
+fn body_too_large_problem() -> Response {
+    problem(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload-too-large",
+        "request body is over the size limit".into(),
+        "",
+    )
+}
+
+/// Rewrites a 413 that is not already a problem document (axum's `DefaultBodyLimit` rejection).
+async fn body_limit_problem_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    let is_problem = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/problem+json"));
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem {
+        return body_too_large_problem();
+    }
+    resp
 }
 
 tokio::task_local! {
@@ -2826,12 +2852,7 @@ fn custom_route_handler(
                     .await
                 {
                     Ok(b) => b,
-                    Err(_) => {
-                        return Response::builder()
-                            .status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .body(Body::from("request body too large"))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
+                    Err(_) => return body_too_large_problem(),
                 };
                 let headers: Vec<(String, String)> = parts
                     .headers
