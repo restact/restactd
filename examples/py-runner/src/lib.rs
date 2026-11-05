@@ -126,7 +126,7 @@ fn os_policy() -> OsPolicy {
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below). Byte-for-byte identical to the JS runner.
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -1055,11 +1055,11 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
             FRAME_RUN => run(script, input),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }

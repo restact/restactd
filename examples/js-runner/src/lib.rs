@@ -61,7 +61,7 @@ fn err(code: &str, message: impl Into<String>) -> InvocationError {
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below).
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -123,7 +123,7 @@ const BACKSTOP_EXIT: i32 = 97;
 /// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
 /// a host with no fuel still needs its own wall-clock bound.
 fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
-    let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
+    let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
     rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
@@ -753,12 +753,12 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
 fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
     let (rt, tripped) = new_runtime(max_ticks)?;
-    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
 
     let result = ctx.with(|ctx| {
-        install_globals(&ctx).map_err(|e| err("script-runtime", e.to_string()))?;
+        install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
         // Defining `invoke` does not execute it; only the script's top level runs.
         ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
         let invoke: Function = ctx
@@ -791,7 +791,7 @@ fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<
 /// the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS)?;
-    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
         Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
@@ -801,11 +801,11 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
             FRAME_RUN => run(script, input),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }
