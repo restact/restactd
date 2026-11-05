@@ -19,8 +19,8 @@ package rest-act:plugin@0.1.0;
 /// reachable; there is no composition and no ambient authority. This is the
 /// whole host surface for a deny-by-default verb.
 ///
-/// Further capabilities are separate, individually gated interfaces, so a
-/// verb's world stays an exact, auditable capability manifest.
+/// Further capabilities are separate interfaces, each with its own feature
+/// token, so a verb's world stays an exact, auditable capability manifest.
 world plugin {
     use types.{payload, invocation-error};
 
@@ -35,7 +35,7 @@ world plugin {
 /// The composition-enabled contract: `plugin` plus the gated `compose` import.
 /// A verb built against this world is, by construction, declaring that it
 /// composes other verbs; a host that does not support composition MUST refuse
-/// to deploy it (501 unsupported-feature). A host that does support composition
+/// to deploy it. A host that does support composition
 /// still enforces the declared call graph, shared budget, bounds, and
 /// attenuation at runtime (core draft §Composition).
 world plugin-compose {

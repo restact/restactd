@@ -2,8 +2,8 @@
 status: proposed
 amends: [115]
 summary: >-
-  An extension may narrow the core freely and relax it only at the eight extension points (E1, E2, E4 to E7, E9, E10) the
-  core lists, and only while its token is advertised. Its requirements bind servers that advertise its
+  An extension may narrow the core freely and relax it only at the eight extension points (E1, E2,
+  E4 to E7, E9, E10) the core lists, and only while its token is advertised. Its requirements bind servers that advertise its
   tokens and every server that offers a feature or mechanism it defines. Two named rules also bind a
   server that implements a feature without advertising it. No feature token.
 ---
@@ -46,11 +46,13 @@ under the old rule would make the extensions non-conforming.
    extension MAY add requirements for that server, including refusals of requests the core defines.
 2. **It relaxes the core only at an extension point.** The core lists eight: E1 an operator act that
    reassigns an owner; E2 invocations the server starts with no request caller, under the registrant's
-   subject alone; E4 withdrawing a
-   runs-as-owner opt-in by an E1 act; E5 a meaning for a `null` member of a `PUT`; E6 the policy for an
-   object with no `$policy` of its own; E7 serving a data-plane method other than by reading or writing
-   stored data; E9 an `identity` value other than the runs-as-caller
-   principal; E10 a path deeper than a verb property. E3 and E8 are retired and not reused, so the numbers keep their gaps. The list is closed. A new point is a change to the
+   subject alone; E4 withdrawing a runs-as-owner opt-in by an E1 act; E5 a meaning for a `null` member
+   of a `PUT`; E6 the policy for an object with no `$policy` of its own; E7 serving a data-plane method
+   other than by reading or writing stored data; E9 an `identity` value other than the runs-as-caller
+   principal; E10 a path deeper than a verb property. E3 (credential bounds) and E8 (coupling the verb
+   and data planes) are retired and not reused, so the numbers keep their gaps: tightening a credential
+   is narrowing, which Decision 1 already allows, and the core lets any server couple the planes. The
+   list is closed. A new point is a change to the
    core, which needs a maintainer's approval like any change to the standard. An extension relaxes at a
    point only while its token is advertised.
 3. **Whom an extension binds.** Its requirements on a mechanism one of its tokens covers bind a server

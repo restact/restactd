@@ -3048,8 +3048,9 @@ pub mod rest_act {
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
             #[allow(unused_unsafe, clippy::all)]
             /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
-            /// Returns the callee's output payload, or an `invocation-error` carrying
-            /// one of the draft's error codes.
+            /// Returns the callee's output payload, or an `invocation-error`: the
+            /// callee's own error, passed up, or one the host raises for the call itself
+            /// (a limit, a refused or undeclared edge, a missing route).
             pub fn invoke(verb: &str, input: &[u8]) -> Result<Payload, InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

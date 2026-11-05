@@ -194,7 +194,10 @@ does not consume them.
 
 ## Amendment (2026-11-05, stackumi/restact#64): where the read-set requirement lives
 
-The spec split moved the `Restact-Read-Set` and `Restact-Read-Set-Coarse` requirements out of the core
-draft. The events draft defines them in "The read set of an invocation" and binds them to the
-`targeted-invalidation` token. A server that does not advertise it emits neither header. The presentation
-draft only reserves the two header names and repeats that rule. The reference host's behavior is unchanged.
+The spec split moved the read-set requirements to the events draft, whose "The read set of an
+invocation" defines `Restact-Read-Set` and `Restact-Read-Set-Coarse` for a server that advertises
+`targeted-invalidation`. The core draft's "Extension specifications" section keeps the two names
+reserved and says a server MUST NOT emit either unless it advertises that token, which binds even a
+server that implements the feature without advertising it. The reference host emitted the headers with
+eventing off, when it withholds the token; restactd#1100 gates the emission on the same predicate as
+the advertisement.
