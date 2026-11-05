@@ -284,7 +284,9 @@ Content-Type: application/wasm        (or another advertised source language)
 
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
-1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.) Absent or empty
+1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.)
+
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default); `produces` is at most 256 bytes. Over a bound is `400 invalid-input` (`calls entry exceeds N bytes (got M)`, `calls lists more than 256 entries (got M)`, `produces exceeds 256 bytes (got M)`), never truncated, and nothing is deployed. Absent or empty
 → none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
 `/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
