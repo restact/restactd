@@ -172,6 +172,14 @@ pub fn is_lifecycle_hook(verb: &str) -> bool {
     matches!(verb, HOOK_ON_CREATE | HOOK_ON_CHANGE | HOOK_ON_DELETE)
 }
 
+/// Is `verb` a lifecycle-hook NAME (#1092; draft §Addressing)? Every `on` + ASCII uppercase
+/// letter + anything name: legal as an action, refused as a function, tagged `lifecycle-hook`
+/// in discovery. Deliberately broader than [`is_lifecycle_hook`], which stays the three CRUD
+/// hooks the host fires (and the only ones that gain firing, owner elevation and the root gate).
+pub fn is_hook_name(verb: &str) -> bool {
+    verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {

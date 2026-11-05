@@ -4049,6 +4049,12 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
         e.to_string(),
     ));
+    store_fault_answer(op, e)
+}
+
+/// The caller-facing half of [`store_fault`]: the fixed `503` message, with no log record. A commit
+/// that logs its own record (restact#947) uses this.
+pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     let what = if op == "read" { "read" } else { "written" };
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
