@@ -158,36 +158,36 @@ fn a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_
 }
 
 /// (b) A child deployed with a far larger wall (60 s) than the root (800 ms) is still cut at the
-/// root's deadline; the child would sleep 20 s.
+/// root's deadline; the child would sleep 8 s.
 #[test]
 fn a_child_with_a_larger_wall_is_cut_at_the_root_deadline() {
-    let out = run_tree("larger child wall", vec![("wl:r", 800, 300, Some("wl:big")), ("wl:big", 60_000, 20_000, None)]);
+    let out = run_tree("larger child wall", vec![("wl:r", 800, 300, Some("wl:big")), ("wl:big", 60_000, 8_000, None)]);
     for (name, r, took) in out {
         assert!(is_timeout(&r), "{name}: want a timeout at the root's wall, got {r:?} after {took:?}");
-        assert!(took < MARGIN, "{name}: the child ran past the root deadline ({took:?}; it sleeps 20 s)");
+        assert!(took < MARGIN, "{name}: the child ran past the root deadline ({took:?}; it sleeps 8 s)");
     }
 }
 
 /// (c) A child whose own wall (400 ms) is below the time left in the tree (20 s) times out at its
-/// own wall; it would sleep 10 s.
+/// own wall; it would sleep 8 s.
 #[test]
 fn a_child_with_a_smaller_wall_still_times_out_at_its_own_wall() {
-    let out = run_tree("smaller child wall", vec![("wl:r", 20_000, 0, Some("wl:short")), ("wl:short", 400, 10_000, None)]);
+    let out = run_tree("smaller child wall", vec![("wl:r", 20_000, 0, Some("wl:short")), ("wl:short", 400, 8_000, None)]);
     for (name, r, took) in out {
         assert!(is_timeout(&r), "{name}: want the child's timeout, got {r:?} after {took:?}");
         assert!(took >= Duration::from_millis(250), "{name}: timed out before the child's own wall ({took:?})");
-        assert!(took < MARGIN, "{name}: the child's own 400 ms wall did not apply ({took:?}; it sleeps 10 s)");
+        assert!(took < MARGIN, "{name}: the child's own 400 ms wall did not apply ({took:?}; it sleeps 8 s)");
     }
 }
 
 /// (d) A frame that would start after the tree deadline does not run: the root's wait is cut at its
-/// 500 ms wall, then it composes a child that would sleep 10 s. (The "no fuel charged" half of the
+/// 500 ms wall, then it composes a child that would sleep 8 s. (The "no fuel charged" half of the
 /// rule is not observable here; elapsed time is the proxy.)
 #[test]
 fn a_frame_starting_after_the_tree_deadline_does_not_run() {
-    let out = run_tree("late child", vec![("wl:r", 500, 2_000, Some("wl:late")), ("wl:late", 60_000, 10_000, None)]);
+    let out = run_tree("late child", vec![("wl:r", 500, 2_000, Some("wl:late")), ("wl:late", 60_000, 8_000, None)]);
     for (name, r, took) in out {
         assert!(is_timeout(&r), "{name}: want a timeout, got {r:?} after {took:?}");
-        assert!(took < MARGIN, "{name}: the late child ran ({took:?}; it sleeps 10 s)");
+        assert!(took < MARGIN, "{name}: the late child ran ({took:?}; it sleeps 8 s)");
     }
 }

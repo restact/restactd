@@ -4111,7 +4111,8 @@ fn invoke_core_resolved(
 }
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
-/// frame is armed (so its compile and snapshot load don't spend it) and shared by every frame.
+/// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
+/// it at entry) and shared by every frame.
 struct TreeDeadline {
     wall: std::time::Duration,
     at: std::sync::OnceLock<std::time::Instant>,
@@ -5732,5 +5733,21 @@ mod frame_boundary_tests {
             let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_deadline_unit_tests {
+    use super::TreeDeadline;
+    use std::time::Duration;
+
+    #[test]
+    fn the_clock_starts_on_the_first_get_and_never_moves() {
+        let d = TreeDeadline::new(Duration::from_secs(5));
+        assert!(!d.passed(), "an unstarted deadline has not passed");
+        assert!(d.at.get().is_none(), "passed() must not start the clock");
+        let first = d.get();
+        assert!(d.at.get().is_some(), "get() starts the clock");
+        assert_eq!(d.get(), first, "a later get() returns the same instant");
     }
 }
