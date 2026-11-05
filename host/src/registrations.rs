@@ -187,12 +187,9 @@ fn record_json(rec: &RegistrationRecord) -> serde_json::Value {
     if let Some(e) = &rec.event {
         v["event"] = e.clone().into();
     }
-    // Heuristic (ADR-0146): an interval schedule is stored with `last_fired = createdAt` and has no
-    // separate "has fired" flag, so a firing whose claim time equals the creation second would stay
-    // hidden. The interval floor (default 10 s) makes that unreachable unless an operator sets
-    // `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=0`.
-    // Stored, a new interval schedule's last firing is its creation (the first firing is one
-    // interval later); rendered, `lastFiredAt` appears only once it has fired.
+    // A new interval schedule is stored with last_fired = createdAt, so "has fired" means a later
+    // time; a firing in the creation second stays hidden, which the interval floor prevents
+    // (ADR-0146).
     let fired = rec.last_fired_unix > rec.created_at_unix;
     if rec.kind == "schedule" && fired {
         v["lastFiredAt"] = rec.last_fired_unix.into();

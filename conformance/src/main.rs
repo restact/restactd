@@ -2693,6 +2693,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // on the token whose contract it exercises, so it skips on a server without it. All of them
     // author their target inline, so a server with no source tier skips (as above).
     let has_sub_reg = r.features.contains("verb-subscriptions");
+    let has_schedules = r.features.contains("schedules");
     if has_js_for_regs {
         r.run("REG/SCHEDULE-STRICT", "§Registration resources", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
@@ -2746,7 +2747,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
             Ok(())
         });
-        r.run("REG/OUTCOMES", "§Firing outcomes", Level::Optional("registration-outcomes"), |c| {
+        r.run("REG/OUTCOMES", "§Firing outcomes", Level::Optional("registration-outcomes"), move |c| {
+            // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
+            if !has_schedules {
+                return Err(format!("{UNAVAILABLE}observing a firing here needs schedules"));
+            }
             // A target that fails: the registration records `lastOutcome: error` with a closed code.
             let js = br#"function invoke(i){ throw new Error("conf-secret-text"); }"#;
             let h = [("content-type", "text/javascript")];
@@ -2761,6 +2766,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 if r.status == 201 {
                     reg = Some(r);
                     break;
+                }
+                if r.status == 501 {
+                    return Err(format!("{UNAVAILABLE}schedules are not available on this server"));
                 }
                 status(&r, 400)?;
             }
