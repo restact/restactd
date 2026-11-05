@@ -519,7 +519,7 @@ fn js_runner() -> Option<PathBuf> {
 /// A verb whose commit-time store access fails answers 503 `unavailable` (restact#947); the
 /// failure is still logged, and these cells assert the log lines.
 fn assert_unavailable((status, body): (u16, String)) {
-    assert_eq!(status, 503, "an unreadable bound object fails the call closed: {body}");
+    assert_eq!(status, 503, "a store fault fails the call closed: {body}");
     assert!(body.contains("unavailable"), "the problem code is `unavailable`: {body}");
 }
 
@@ -2932,7 +2932,7 @@ fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
 }
 
 /// restact#947 under process isolation: the worker's commit-time store failure reaches the caller
-/// as 503 `unavailable` across the worker reply, for a write the store refuses and for a reload
+/// as 503 `unavailable` across the worker reply, for a write the store refuses and for a record
 /// it cannot parse.
 #[test]
 fn sec_947_isolation_commit_store_failure_answers_unavailable() {
