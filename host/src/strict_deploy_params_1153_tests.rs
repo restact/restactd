@@ -60,7 +60,8 @@ async fn meta(st: &Arc<AppState>, tok: &str, route: &str) -> R {
 
 fn assert_refused_naming(r: &R, what: &str, names: &[&str]) {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: want 400, got {}: {}", r.status, r.text);
-    assert_eq!(r.json["type"].as_str().map(|t| t.ends_with("invalid-input")), Some(true), "{what}: problem type is invalid-input: {}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "{what}: problem code is invalid-input: {}", r.text);
+    assert_eq!(r.json["type"], "about:blank", "{what}: the host's problem convention: {}", r.text);
     let detail = r.json["detail"].as_str().unwrap_or("");
     assert!(names.iter().any(|n| detail.contains(n)), "{what}: the detail names one of {names:?}: {}", r.text);
 }
