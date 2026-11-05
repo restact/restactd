@@ -40,7 +40,7 @@ before authentication. Handlers are split per concern over the shared `AppState`
   dispatch, lifecycle hooks under registrant authority. Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `cron.rs` — parses five-field UTC cron expressions and computes the next fire time (not yet used by schedules).
-- `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops.
+- `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners).
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
 
