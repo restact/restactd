@@ -76,7 +76,7 @@ The mediated outbound call and the `llm` interface add their own codes. They fal
 - A `403` means the call was refused by policy: the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
 - A `422` means the connector or request is invalid (`egress-connector-invalid`, `egress-method-refused`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`).
 - A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `egress-busy`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`).
-- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`).
+- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`). It also means the object's governing policy could not be resolved (a non-string `$owner`, an unparseable own `$policy`): every write path answers `503`, and a verb's bound `set` or `remove` gets code `unavailable`.
 
 See [Outbound calls and secrets](../guides/egress.md).
 

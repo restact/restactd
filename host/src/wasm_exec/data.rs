@@ -808,6 +808,7 @@ impl WasmtimeExecutor {
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
+            effective.require_resolved()?;
             // A stored slot the caller may not read is judged by the creation rule a write at an
             // absent slot meets (the manage gate below), so both paths reach the same refusal
             // and no state of the stored slot shows through.
@@ -2031,6 +2032,8 @@ impl ExecCtx {
         } else {
             content_type.to_string()
         };
+        // The reserved delegation paths refuse every write route, whether or not the object exists.
+        write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
         let mut created = false;
         let actor = crate::delegation::request_actor();
         self.coordinator.with_locks(&[path], &mut || {
@@ -2058,10 +2061,13 @@ impl ExecCtx {
             // the JSON write gate and the delete gate minted one; the binary
             // path minted none).
             let mut unreadable = false;
-            let blob_write_allowed = if owner_existing.is_some() {
+            // A present `$owner` of any type means an owned object: a non-string one is a
+            // corrupt record, which must fail closed (503) rather than read as unowned.
+            let blob_write_allowed = if attrs.contains_key("$owner") {
                 let policy_span = crate::telemetry::facade::policy_span();
                 let _policy_entered = policy_span.enter();
                 let effective = self.effective_object_policy(path, &attrs);
+                effective.require_resolved()?;
                 let allowed = effective.allows_write(principal);
                 // A caller who may not READ the object is answered as at a free
                 // path; a reader who may not write gets the 403.
@@ -2722,6 +2728,15 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
+        // An unresolvable governing policy is a store fault for every caller, readers and
+        // non-readers alike, so it is answered before any hidden or forbidden rule.
+        if !pending_create && instance_attrs.contains_key("$owner") {
+            if let Err(InvokeError::Unavailable(detail)) =
+                self.effective_object_policy(object_path, instance_attrs).require_resolved()
+            {
+                return Err(Deny::Refused { code: "unavailable".to_string(), detail });
+            }
+        }
         let shared = self.buffered_prop_write_authz(
             object_path,
             instance_attrs,

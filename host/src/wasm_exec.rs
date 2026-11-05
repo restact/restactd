@@ -1361,10 +1361,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         // ACL against the FRESH `$owner` (the pending creator when the
                         // object is still absent/empty). A concurrent create or
                         // narrowing makes the racing write drop rather than land.
-                        let object_vetoed = fresh.contains_key("$owner")
-                            && !ctx
-                                .effective_object_policy(&d.object_path, &fresh)
-                                .allows_write(principal);
+                        // An unresolvable policy is a store fault, not a narrowing: failing
+                        // visibly commits nothing, where a silent drop would hide the corruption.
+                        let object_vetoed = if fresh.contains_key("$owner") {
+                            let eff = ctx.effective_object_policy(&d.object_path, &fresh);
+                            eff.require_resolved()?;
+                            !eff.allows_write(principal)
+                        } else {
+                            false
+                        };
                         let acl_vetoed = match &prop {
                             Some((p, _, _)) if p.scope != PropScope::Shared => {
                                 let acl_owner = data::acl_owner_of(
@@ -2930,7 +2935,11 @@ impl rest_act::plugin::object::Host for HostState {
                         &name,
                         d.pending_create,
                     )
-                    .map_err(|_| Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+                    .map_err(|e| match e {
+                        // A store fault is not a hidden object: it must stay visible.
+                        Deny::Refused { ref code, .. } if code == "unavailable" => e,
+                        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+                    })
             } else {
                 self.ctx.buffered_prop_write_check(
                     &d.object_path,
