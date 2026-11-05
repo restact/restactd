@@ -35,9 +35,9 @@ world plugin {
 /// The composition-enabled contract: `plugin` plus the gated `compose` import.
 /// A verb built against this world is, by construction, declaring that it
 /// composes other verbs; a host that does not support composition MUST refuse
-/// to deploy it. A host that does support composition
-/// still enforces the declared call graph, shared budget, bounds, and
-/// attenuation at runtime (core draft §Composition).
+/// to deploy it. A host that does support composition still enforces the
+/// declared call graph, shared budget, bounds, and attenuation at runtime
+/// (core draft §Composition).
 world plugin-compose {
     include plugin;
 
