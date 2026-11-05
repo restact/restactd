@@ -132,3 +132,18 @@ async fn an_embedder_route_body_under_the_cap_reaches_the_handler() {
     assert_eq!(w.status, StatusCode::OK, "{}", w.text);
     assert_eq!(w.text, format!("read {MIB}"));
 }
+
+/// An embedder route that answers 413 itself keeps its body and content type: the host's rewrite
+/// of axum's text 413 covers only the routes the host mounts.
+#[tokio::test]
+async fn an_embedder_routes_own_413_is_left_alone() {
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/own413",
+        Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::status(413, "mine"))),
+    );
+    let w = send(crate::build_router(state(), builder.take_routes()), Request::builder().method("POST").uri("/probe/own413").body(Body::empty()).expect("request")).await;
+    assert_eq!(w.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(w.text, "mine");
+    assert!(!w.ctype.starts_with("application/problem+json"), "{:?}", w.ctype);
+}

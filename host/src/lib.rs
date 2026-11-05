@@ -2602,6 +2602,10 @@ pub(crate) fn build_router_rooted(
     } else {
         router.fallback(site::not_found)
     };
+    // axum's body-limit rejection is a bare text 413; answer it as the problem document every
+    // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
+    // exist, so their own 413 bodies are never rewritten.
+    router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before the body-limit layer + before state is baked in, so each sees the same
@@ -2649,9 +2653,6 @@ pub(crate) fn build_router_rooted(
         .layer(axum::extract::DefaultBodyLimit::max(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
-        // axum's body-limit rejection is a bare text 413; answer it as the problem document every
-        // other request-size refusal is.
-        .layer(axum::middleware::from_fn(body_limit_problem_middleware))
         .with_state(state)
 }
 

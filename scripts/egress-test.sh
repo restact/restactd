@@ -320,6 +320,15 @@ JSON
   has "$LABEL: a principal who cannot read the connector is denied" "$resp" "egress-denied"
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings")
   has "$LABEL: an anonymous caller is denied" "$resp" "egress-denied"
+  # The route's own 413 (a body over the connector's request bound, under the host's body ceiling)
+  # keeps its JSON body: the host's text-413 rewrite must not reach an embedder route's answer.
+  big=$(mktemp "${TMPDIR:-/tmp}/egress-big.XXXXXX"); head -c 1300000 /dev/zero | tr '\0' x > "$big"
+  resp=$(curl -s -w ' HTTP:%{http_code} CT:%{content_type}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=POST" \
+    -H "Authorization: Bearer $ALICE" --data-binary @"$big")
+  rm -f "$big"
+  has "$LABEL: a body over the connector bound keeps the route's own code" "$resp" '"restact_code":"egress-bounds-exceeded"'
+  has "$LABEL: ... with status 413" "$resp" "HTTP:413"
+  hasnt "$LABEL: ... not rewritten to payload-too-large" "$resp" "payload-too-large"
 
   # #1088 R3: the refusals that folded into registered codes, read off the wire.
   # A method outside the six the surface admits is `invalid-input` (422).
