@@ -301,6 +301,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
         r_registrations_http_util = restactd.host.registrations -> restactd.host.http_util "uses" "" "Minor"
         r_registrations_invoke = restactd.host.registrations -> restactd.host.invoke "uses" "" "Minor"
+        r_registrations_policy = restactd.host.registrations -> restactd.host.policy "uses" "" "Minor"
         r_registrations_store = restactd.host.registrations -> restactd.host.store "uses" "" "Minor"
         r_registrations_sync = restactd.host.registrations -> restactd.host.sync "uses" "" "Minor"
         r_registrations_telemetry = restactd.host.registrations -> restactd.host.telemetry "uses" "" "Minor"
