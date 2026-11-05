@@ -569,6 +569,13 @@ impl Quotas {
         (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
     }
 
+    /// Is this a process-isolation worker holding a storage cap it cannot meter? The parent owns the
+    /// storage tally and nothing yet carries it to the worker (restact#227 dispatch b), so a worker's
+    /// binary write under a cap would go unmetered: it must be refused instead.
+    pub fn worker_storage_unmetered(&self) -> bool {
+        self.worker_hooks.is_some() && self.max_storage.is_some()
+    }
+
     /// Test seam (#227): set the per-tenant storage-bytes cap without process-global env.
     #[cfg(test)]
     pub(crate) fn set_storage_cap(&mut self, max: Option<u64>) {

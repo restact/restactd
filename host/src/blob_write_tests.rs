@@ -1,6 +1,6 @@
 //! restact#227: an uploaded verb writes the binary representation of an object with the `object`
 //! interface's `set-bytes` / `set-bytes-at` (feature `object-binary-write`). Written before the
-//! implementation, from `.superpowers/sdd/227-set-bytes/design.md` section 9 (host unit tests 1-5,
+//! implementation, from the #227 design test plan (host unit tests 1-5,
 //! 7, 8 and the in-process half of 6).
 //!
 //! Fixture. The verb under test is `examples/obj-probe` (a wasm component importing the real
@@ -771,7 +771,7 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
             assert_eq!(&lines[..3], ["ok", "ok", "ok"], "[{n}] the calls themselves succeeded: {res:?}");
         }
         assert!(fx.blob_ref(&home).is_none(), "[{n}] the commit-time refusal dropped the bound reference");
-        assert!(fx.attrs(&home).get("b").is_none(), "[{n}] and, being denied, the commit wrote nothing of this invocation to the bound object");
+        assert!(!fx.attrs(&home).contains_key("b"), "[{n}] and, being denied, the commit wrote nothing of this invocation to the bound object");
         if atomic {
             assert!(fx.blob_ref(&other).is_none(), "[{n}] atomic discards the whole write set, the foreign reference too");
         } else {
@@ -937,7 +937,7 @@ async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
             let out = fx.run("bob", "run", &home, &ops);
             assert!(out.iter().all(|l| l.starts_with("ERR:")), "[{n}] every write of a $blob* name is refused: {out:?}");
             assert_eq!(fx.attrs(&other), before, "[{n}] the stored reference is untouched");
-            assert!(fx.attrs(&home).get("$blob").is_none(), "[{n}] and none was minted on the bound object");
+            assert!(!fx.attrs(&home).contains_key("$blob"), "[{n}] and none was minted on the bound object");
         }
     }
 }

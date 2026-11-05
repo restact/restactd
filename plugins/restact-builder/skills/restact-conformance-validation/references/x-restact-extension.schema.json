@@ -78,6 +78,7 @@
         "typed-values",
         "binary-values",
         "object-binary",
+        "object-binary-write",
         "object-binding",
         "ancestor-creation-guard",
         "object-policy",

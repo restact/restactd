@@ -182,6 +182,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
+        // The `object.set-bytes`/`set-bytes-at` verb capability (#227): an uploaded verb may WRITE a
+        // binary object value, authorized as a binary `PUT` by the runs-as-caller. A separate token
+        // for the same reason; advertised at every consistency level, since the write joins the
+        // atomic write set.
+        "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
