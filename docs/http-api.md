@@ -733,9 +733,9 @@ host writes. A caller cannot set them: `POST` ignores them and there is no `PATC
 | `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
 | `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
 
-`error` means the target ran and failed, or the firing task itself failed. `skipped` means the host
-did not run the target: the registrant is over quota (`quota`) or the delegation the registration
-follows is dead or read-only (`delegation-bound`).
+`error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
+refused the firing for quota (`quota`) or delegation (`delegation-bound`); a target that itself returns
+`quota` is an `error` and counts.
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
 `forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of

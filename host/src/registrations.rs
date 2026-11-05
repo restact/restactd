@@ -877,15 +877,22 @@ enum Ran {
     Done(Result<Vec<u8>, crate::wasm_exec::InvokeError>),
 }
 
-/// Classify a failed invocation by its code, wherever it was raised: a quota or delegation
-/// refusal is a skip (the target did not run for a reason that is not its fault), anything else
-/// an error. The code comes from the fixed vocabulary only.
+/// Classify a failed invocation by who refused it: `skipped` is the HOST refusing the firing for
+/// quota (the `Quota` variant, raised by the host) or delegation (`delegation-bound`, which the
+/// executor honours from a guest only when the host really refused, wasm_exec's
+/// `gate_guest_delegation_bound`). A guest or worker that merely RETURNS `quota` is an ordinary
+/// error with that (registered) code, so a verb cannot keep its failures out of the count.
 fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'static str) {
+    use crate::wasm_exec::InvokeError as E;
+    let host_refusal = match &err {
+        E::Quota(_) => Some("quota"),
+        E::Guest { code, .. } | E::Remote { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
+        _ => None,
+    };
     let code = crate::http_util::registration_error_code(err);
-    if matches!(code, "quota" | "delegation-bound") {
-        ("skipped", code)
-    } else {
-        ("error", code)
+    match host_refusal {
+        Some(c) => ("skipped", c),
+        None => ("error", code),
     }
 }
 

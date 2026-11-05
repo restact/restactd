@@ -734,17 +734,15 @@ async fn an_unreadable_shared_row_is_an_internal_error_not_silence() {
 }
 
 #[tokio::test]
-async fn a_quota_refusal_raised_inside_invoke_is_a_skip_not_an_error() {
+async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
     let mut fx = Fx::new();
     let t = fx.target("refusal", false);
     *fx.probe.err.lock().unwrap() = Some(("quota".into(), "m".into()));
     let id = fx.schedule(&t);
     fx.sweep_at(1000).await;
-    assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the target ran and refused");
+    assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the target ran");
     let v = fx.get("schedule", &id).await;
-    assert_eq!(v["lastOutcome"], "skipped", "{v}");
-    assert_eq!(v["lastError"]["code"], "quota", "{v}");
-    assert_eq!(failures(&v), 0, "a skip leaves the streak alone: {v}");
+    assert_error(&v, "quota", 1);
 }
 
 /// The classification is by code, wherever the refusal was raised. (A guest cannot forge
@@ -754,6 +752,8 @@ fn the_classifier_skips_quota_and_delegation_bound_by_code_and_errors_the_rest()
     use crate::wasm_exec::InvokeError as E;
     let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None };
     assert_eq!(super::outcome_of_error(E::Quota(hit())), ("skipped", "quota"));
+    assert_eq!(super::outcome_of_error(E::Guest { code: "quota".into(), message: "m".into() }), ("error", "quota"));
+    assert_eq!(super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into() }), ("error", "quota"));
     assert_eq!(super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }), ("skipped", "delegation-bound"));
     assert_eq!(
         super::outcome_of_error(E::Remote { status: 403, code: "delegation-bound".into(), detail: "d".into() }),

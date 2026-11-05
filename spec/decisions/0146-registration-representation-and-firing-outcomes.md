@@ -28,8 +28,8 @@ The record now says how the last firing went.
 A create body that names any of them is ignored; there is no update route.
 
 **D2. What each outcome means.** `error`: the target ran and failed, or the firing task itself failed
-(`internal`). `skipped`: the host did not run the target, because the registrant is over quota (`quota`) or the
-delegation the registration follows is dead or read-only (`delegation-bound`). A firing that is dropped because
+(`internal`). `skipped`: the server refused the firing for quota (`quota`) or delegation (`delegation-bound`): the
+host raised the refusal, so a target that itself returns `quota` is an `error`. A firing that is dropped because
 the pool is full, or whose registration was deleted while it waited, is not an outcome and records nothing.
 
 **D3. A fixed vocabulary, no text.** `lastError.code` is decided after the error mapping, by one function. A code

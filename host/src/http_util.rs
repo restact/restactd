@@ -135,18 +135,20 @@ const REGISTERED_CODES: &[&str] = &[
     "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
     "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
     "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
+    // Core and connectors codes (restact#1088).
+    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
+    "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
+    "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
+    "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",
+    "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
+    "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
+    "secret-too-short", "secret-unresolvable", "secret-not-utf8",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &[
-    "internal", "store-error", "unavailable", "egress-denied", "egress-connector-ungoverned",
-    "egress-not-allowed", "egress-blocked-address", "secret-not-declared", "secret-not-bound",
-    "secret-not-mount", "secret-denied", "secret-too-short", "placeholder-in-caller-data",
-    "egress-connector-invalid", "connector-birth-ungoverned", "connector-typed-not-http",
-    "egress-method-refused", "splice-slot-conflict", "splice-body-not-json", "egress-busy",
-    "egress-bounds-exceeded", "egress-redirect-refused", "egress-upstream-error",
-    "secret-unresolvable", "secret-not-utf8", "egress-unavailable-in-worker",
-    "mediated-egress-unavailable",
+    "store-error", "connector-typed-not-http", "egress-method-refused", "egress-busy",
+    "egress-unavailable-in-worker", "mediated-egress-unavailable",
 ];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
@@ -642,13 +644,13 @@ mod tests {
                 "{code}"
             );
         }
-        for code in ["unavailable", "egress-denied", "secret-denied"] {
+        for code in ["egress-busy", "egress-method-refused", "store-error"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "internal", "{code}");
         }
-        for code in ["llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
         }
-        assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "internal");
+        assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
         // Every variant the host mints on its own lands in the vocabulary.
