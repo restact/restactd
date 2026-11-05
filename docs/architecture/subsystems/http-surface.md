@@ -10,6 +10,7 @@ sources:
   - path: host/src/management.rs
   - path: host/src/data_plane.rs
   - path: host/src/object_list.rs
+  - path: host/src/cron.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
   - path: host/src/http_util.rs
@@ -25,15 +26,18 @@ sources:
 embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`),
 `build_router` (the route table), `custom_route_handler` (adapts embedder routes and resolves the
 request's principal ONCE, before the handler runs — ADR-0094 amendment A1), and `handle_v1`, the
-`/v1/...` dispatcher. Handlers are split per concern over the shared `AppState`
+`/v1/...` dispatcher. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
+contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
+before authentication. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
-  operations, per-verb `produces` + nosniff/CSP hardening.
+  operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
   dispatch, lifecycle hooks under registrant authority. Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
+- `cron.rs` — parses five-field UTC cron expressions and computes the next fire time (not yet used by schedules).
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops.
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.

@@ -156,7 +156,7 @@ async fn dotted_names_on_the_data_plane_stay_valid() {
         for name in ["a.b", "...", ".hidden", "x..y", "x..", "..x"] {
             let uri = format!("/v1/{t}/{name}");
             let r = raw(&st, "PUT", &uri, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control PUT {name}: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] control PUT {name}: {}", r.text);
             let r = raw(&st, "GET", &uri, Some(&tok), None, "").await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] control GET {name}: {}", r.text);
             assert!(exists(&st, &format!("{t}/{name}")), "[{n}] control: {name} stored");

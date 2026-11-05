@@ -34,6 +34,8 @@ The text in that file only names the holder; the lock decides. Process-isolation
 
 ### PostgreSQL
 
+PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same. Data a file store already holds keeps loading.
+
 The PostgreSQL backend is optional and compiled in with a Cargo feature. Build the binary or image with it:
 
 ```sh
@@ -90,7 +92,7 @@ Behavior when the database misbehaves:
 - The cross-node quota read fails open, and the host logs `restact.pg.quota read_failed fail_open=true`.
 - `/readyz` runs a `SELECT 1`. Use it as the readiness probe so a node that lost its database link is taken out of rotation. Use `/healthz` as the liveness probe. See [Observability](observability.md#health-and-readiness).
 
-Listings and `obj.query` scan a path prefix as a byte range (`object_path ~>=~ $lo AND object_path ~<~ $hi`), and the built-in `object_attrs_path_pattern` index (`text_pattern_ops`) serves it. Do not add a partial index of the form `... WHERE object_path LIKE 'notes/%'`, which the older migration comments suggested. The range bounds and the ordering property arrive as bind parameters, and PostgreSQL may switch a prepared statement to a generic plan after a few executions. Under a generic plan the planner cannot prove a literal index predicate from those parameters, so a partial index cannot be relied on. An expression index on the ordering property (`attrs->>'published'`) fails the same way, because the property name is bound too. Both were checked with `EXPLAIN` on PostgreSQL 16 under `plan_cache_mode = force_generic_plan`: every plan used `object_attrs_path_pattern`.
+Listings and `obj.query` scan a path prefix as a byte range (`object_path ~>=~ $lo AND object_path ~<~ $hi`), and the built-in `object_attrs_path_pattern` index (`text_pattern_ops`) serves it. Do not add a partial index of the form `... WHERE object_path LIKE 'notes/%'`. The range bounds and the ordering property arrive as bind parameters, and PostgreSQL may switch a prepared statement to a generic plan after a few executions. Under a generic plan the planner cannot prove a literal index predicate from those parameters, so a partial index cannot be relied on. An expression index on the ordering property (`attrs->>'published'`) fails the same way, because the property name is bound too. Both were checked with `EXPLAIN` on PostgreSQL 16 under `plan_cache_mode = force_generic_plan`: every plan used `object_attrs_path_pattern`.
 
 Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
 
@@ -122,7 +124,7 @@ Details of process isolation:
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Total binary-value bytes per tenant. A `PUT` over the cap gets `429` before anything is written. |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |
-| `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the two caps above into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. |
+| `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the calls and fuel caps into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. Storage bytes and the object count are levels, not rates, and are never windowed. |
 | `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408`). |
@@ -263,7 +265,7 @@ It reports three things:
 - **Precedence changes.** Same-level pattern pairs for one verb, such as `px/{id}:v` and `{id}/leaf:v`, where the pattern with the leftmost literal wins but literal count alone would tie or pick the other pattern. The line names the deploy-order, route-order and leftmost-literal winners; the leftmost-literal winner is the pattern served.
 - **Orphan definitions.** A verb definition whose anchor object is absent or owned by someone other than the definition's owner.
 
-Claims and orphans belong to the ancestor-creation guard, so they are listed and counted only when the guard is on in the audit's own environment: authentication configured, and either a coupled `RESTACT_OBJECT_BINDING` mode (`strict` is the default under HS256) or `RESTACT_POLICY_INHERITANCE`. Orphans are in scope only under a coupled mode. When the guard is off the audit prints one `ancestry-audit: note:` line saying so. Precedence changes are always listed and counted.
+Claims and orphans belong to the ancestor-creation guard, so they are listed and counted only when the guard is on in the audit's own environment: authentication configured, and either a coupled `RESTACT_OBJECT_BINDING` mode (`strict` is the default under any configured authentication) or `RESTACT_POLICY_INHERITANCE`. Orphans are in scope only under a coupled mode. When the guard is off the audit prints one `ancestry-audit: note:` line saying so. Precedence changes are always listed and counted.
 
 With `RESTACT_EXAMPLES` unset the bootstrap writes no example content, so nothing is classed `host-bootstrap`. What this host's own startup bootstrap writes is listed with class `host-bootstrap` and is not counted: the backing objects, each `docs/<name>` with exactly the title and document the docs directory gives, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: the route and file hash, and also the kind, limits, allowed calls, policy, grants, `produces`, `runs_as` and paused settings, with no declared data property. The match is exact. An extra anonymous object under `docs/`, an edited doc, a verb the bootstrap did not deploy or deployed with other options, a different hash, or a file the audit cannot read is counted, and its line names the first item that differs. A claim is also listed `host-bootstrap` when its ancestor is exactly such an object and every foreign descendant is a direct child of an object a bootstrap action is bound to by `{id}` (`counters/<id>` under `counters`), and that bound verb is stored exactly as the bootstrap deploys it; a tampered ancestor, a deeper descendant or a redeployed verb is counted.
 

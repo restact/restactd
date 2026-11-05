@@ -180,8 +180,8 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError
 }
 
 /// `calls: string[]` -> the CSV the host's `calls=` query param expects; omitted
-/// entirely (not sent as `calls=`) when absent or empty, per the brief's "empty/absent
-/// => param omitted".
+/// entirely (not sent as `calls=`) when absent or empty: an empty list and no list mean
+/// the same thing.
 fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
     calls
         .as_ref()
@@ -213,17 +213,9 @@ pub async fn deploy_impl(
     // sent, and drops empty object segments.
     let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
 
-    let doc = match host.discover().await {
+    let doc = match tools::discovery_for_tool(host.discover().await)? {
         Ok(doc) => doc,
-        Err(err) if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() => {
-            return tools::host_failure(err).map(|result| (result, false));
-        }
-        Err(err) => {
-            return Err(McpError::internal_error(
-                format!("discovery failed before deploy: {}", tools::host_err_text(&err)),
-                None,
-            ));
-        }
+        Err(result) => return Ok((result, false)),
     };
     // ADR-0137: a schema is never sent to a host that does not advertise `verb-schemas` (D22).
     if [&args.input_schema, &args.output_schema].iter().any(|s| s.as_ref().is_some_and(|v| !v.is_null()))
@@ -2054,7 +2046,7 @@ mod m9_deploy_tests {
         assert_eq!(structured(&result)["created"], json!(false));
     }
 
-    // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
+    // --- options redeploy of an existing route is refused ---
 
     /// Every option, each alone, on an existing route: a tool error naming it, and nothing
     /// but discovery reaches the host. (Includes `calls`/`produces`, which ride the same
@@ -2314,7 +2306,7 @@ mod m9_deploy_tests {
     // --- refusals ---------------------------------------------------------------------------
 
     /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
-    /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
+    /// (SPEC-GAPS (k)): refused, never sent, never silently
     /// unconditional.
     #[tokio::test]
     async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
@@ -2428,7 +2420,7 @@ mod m9_deploy_tests {
         );
     }
 
-    /// Ruling Q1: the criterion is structural (the verb runs as its owner AND is granted
+    /// The D12 criterion is structural (the verb runs as its owner AND is granted
     /// `llm`), not a scan of the source. A new owner ACTION is granted `llm` unless it
     /// withholds it, so it warns even when its source never mentions `llm`.
     #[tokio::test]

@@ -286,6 +286,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -355,6 +359,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -1263,6 +1271,10 @@ impl PipedHostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&stderr_buf.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }

@@ -64,7 +64,7 @@ one.
   SDK's `build.rs` (`wit-bindgen-rust` 0.63 as a build dependency, `generate_to_out_dir`) and
   included from `OUT_DIR`.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
-  component (`examples/js-runner/`) is built once by the maintainer with `scripts/build-js-runner.sh`
+  component (`examples/js-runner/`) is built once with `scripts/build-js-runner.sh`
   (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
   fresh checkout that skips it just starts without the JS tier (discovery omits it; `PUT
   text/javascript` → 415).
@@ -92,7 +92,7 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
+cargo build -p restactd && cargo build -p restact   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
 RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
@@ -139,7 +139,9 @@ below are the ones a session can break by not knowing them:
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
-  stored grant whose subject is `anonymous` never yields a delegated principal.
+  stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
+  caller also owns no async operations, schedules or subscriptions (respond-async ignored,
+  lists empty, item `404`).
 - **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
   `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
   with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
@@ -156,11 +158,14 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
-- **`RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned.** It is safe only when restact is reachable
-  solely through the proxy that sets it.
+- **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
+  configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
+  restactd is reachable solely through a proxy that removes the client's copy of every one of those
+  headers, including ones it never sets itself.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
   `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
-  `RESTACT_BIND` without that variable refuses to start. Unsafe methods and all of `/mcp` refuse a
+  `RESTACT_BIND` without that variable refuses to start, and so does one with no authentication
+  unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set. Unsafe methods and all of `/mcp` refuse a
   browser cross-origin request unless its origin is in `RESTACT_CORS_ALLOW_ORIGIN`.
 - **`RESTACT_BIND` defaults to loopback** (`127.0.0.1:8080`); set `0.0.0.0:8080` to expose.
 
@@ -215,8 +220,8 @@ features and runs against any compliant server.
   project's `restact` and `restactd token mint` commands, plus the plugins' `verify-discovery.sh`, preflight and installer scripts, against a live local host, plus (M5) an MCP phase that builds `restact` and
   drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
   MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
-  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
-  fallback); the pinned release tag/shas live in `restact-pins.env`, updated per the release ritual
+  `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --locked --git`
+  fallback at the pinned commit); the pinned release tag, commit and shas live in `restact-pins.env`, updated per the release ritual
   in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,

@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crate::origin_guard::{bind_requires_allowlist, CorsOrigins, HostAllowlist};
+use crate::origin_guard::{bind_requires_allowlist, unauthenticated_bind_refused, CorsOrigins, HostAllowlist};
 
 #[test]
 fn parse_allowed_hosts_grammar() {
@@ -60,6 +60,20 @@ fn bind_classification() {
     }
     for open in ["0.0.0.0:0", "[::]:0", "192.168.1.5:0"] {
         assert!(bind_requires_allowlist(&open.parse().unwrap()), "{open}");
+    }
+}
+
+#[test]
+fn unauthenticated_bind_classification() {
+    // restactd#998: only a non-loopback address with no authentication and no opt-out refuses.
+    for open in ["0.0.0.0:0", "[::]:0", "192.168.1.5:0"] {
+        let a = open.parse().unwrap();
+        assert!(unauthenticated_bind_refused(&a, false, false), "{open}");
+        assert!(!unauthenticated_bind_refused(&a, true, false), "{open} with authentication");
+        assert!(!unauthenticated_bind_refused(&a, false, true), "{open} with the opt-out");
+    }
+    for loopback in ["127.0.0.1:0", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
+        assert!(!unauthenticated_bind_refused(&loopback.parse().unwrap(), false, false), "{loopback}");
     }
 }
 

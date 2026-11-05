@@ -34,17 +34,6 @@ pub(crate) fn refuse_repeated_member(
     crate::strict_json::repeat_refusal(body, path)
 }
 
-/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
-/// A served blob of such a type is forced to download rather than render inline, to
-/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
-fn is_script_capable_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    matches!(
-        base.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
-    ) || base.ends_with("+xml")
-}
-
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
 /// the caller may read); `PUT` merges a JSON object of string-valued properties,
@@ -197,17 +186,15 @@ pub(crate) fn data_plane_op(
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
                     // object policy is public-read; the site + API are same-origin).
-                    // Harden EXACTLY like the verb output path (invoke.rs): a restrictive
-                    // CSP neutralizes inline script in an HTML/SVG blob, and a
-                    // script-capable type is forced to download (`Content-Disposition:
-                    // attachment`). Images still display inline.
+                    // Same CSP const and classifier as the verb output path (invoke.rs), but
+                    // stricter on HTML: every script-capable type, text/html included, is an
+                    // attachment here (a verb's text/html stays inline under the CSP for the
+                    // docs pages and render-html). Images still display inline.
                     resp.headers_mut().insert(
                         "content-security-policy",
-                        HeaderValue::from_static(
-                            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
-                        ),
+                        HeaderValue::from_static(crate::http_util::STRICT_CSP),
                     );
-                    if is_script_capable_media_type(&ct) {
+                    if crate::http_util::is_script_capable_media_type(&ct) {
                         resp.headers_mut().insert(
                             axum::http::header::CONTENT_DISPOSITION,
                             HeaderValue::from_static("attachment"),
@@ -254,6 +241,7 @@ pub(crate) fn data_plane_op(
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
                 ObjectRepr::Fault => store_fault_problem(object_path),
+                ObjectRepr::Integrity => blob_integrity_problem(object_path),
             }
         }
         Method::PUT => {
@@ -340,10 +328,10 @@ pub(crate) fn data_plane_op(
                     (pre != Preconditions::default()).then_some(pre),
                     origin,
                 ) {
-                    Ok(_created) => {
+                    Ok(created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
                         state.exec.quota_debit_storage(tenant, n); // the stored bytes
-                        empty_response(StatusCode::NO_CONTENT)
+                        put_success(created)
                     }
                     Err(e) => write_error_to_problem(object_path, e),
                 };
@@ -453,9 +441,9 @@ pub(crate) fn data_plane_op(
                         &pre,
                         origin,
                     ) {
-                        Ok(_was_created) => {
+                        Ok(was_created) => {
                             state.exec.quota_debit(tenant, 0);
-                            empty_response(StatusCode::NO_CONTENT)
+                            put_success(was_created)
                         }
                         Err(e) => write_error_to_problem(object_path, e),
                     };
@@ -584,11 +572,11 @@ pub(crate) fn data_plane_op(
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
                 // lock — so they can't race a concurrent first PUT and behave
-                // identically on both executor backends. The returned flag is unused
-                // here.
-                Ok(_was_created) => {
+                // identically on both executor backends. The returned flag selects
+                // the status: 201 when the PUT created the object, 204 on a replace.
+                Ok(was_created) => {
                     state.exec.quota_debit(tenant, 0);
-                    empty_response(StatusCode::NO_CONTENT)
+                    put_success(was_created)
                 }
                 Err(e) => write_error_to_problem(object_path, e),
             }
@@ -627,9 +615,9 @@ pub(crate) fn data_plane_op(
                 cascade,
                 (pre != Preconditions::default()).then_some(&pre),
             ) {
-                // The `onDelete` hook (registrant authority + event auto-publish,
-                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
-                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // The `onDelete` bus event is recorded inside the executor BEFORE the store delete
+                // (restact#983), and the `onDelete` hook (registrant authority, ADR-0035/0039) fires
+                // there after the delete (and any coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
@@ -742,6 +730,21 @@ pub(crate) fn meta_op(
             object_path,
         ),
     }
+}
+
+/// The success status of a data-plane `PUT`: `201 Created` when it created the
+/// object, `204 No Content` when it replaced one. No body, no `Location`.
+fn put_success(was_created: bool) -> Response {
+    empty_response(if was_created { StatusCode::CREATED } else { StatusCode::NO_CONTENT })
+}
+
+/// restact#999: the `500` a binary read answers for a `$blob` reference whose bytes are missing
+/// or corrupt. A fixed message: the sha and the store error are in the log only.
+pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
+    invoke_error_to_problem(
+        object_path,
+        InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()),
+    )
 }
 
 /// restact#205: the `503` a read answers when the object store failed (never a `404`).

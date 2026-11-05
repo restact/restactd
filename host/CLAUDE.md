@@ -146,7 +146,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal; the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
-  `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule
+  `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule and the U+0000 string rule
   (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`)
   that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:

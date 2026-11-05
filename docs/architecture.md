@@ -52,21 +52,33 @@ The reference server has two planes — a **management plane** (deploy and confi
                 └──────────────────────┘
 ```
 
-### Module reference
+### Core modules
+
+The table covers the core modules and the security-relevant ones. It is not an exhaustive list of `host/src/`.
 
 | Module | Responsibility |
 |---|---|
-| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Embed restactd in a Rust app](building-applications.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a thin binary that calls `restactd::cli::main()`, which parses `--help`/`--version` and then calls `restactd::run_default()`. |
+| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Embed restactd in a Rust app](building-applications.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). RFC 9457 problem mapping lives in `http_util.rs`, and the site and bootstrap code in `site.rs` and `bootstrap.rs`. **`main.rs`** is a thin binary that calls `restactd::cli::main()`, which runs the `--help`, `--version`, `healthcheck`, `checkpoint`, `restore`, `reown`, `audit ancestry` and `token mint` commands to completion and otherwise calls `restactd::run_default()`. See [HTTP surface](architecture/subsystems/http-surface.md). |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. Native verbs are defaults registered by the embedder. |
-| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
-| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`; `public`/`owner` are the defaults. |
+| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, `registrations.json`, `grants.json`, a `format.json` layout stamp, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
+| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`/`prop:`, plus the verb-policy-only `readers:<path>`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`. A verb deployed through `POST /v1/modules` is born owner-only for every action; an object defaults to public read and owner write. See [Capability confinement](architecture/subsystems/capability-confinement.md). |
 | **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header + HS256 JWT. Absent secret → anonymous-only. |
 | **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT: alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
-| **`quota.rs`** | Per-tenant fuel/call quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`); names the tripped dimension + window rollover for the 429. |
+| **`quota.rs`** | Per-tenant fuel, call, storage, object-count and egress (`egress_calls`, `egress_bytes`, `egress_wall_ms`) quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`); names the tripped dimension + window rollover for the 429. |
 | **`executors.rs`** | The `Executor` trait — the seam that lets the same verb run in-process or via process isolation. |
 | **`process_exec.rs`** | The process-isolation backend: a worker subprocess carrying the full principal (`RESTACT_ISOLATION=process`). |
 | **`sync.rs`** | Small synchronization helpers used across the planes. |
+| **`egress.rs`** | The mediated outbound call (`RouteContext::mediated_call`, feature `mediated-egress`): one bounded request through a connector object, with the owner's secrets spliced in host-side. Reachable only from embedder routes. See [HTTP surface](architecture/subsystems/http-surface.md). |
+| **`origin_guard.rs`** | The `Host` allowlist, the cross-origin request check and the non-loopback bind interlock. |
+| **`grants.rs`** | The delegation grants API (`/v1/tokens/grants`), the token exchange, and client-actor code redemption. Answers 404 while `delegated-tokens` is not advertised. |
+| **`delegation.rs`** | The delegation record that rides beside a delegated principal, and the two refusals every edge draws from it. |
+| **`sub_tokens.rs`** | Path-scoped sub-tokens: minting (`POST /v1/tokens/sub`) and the deny-only gate consulted at every `/v1` entry point. |
+| **`secrets.rs`** | The external secrets backend seam. No verb or response ever resolves a value; the mediated-egress splice is the only resolver. |
+| **`llm.rs`** | The `llm` typed connector's dispatch, sent through the same `egress.rs` machinery as the mediated call. |
+| **`events.rs`** | The in-memory event bus: a bounded ring per topic for replay, plus a broadcast channel for live SSE fan-out. |
+| **`checkpoint.rs`** | Durable checkpoints (`POST /admin/checkpoint`, off unless `RESTACT_ADMIN_CHECKPOINT` is set) and the `@host/checkpoint` events. |
+| **`mcp_facet.rs`** | The optional remote MCP facet at `/mcp` (`RESTACT_MCP=1`): a stateless Streamable HTTP server on the host's own router. |
 
 ## Execution & capability model
 
@@ -93,18 +105,18 @@ only reach capabilities its WIT world *imports*.
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
   data viewed as the object's representation.
-- **Resource limits (the triad).** Epoch interruption (wall-clock → `408`), fuel (deterministic
-  CPU → `429`), and a `ResourceLimiter` (memory → `507`). These are normative regardless of which
+- **Resource limits (the triad).** Epoch interruption (wall-clock → `408`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
+  CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
   executor backend runs the verb.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).
-- **JavaScript tier (interpreted, not compiled).** A `text/javascript` upload is stored as the
+- **Script tiers (interpreted, not compiled).** A `text/javascript` upload is stored as the
   verb's *source* and **interpreted** at invoke time by one trusted, shared QuickJS **runner**
   component the host ships: the
   host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
   bridges the host capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
   verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
-  (no compiler attack surface), and no second execution path: the runner is itself a component.
+  (no compiler attack surface), and no second execution path: the runner is itself a component. A `text/x-python` upload is interpreted the same way by a shared monty runner component, with `log`, `compose`, `publish`, `obj`, `caller` and `llm` bridged to the matching imports.
 
 ### Composition
 
@@ -142,6 +154,9 @@ without it the host uses the ephemeral `MemStore`.
 - **`blobs/`** — content-addressed component/module bytes and original source (dedup by hash).
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
+- **`registrations.json`** — schedules and topic subscriptions.
+- **`grants.json`** — delegation grants.
+- **`format.json`** — the layout stamp the host checks before it loads the directory.
 - **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
   cursors. The server creates it at first boot; checkpoints do not copy it. On
   PostgreSQL it is the `host_keys` row `page-token`.

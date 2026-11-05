@@ -2,7 +2,7 @@
 
 A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
 `wasm32-wasip2` WebAssembly component implementing the
-[`rest-act:plugin@0.1.0`](../wit/world.wit) contract. You write it directly in Rust, or as a
+[`rest-act:plugin@0.1.0`](../wit/) contract. You write it directly in Rust, or as a
 JavaScript or Python file that the host interprets through a shared runner component, with no
 toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).
 This page is the reference for all three. For a task-shaped walkthrough, start with
@@ -114,7 +114,7 @@ impl Guest for Component {
 bindings::export!(Component with_types_in bindings);
 ```
 
-The contract is simple: `invoke(payload) -> result<payload, invocation-error>`. The payload is
+The contract is `invoke(payload) -> result<payload, invocation-error>`. The payload is
 opaque bytes (`list<u8>`); encoding is an HTTP-layer concern. An `invocation-error` carries a
 stable machine `code` and a human-readable `message`, which the host maps onto an HTTP status +
 RFC 9457 Problem Details response. The code is a lower-kebab-case token of at most 64 bytes; any
@@ -144,7 +144,7 @@ See [HTTP API → Management plane](http-api.md#management-plane) for the full d
 
 A verb that only transforms its input is a function. A verb that acts on server-side data, the
 object it is bound to (`this`), does more. Target
-the `plugin-object` world and import the gated `object` interface.:
+the `plugin-object` world and import the gated `object` interface:
 
 ```rust
 use bindings::rest_act::plugin::object;
@@ -166,7 +166,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   object exists but the caller may not read it (the answer `set` gets for an absent object).
   A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
-  refuse a name starting with `$` or `@` with `forbidden`.
+  refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
+  containing U+0000 with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
@@ -187,7 +188,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `object::get_bytes()`. Because a verb's output is already binary, this suits read-time media
   transforms: an `avatar:get` accessor reads the stored image, transforms it and returns the new
   bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
-  a quarter of the script heap (6 MiB).
+  a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
+  or corrupt blob reference with `500`; neither reads as `None`.
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
@@ -221,7 +223,7 @@ let dept  = identity::claim("dept");                                    // Optio
 Unlike `object` and `compose`, `identity` is ambient: it has no deploy-time grant, attenuation or
 ACL. It conveys no authority the verb does not already hold, because the verb runs as this caller,
 and the sandbox has no network to leak it through. Use it to audit, personalize or key per-user
-data, for example `obj.set("lastEditor", &who)`. Anonymous callers have no subject and empty
+data, for example `object::set("lastEditor", &object::PropertyValue::Text(who.clone()))`. Anonymous callers have no subject and empty
 roles, scopes and claims.
 
 ## Composition
@@ -458,8 +460,8 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
-| `caller.actor()` | `identity.actor` | the subject acting for the caller under delegation, or `None` |
-| `caller.invoker()` | `identity.invoker` | the subject that invoked the verb, when it was deployed with the invoker grant, else `None` |
+| `caller.actor()` | `identity.actor` | the delegation actor's id when a delegation bounds this frame (not necessarily a subject), else `None` |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `None` unless the verb was deployed with `?invoker=1` |
 
 The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
 before they call the host. A missing argument, a value that is not a string where one is

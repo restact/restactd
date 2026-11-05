@@ -35,6 +35,9 @@ impl ReownVerbOutcome {
 
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
 
+/// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
+pub const DAMAGED_VALUE: &str = "the stored value is damaged";
+
 /// A bare object's representation for one data-plane GET: its binary value, its
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
@@ -49,6 +52,10 @@ pub enum ObjectRepr {
     /// walk could not complete, restact#205): the handler answers a 5xx, never a
     /// `404` that would misreport a fault as absence.
     Fault,
+    /// A `$blob` reference whose bytes the store does not have, or whose bytes fail content-address
+    /// verification (restact#999): damaged data, not an absent object. The handler answers a `500`
+    /// with a fixed message; the sha and the store error are logged, never sent.
+    Integrity,
 }
 
 /// A verb registration found at an EXACT `(object-path-pattern, verb)` key — no
@@ -180,9 +187,6 @@ pub trait Executor: Send + Sync {
     /// The route the verb is actually DEFINED on after ancestry resolution (differs
     /// from `route` for an inherited verb; MIN-10). `None` if no verb resolves.
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
-
-    /// The resolved verb's declared output media type (`produces`; ADR-0023).
-    fn resolve_produces(&self, route: &str) -> Option<String>;
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
@@ -427,6 +431,14 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)>;
 
+    /// `object_get_blob` that reports a store fault (`Unavailable`, 503) or a dangling or corrupt
+    /// `$blob` reference (`Internal`, 500) as `Err` (restact#999).
+    fn object_get_blob_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError>;
+
     /// ADR-0083 half 1 disclosure filter: could `principal` read `object_path`
     /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
@@ -471,19 +483,11 @@ pub trait Executor: Send + Sync {
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
     /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,
-    /// a flat 2× on every non-binary read). The default preserves the two-call behavior;
-    /// the in-process executor overrides it with a single read. The ACL semantics are
-    /// identical to the two methods it replaces (object-level `$policy` for a blob,
-    /// per-property ACL for JSON).
-    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> ObjectRepr {
-        if let Some((content_type, bytes)) = self.object_get_blob(object_path, principal) {
-            return ObjectRepr::Binary { content_type, bytes };
-        }
-        match self.object_get(object_path, principal) {
-            Some(attrs) => ObjectRepr::Json(attrs),
-            None => ObjectRepr::Absent,
-        }
-    }
+    /// a flat 2× on every non-binary read). Required, with no default: the two methods a default
+    /// could compose return `Option` and cannot carry a store fault, so a default would answer an
+    /// error as "absent" (restact#999). The ACL semantics are those of the two methods it replaces
+    /// (object-level `$policy` for a blob, per-property ACL for JSON).
+    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> ObjectRepr;
 
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL

@@ -734,6 +734,11 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
+    // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
+    if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "upload parameters may not contain U+0000".into(), "");
+    }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
         return non_canonical_problem(&p.verb);
@@ -821,6 +826,16 @@ async fn upload_module_inner(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
                 "produces is not a valid media type".into(),
+                &p.verb,
+            );
+        }
+        // Exactly one media type (#977): a list or a slash-less value could be read by a
+        // browser as a script-capable type the host's classifier did not see.
+        if !pr.is_ascii() || !crate::http_util::is_single_media_type(pr) {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)".into(),
                 &p.verb,
             );
         }

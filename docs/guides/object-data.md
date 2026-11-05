@@ -18,7 +18,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
      --data '{"title":"Hello","kind":"note"}' localhost:8080/v1/notes/n1
    ```
 
-   The response is `204`. Creating the object needs no earlier step.
+   The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
 
 2. Read it.
 
@@ -65,7 +65,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    curl -i localhost:8080/v1/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
@@ -101,11 +101,11 @@ content-type: image/png
 cache-control: private, max-age=3600
 vary: authorization
 x-content-type-options: nosniff
-content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'
+content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
 etag: "10410a90…"
 ```
 
-The body is byte-identical to what you stored. The `ETag` is a hash of the content, so `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, any `+xml`) are served as downloads instead of rendering inline. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
+The body is byte-identical to what you stored. The `ETag` is a hash of the content, so `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A store error while reading the value is `503`, and a stored reference whose bytes are missing or corrupt is `500`; neither is a `404`. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
 An object holds either a binary value or JSON properties; a JSON content type (`application/json`, `application/*+json`) is the property form. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb.
 
@@ -144,7 +144,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 {"objects":[{"path":"lib/n3","properties":2}]}
 ```
 
-The listing covers the whole store. To work on one subtree, use `obj.query` from a verb, below.
+To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). From inside a verb, use `obj.query`, below.
 
 ## Let a verb act on its object
 

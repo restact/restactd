@@ -1,7 +1,7 @@
 # Guest SDKs
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component for the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract, in the world that names exactly
+component for the [`rest-act:plugin@0.1.0`](../wit/) contract, in the world that names exactly
 the capabilities it imports (from `plugin`, log only, to `plugin-object-compose-event-llm`). The table in the
 `restact-sdk` section below lists the six worlds the SDK offers.
 

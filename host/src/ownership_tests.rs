@@ -126,7 +126,7 @@ async fn create_obj(st: &Arc<AppState>, path: &str, tok: &str, extra: Value) {
         }
     }
     let r = call(st, "PUT", path, Some(tok), Some(body)).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "create {path}: {}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "create {path}: {}", r.text);
 }
 
 async fn object_owner(st: &Arc<AppState>, path: &str, tok: &str) -> String {
@@ -256,7 +256,7 @@ async fn own_object_anonymous_create_cannot_assign_owner() {
         let g = call(&st, "GET", "/v1/o/anon1", None, None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{}] nothing may be created: {}", be.name, g.text);
         let r = call(&st, "PUT", "/v1/o/anon2", None, Some(json!({"k": "v", "$owner": "anonymous"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] restating anonymous: {}", be.name, r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] restating anonymous: {}", be.name, r.text);
     }
 }
 
@@ -734,7 +734,7 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
         assert_eq!(stored_owner(&st, "nn/6"), None, "[{}]", be.name);
         // Creation with a `$policy` (self-anchoring) is NOT an ownerless-object write.
         let r = call(&st, "PUT", "/v1/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] creating write with $policy: {}", be.name, r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] creating write with $policy: {}", be.name, r.text);
         assert_eq!(stored_owner(&st, "nn/7").as_deref(), Some("carol"), "[{}]", be.name);
     }
 }
@@ -1231,7 +1231,7 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             let r = call(&st, "PUT", "/v1/ih:decl/props", Some(&alice), Some(props.clone())).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] props: {}", r.text);
             let r = call(&st, "PUT", "/v1/ih", Some(&alice), Some(json!({"sec": "S3CRET", "pub": "OPEN"}))).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] holder: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{tag}] holder: {}", r.text);
             deploy_js(
                 &st,
                 "verb=ih/%7Bid%7D:rd&kind=action&exec=public",
@@ -1248,7 +1248,7 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             assert!(!b.contains("S3CRET"), "[{tag}] bob read the holder's owner-only value: {b}");
 
             let r = call(&st, "PUT", "/v1/ih/8", Some(&bob), Some(json!({"x": "1"}))).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] child: {}", r.text);
+            assert_eq!(r.status, StatusCode::CREATED, "[{tag}] child: {}", r.text);
             let r = call(&st, "GET", "/v1/ih/8", Some(&bob), None).await;
             assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
             assert!(r.text.contains("OPEN"), "[{tag}] vacuity: {}", r.text);

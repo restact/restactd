@@ -220,9 +220,9 @@ code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/v1/hist:op
 # binary + curl, not just in-crate tests).
 say "Path-scoped sub-tokens (ADR-0092)"
 command -v jq >/dev/null 2>&1 || { echo "this section needs jq to parse the mint response"; exit 2; }
-code "alice creates tok/ws1 (default policy: public read)" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws1 (default policy: public read)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/v1/tok/ws1"
-code "alice creates tok/ws2, owner-only read" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws2, owner-only read" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/v1/tok/ws2"
 code "anonymous mint -> 401"        401 -X POST -H 'Content-Type: application/json' \
   --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
@@ -273,7 +273,7 @@ code "ordinary HEAD -> 200" 200 "${AH[@]}" -X HEAD "$B/v1/tok/ws1"
 # M4: a sibling that merely shares a byte prefix (tok/ws1 vs tok/ws10) must
 # NOT be admitted by a scope minted for tok/ws1 — a plain `starts_with` would
 # leak it.
-code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"name":"ten"}' "$B/v1/tok/ws10"
 code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}" -X GET "$B/v1/tok/ws10"
 
@@ -281,14 +281,14 @@ code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}"
 # §4.1.3) must still authenticate — a scalar-only `aud` type previously 401ed
 # it outright, unrelated to sub-tokens entirely.
 ARRAY_AUD_TOK="$(mint_claims '"aud":["api","other-service"]')"
-code "M7: ordinary bearer with ARRAY aud still authenticates -> 204" 204 \
+code "M7: ordinary bearer with ARRAY aud still authenticates -> 201" 201 \
   -H "Authorization: Bearer $ARRAY_AUD_TOK" -H 'Content-Type: application/json' \
   -X PUT --data-binary '{"k":"v"}' "$B/v1/arrayaud/1"
 stop_host
 
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
 start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
-code "alice creates rbstrict/one (strict binding needs the object first)" 204 "${AH[@]}" -X PUT \
+code "alice creates rbstrict/one (strict binding needs the object first)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/v1/rbstrict/one"
 code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
   "$B/v1/modules?verb=rbstrict/one:v&kind=action&$WALL"
@@ -346,20 +346,22 @@ rxs_put() { # rxs_put <path> <curl-args...> -> HTTP status
 }
 rxs_block() { # rxs_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
+  # a fresh data dir per block, so each block's first PUT is a create (201), not a replace (204)
+  find "$DATA" -mindepth 1 -delete 2>/dev/null
   say "Reserved external subjects ($lbl): trusted header, prefix agent:"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" "$@" || { echo "host did not start for the reserved-subject block; see $LOG"; exit 2; }
   grep -qE 'reserved.*agent:|agent:.*reserved' "$LOG" && ok "$lbl: boot line states the reserved prefix" || bad "$lbl: no boot line naming the reserved prefix"
-  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 204 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
+  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 201 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
   for v in 'agent:ws:slug' 'repo:o/r:x' 'alice smith'; do
     c="$(rxs_put rxs/refused -H "X-Forwarded-User: $v")"
     [ "$c" = 401 ] && ok "$lbl: header '$v' -> 401" || bad "$lbl: header '$v' wanted 401, got $c"
   done
   code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/v1/rxs/refused"
   c="$(rxs_put rxs/agent -H "Authorization: Bearer $(mint agent:ws:slug)")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 201, got $c"
   body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/v1/rxs/agent?meta=provenance"
   c="$(rxs_put rxs/spaced -H "Authorization: Bearer $(mint 'alice smith')")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 201, got $c"
   c="$(rxs_put rxs/ctl -H "Authorization: Bearer $(mint 'al\u0000ice')")"
   [ "$c" = 401 ] && ok "$lbl: HS256 control character -> 401" || bad "$lbl: HS256 NUL subject wanted 401, got $c"
   grep -q 'reserved-prefix' "$LOG" && ok "$lbl: refusal log names the rule class" || bad "$lbl: no refusal log line with the rule class"
@@ -369,7 +371,7 @@ rxs_block() { # rxs_block <label> <extra VAR=val ...>
   say "Reserved external subjects ($lbl): RESTACT_EXTERNAL_SUBJECT_ALLOW=colon"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon "$@" || { echo "host did not start (allow=colon); see $LOG"; exit 2; }
   c="$(rxs_put rxs/repo -H 'X-Forwarded-User: repo:o/r:x')"
-  [ "$c" = 204 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 201, got $c"
   c="$(rxs_put rxs/refused2 -H 'X-Forwarded-User: agent:ws:slug')"
   [ "$c" = 401 ] && ok "$lbl: allow=colon keeps the reserved prefix" || bad "$lbl: allow=colon, agent:ws:slug wanted 401, got $c"
   c="$(rxs_put rxs/refused3 -H 'X-Forwarded-User: alice smith')"
@@ -494,7 +496,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
   code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/v1/dexec:op/policy"
   code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dread:op&$WALL"
   code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/v1/dread:op/policy"
-  code "[$lbl] object dr/1 readable by carol"    204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
+  code "[$lbl] object dr/1 readable by carol"    201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
   code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dcar:op&$WALL"
   code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/v1/dcar:op/policy"
 
@@ -577,7 +579,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
 
   say "[$lbl] A verb's shape lists the verbs its frame principal may see (check 7)"
   local SHP="$B/v1/shp/1"
-  code "[$lbl] alice creates shp/1"       204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
+  code "[$lbl] alice creates shp/1"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
   code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
   code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
   code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"
@@ -615,6 +617,65 @@ disc_lists "open: anonymous sees the public verb"  dpub:op
 disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
 oapi_lists "open: openapi lists the born-private verb" dpriv:op
 stop_host; disc_data_rm
+
+# ---- anonymous callers and async operations (#980) ------------------------
+# With auth configured every anonymous caller shares one owner namespace, so an anonymous
+# async operation would be listable/pollable/cancellable by all of them. Rules: anonymous
+# `Prefer: respond-async` is ignored (sync 200, no Location, no operation); anonymous
+# GET /operations is empty; anonymous GET /operations/{id} is 404; anonymous DELETE is 401
+# before the id is looked up. An authenticated caller's flow and an auth-less host are unchanged.
+start_host_env() { # start_host_env <VAR=val ...> -- HS256 host, implicit binding
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+    ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
+  return 1
+}
+anonops_block() { # anonops_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  say "Anonymous callers and async operations, auth configured ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] alice deploys anonops:run (public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=anonops:run&exec=public&$WALL"
+  # Rule 1: anonymous respond-async runs synchronously. Capture status, Location and body.
+  local hdr; hdr="$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | tr -d '\r')"
+  case "$(printf '%s' "$hdr" | head -1)" in *" 200"*) ok "[$lbl] anonymous respond-async runs sync (200)";; *) bad "[$lbl] anonymous respond-async wanted 200, got: $(printf '%s' "$hdr" | head -1)";; esac
+  printf '%s' "$hdr" | grep -qi '^location:' && bad "[$lbl] anonymous respond-async returned a Location" || ok "[$lbl] anonymous respond-async has no Location"
+  body "[$lbl] anonymous respond-async body is the sync result" 'hi' -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run"
+  # Rule 2: nothing anonymous exists to list.
+  local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
+  # alice's real operation is the realistic leak target.
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)"
+  [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
+  code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
+  body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"
+  l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous list stays empty beside alice's op" || bad "[$lbl] anonymous list leaked: '$l'"
+  # Rule 3: anonymous GET is 404 (real and made-up id).
+  code "[$lbl] anonymous GET of alice's op id -> 404" 404 "$B/operations/$opid"
+  code "[$lbl] anonymous GET of a made-up id -> 404" 404 "$B/operations/op-9999-nope"
+  # Rule 4: anonymous DELETE is 401 for a real and a made-up id alike, and cancels nothing.
+  code "[$lbl] anonymous DELETE of alice's op id -> 401" 401 -X DELETE "$B/operations/$opid"
+  code "[$lbl] anonymous DELETE of a made-up id -> 401" 401 -X DELETE "$B/operations/op-9999-nope"
+  code "[$lbl] alice's op survives the anonymous DELETE" 200 "${AH[@]}" "$B/operations/$opid"
+  code "[$lbl] bob cannot cancel alice's op (owner scope)" 404 "${BH[@]}" -X DELETE "$B/operations/$opid"
+  code "[$lbl] alice cancels her own op" 200 "${AH[@]}" -X DELETE "$B/operations/$opid"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "Anonymous respond-async on a host with NO auth stays accepted ($lbl)"
+  local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
+  env RESTACT_DATA_DIR="$OPEN" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local up=0
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
+  [ "$up" = 1 ] || { echo "open host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=anonops:run&exec=public&$WALL"
+  code "[$lbl] open: anonymous respond-async -> 202" 202 -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run"
+  stop_host; rm -rf "$OPEN"
+}
+anonops_block "in-process"
+anonops_block "process isolation" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

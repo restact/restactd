@@ -11,7 +11,7 @@
 #     - a crate whose list is missing fails
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; chk="$here/package-check.sh"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/package-check-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0; ok() { echo "ok   - $1"; }; bad() { echo "FAIL - $1"; fail=1; }
 good() { D="$tmp/$1"; mkdir -p "$D"
   printf 'Cargo.toml\nREADME.md\nsrc/lib.rs\n' | tee "$D/restact-cwasm.list" "$D/restact-conformance.list" "$D/restact.list" >/dev/null

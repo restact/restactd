@@ -10,7 +10,7 @@ so the implementer cannot satisfy them by editing the checker; they pin behaviou
      scripts/ci/test-image-check.sh); the mutation must apply, so a fixture edit breaks loudly;
   3. the same rules run on the REAL files; that half is red until the workflows are written.
 """
-import copy, re, sys, os
+import copy, re, sys, os, tempfile
 import yaml
 
 ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
@@ -554,7 +554,7 @@ def exec_pins_step(d, stub):
         files[f'assets/restact-v1.0.0-{x}.tar.gz'] = body
         lines += f'{hashlib.sha256(body).hexdigest()}  restact-v1.0.0-{x}.tar.gz\n'
     files['assets/checksums.txt'] = lines
-    return _exec_run(steps(d['jobs']['verify'])[i]['run'], files, {'VERSION': '1.0.0', 'STUB': stub})
+    return _exec_run(steps(d['jobs']['verify'])[i]['run'], files, {'VERSION': '1.0.0', 'STUB': stub, 'GITHUB_SHA': '0' * 40})
 
 
 def exec_digest_step(d, slim, full):
@@ -1205,18 +1205,17 @@ def main():
     for kind, f in GOOD.items():
         v = run(kind, os.path.join(here, f))
         row(not v, f'the good {kind} fixture satisfies every rule (the rules are sound)', '\n'.join(v))
-    tmp = os.path.join(os.environ.get('TMPDIR', '/tmp'), f'wfmut-{os.getpid()}')
-    os.makedirs(tmp, exist_ok=True)
-    for kind, name, old, new, rule in MUTANTS:
-        src = open(os.path.join(here, GOOD[kind])).read()
-        if src.count(old) != 1:
-            row(False, f'mutant [{name}] does not apply', f'the fixture no longer contains exactly one: {old[:60]!r}')
-            continue
-        p = os.path.join(tmp, 'm.yml')
-        open(p, 'w').write(src.replace(old, new))
-        v = run(kind, p)
-        hit = [x for x in v if x.split()[0] == rule]
-        row(bool(hit), f'{kind}: {name} is rejected as {rule}', 'reported: ' + (' | '.join(v) or 'nothing'))
+    with tempfile.TemporaryDirectory(prefix='wfmut-') as tmp:
+        for kind, name, old, new, rule in MUTANTS:
+            src = open(os.path.join(here, GOOD[kind])).read()
+            if src.count(old) != 1:
+                row(False, f'mutant [{name}] does not apply', f'the fixture no longer contains exactly one: {old[:60]!r}')
+                continue
+            p = os.path.join(tmp, 'm.yml')
+            open(p, 'w').write(src.replace(old, new))
+            v = run(kind, p)
+            hit = [x for x in v if x.split()[0] == rule]
+            row(bool(hit), f'{kind}: {name} is rejected as {rule}', 'reported: ' + (' | '.join(v) or 'nothing'))
     for kind, f in REAL.items():
         path = os.path.join(ROOT, f)
         if not os.path.exists(path):

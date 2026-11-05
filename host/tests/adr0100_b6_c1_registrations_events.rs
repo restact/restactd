@@ -269,6 +269,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -564,7 +568,7 @@ fn b6c1_min_gap_drop_stderr_byte_identical() {
         201
     );
     // ADR-0110: a subscription binds an EXISTING, readable topic object.
-    assert_eq!(host.put_json("/v1/b6c1/gaptopic", r#"{}"#), 204);
+    assert_eq!(host.put_json("/v1/b6c1/gaptopic", r#"{}"#), 201);
     let (status, id) = host.post_json(
         "/v1/subscriptions",
         r#"{"target":"b6c1g:tgt","topic":"b6c1/gaptopic","event":"ev1"}"#,
@@ -786,7 +790,7 @@ fn b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations() {
         201
     );
     // ADR-0110: a subscription binds an EXISTING, readable topic object.
-    assert_eq!(host.put_json("/v1/b6c1/gaptopicj", r#"{}"#), 204);
+    assert_eq!(host.put_json("/v1/b6c1/gaptopicj", r#"{}"#), 201);
     let (status, id) = host.post_json(
         "/v1/subscriptions",
         r#"{"target":"b6c1gj:tgt","topic":"b6c1/gaptopicj","event":"ev1"}"#,
@@ -1275,7 +1279,7 @@ fn drive_read_gate_skip(host: &HostProc) -> (String, String) {
         ),
         201
     );
-    assert_eq!(host.put_json("/v1/b6c1r/topic", r#"{"x":"1"}"#), 204);
+    assert_eq!(host.put_json("/v1/b6c1r/topic", r#"{"x":"1"}"#), 201);
     let (status, id) = host.post_json(
         "/v1/subscriptions",
         r#"{"topic":"b6c1r/topic","target":"b6c1r:tgt","event":"rgev"}"#,
@@ -1386,7 +1390,7 @@ fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
             "/v1/alicetopic/x",
             r#"{"x":"1","$policy":{"read":["owner","sub:bob"]}}"#
         ),
-        204
+        201
     );
     assert_eq!(
         host.deploy_js_as(

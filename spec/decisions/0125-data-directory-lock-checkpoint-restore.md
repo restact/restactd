@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
-Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
+Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
 built. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
 (the live copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it

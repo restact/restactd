@@ -412,7 +412,7 @@ run_http_auth_round() {
   # Authorization genuinely overrides the configured env bearer, mirroring the bearer resolution
   # order in DESIGN.md (header, step 1, beats RESTACT_MCP_BEARER, step 3).
   stop_http_bridge
-  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT" RESTACT_MCP_ALLOW_SHARED_LISTENER=1; then
     bad "HTTP bridge (configured env bearer=rival) failed to start on 127.0.0.1:$HTTP_PORT (override-precedence asserts skipped)"
     stop_http_bridge
     stop_host
@@ -471,10 +471,10 @@ run_multihost_anonymous_round() {
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host B (201)"; else bad "seed mh:thing host B ($RC): $BODY"; fi
 
   req PUT "$BASE/v1/data/alphaObj" '{"marker":"alpha-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/alphaObj on host A (204)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/alphaObj on host A (201)"; else bad "seed data/alphaObj host A ($RC): $BODY"; fi
 
   req PUT "$BASE2/v1/data/betaObj" '{"marker":"beta-data"}'
-  if [ "$RC" = 204 ]; then ok "seed data/betaObj on host B (204)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed data/betaObj on host B (201)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2"
 

@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
-Accepted 2026-10-18 (Chris, on PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
+Accepted 2026-10-18 (PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
 subject namespace" trade-off, which this partly enforces in code) and ADR-0052 §3 (`HostBuilder` gains
 a fourth method). Extends the reservation list that ADR-0109 D8 and restact#276 started. No feature
 token and no discovery change: like every ADR-0026 mode this is deployment auth config, and
@@ -38,10 +38,10 @@ path: the exact subject `anonymous` (restact#276), and the prefix `client:` whil
 namespace as a known trade-off, left to a deployment rule ("one identity source per subject
 namespace"). This ADR puts the part of that rule that #325 needs into code.
 
-Chris approved the direction on 2026-10-18: an embedder reserves subject prefixes through
-`HostBuilder` and an environment variable, and a reserved prefix is refused when the subject comes
-from OIDC or the trusted header but allowed on HS256. He asked that the design also weigh a simpler
-rule: a set of characters an external subject may not contain, `:` among them.
+The direction: an embedder reserves subject prefixes through `HostBuilder` and an environment
+variable, and a reserved prefix is refused when the subject comes from OIDC or the trusted header but
+allowed on HS256. The design also weighs a simpler rule: a set of characters an external subject may
+not contain, `:` among them.
 
 ### What issuers put in `sub`
 
@@ -213,8 +213,8 @@ them would hand out the namespace map.
 **D7 — Control characters are refused on HS256 too.** The host refuses a control character in the
 subject on HS256 as well. The reason is store parity, not #325: a NUL subject behaves differently on
 PostgreSQL than on Mem and Fs, and NUL is the separator of the idempotency and `ck_owner` keys. No
-minting code has a reason to emit one. This is the only new rule HS256 subjects see; Chris approved
-it with the rest on 2026-10-18 (Rulings).
+minting code has a reason to emit one. This is the only new rule HS256 subjects see (Rulings,
+item 3).
 
 ## Alternatives considered
 
@@ -443,7 +443,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 
 ## Rulings
 
-Chris, 2026-10-18, on PR #409:
+Settled on PR #409:
 
 1. The combined rule: the reserved-prefix floor (D3) plus the default refusal of `:` (D4).
 2. Interior whitespace is refused by default (D4).

@@ -184,6 +184,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -780,7 +784,7 @@ fn adr0100_m6_get_sse_access_line_is_logged() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
     assert_eq!(
         host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#),
-        204,
+        201,
         "seed object PUT should succeed"
     );
     assert_eq!(

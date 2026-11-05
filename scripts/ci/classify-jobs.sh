@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# classify-jobs.sh — which gated CI jobs a pull request needs (restact#439).
+# classify-jobs.sh — which gated CI jobs and suite entries a pull request needs (restact#439).
 #
 # stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
 #         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
@@ -8,12 +8,13 @@
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
 # classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
-# jobs test `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
+# jobs (otel, postgres) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
+# `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
 # counts by path only.
 #
 # Trigger sets. Evidence from an rg sweep at origin/main bb52966 (2026-10-19):
 #   common   .github/workflows/**, scripts/ci/**, scripts/lib/**, Makefile, Cargo.toml, Cargo.lock,
-#            host/Cargo.toml, rust-toolchain.toml, mise.toml, wit/**: the toolchain, the build and
+#            host/Cargo.toml, rust-toolchain.toml, mise.toml, .config/** (nextest), wit/**: the toolchain, the build and
 #            the CI plumbing every one of these jobs runs through. Triggers all four.
 #   otel     HEAD content `feature = "otel"` (host/src/telemetry.rs, telemetry/facade.rs,
 #            process_exec.rs, delegation_stamp_tests.rs, every host/tests/adr0100_*), plus
@@ -47,7 +48,7 @@ while IFS= read -r p || [ -n "$p" ]; do
   seen=1
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
-    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|wit/*) all; continue ;;
+    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*) all; continue ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;

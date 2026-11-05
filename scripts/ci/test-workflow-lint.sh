@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+t=$(mktemp -d "${TMPDIR:-/tmp}/test-workflow-lint.XXXXXX"); trap 'rm -rf "$t"' EXIT
 
 mkdir -p "$t/scripts/ci"
 cp scripts/ci/workflow-lint.sh scripts/ci/composite_run_blocks.py "$t/scripts/ci/"

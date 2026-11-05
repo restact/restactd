@@ -8,9 +8,9 @@ summary: >-
 ---
 # ADR-0134 — Remove graft; C4 arrows come from an in-repo Rust reference scanner (restact#695)
 
-Accepted 2026-10-28. Chris approved removing graft from restactd and the tooling around it
-(restact#695). This ADR records how the one artifact graft fed, the C4 component model, is built
-without it. No feature token: the change is dev tooling and documentation only.
+Accepted 2026-10-28. Graft is removed from restactd and the tooling around it (restact#695). This
+ADR records how the one artifact graft fed, the C4 component model, is built without it. No
+feature token: the change is dev tooling and documentation only.
 
 ## Context
 
@@ -110,8 +110,9 @@ is repository tooling and informative documentation.
   telemetry (24 references), wasm_exec to preconditions (24) and management to wasm_exec (17).
 - A lexical scanner misses references in macro-generated code, `#[path]` modules, `include!` and
   non-test `cfg` items. The diagram can understate a dependency hidden that way.
-- `check-c4` runs only in the non-required docs-site job, so a host change can leave the DSL stale
-  until the next regeneration.
+- `check-c4` runs as a static gate in `make ci` and CI's required `static` job, as well as in the
+  docs-site job, so a host change that moves an arrow regenerates the DSL in the same pull request.
+  *Amended 2026-11-04 (Chris Byrd): check-c4 also runs in make ci (restact#700).*
 - A pull request can shape code to bend the diagram. The diagram is informative and the code is
   reviewed, so nothing is gained beyond a misleading picture.
 

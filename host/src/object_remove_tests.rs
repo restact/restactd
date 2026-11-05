@@ -282,7 +282,7 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "setup PUT {path}: {}", r.body);
+        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
     }
     /// An object alice owns that bob may also write, with these members.
     async fn seed(&self, path: &str, members: Value) {

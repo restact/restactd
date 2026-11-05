@@ -5,7 +5,9 @@ source yielding a non-anonymous principal wins:
 
 1. **Trusted forwarded-identity header** — a perimeter proxy (oauth2-proxy,
    Cloudflare Access, Authelia, …) authenticates the user and forwards
-   subject/roles/scopes/groups headers. The server trusts them at face value.
+   subject/roles/scopes/groups headers. The server trusts them at face value, so
+   the proxy must remove the client's copies of all of them; appending is not
+   enough.
 2. **OIDC/JWKS bearer JWT** — a cryptographically verified RS256/ES256 token
    from a real IdP (issuer + audience validated, fail-closed). Falls through to
    HS256 on failure.
@@ -50,6 +52,7 @@ were going to write anyway.
 - Tokens are bearer credentials — don't log them, don't put them in URLs.
 - `exp` is validated when present; mint with a sane `--ttl` (default 1h).
 - Idempotency-key replay and async-operation ownership are only honored for
-  authenticated callers (all anonymous callers share one identity).
+  authenticated callers (all anonymous callers share one identity). On a server
+  with auth configured, an anonymous `Prefer: respond-async` runs synchronously.
 - Subjects are a flat namespace across HS256 and OIDC on the same server —
   `sub: alice` is the same principal either way.

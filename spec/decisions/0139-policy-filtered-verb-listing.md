@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-**Status.** Proposed 2026-11-02; accepted 2026-11-03. Chris approved the ADR, the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment on 2026-11-03. **Origin.** restactd#834; the spec side is stackumi/restact#47.
+**Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is stackumi/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
 
@@ -274,7 +274,7 @@ For stackumi/restact#47, against the draft on `main`:
   `policy` reads would answer `404 not-found`. `OPTIONS` would be left alone, since it is not an
   invocation. Every refusal cell whose caller cannot see the verb flips, including
   `born_private_fresh_upload_is_owner_only` and `AUTHZ/BORN-PRIVATE`. Lost for D8's five reasons.
-  It stays available if Chris keeps P4: step 4 then adds the delta, and D8's tests flip.
+  It stays available if P4 is kept: step 4 then adds the delta, and D8's tests flip.
 
 ## Consequences
 
@@ -361,7 +361,7 @@ Where:
 
 Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run in parallel.
 
-1. **Approval** (orchestrator): Chris accepts this ADR, the Standard text (a stackumi/restact PR for
+1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a stackumi/restact PR for
    #47), the registry rows and the WIT comment.
 2. **Host and conformance tests** (test-engineer): the cargo cells, the `http_tests.rs` flip and the
    conformance checks. Done when each fails for the right reason on today's host.

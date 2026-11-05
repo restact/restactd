@@ -77,7 +77,7 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"createdAt":1792341641,"id":"sub-0-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
+{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
 ```
 
 Change the widget and read the counter again:
@@ -97,10 +97,10 @@ The action's input is a JSON document describing why it ran. A schedule sends:
 {"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
 ```
 
-A subscription sends the event that fired it. `data` is the event body as a JSON string:
+A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
 
 ```json
-{"data":"{\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-u_sTOzSjmkubkLBvnUsnoQ","topic":"widget/7"}
+{"data":"{\"$publisher\":{\"kind\":\"host\"},\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","topic":"widget/7"}
 ```
 
 ## What just happened
@@ -117,7 +117,7 @@ To check it, register the 10-second schedule above, stop the host for about 35 s
 
 ## Who can see a registration
 
-Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them:
+Once you configure authentication ([Add authentication](authentication.md)), an anonymous caller cannot register or delete anything (`401`). Schedules and subscriptions are owned by the caller who made them, and an anonymous caller owns none: its lists are empty and a `GET` of an id is `404`:
 
 ```sh
 curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
@@ -128,6 +128,8 @@ curl -H "Authorization: Bearer $BOB" http://localhost:8080/v1/schedules
 ```
 
 Bob's listing leaves out Alice's schedules. A `GET` or `DELETE` by id on one of them answers `404` for Bob.
+
+Delete any anonymous registrations, such as the ones made earlier in this guide, before you turn authentication on. They keep firing, and once auth is on no caller can list or delete them.
 
 ## Limits and the kill switches
 

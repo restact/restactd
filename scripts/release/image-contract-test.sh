@@ -85,7 +85,7 @@ case "$1 $2" in
     for a in "$@"; do case "$a" in type=oci,dest=*) dest="${a#type=oci,dest=}"; dest="${dest%%,*}" ;; esac; done
     while [ $# -gt 0 ]; do [ "$1" = --platform ] && plat="$2"; shift; done
     printf 'SDE %s\n' "${SOURCE_DATE_EPOCH:-unset}" >> "$FAKE_LOG"
-    d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"
+    d="$(mktemp -d "${TMPDIR:-/tmp}/fake-oci.XXXXXX")"; mkdir -p "$d/blobs/sha256"
     ms=""
     for arch in amd64 arm64; do
       case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
