@@ -223,14 +223,13 @@ impl DeployError {
     /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
     /// file) and the engine's own limits (a memory ceiling), but never a host path: the
     /// compiled-component cache reports its own faults separately. Control characters and the
-    /// line and paragraph separators become a space and runs of whitespace collapse to one;
+    /// line and paragraph separators become a space, and runs of spaces collapse to one;
     /// invisible formatting characters (bidi controls, zero-width characters, tags) are
     /// dropped. The result is cut on a character boundary, with an ellipsis, so the whole
     /// problem detail (the management lead plus `context`) stays within
     /// [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a `Component::from_binary`
     /// error) and the verb-world check at deploy.
     pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
-        let lead = context;
         // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
         let mut text = String::new();
         for c in format!("{e:#}").chars() {
@@ -244,7 +243,7 @@ impl DeployError {
             text.push(c);
         }
         let budget = INVALID_COMPONENT_DETAIL_CAP
-            .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + lead.chars().count());
+            .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + context.chars().count());
         let body = if text.chars().count() > budget {
             let mut cut: String = text.chars().take(budget.saturating_sub(1)).collect();
             cut.push('\u{2026}');
@@ -252,7 +251,7 @@ impl DeployError {
         } else {
             text
         };
-        DeployError::InvalidComponent(format!("{lead}{body}"))
+        DeployError::InvalidComponent(format!("{context}{body}"))
     }
 }
 
@@ -696,11 +695,21 @@ mod tests {
                 panic!("not InvalidComponent")
             };
             let total = INVALID_COMPONENT_LEAD.chars().count() + m.chars().count();
-            assert!(total <= INVALID_COMPONENT_DETAIL_CAP, "{ch:?}: {total} chars over the cap");
+            assert_eq!(total, INVALID_COMPONENT_DETAIL_CAP, "{ch:?}: a cut detail fills the cap exactly");
             assert!(m.ends_with('\u{2026}'), "{ch:?}: no ellipsis");
-            assert!(std::str::from_utf8(m.as_bytes()).is_ok());
-            assert!(m.chars().count() > 100, "{ch:?}: over-trimmed");
         }
+        // Text exactly at the budget is kept whole; one more character is cut.
+        let budget = INVALID_COMPONENT_DETAIL_CAP - INVALID_COMPONENT_LEAD.chars().count();
+        let fits: String = std::iter::repeat_n('\u{65e5}', budget).collect();
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &fits) else {
+            panic!("not InvalidComponent")
+        };
+        assert_eq!(m, fits, "text at the budget must not be cut");
+        let over = format!("{fits}x");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &over) else {
+            panic!("not InvalidComponent")
+        };
+        assert!(m.ends_with('\u{2026}') && m.chars().count() == budget, "{m:?}");
     }
 
     #[test]
