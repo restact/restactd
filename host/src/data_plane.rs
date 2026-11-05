@@ -143,9 +143,7 @@ pub(crate) fn data_plane_op(
     let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
-            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
-            // branches on `$blob` instead of `object_get_blob` (which re-read for every
-            // JSON object) followed by `object_get`. Same ACL gates as before.
+            // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes } => {

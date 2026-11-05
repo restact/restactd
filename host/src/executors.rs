@@ -86,7 +86,7 @@ pub struct ExactRegistration {
 /// Crate-private: it is not part of the embedding surface.
 ///
 /// ```compile_fail,E0603
-/// use restactd::executors::Executor;
+/// use restactd::Executor;
 /// ```
 pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
@@ -476,8 +476,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
-    /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,
-    /// a flat 2× on every non-binary read). Required, with no default: the two methods a default
+    /// instead of a blob read then an object read, each re-reading it. Required, with no default: the two methods a default
     /// could compose return `Option` and cannot carry a store fault, so a default would answer an
     /// error as "absent" (restact#999). The ACL semantics are those of the two methods it replaces
     /// (object-level `$policy` for a blob, per-property ACL for JSON).

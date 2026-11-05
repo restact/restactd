@@ -769,7 +769,7 @@ pub struct QueryRow {
 
 /// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
 /// the path, the caller-**readable** property map (`read_mask` already applied), and
-/// the raw `order_by` value used for ordering/cursoring. (`pub` so a `RouteExecutor` caller can name it.) `#[non_exhaustive]`: it is a
+/// the raw `order_by` value used for ordering/cursoring. (`pub` so a caller of `RouteExecutor::query_objects` can name it.) `#[non_exhaustive]`: it is a
 /// read-only query *result* a downstream embedder consumes by field; new fields can be
 /// added without breaking them (ADR-0052's 0.x embedding surface).
 #[derive(Clone, Debug)]

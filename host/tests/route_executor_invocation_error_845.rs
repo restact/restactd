@@ -20,7 +20,6 @@ mod bound_port;
 use bound_port::wait_for_bound_port;
 
 /// Compile-time pin: each fallible method's error type is exactly `InvocationError`.
-/// Fails to compile today ("expected `InvocationError`, found `InvokeError`").
 #[allow(dead_code)]
 fn signatures(e: &RouteExecutor, p: &Principal) {
     let _: Result<bool, InvocationError> = e.object_put("/a", p, Default::default());

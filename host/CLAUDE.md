@@ -121,7 +121,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
   to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
   PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
-  the content-addressed bytes (`object_put_blob`/`object_get_blob`, ADR-0053). The per-key write lock
+  the content-addressed bytes (`object_put_blob`/`object_get_blob_checked`, ADR-0053). The per-key write lock
   is a fixed striped array (`coordinator.rs`), not an unbounded map.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the

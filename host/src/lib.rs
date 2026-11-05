@@ -743,6 +743,7 @@ impl RouteExecutor {
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
+    /// The route takes no leading slash (`"things/x:verb"`).
     pub fn invoke(
         &self,
         route: &str,

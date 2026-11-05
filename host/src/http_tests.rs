@@ -28508,7 +28508,7 @@ async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
 }
 
 /// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
-/// (`object_get_blob`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+/// (`object_get_blob_checked`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
 /// path, for the owner too.
 #[tokio::test]
 async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {

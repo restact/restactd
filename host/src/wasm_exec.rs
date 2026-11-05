@@ -2975,7 +2975,7 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Binary read of the bound object `this` (ADR-0053). Gated on the `object`
-        // grant; the object-level read policy is applied in `object_get_blob`.
+        // grant; the object-level read policy is applied in `object_get_blob_checked`.
         if !self.effective.data {
             return Ok(None);
         }
@@ -2985,7 +2985,7 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes_at(&mut self, path: String) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
-        // up front. (`object_get_blob` re-checks addressability, so this is defensive.)
+        // up front. (`object_get_blob_checked` re-checks addressability, so this is defensive.)
         if !self.effective.data || !is_addressable_object_path(&path) {
             return Ok(None);
         }
