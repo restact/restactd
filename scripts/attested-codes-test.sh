@@ -109,7 +109,13 @@ runner_cells() { # label js|py
   fi
   curl -gsf -o /dev/null -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" \
     "$B/v1/modules?verb=$p:forge&kind=action&lang=$lang&exec=public&$WALL" && ok "[$p] deploy the forging verb" || { bad "[$p] deploy failed"; return; }
-  for c in $RESERVED; do call_raise "[$p]" "$B/v1/$p:forge" "$c" "$c"; done
+  for c in $RESERVED; do
+    call_raise "[$p]" "$B/v1/$p:forge" "$c" "$c"
+    case "$BODY" in
+      *'"restact_code":"invalid-input"'*"$c"*|*"$c"*'"restact_code":"invalid-input"'*) ok "[$p] $c: invalid-input, detail names the attempted code" ;;
+      *) bad "[$p] $c: wanted restact_code invalid-input with the attempted code in the detail, got $BODY" ;;
+    esac
+  done
 }
 
 # The host's own refusals keep their status and headers.
@@ -127,6 +133,32 @@ own_refusals() {
   [ "$st" = 429 ] && ok "[$p] a runner-minted cpu-budget is still 429" || bad "[$p] spin wanted 429, got '$st' ($body)"
   case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] spin not named cpu-budget ($body)" ;; esac
   grep -qi '^retry-after:' "$HDR" && ok "[$p] ...with Retry-After" || bad "[$p] cpu-budget 429 lost Retry-After"
+  # The same spin in Python is metered by the host: still 429 cpu-budget with Retry-After.
+  if [ -f "$PY_RUNNER" ]; then
+    curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    while True:\n        pass' \
+      "$B/v1/modules?verb=$p:pyspin&kind=action&lang=text/x-python&exec=public&wall_ms=30000" || { bad "[$p] pyspin deploy failed"; return; }
+    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/v1/$p:pyspin")"
+    st="$(awk 'NR==1{print $2}' "$HDR")"
+    [ "$st" = 429 ] && ok "[$p] a Python spin is 429" || bad "[$p] pyspin wanted 429, got '$st' ($body)"
+    case "$body" in *'"restact_code":"cpu-budget"'*) ok "[$p] ...named cpu-budget" ;; *) bad "[$p] pyspin not named cpu-budget ($body)" ;; esac
+    grep -qi '^retry-after:' "$HDR" && ok "[$p] ...with Retry-After" || bad "[$p] python cpu-budget 429 lost Retry-After"
+  fi
+  # A real host refusal a script passes up keeps its code and status: a call the verb never declared
+  # is refused not-declared (403) by the host, and the verb lets it propagate.
+  for pair in "js:text/javascript:function invoke(i){ return compose('$p:nowhere', 'x'); }" \
+              "py:text/x-python:def invoke(i):\n    return compose('$p:nowhere', 'x')"; do
+    t="${pair%%:*}"; rest="${pair#*:}"; lang="${rest%%:*}"; src="${rest#*:}"
+    [ "$t" = js ] && [ ! -f "$JS_RUNNER" ] && continue
+    [ "$t" = py ] && [ ! -f "$PY_RUNNER" ] && continue
+    curl -gsf -o /dev/null -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$(printf '%b' "$src")" \
+      "$B/v1/modules?verb=$p:undeclared$t&kind=action&lang=$lang&exec=public&$WALL" || { bad "[$p] undeclared $t deploy failed"; continue; }
+    body="$(curl -gs -D "$HDR" -H "$AH" -X POST -d x "$B/v1/$p:undeclared$t")"
+    st="$(awk 'NR==1{print $2}' "$HDR")"
+    case "$body" in
+      *'"restact_code":"not-declared"'*) [ "$st" = 403 ] && ok "[$p] a passed-up not-declared stays attested ($t)" || bad "[$p] passed-up not-declared wanted 403, got $st ($t)" ;;
+      *) bad "[$p] passed-up not-declared lost its code ($t): $body" ;;
+    esac
+  done
 }
 
 matrix() {

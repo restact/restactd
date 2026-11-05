@@ -161,12 +161,12 @@ fn host_exc(code: &str, message: &str) -> MontyException {
     MontyException::new(ExcType::RuntimeError, Some(tagged))
 }
 
-/// Codes the host trusts only from a runner that raised them itself.
+/// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
 const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
 
 thread_local! {
     /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
-    /// itself is not mistaken for the host (restact#1125).
+    /// itself is not mistaken for the host (ADR-0147).
     static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
@@ -180,6 +180,7 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
             if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
                 return InvocationError { code: code.to_string(), message: message.to_string() };
             }
+            return err("invalid-input", format!("the verb raised '{code}', a code only the host may raise: {message}"));
         }
     }
     err("script-error", e.to_string())

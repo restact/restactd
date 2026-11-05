@@ -3486,21 +3486,11 @@ fn record_minted(code: &str, detail: &str) {
     });
 }
 
-/// Codes the script runners mint themselves; the runners refuse a script's forgery of them.
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
-
-/// The one place a guest-returned error is judged (restact#266, restact#1125). A guest reaches a
-/// host code by returning it from `invoke` or throwing the host-error tag, so the code alone proves
-/// nothing about who said it. A host code a verb may not raise is honoured only when the host
-/// really minted it in this tree, and then with the HOST's recorded detail; otherwise it is an
-/// ordinary `invalid-input`, which names the attempted code for a compiled verb and keeps the
-/// script's own message for a script verb (`script_tier`: its hand-built tag is its own text, and
-/// naming the code would put the forged code back in the answer). Codes the host does not reserve,
-/// and the four a verb may raise, are the verb's own.
+/// Judges a guest-returned error: a host code the verb may not raise survives only if the host
+/// minted it in this tree, else it is `invalid-input` naming it (ADR-0147).
 fn gate_guest_codes(
     result: std::result::Result<Vec<u8>, InvokeError>,
     refusal: &DelegationRefusal,
-    script_tier: bool,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
         Err(InvokeError::Guest { code, message })
@@ -3509,7 +3499,6 @@ fn gate_guest_codes(
             let attested = refusal.lock_safe().attested_detail(&code, &message);
             Err(match attested {
                 Some(detail) => InvokeError::Guest { code, message: detail },
-                None if script_tier => InvokeError::Guest { code: "invalid-input".to_string(), message },
                 None => InvokeError::Guest {
                     code: "invalid-input".to_string(),
                     message: format!("the verb raised '{code}', a code only the host may raise: {message}"),
@@ -3901,13 +3890,12 @@ fn invoke_core(
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
-    let script_tier = resolved.0.source_sha256.is_some();
     let result = invoke_core_resolved(
         ctx, route, input, pool, llm_calls, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
     )
     .map_err(rewrite_not_deployed);
     // A composed child is judged at its own boundary, so its caller never reads a forged code.
-    gate_guest_codes(result, delegation_refusal, script_tier)
+    gate_guest_codes(result, delegation_refusal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4210,7 +4198,7 @@ fn invoke_core_resolved(
             // from a script frame they are the host's.
             if dv.source_sha256.is_some() {
                 if let Err(InvokeError::Guest { code, message }) = &r {
-                    if RUNNER_CODES.contains(&code.as_str()) {
+                    if frame::RUNNER_CODES.contains(&code.as_str()) {
                         delegation_refusal.lock_safe().record(code, message);
                     }
                 }
@@ -4865,7 +4853,6 @@ fn run_tree(
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
-    let script_tier = resolved.0.source_sha256.is_some();
     let pool = Arc::new(AtomicU64::new(budget));
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
     let _event_scope = crate::events::InvocationEventScope::enter();
@@ -4892,7 +4879,7 @@ fn run_tree(
         ctx, route, input, &pool, &llm_calls, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
     )
     .map_err(rewrite_not_deployed);
-    let result = gate_guest_codes(result, &delegation_refusal, script_tier);
+    let result = gate_guest_codes(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
 }
@@ -5832,7 +5819,7 @@ mod frame_boundary_tests {
         for (c, d) in minted {
             tree.lock_safe().record(c, d);
         }
-        gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree, false).expect_err("err")
+        gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
     }
 
     #[test]
@@ -5867,6 +5854,25 @@ mod frame_boundary_tests {
     }
 
     #[test]
+    fn a_nested_tree_scope_restores_the_outer_tree_on_drop() {
+        let a = Arc::new(Mutex::new(TreeRefusals::default()));
+        let b = Arc::new(Mutex::new(TreeRefusals::default()));
+        let outer = TreeScope::enter(&a);
+        {
+            let _inner = TreeScope::enter(&b);
+            let _ = ie("quota", "in b".into());
+        }
+        let _ = ie("timeout", "back in a".into());
+        drop(outer);
+        let _ = ie("unavailable", "in no tree".into());
+        assert!(a.lock_safe().attested_detail("quota", "").is_none());
+        assert_eq!(a.lock_safe().attested_detail("timeout", "").as_deref(), Some("back in a"));
+        assert!(a.lock_safe().attested_detail("unavailable", "").is_none());
+        assert_eq!(b.lock_safe().attested_detail("quota", "").as_deref(), Some("in b"));
+        assert!(b.lock_safe().attested_detail("timeout", "").is_none());
+    }
+
+    #[test]
     fn ie_records_what_the_host_hands_a_guest_in_the_current_tree() {
         let tree = Arc::new(Mutex::new(TreeRefusals::default()));
         {
@@ -5884,7 +5890,7 @@ mod frame_boundary_tests {
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
         for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
             let e = guest_error(c.to_string(), "m".into());
-            let out = gate_guest_codes(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())), false);
+            let out = gate_guest_codes(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
         }
     }

@@ -103,10 +103,10 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
-        // A worker process already mapped the failure; honor it verbatim.
+        // A worker's reply: the status is the table's for its code, never the wire's own number. The one
+        // exception is the data plane's 400 `invalid-input` for a body the secrets mount cannot take.
         Remote { status, code, detail } => {
-            // An error status only: a worker reply naming a 1xx, 2xx, 3xx or out-of-range status is a host fault.
-            let status = if (400..=599).contains(&status) { StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR) } else { StatusCode::INTERNAL_SERVER_ERROR };
+            let status = if status == 400 && code == "invalid-input" { StatusCode::BAD_REQUEST } else { restact_status(&code) };
             (status, code, detail)
         }
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
@@ -132,150 +132,110 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
     restact_status(code)
 }
 
-/// The codes the host reserves: each has a status, a header or a meaning only the host may attest.
-/// Adding an arm to `restact_status` means adding the code here (a unit test walks the table).
-pub(crate) const HOST_CODES: &[&str] = &[
-    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
-    "not-declared", "forbidden", "forbidden-side-effect", "delegation-bound", "verb-unlinkable",
-    "unauthorized", "object-too-large", "unsupported-feature", "unsupported-consistency", "conflict",
-    "property-final", "ancestor-claim", "precondition-failed", "not-found", "verb-not-deployed",
-    "unavailable", "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
-    "egress-blocked-address", "secret-not-declared", "secret-not-bound", "secret-not-mount",
-    "secret-denied", "secret-too-short", "placeholder-in-caller-data", "egress-connector-invalid",
-    "connector-birth-ungoverned", "connector-typed-not-http", "egress-method-refused",
-    "splice-slot-conflict", "splice-body-not-json", "egress-busy", "egress-bounds-exceeded",
-    "egress-redirect-refused", "egress-upstream-error", "secret-unresolvable", "secret-not-utf8",
-    "egress-unavailable-in-worker", "mediated-egress-unavailable",
-    "typed-call-unavailable-under-isolation", "budget-unconfigured", "llm-provider-unsupported",
-    "connector-kind-mismatch", "llm-model-not-allowed", "llm-request-too-large", "llm-calls-exceeded",
-    "llm-upstream-error", "budget-ungoverned", "budget-exhausted", "script-runtime", "script-frame",
-    "trap", "store-error", "internal", "method-not-allowed", "invalid-input",
-    // Registered or host-raised codes with no arm in `restact_status` (they take the 422 fallback or
-    // a status set where they are raised): every code the host emits for its own conditions is reserved.
-    "application-error", "cancelled", "invalid-call-graph", "invalid-component", "invalid-filter",
-    "invalid-source", "object-binding", "payload-too-large", "unsupported-language", "host-error",
-    "module-too-large",
+/// The one table of codes the host reserves: `(code, status, guest-raisable)`. A code the host emits
+/// for its own conditions belongs here, registered or not; a verb may return only the rows marked
+/// raisable, and any other row it returns is judged by the tree record (`wasm_exec::gate_guest_codes`,
+/// ADR-0147). A unit test fails on a code the host mints that has no row. The status is the one a
+/// code takes when it is mapped without a status of its own; a row with no dedicated status is 422.
+pub(crate) const CODES: &[(&str, u16, bool)] = &[
+    ("timeout", 408, false),
+    ("cpu-budget", 429, false),
+    ("quota", 429, false),
+    ("memory-limit", 507, false),
+    ("composition-cycle", 508, false),
+    ("disallowed-import", 403, false),
+    ("not-declared", 403, false),
+    ("forbidden", 403, true),
+    ("forbidden-side-effect", 403, false),
+    ("delegation-bound", 403, false),
+    ("verb-unlinkable", 500, false),
+    ("unauthorized", 401, false),
+    ("object-too-large", 413, false),
+    ("unsupported-feature", 501, false),
+    ("unsupported-consistency", 501, false),
+    ("conflict", 409, true),
+    ("property-final", 409, false),
+    ("ancestor-claim", 409, false),
+    ("precondition-failed", 412, false),
+    ("not-found", 404, true),
+    ("verb-not-deployed", 404, false),
+    ("unavailable", 503, false),
+    ("egress-denied", 403, false),
+    ("egress-connector-ungoverned", 403, false),
+    ("egress-not-allowed", 403, false),
+    ("egress-blocked-address", 403, false),
+    ("secret-not-declared", 403, false),
+    ("secret-not-bound", 403, false),
+    ("secret-not-mount", 403, false),
+    ("secret-denied", 403, false),
+    ("secret-too-short", 403, false),
+    ("placeholder-in-caller-data", 403, false),
+    ("egress-connector-invalid", 422, false),
+    ("connector-birth-ungoverned", 422, false),
+    ("connector-typed-not-http", 422, false),
+    ("egress-method-refused", 422, false),
+    ("splice-slot-conflict", 422, false),
+    ("splice-body-not-json", 422, false),
+    ("egress-busy", 429, false),
+    ("egress-bounds-exceeded", 413, false),
+    ("egress-redirect-refused", 502, false),
+    ("egress-upstream-error", 502, false),
+    ("secret-unresolvable", 503, false),
+    ("secret-not-utf8", 503, false),
+    ("egress-unavailable-in-worker", 503, false),
+    ("mediated-egress-unavailable", 404, false),
+    ("typed-call-unavailable-under-isolation", 503, false),
+    ("budget-unconfigured", 422, false),
+    ("llm-provider-unsupported", 422, false),
+    ("connector-kind-mismatch", 422, false),
+    ("llm-model-not-allowed", 403, false),
+    ("llm-request-too-large", 413, false),
+    ("llm-calls-exceeded", 429, false),
+    ("llm-upstream-error", 502, false),
+    ("budget-ungoverned", 403, false),
+    ("budget-exhausted", 429, false),
+    ("script-runtime", 500, false),
+    ("script-frame", 500, false),
+    ("trap", 500, false),
+    ("store-error", 500, false),
+    ("internal", 500, false),
+    ("invalid-input", 422, true),
+    ("application-error", 422, false),
+    ("cancelled", 422, false),
+    ("invalid-call-graph", 422, false),
+    ("invalid-component", 422, false),
+    ("invalid-filter", 422, false),
+    ("invalid-source", 422, false),
+    ("object-binding", 422, false),
+    ("payload-too-large", 422, false),
+    ("unsupported-language", 422, false),
+    ("module-too-large", 422, false),
+    ("quota-exceeded", 422, false),
+    ("route-error", 422, false),
+    ("too-large", 422, false),
+    ("host-error", 500, false),
+    ("method-not-allowed", 405, false),
 ];
 
-/// Whether `code` is a host-reserved code (see [`HOST_CODES`]).
+/// Whether `code` is host-reserved (has a row in [`CODES`]).
 pub(crate) fn is_host_code(code: &str) -> bool {
-    HOST_CODES.contains(&code)
+    CODES.iter().any(|r| r.0 == code)
 }
 
-/// The table's guest-raisable column: whether a verb may return `code` as its own error. Default
-/// false; a host code a verb raises without the host having minted it in this request tree answers
-/// `invalid-input` (ADR-0144).
+/// The table's guest-raisable column: whether a verb may return `code` as its own error. Unlisted
+/// codes are the verb's own.
 pub(crate) fn guest_raisable(code: &str) -> bool {
-    matches!(code, "invalid-input" | "forbidden" | "not-found" | "conflict")
+    CODES.iter().any(|r| r.0 == code && r.2)
 }
 
-/// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
+/// HTTP status for a reserved `restact_code` (frozen draft §Errors), read from [`CODES`]. Unknown
 /// codes (guest application errors) fall back to 422 (invalid-input).
 fn restact_status(code: &str) -> StatusCode {
-    match code {
-        "timeout" => StatusCode::REQUEST_TIMEOUT,                       // 408
-        "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
-        "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
-        "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
-        // ADR-0109 D7: a credential bound by delegation (a sub-token, a delegated
-        // token, or the actor of a live grant) on an act it may never perform.
-        "disallowed-import" | "not-declared" | "forbidden" | "forbidden-side-effect"
-        | "delegation-bound" => {
-            StatusCode::FORBIDDEN
-        } // 403
-        // A stored verb that no longer links against this host: a host-side fault the operator
-        // fixes by redeploying or deleting it.
-        "verb-unlinkable" => StatusCode::INTERNAL_SERVER_ERROR,       // 500
-        "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
-        "object-too-large" => StatusCode::PAYLOAD_TOO_LARGE,          // 413
-        "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
-        // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
-        // amendment, 2026-08-08): the level/feature is not admitted, same
-        // family as `unsupported-feature`.
-        "unsupported-consistency" => StatusCode::NOT_IMPLEMENTED,     // 501
-        "conflict" | "property-final" | "ancestor-claim" => StatusCode::CONFLICT, // 409
-        "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
-        "not-found" | "verb-not-deployed" => StatusCode::NOT_FOUND,    // 404
-        // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
-        "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
-        // ADR-0094 D9: the mediated outbound call's taxonomy. Each code maps to
-        // a DISTINCT caller fallback; the names are the ADR's, and the codes
-        // this implementation adds beyond D9's table are marked (+) in
-        // `egress.rs`.
-        "egress-denied"
-        | "egress-connector-ungoverned"
-        | "egress-not-allowed"
-        | "egress-blocked-address"
-        | "secret-not-declared"
-        | "secret-not-bound"
-        | "secret-not-mount"
-        | "secret-denied"
-        // (+) fix round 2, C1: a resolved value under D7.1's scrub floor.
-        | "secret-too-short"
-        | "placeholder-in-caller-data" => StatusCode::FORBIDDEN,       // 403
-        "egress-connector-invalid"
-        | "connector-birth-ungoverned"
-        | "connector-typed-not-http"
-        | "egress-method-refused"
-        | "splice-slot-conflict"
-        | "splice-body-not-json" => StatusCode::UNPROCESSABLE_ENTITY,  // 422
-        "egress-busy" => StatusCode::TOO_MANY_REQUESTS,                // 429
-        "egress-bounds-exceeded" => StatusCode::PAYLOAD_TOO_LARGE,     // 413
-        "egress-redirect-refused" | "egress-upstream-error" => StatusCode::BAD_GATEWAY, // 502
-        // The backend was unreachable / the key absent at send time (503), and
-        // the surface's own two "not here" answers: the feature does not exist
-        // on this host (404, the code an embedder's route answers `None` with),
-        // and the send seam (501).
-        "secret-unresolvable" | "secret-not-utf8" | "egress-unavailable-in-worker" => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
-        // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
-        // typed-connector interface — same status as ADR-0094's own
-        // `egress-unavailable-in-worker` (an isolation worker never resolves a
-        // secret value; the linker-level seam).
-        "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
-        // D2/D6: the connector carries no `budget` member at all — an
-        // admission check AND, past presence,
-        // ADR-0095 D8's error taxonomy for the budget plane itself
-        // (amendment §8; `budget.rs`: an unusable/legacy-shaped
-        // envelope, or the budget's own owner not matching the connector's
-        // own owner, ADR-0095 amendment item 1/B1) — same code, same status,
-        // both arms of one refusal reused by construction (merge:
-        // A and B each added this arm; kept the one, folded the comment).
-        "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422
-        // D8: the connector's `provider` is not a registered/implemented row.
-        "llm-provider-unsupported" => StatusCode::UNPROCESSABLE_ENTITY, // 422
-        // D8: a call through `llm` named a connector of another kind.
-        "connector-kind-mismatch" => StatusCode::UNPROCESSABLE_ENTITY, // 422
-        // D8: the requested model is not in `models.allowed`, or none could be
-        // resolved at all (no request model and no connector default).
-        "llm-model-not-allowed" => StatusCode::FORBIDDEN,              // 403
-        // D8: a D3 cap (message count or total request bytes) was exceeded.
-        "llm-request-too-large" => StatusCode::PAYLOAD_TOO_LARGE,      // 413
-        // D8: the per-invocation-tree call cap (D3) was exceeded.
-        "llm-calls-exceeded" => StatusCode::TOO_MANY_REQUESTS,         // 429
-        // D8: the provider responded with an error status (a bounded, scrubbed
-        // excerpt — never the raw body).
-        "llm-upstream-error" => StatusCode::BAD_GATEWAY,               // 502
-        // `<b>/state` is writable by someone other than its own owner — the
-        // budget is not governed the way D6's write-authority rule requires.
-        "budget-ungoverned" => StatusCode::FORBIDDEN,                  // 403
-        // Transient: the period's root or subject usd/call ceiling would be
-        // exceeded. Never retried by the host; the detail names which ceiling
-        // bound.
-        "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
-        // A broken runner/frame is a host fault, not a client error (ADR-0024).
-        // `store-error` (I-1): a durable-store write refusal —
-        // the same code/status the deploy-management plane's own
-        // `DeployError::Io` handling uses (`management.rs`'s
-        // `store_error_problem`), reached here via `InvokeError::Refused` on
-        // the object-data plane's cascade delete (`wasm_exec/data.rs`).
-        "script-runtime" | "script-frame" | "trap" | "store-error" | "internal" => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        } // 500
-        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
-    }
+    CODES
+        .iter()
+        .find(|r| r.0 == code)
+        .and_then(|r| StatusCode::from_u16(r.1).ok())
+        .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 /// The `restact_verb` field is "the path from the colon onward" (draft §Errors),
@@ -459,80 +419,84 @@ mod tests {
     use super::*;
     use crate::wasm_exec::VerbKind;
 
-    /// Every code `restact_status` names (read from its arms) plus the codes `invoke_error_response`
-    /// mints itself. Adding a reserved code means adding it here AND giving it a guest-raisable value.
-    const RESERVED_CODES: &[&str] = &[
-        "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
-        "not-declared", "forbidden", "forbidden-side-effect", "delegation-bound", "verb-unlinkable",
-        "unauthorized", "object-too-large", "unsupported-feature", "unsupported-consistency", "conflict",
-        "property-final", "ancestor-claim", "precondition-failed", "not-found", "verb-not-deployed",
-        "unavailable", "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
-        "egress-blocked-address", "secret-not-declared", "secret-not-bound", "secret-not-mount",
-        "secret-denied", "secret-too-short", "placeholder-in-caller-data", "egress-connector-invalid",
-        "connector-birth-ungoverned", "connector-typed-not-http", "egress-method-refused",
-        "splice-slot-conflict", "splice-body-not-json", "egress-busy", "egress-bounds-exceeded",
-        "egress-redirect-refused", "egress-upstream-error", "secret-unresolvable", "secret-not-utf8",
-        "egress-unavailable-in-worker", "mediated-egress-unavailable",
-        "typed-call-unavailable-under-isolation", "budget-unconfigured", "llm-provider-unsupported",
-        "connector-kind-mismatch", "llm-model-not-allowed", "llm-request-too-large", "llm-calls-exceeded",
-        "llm-upstream-error", "budget-ungoverned", "budget-exhausted", "script-runtime", "script-frame",
-        "trap", "store-error", "internal", "method-not-allowed", "invalid-input",
-    ];
-
-    /// The only reserved codes a verb may raise itself.
-    const GUEST_RAISABLE: &[&str] = &["invalid-input", "forbidden", "not-found", "conflict"];
-
     #[test]
-    fn only_the_four_guest_raisable_codes_are_raisable_by_a_verb() {
-        for code in RESERVED_CODES {
-            assert_eq!(
-                guest_raisable(code),
-                GUEST_RAISABLE.contains(code),
-                "guest_raisable({code:?}) must be {}",
-                GUEST_RAISABLE.contains(code)
-            );
+    fn exactly_the_four_codes_are_guest_raisable() {
+        let mut raisable: Vec<&str> = CODES.iter().filter(|r| r.2).map(|r| r.0).collect();
+        raisable.sort_unstable();
+        assert_eq!(raisable, ["conflict", "forbidden", "invalid-input", "not-found"]);
+        for (code, _, r) in CODES {
+            assert_eq!(guest_raisable(code), *r, "{code}");
+            assert!(is_host_code(code));
         }
+        assert!(!guest_raisable("unauthorized") && !guest_raisable("out-of-stock") && !is_host_code("out-of-stock"));
     }
 
     #[test]
-    fn every_table_arm_and_tested_code_is_a_host_code() {
-        for c in RESERVED_CODES {
-            assert!(is_host_code(c), "{c:?} is missing from HOST_CODES");
+    fn the_table_has_one_row_per_code() {
+        let mut codes: Vec<&str> = CODES.iter().map(|r| r.0).collect();
+        codes.sort_unstable();
+        let n = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "a code appears twice in CODES");
+        assert!(n > 60, "{n}");
+    }
+
+    /// Every code string the host mints (`problem(`, `ie(`, `Refused { code:`) has a row, so a code
+    /// minted only at the HTTP layer cannot be forged by a verb.
+    #[test]
+    fn every_code_the_host_mints_has_a_row() {
+        fn quoted_after(src: &str, at: usize) -> Option<String> {
+            let rest = src[at..].trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            let lit = &rest[..end];
+            (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| lit.to_string())
         }
-        let src = include_str!("http_util.rs");
-        let start = src.find("fn restact_status(code: &str)").expect("restact_status");
-        let end = src[start..].find("_ => StatusCode::UNPROCESSABLE_ENTITY").expect("fallback arm") + start;
-        for line in src[start..end].lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for (i, tok) in line.split("//").next().unwrap_or("").split('"').enumerate() {
-                if i % 2 == 1 {
-                    assert!(is_host_code(tok), "{tok:?} has a status arm but is not in HOST_CODES");
+        let sources: &[(&str, &str)] = &[
+            ("http_util.rs", include_str!("http_util.rs")),
+            ("wasm_exec.rs", include_str!("wasm_exec.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("invoke.rs", include_str!("invoke.rs")),
+            ("management.rs", include_str!("management.rs")),
+            ("data_plane.rs", include_str!("data_plane.rs")),
+            ("registrations.rs", include_str!("registrations.rs")),
+            ("egress.rs", include_str!("egress.rs")),
+            ("wasm_exec/data.rs", include_str!("wasm_exec/data.rs")),
+            ("wasm_exec/native.rs", include_str!("wasm_exec/native.rs")),
+            ("object_list.rs", include_str!("object_list.rs")),
+            ("mcp_facet.rs", include_str!("mcp_facet.rs")),
+        ];
+        let mut checked = 0;
+        for (name, src) in sources {
+            // Production code only: the unit tests below the module marker mint test-only codes.
+            let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for opener in ["problem(", "ie(", "Refused { code: ", "Refused {code: "] {
+                for (at, _) in src.match_indices(opener) {
+                    let after = at + opener.len();
+                    // `problem(status, "code", ...)` carries the code second.
+                    let lit = if opener == "problem(" {
+                        src[after..].find(',').and_then(|c| quoted_after(src, after + c + 1))
+                    } else {
+                        quoted_after(src, after)
+                    };
+                    if let Some(code) = lit {
+                        checked += 1;
+                        assert!(is_host_code(&code), "{name}: the host mints {code:?} but CODES has no row for it");
+                    }
                 }
             }
         }
-        for c in ["application-error", "cancelled", "invalid-call-graph", "invalid-component", "invalid-filter", "invalid-source", "object-binding", "payload-too-large", "unsupported-language", "host-error", "module-too-large"] {
-            assert!(is_host_code(c) && !guest_raisable(c), "{c}");
-        }
+        assert!(checked > 50, "the scan found only {checked} literals");
     }
 
     #[test]
-    fn every_code_in_the_status_table_has_a_guest_raisable_value() {
-        // Walks the arms of `restact_status` so a code added there without a column value fails here.
-        let src = include_str!("http_util.rs");
-        let start = src.find("fn restact_status(code: &str)").expect("restact_status");
-        let end = src[start..].find("_ => StatusCode::UNPROCESSABLE_ENTITY").expect("fallback arm") + start;
-        let mut seen = Vec::new();
-        for line in src[start..end].lines().filter(|l| !l.trim_start().starts_with("//")) {
-            let code_part = line.split("//").next().unwrap_or("");
-            for (i, tok) in code_part.split('"').enumerate() {
-                if i % 2 == 1 {
-                    seen.push(tok.to_string());
-                }
-            }
-        }
-        assert!(seen.len() > 40, "the walk found only {} codes", seen.len());
-        for code in &seen {
-            assert!(RESERVED_CODES.contains(&code.as_str()), "{code:?} is in the status table but not in RESERVED_CODES: give it a guest_raisable value");
-        }
+    fn a_worker_reply_takes_the_status_of_its_code_not_the_wires() {
+        let (s, c, _) = invoke_error_parts(InvokeError::Remote { status: 401, code: "invalid-input".into(), detail: "d".into() });
+        assert_eq!((s, c.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"));
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 200, code: "host-error".into(), detail: "d".into() });
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, _, _) = invoke_error_parts(InvokeError::Remote { status: 100, code: "unauthorized".into(), detail: "d".into() });
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
     #[test]

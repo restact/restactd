@@ -1,13 +1,13 @@
 ---
 status: accepted
-amends: [138]
+amends: [130, 138]
 summary: >-
   A verb may raise only invalid-input, forbidden, not-found and conflict among the host-reserved
   codes. Any other reserved code it returns, or forges with the script host-error tag, answers 422
   invalid-input naming the attempted code, with no host status or header. A code the host minted
   in the same request tree keeps its status and headers. No WIT, schema or feature token change.
 ---
-# ADR-0144 — Only the host attests host codes (restactd#1125)
+# ADR-0147 — Only the host attests host codes
 
 Accepted 2026-11-05 by Chris Byrd on restactd#975, from that review's finding F1. Generalises the
 `delegation-bound`, `verb-unlinkable` and `verb-not-deployed` gates ([ADR-0138](0138-verb-not-deployed-error.md))
@@ -34,10 +34,13 @@ answer a caller as if the host had refused the request.
   forgery never reaches its caller.
 - The JS and Python runners honour a hand-built tag for the codes they mint themselves
   (`cpu-budget`, `memory-limit`, `script-runtime`, `script-frame`) only when they raised that exact
-  message; a runner-raised code from a script frame is recorded as the host's.
-- Under process isolation the worker runs the same gate, so its reply carries a status the table
-  derived from an attested code. The parent takes an error status in 400-599 only; any other is a
-  host 500.
+  message, and answer a forged one `invalid-input` naming it; a runner-raised code from a script
+  frame is recorded as the host's.
+- Under process isolation the worker runs the same gate, and the parent takes the status from the
+  table for the reply's code, never from the wire's status number.
+- The reserved codes are one table, `CODES` in `http_util.rs`: `(code, status, guest-raisable)`. It
+  holds every code the host emits for its own conditions, registered or not, and a unit test fails
+  on a minted code with no row.
 
 ## Consequences
 
