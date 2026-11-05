@@ -275,9 +275,9 @@ impl ProcessExecutor {
             .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
-        // A worker only loads the data directory's lock-stripe seed. In production the server's
-        // `open_server` has already created it and this is a no-op; it is here for the in-crate
-        // harnesses that build a `ProcessExecutor` over a bare data directory.
+        // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
+        // here. Production never creates it: `open_server` does, and workers only load it.
+        #[cfg(test)]
         if let Some(dir) = &data_dir {
             crate::coordinator::FileLockCoordinator::ensure_stripe_seed(std::path::Path::new(dir))?;
         }

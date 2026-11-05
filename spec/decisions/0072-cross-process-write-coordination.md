@@ -183,13 +183,17 @@ unchanged.
 - `stripe_index` is HMAC-SHA256 of the storage key under a 32-byte seed, truncated to the stripe
   count. The stripe count, the lock files and the acquisition order are unchanged.
 - Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/locks/stripe.key` (mode 0600).
-  The server creates it at boot when absent and otherwise loads it; a worker only loads it and
-  refuses to start when it is absent or invalid (wrong size, or a mode looser than 0600). Every process on the directory, and every
-  restart, therefore maps a key to the same stripe, which D-1 requires.
+  The server creates it at boot when absent and otherwise loads it. It also refuses to boot on
+  an invalid file and never rewrites one. A worker only loads it and refuses to start on the
+  same conditions. The file is invalid when it is absent (for a worker), not exactly 32 bytes,
+  not a regular file, a symlink, owned by another user, or has a mode looser than 0600. Every
+  process on the directory, and every restart, therefore maps a key to the same stripe, which D-1
+  requires.
 - Without process isolation, and on PostgreSQL, the stripes never leave the process, so the host
   draws a random seed per process and writes no file.
-- Deleting `stripe.key` while no server holds the directory is safe: the next boot creates a new
-  seed, and no lock outlives the processes that hold it.
+- Deleting `stripe.key` is safe while no process holds the data-directory lock (ADR-0125 D1): the
+  next boot creates a new seed. Workers inherit that lock, so the leftover workers of a killed
+  server still hold it, and a new boot cannot start until they have exited.
 
 ## References
 

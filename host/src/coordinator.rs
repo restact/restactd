@@ -68,8 +68,8 @@ pub trait Coordinator: Send + Sync {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>>;
 
     /// The index of the stripe `key` maps to under this coordinator's own keyed hash. The
-    /// stripe hash is seeded per data directory, so the order can only come from the
-    /// instance. A coordinator that maps keys through a `LockStripes` returns its index; a
+    /// stripe hash is seeded per instance (per data directory under process isolation), so
+    /// the order can only come from the instance. A coordinator that maps keys through a `LockStripes` returns its index; a
     /// wrapper must forward to what it wraps, or the snapshot order disagrees with the
     /// wrapped `with_locks` order.
     fn stripe_of(&self, key: &str) -> usize;
@@ -81,9 +81,8 @@ pub trait Coordinator: Send + Sync {
     /// [`with_locks`](Self::with_locks) does, which can deadlock against a concurrent
     /// writer. A caller locks the returned mutexes front to back, once each, and holds
     /// them across its reads. The default orders by [`stripe_of`](Self::stripe_of) (the order
-    /// the in-process `with_locks` takes stripes in) and dedupes by identity; an
-    /// implementation whose `lock_for` maps keys through a `LockStripes` must override
-    /// `stripe_of` to match. Like `lock_for` it takes no cross-process or cross-node lock.
+    /// the in-process `with_locks` takes stripes in) and dedupes by identity; `stripe_of`
+    /// must return the index `lock_for` uses. Like `lock_for` it takes no cross-process or cross-node lock.
     fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
         let mut by_stripe: Vec<(usize, &str)> =
             keys.iter().map(|k| (self.stripe_of(k), *k)).collect();
@@ -422,8 +421,7 @@ pub(crate) fn locks_dir_error(dir: &Path, e: &io::Error) -> io::Error {
 impl FileLockCoordinator {
     /// Establish cross-process locks under `data_dir` with the given stripe seed, or fail.
     ///
-    /// Returns `Err` when the lock directory cannot be created OR when a lock cannot
-    /// actually be taken there. The caller MUST treat that as fatal: silently
+    /// Returns `Err` when a lock cannot actually be taken in the lock directory. The caller MUST treat that as fatal: silently
     /// continuing with process-local locks while discovery still advertises
     /// `atomic-conditional` / `object-cas` is precisely the claim the draft forbids
     /// ("a server MUST NOT claim a level it does not provide"), and it corrupts object
@@ -434,7 +432,7 @@ impl FileLockCoordinator {
         let me = Self { dir, inner: InProcessCoordinator::with_seed(store, seed) };
         // PROVE that locking works here, at boot, instead of discovering it on the
         // first object write (when the only honest response left is a 500).
-        // `create_dir_all` succeeds on filesystems and mounts where `flock` then does
+        // Directory creation succeeds on filesystems and mounts where `flock` then does
         // not. The probe is NON-blocking so a peer process already holding stripe 0
         // cannot stall startup — `WouldBlock` is itself proof the lock is real.
         let probe_path = me.stripe_path(0);

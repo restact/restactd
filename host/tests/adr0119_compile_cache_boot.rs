@@ -359,6 +359,59 @@ fn a_worker_process_never_sweeps() {
     assert!(entry.exists(), "a worker leaves the cache alone");
 }
 
+#[test]
+fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
+    // The real worker binary only LOADS the lock-stripe seed. With none present it must refuse
+    // (a worker that minted its own would lock different files than the server), not answer.
+    use std::io::Write;
+    let tmp = private_tempdir::private_tempdir();
+    let root = tmp.path().join("cc");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = private_tempdir::private_tempdir();
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
+    let pt = data.path().join("page-token.key");
+    std::fs::write(&pt, key).unwrap();
+    std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let req = serde_json::json!({
+        "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
+        "scopes": [], "roles": [], "groups": [], "claims": {},
+        "compile_cache_root": root.to_str().unwrap(),
+        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_ANCESTRY_GUARD", "off")
+        .env("RESTACT_DATA_DIR", data.path())
+        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    let (stdout, r1) = drain(child.stdout.take().unwrap());
+    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the worker did not exit; stderr:\n{}", text(&stderr));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = (r1.join(), r2.join());
+    assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
+    assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
+    assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
+    assert!(!data.path().join("locks/stripe.key").exists(), "a worker never creates the seed");
+}
+
 // ------------------------------------------- review findings (restact#323): links and FIFOs
 
 /// Boot with `env`, wait (bounded) for the boot line, then for `/healthz` to answer 200, and kill the
