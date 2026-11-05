@@ -1028,6 +1028,110 @@ mod tests {
         assert!(captured[2].path.contains("produces=text%2Fplain"));
     }
 
+    // --- Restact-Warning on a deploy ----------------------------------------------------
+
+    fn text_blocks(result: &CallToolResult) -> Vec<String> {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect()
+    }
+
+    async fn deploy_creating(warning_header: &str) -> CallToolResult {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
+                201,
+                format!("content-type: application/json\r\n{warning_header}"),
+                b"{}",
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "get".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_restact_warning_header_reaches_the_deploy_result() {
+        let plain = deploy_creating("").await;
+        let warned = deploy_creating(
+            "restact-warning: accessor-read-boundary;verb=get;target=instance\r\n",
+        )
+        .await;
+        assert_ne!(warned.is_error, Some(true));
+        let structured = warned.structured_content.clone().unwrap();
+        assert!(
+            structured["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "structured was {structured:?}"
+        );
+        let blocks = text_blocks(&warned);
+        assert!(
+            blocks.len() > text_blocks(&plain).len()
+                && blocks.iter().any(|b| b.contains("accessor") && b.contains("read")),
+            "a content block carries the warning: {blocks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deploy_without_the_header_is_unchanged() {
+        let plain = deploy_creating("").await;
+        let structured = plain.structured_content.clone().unwrap();
+        assert!(structured.get("warnings").is_none(), "structured was {structured:?}");
+        assert_eq!(text_blocks(&plain).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_malformed_warning_is_dropped_not_echoed() {
+        for value in [
+            "pwned-unknown;verb=get",
+            "\"pwned-quoted\"",
+            "accessor-read-boundary;verb=pwned-verb;target=object",
+        ] {
+            let result = deploy_creating(&format!("restact-warning: {value}\r\n")).await;
+            let all = format!(
+                "{} {:?}",
+                text_blocks(&result).join(" "),
+                result.structured_content
+            );
+            assert!(!all.contains("pwned"), "{value}: echoed in {all}");
+            assert!(
+                result.structured_content.unwrap().get("warnings").is_none(),
+                "{value}: nothing known, so no warning"
+            );
+        }
+        let long = deploy_creating(&format!(
+            "restact-warning: accessor-read-boundary;verb=get;target={}\r\n",
+            "A".repeat(2048)
+        ))
+        .await;
+        let all = format!("{} {:?}", text_blocks(&long).join(" "), long.structured_content);
+        assert!(!all.contains("AAAAAAAA"), "a 2 KiB value is not echoed");
+    }
+
     // --- A verb the caller cannot see (ADR-0139) --------------------------------------
 
     /// Discovery lists a verb only to a caller who may read or invoke it, so a write grantee

@@ -4652,6 +4652,8 @@ mod m9_verb_admin_tests {
         object_policy: Value,
         /// status of `GET :verb/policy` (403 models a caller without read)
         policy_get_status: u16,
+        /// `Restact-Warning` value the policy PUT answers with
+        policy_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4683,6 +4685,7 @@ mod m9_verb_admin_tests {
                 verbs,
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
+                policy_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4713,6 +4716,7 @@ mod m9_verb_admin_tests {
                 return problem_reply(500, "poisoned");
             };
             let policy_get_status = w.policy_get_status;
+            let policy_put_warning = w.policy_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4783,7 +4787,10 @@ mod m9_verb_admin_tests {
                                 rec.policy[key] = v.clone();
                             }
                         }
-                        (204, String::new(), Vec::new())
+                        let header = policy_put_warning
+                            .map(|v| format!("restact-warning: {v}\r\n"))
+                            .unwrap_or_default();
+                        (204, header, Vec::new())
                     }
                     ("PUT", "props") => {
                         let arr = body.get("dataProperties").cloned().unwrap_or(body);
@@ -5352,6 +5359,51 @@ mod m9_verb_admin_tests {
             after["write"], before["write"],
             "write unchanged, grants included"
         );
+    }
+
+    async fn set_policy_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.policy_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_carries_a_restact_warning_and_is_unchanged_without_one() {
+        let plain = set_policy_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned =
+            set_policy_with_warning(Some("accessor-read-boundary;verb=list;target=object")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert!(
+            sc(&warned)["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "{:?}",
+            sc(&warned)
+        );
+        assert!(
+            warned.content.len() > plain.content.len()
+                && text(&warned).contains("accessor")
+                && text(&warned).contains("read"),
+            "{}",
+            text(&warned)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_does_not_echo_an_unknown_warning() {
+        let result = set_policy_with_warning(Some("pwned-unknown;verb=get")).await;
+        assert!(!text(&result).contains("pwned"), "{}", text(&result));
+        assert!(sc(&result).get("warnings").is_none(), "{:?}", sc(&result));
     }
 
     #[tokio::test]
