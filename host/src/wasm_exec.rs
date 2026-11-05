@@ -1416,6 +1416,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
+                // A commit that changed only the binary reference fires no event (#227).
+                let blob_only = admitted.iter().all(|(n, _)| data::is_blob_ref_key(n));
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1491,7 +1493,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         object_path_esc
                     );
                     claim = Some(commit_fault("write", &e));
-                } else {
+                } else if !blob_only {
                     instance_change = Some(created);
                 }
             }
@@ -1693,8 +1695,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 continue;
             }
             // Authority sees each removed name as a member being written.
+            // The binary reference (#227) is not a property write: its authority is the
+            // object-level write grant `check_object_write` applies to a member-less write.
             let authz: crate::store::Attrs = incoming
                 .iter()
+                .filter(|(k, _)| !data::is_blob_ref_key(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .chain(removed.iter().map(|n| ((*n).clone(), serde_json::Value::from(String::new()))))
                 .collect();
@@ -1879,6 +1884,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             if !*effective {
                 continue;
             }
+            // A commit that changed only the binary reference fires no event, as a binary PUT
+            // fires none (#227; whether it should is #1099).
+            if p.written.iter().all(|n| data::is_blob_ref_key(n)) {
+                continue;
+            }
             if let Some(op) = p.object_path {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
@@ -1889,6 +1899,36 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
         _ => Ok(()),
+    }
+}
+
+/// The ancestor-creation guard's answer for the bound object's creation, asked once per
+/// invocation and reused by every later creating write (`set`, `set-bytes`). Foreign creations
+/// already staged count against the owner too.
+fn bound_creation_admission(ctx: &ExecCtx, principal: &Principal, d: &mut ObjData, site: &str) -> std::result::Result<(), InvocationError> {
+    let verdict = match &d.ancestry_checked {
+        Some(v) => v.clone(),
+        None => {
+            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+            let v = match ctx.admit_creation_pending(
+                &d.object_path,
+                principal,
+                true,
+                crate::ancestry_guard::CreateOrigin::VerbFrame,
+                site,
+                staged,
+            ) {
+                Ok(()) => None,
+                Err(InvokeError::Refused { detail, .. }) => Some(detail),
+                Err(e) => return Err(invoke_error_to_ie(e)),
+            };
+            d.ancestry_checked = Some(v.clone());
+            v
+        }
+    };
+    match verdict {
+        Some(detail) => Err(ie(crate::ancestry_guard::CLAIM_CODE, detail)),
+        None => Ok(()),
     }
 }
 
@@ -2069,8 +2109,15 @@ impl HostState {
     /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
     /// (ADR-0126 D2/D3); any other frame reads the whole value.
     fn read_blob(&self, path: &str) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
+        // Read-your-writes (#227): an object this invocation has staged a `set-bytes` for is read
+        // through the staged view, under the same read gate. Every other path reads the store.
+        let overlay = self.staged_blob_view(path);
+        let read = |cap: usize| match &overlay {
+            Some(attrs) => self.ctx.object_get_blob_overlay(path, &self.principal, attrs, cap),
+            None => self.ctx.object_get_blob_capped(path, &self.principal, cap),
+        };
         let capped = match self.script_heap {
-            Some(heap) => match self.ctx.object_get_blob_capped(path, &self.principal, heap / 4) {
+            Some(heap) => match read(heap / 4) {
                 Ok(v) => Ok(v),
                 Err(BlobReadError::Fault(e)) => Err(e),
                 Err(BlobReadError::OverCap) => Ok(Some((
@@ -2084,7 +2131,7 @@ impl HostState {
                     Vec::new(),
                 ))),
             },
-            None => match self.ctx.object_get_blob_capped(path, &self.principal, usize::MAX) {
+            None => match read(usize::MAX) {
                 Ok(v) => Ok(v),
                 Err(BlobReadError::Fault(e)) => Err(e),
                 // `usize::MAX` is never exceeded; kept total rather than unreachable.
@@ -2092,6 +2139,25 @@ impl HostState {
             },
         };
         capped.map_err(|e| wasmtime::Error::new(BlobReadTrap(e)))
+    }
+
+    /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
+    /// overlay, or (at `atomic-invocation`) a foreign buffer's. A pending creator stands in as the
+    /// owner, as every buffered read of a not-yet-committed object resolves it (ADR-0112 D5).
+    fn staged_blob_view(&self, path: &str) -> Option<crate::store::Attrs> {
+        let d = self.data.as_ref()?;
+        let (mut attrs, pending_create) = if d.object_path == path {
+            d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
+        } else if self.ctx.atomic_invocation {
+            let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
+            (b.attrs.clone(), b.pending_create)
+        } else {
+            return None;
+        };
+        if pending_create && !attrs.contains_key("$owner") {
+            attrs.insert("$owner".to_string(), self.principal.label().into());
+        }
+        Some(attrs)
     }
 
     fn compose_invoke_inner(
@@ -2319,30 +2385,7 @@ impl HostState {
                 // The ancestor-creation guard, asked once per invocation when this write would
                 // create the bound object; the answer is reused for every later `set`.
                 if d.pending_create {
-                    let verdict = match &d.ancestry_checked {
-                        Some(v) => v.clone(),
-                        None => {
-                            // Foreign creations already staged count against the owner too.
-                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
-                            let v = match self.ctx.admit_creation_pending(
-                                &d.object_path,
-                                &self.principal,
-                                true,
-                                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                                "verb set",
-                                staged,
-                            ) {
-                                Ok(()) => None,
-                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                                Err(e) => return Err(invoke_error_to_ie(e)),
-                            };
-                            d.ancestry_checked = Some(v.clone());
-                            v
-                        }
-                    };
-                    if let Some(detail) = verdict {
-                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
-                    }
+                    bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
                 }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
@@ -2494,6 +2537,195 @@ impl HostState {
             .map_err(object_write_error_to_ie)
     }
 
+}
+
+impl HostState {
+    /// `set-bytes` / `set-bytes-at` (#227, feature `object-binary-write`): write the BINARY
+    /// representation of the bound object (`path` `None`) or of `path`, authorized as a binary
+    /// `PUT /v1/<path>` by the runs-as-caller principal would be. The bytes are written through
+    /// to the blob store at the call (idempotent, so ordering needs nothing else) and the
+    /// REFERENCE (`$blob`/`$blob-type`/`$blob-size`) rides the same buffers and commit paths a
+    /// `set` / `set-at` does.
+    fn set_bytes_value(
+        &mut self,
+        path: Option<String>,
+        content_type: String,
+        data: Vec<u8>,
+    ) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // Function purity (C2): refused before anything is checked or buffered.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        if self.data.is_none() {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        }
+        refuse_nul(path.as_deref(), "", &[])?;
+        // A `set-bytes-at` of the verb's OWN bound object is `set-bytes`.
+        let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
+        let bound = match (&path, &bound_path) {
+            (None, _) => true,
+            (Some(p), Some(b)) => p == b,
+            _ => false,
+        };
+        let target = match (&path, &bound_path) {
+            (Some(p), _) => p.clone(),
+            (None, Some(b)) if !b.is_empty() => b.clone(),
+            _ => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let ctx = self.ctx.clone();
+        let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
+        ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
+        // The delegation paths are reserved on every server, as for `set-at`.
+        data::write_stateless_refusal(&ctx.registry, &target, &self.principal, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
+        // The storage quota, before any store access and before the bytes are written (as the
+        // data plane checks it before its PUT), charged to the FRAME principal: the owner for a
+        // `runs-as=owner` verb. A worker under a cap cannot meter it yet (dispatch b of #227):
+        // fail closed, never write unmetered.
+        let tenant = self.principal.label().to_string();
+        if ctx.quotas.worker_storage_unmetered() {
+            return Err(ie(
+                "unavailable",
+                "binary writes are refused under process isolation while RESTACT_QUOTA_STORAGE_BYTES is set \
+                 (the storage quota is not yet metered in the worker)"
+                    .into(),
+            ));
+        }
+        if ctx.quotas.is_storage_exceeded(&tenant, data.len() as u64) {
+            return Err(invoke_error_to_ie(InvokeError::Quota(crate::quota::QuotaHit::storage())));
+        }
+        let len = data.len();
+        let sha = crate::store::sha256_hex(&data);
+        if bound {
+            self.stage_bound_blob(&target, ct, data, sha)?;
+        } else if ctx.atomic_invocation {
+            self.buffer_foreign_blob(&target, ct, data, sha)?;
+        } else {
+            // Default (`conditional`) level: the foreign write runs as the caller and commits
+            // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
+            // object's buffered create is not in the owner's count yet; the count check adds it.
+            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+            ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending)
+                .map_err(object_write_error_to_ie)?;
+        }
+        ctx.quotas.debit_storage(&tenant, len as u64);
+        Ok(())
+    }
+
+    /// Stage a `set-bytes` of the bound object: decide against the stored snapshot, write the
+    /// bytes through, then put the reference in the overlay so it commits with the frame.
+    fn stage_bound_blob(&mut self, path: &str, ct: String, data: Vec<u8>, sha: String) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+        ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged)
+            .map_err(object_write_error_to_ie)?;
+        if d.pending_create {
+            bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
+        }
+        // The per-object size caps on the candidate, with the `$owner` a create stamps (M1b).
+        let mut candidate = d.instance_attrs.clone();
+        data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
+        if d.pending_create && !candidate.contains_key("$owner") {
+            candidate.insert("$owner".to_string(), self.principal.label().into());
+        }
+        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
+        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        data::insert_blob_ref(&mut d.instance_attrs, &sha, &ct, data.len());
+        d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        Ok(())
+    }
+
+    /// Buffer a FOREIGN `set-bytes-at` under atomic-invocation: the same snapshot, 32-path cap and
+    /// call-time decision [`Self::buffer_foreign_set`] makes, with the binary write's decision
+    /// core; the bytes are written through and the reference joins the buffer.
+    fn buffer_foreign_blob(&mut self, path: &str, ct: String, data: Vec<u8>, sha: String) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let pending_creates = d
+            .foreign
+            .iter()
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .count() as u64
+            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let buf = match d.foreign.get_mut(path) {
+            Some(b) => b,
+            None => return Err(ie("internal", "foreign write buffer missing".into())),
+        };
+        let checked = ctx
+            .blob_write_gate(path, &self.principal, &buf.stored, None, true, pending_creates)
+            // The ancestor-creation guard, at the call, after the authorization gates; a create
+            // the guard admitted once is not asked again for this buffer.
+            .and_then(|()| {
+                if buf.ancestry_admitted {
+                    return Ok(());
+                }
+                ctx.admit_creation_pending(
+                    path,
+                    &self.principal,
+                    buf.pending_create,
+                    crate::ancestry_guard::CreateOrigin::VerbFrame,
+                    "verb set-bytes-at",
+                    pending_creates,
+                )?;
+                buf.ancestry_admitted = true;
+                Ok(())
+            });
+        if let Err(e) = checked {
+            return Err(object_write_error_to_ie(e));
+        }
+        let mut candidate = buf.attrs.clone();
+        data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
+        if buf.pending_create && !candidate.contains_key("$owner") {
+            candidate.insert("$owner".to_string(), self.principal.label().into());
+        }
+        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
+        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        data::insert_blob_ref(&mut buf.attrs, &sha, &ct, data.len());
+        buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        Ok(())
+    }
 }
 
 impl HostState {
@@ -3053,6 +3285,14 @@ impl rest_act::plugin::object::Host for HostState {
             return Ok(None);
         }
         self.read_blob(&path)
+    }
+
+    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        self.set_bytes_value(None, content_type, data)
+    }
+
+    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        self.set_bytes_value(Some(path), content_type, data)
     }
 
     fn query(
@@ -4536,6 +4776,23 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_quotas(&mut self, max_fuel: Option<u64>, max_calls: Option<u64>) {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
+    }
+
+    /// Test seam (#227): the per-tenant storage-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`), with a
+    /// fresh tally, without touching process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_test(None, None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
+    }
+
+    /// Test seam (#227): the quotas of a process-isolation worker holding this storage cap.
+    #[cfg(test)]
+    pub(crate) fn set_worker_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_worker(None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
     }
 
     /// Test seam: ADR-0094 D6's three egress caps, without process-global env.

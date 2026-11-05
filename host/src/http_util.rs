@@ -349,6 +349,15 @@ pub(crate) fn empty_response(status: StatusCode) -> Response {
     resp
 }
 
+/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
+/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
+/// JSON noun (property-merge), not a binary blob. The one rule the data plane's PUT routing and
+/// a verb's `set-bytes` content-type check share.
+pub(crate) fn is_json_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
+}
+
 /// The base media type (lowercased, parameters + whitespace stripped), e.g.
 /// `application/activity+json; charset=utf-8` → `application/activity+json`.
 pub(crate) fn media_base(ct: &str) -> String {

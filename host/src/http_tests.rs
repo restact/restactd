@@ -174,6 +174,7 @@ pub(crate) fn mk_state_bound(
         // router (the `with_mcp_enabled` idiom).
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -616,6 +617,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -1199,6 +1201,96 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(delete(&st, &format!("/v1/{route}/code")).await, StatusCode::NO_CONTENT);
+}
+
+/// #917: the verb is absent from discovery and from `GET :verb/meta` after a refusal.
+async fn assert_verb_not_deployed(st: &Arc<AppState>, route: &str) {
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    assert!(!disc.contains(route), "a refused deploy must not reach discovery: {route}");
+    let (s, b) = get(st, &format!("/v1/{route}/meta")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a refused deploy must not be readable: {b}");
+}
+
+/// #917: each declared `calls` entry is bounded by `max_route_bytes` (UTF-8 bytes, as
+/// decoded), refused 400 invalid-input, never truncated, before any side effect.
+#[tokio::test]
+async fn calls_entry_bound_is_max_route_bytes() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 32);
+    let at = "é".repeat(16); // 32 bytes, 16 chars
+    let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let over = format!("{}a", "é".repeat(16)); // 33 bytes
+    assert_eq!(over.len(), 33);
+    // second entry over: the first (short) entry must not mask it
+    let (s, body) = upload(
+        &st,
+        &format!("verb=bad:v&kind=action&calls=x:y,%20{}%20", pct_encode_bytes(&over)),
+        Some("application/wasm"),
+        &component,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("calls entry exceeds 32 bytes (got 33)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
+}
+
+/// #917: at most `MAX_DECLARED_CALLS` (256) entries as supplied (before de-duplication).
+#[tokio::test]
+async fn calls_count_bound_is_256_before_dedup() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    let n = |k: usize| (0..k).map(|i| format!("c{i}:v")).collect::<Vec<_>>().join(",");
+    let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", n(256)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "256 entries: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let (s, body) = upload(&st, &format!("verb=bad:v&kind=action&calls={}", n(257)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "257 entries: {body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
+
+    // Counted as supplied: 257 copies of one name is still 257 entries.
+    let dup = vec!["same:v"; 257].join(",");
+    let (s, body) = upload(&st, &format!("verb=dup:v&kind=action&calls={dup}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "257 duplicates: {body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "dup:v").await;
+
+    // Empty entries (after trim) do not count.
+    let padded = format!("{},,%20,", n(256));
+    let (s, body) = upload(&st, &format!("verb=pad:v&kind=action&calls={padded}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "empty entries are not counted: {body}");
+}
+
+/// #917: `produces` is bounded at `MAX_PRODUCES_BYTES` (256).
+#[tokio::test]
+async fn produces_bound_is_256_bytes() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    let pad = |total: usize| {
+        let base = "text/plain; x=";
+        format!("{base}{}", "a".repeat(total - base.len()))
+    };
+    let at = pad(256);
+    assert_eq!(at.len(), 256);
+    let (s, body) = upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let over = pad(257);
+    let (s, body) = upload(&st, &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
 }
 
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
@@ -12341,6 +12433,7 @@ fn oidc_state() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -13453,19 +13546,23 @@ async fn schedules_and_subscriptions_register_and_fire() {
         crate::registrations::fire_due_schedules(&st, t0 + 5).await,
         0
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 10).await,
         1
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 10).await,
         0,
         "no double-fire"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 20).await,
         1
     );
+    st.regs.firings_idle().await;
     // The target ran under ALICE's (registrant) authority and wrote its object.
     let (s, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert_eq!(s, StatusCode::OK, "{repr}");
@@ -13513,22 +13610,26 @@ async fn schedules_and_subscriptions_register_and_fire() {
         0,
         "filtered by event name"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_other_topic).await,
         0,
         "different topic"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_say).await,
         1,
         "matching event fires"
     );
+    st.regs.firings_idle().await;
     // The min-gap rate limit drops an immediate re-fire (the loop bound).
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_say).await,
         0,
         "inside the min gap"
     );
+    st.regs.firings_idle().await;
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert!(
         repr.contains(r#""count":"3""#),
@@ -13567,6 +13668,7 @@ async fn schedules_and_subscriptions_register_and_fire() {
         0,
         "deleted -> inert"
     );
+    st.regs.firings_idle().await;
 }
 
 #[tokio::test]
@@ -14642,11 +14744,13 @@ async fn host_topic_subscription_registers_and_fires() {
         0,
         "event filter"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &fin).await,
         1,
         "finished fires"
     );
+    st.regs.firings_idle().await;
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert!(
         repr.contains(r#""count":"1""#),
@@ -18833,6 +18937,7 @@ async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
     let keys_before = keys(&before);
 
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
     assert!(st.regs.live.read().unwrap().contains_key("sub-pre-1"), "skipped, not deleted");
@@ -18869,6 +18974,7 @@ async fn skip_leaves_the_subscription_list_shape_unchanged() {
     let (top0, items0) = shape(&before);
     assert!(!items0.is_empty(), "control: the record is listed: {before}");
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     let (s, after) = get_as(&st, "/v1/subscriptions", &bob).await;
     assert_eq!(s, StatusCode::OK, "{after}");
@@ -18894,10 +19000,12 @@ async fn skipped_delivery_charges_no_quota() {
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     for seq in 1..=3 {
         crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", seq)).await;
+        st.regs.firings_idle().await;
     }
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "three events while revoked: never invoked");
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 4)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 1, "the one remaining call is spent on the real delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "a skip charged the quota if this stays 0");
 }
@@ -18914,12 +19022,15 @@ async fn delivery_tracks_revocation_and_regrant() {
 
     let ev = |seq| rg_event("alice/shared", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(2)).await, 0, "revoked");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "not invoked while revoked");
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "re-granted");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 2);
 }
 
@@ -18979,6 +19090,7 @@ async fn subscription_skip_takes_the_claim() {
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert!(rec.claims.lock().unwrap().is_empty(), "control: nothing has claimed yet");
     let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 41)).await;
+    st.regs.firings_idle().await;
     assert_eq!(fired, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
     assert_eq!(
@@ -19007,18 +19119,21 @@ async fn delivery_tracks_anchor_policy_changes() {
 
     let ev = |seq| rg_event("alicews/doc", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    st.regs.firings_idle().await;
     rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         0,
         "the anchor's read narrowed"
     );
+    st.regs.firings_idle().await;
     rg_put(&st, "alicews/doc", &alice, "d", Some(RG_OWNER_BOB)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(3)).await,
         1,
         "the descendant's own policy admits bob again"
     );
+    st.regs.firings_idle().await;
 }
 
 /// Subscribe bob to `alice/gone` (readable, or readable-then-revoked) for
@@ -19053,6 +19168,7 @@ async fn on_delete_delivered_to_a_reader_at_delete_time() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let ev = rg_delete_and_tap(&st, &alice, false).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -19067,6 +19183,7 @@ async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let ev = rg_delete_and_tap(&st, &alice, true).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 0);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
 }
 
@@ -19085,11 +19202,13 @@ async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
         1,
         "control: a readable topic delivers"
     );
+    st.regs.firings_idle().await;
     let forged = crate::events::Event {
         delete_pre_attrs: None,
         ..rg_event("alice/shared", "onDelete", 2)
     };
     assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the forged onDelete invoked nothing");
 }
 
@@ -19107,14 +19226,17 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
 
     let ev = |seq| rg_event("alice/re", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         0,
         "re-created under a policy that denies bob"
     );
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "admits bob again");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -19144,6 +19266,7 @@ async fn gate_uses_registrant_not_runs_as_owner_target() {
     assert_eq!(s, StatusCode::NOT_FOUND, "(a) bob cannot read alice/c: {b}");
     rg_insert_pre_gate(&st, "sub-pre-8", "bob", "carolr:fwd", "alice/c", None);
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/c", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "(b) a pre-gate record is skipped on the registrant's authority");
     assert_eq!(rg_n(&st, "carolr", &carol).await, 0, "carol's relay never ran");
 }
@@ -19159,6 +19282,7 @@ async fn gate_does_not_require_the_runs_as_owner_to_read() {
     let (s, b) = rg_subscribe(&st, &bob, "alice/b", "carolr:fwd", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/b", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 1);
     assert_eq!(rg_n(&st, "carolr", &carol).await, 1);
 }
@@ -19177,17 +19301,20 @@ async fn skip_does_not_consume_the_min_gap() {
 
     let ev = |seq| rg_event("alice/shared", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         1,
         "the skip left no gap behind"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(3)).await,
         0,
         "control: the gap is still enforced after a real firing"
     );
+    st.regs.firings_idle().await;
 }
 
 /// D11: under auth, an anonymous registrant on a host topic is skipped.
@@ -19204,6 +19331,7 @@ async fn host_topic_delivery_skips_anonymous_registrant_under_auth() {
         1,
         "only bob's record delivers"
     );
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -19981,6 +20109,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     // Firing while a member: the target runs under bob's registrant authority.
     let t0 = crate::store::now_unix();
     assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
     let ev = |topic: &str, seq: u64| crate::events::Event {
         seq,
@@ -19990,12 +20119,15 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
         ..Default::default()
     };
     crate::registrations::deliver_event(&st, &ev("rdr/t1", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "2", "member's subscription firing landed");
 
     // Revoke bob's read: the next firings are denied at the execute gate.
     rd_put_object(&st, "rdr/ws", &alice, &["owner"]).await;
     crate::registrations::fire_due_schedules(&st, t0 + 20).await;
+    st.regs.firings_idle().await;
     crate::registrations::deliver_event(&st, &ev("rdr/t2", 2)).await;
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "2", "revoked: neither registration fires");
     let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "revoked: a new registration is refused: {b}");
