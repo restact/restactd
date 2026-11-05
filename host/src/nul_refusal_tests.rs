@@ -224,7 +224,7 @@ async fn nul_863_data_plane_put_refuses_u0000_and_stores_nothing() {
         // The refusal must not depend on the object existing: an existing object is unchanged.
         let path = format!("{t}/exists");
         let ok = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"k":"keep"}"#.to_vec()).await;
-        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] control PUT: {}", ok.text());
+        assert_eq!(ok.status, StatusCode::CREATED, "[{n}] control PUT: {}", ok.text());
         let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"k":"a\u0000b","other":"2"}"#.to_vec()).await;
         refused(&r, &format!("[{n}] PUT over an existing object"));
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
@@ -508,7 +508,7 @@ impl Fx {
             br#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec(),
         )
         .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "seed {leaf}: {}", r.text());
+        assert_eq!(r.status, StatusCode::CREATED, "seed {leaf}: {}", r.text());
     }
 
     /// Run `script` on `leaf`; the invocation itself must succeed (a refused call is a result line).
@@ -678,7 +678,7 @@ async fn nul_863_control_other_controls_and_escape_text_round_trip() {
         let path = format!("{}/ctl", tag());
         let body = json!({"a": "x\u{1}y", "b": "p\u{1f}q", "c": "m\nn\to", "t": "\\u0000", "nested": {"k": ["\\u0000", "\u{7f}"]}});
         let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], body.to_string().into_bytes()).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text());
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text());
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text());
         for k in ["a", "b", "c", "t", "nested"] {
@@ -696,7 +696,7 @@ async fn nul_863_control_blob_bytes_with_a_zero_byte_round_trip() {
         let path = format!("{}/blob", tag());
         let bytes = vec![0x61u8, 0x00, 0x62, 0x00];
         let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/octet-stream"), &[], bytes.clone()).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] a blob PUT with a 0x00 byte: {}", r.text());
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] a blob PUT with a 0x00 byte: {}", r.text());
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}]");
         assert_eq!(g.bytes, bytes, "[{n}] the bytes read back exactly");

@@ -184,16 +184,9 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set specpaths --set bridge --check
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/check-old-name.sh, scripts/rebrand)
+	./scripts/check-old-name.sh
 	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
-	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
-	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
-	@out=$$(git grep -nIP 'restact-mcp(?!:|-blackbox)' -- '*.sh' '*.json' ':!scripts/rebrand' ':!scripts/check-old-name-selftest.sh' ':!spec/decisions'; [ $$? -le 1 ]) || exit 2; \
-	  out=$$(printf '%s\n' "$$out" | grep -v 'serverInfo'; true); out=$$(printf '%s' "$$out" | sed '/^$$/d'); \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
 
 .PHONY: check-old-name-selftest
 check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not

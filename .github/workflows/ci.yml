@@ -757,7 +757,8 @@ jobs:
         # (restact#669).
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
         # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ pg::shared::tests::pg_
+        # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ pg::shared::tests::pg_ put_create
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
