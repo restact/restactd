@@ -6,10 +6,10 @@
 #   - `#` starts a comment line; blank lines are ignored.
 #   - lane is one of warmup, A, B, C. The command is everything after the second `|`.
 #   - an optional gate is a `?gate` suffix on the LABEL (`mcp?mcp`, `plugins-e2e?plugins_e2e`); the
-#     runner skips ?mcp when RESTACT_GATE_MCP is false and runs ?plugins_e2e only when RESTACT_GATE_PLUGINS_E2E is true.
+#     runner skips ?mcp when RESTACT_GATE_MCP is false and ?plugins_e2e when RESTACT_GATE_PLUGINS_E2E is false.
 #   - the LAST warmup entry must be exactly `cargo build -p restactd` ("settle": the unified -p restactd -p restact
-#     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C (its
-#     `-p restactd -p restact` build swaps that binary).
+#     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C and run
+#     with RESTACT_PLUGINS_E2E_NO_BUILD=1 (its own `-p restactd -p restact` build would swap that binary).
 #   - a suite is "placed" when its `scripts/<name>` path appears in some entry's command.
 # lanes.sh must carry one greppable line: LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
 #   (each lane's base port P; a lane uses P..P+3).
@@ -88,6 +88,10 @@ check_lanes() {
     lastc="$(grep -E '^C\|' <<<"$rows" | tail -1)"
     case "$lastc" in *scripts/plugins-e2e.sh*) ;; *) err "plugins-e2e must be the last entry of lane C, got last: $lastc" ;; esac
   fi
+  local perun
+  while IFS= read -r perun; do
+    case "$perun" in *RESTACT_PLUGINS_E2E_NO_BUILD=1*) ;; *) err "plugins-e2e run without RESTACT_PLUGINS_E2E_NO_BUILD=1: $perun" ;; esac
+  done < <(grep -E 'scripts/plugins-e2e.sh' <<<"$rows")
   # 4. conformance legs
   local legs="" lanes_in="" lg l conf li lo
   conf="$(grep -E 'scripts/conformance-test.sh' <<<"$rows")"
@@ -109,7 +113,7 @@ check_lanes() {
       k="${kv%%=*}"; p="${kv#*=}"
       case "$p" in ''|*[!0-9]*) err "bad port in LANE_PORTS: $kv"; continue ;; esac
       ports="$ports $p"
-      for q in 8080 8087 9180; do
+      for q in 8080 9180; do
         if [ "$q" -ge "$p" ] && [ "$q" -le $((p+3)) ]; then err "lane $k block $p..$((p+3)) hits reserved port $q"; fi
       done
       if [ "$((p+3))" -ge 18080 ] && [ "$p" -le 18196 ]; then err "lane $k block hits the fixed 18080-18196 mcp ports"; fi
@@ -152,10 +156,12 @@ good="$T/good.txt"
   done
 } >"$good"
 echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"' >"$T/lanes.sh"
-{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; } >"$T/pe-last.txt"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh"; } >"$T/pe-last.txt"
 expect pass "plugins-e2e last in lane C" "$T/pe-last.txt" "$T/lanes.sh"
-{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; echo "C|late|echo late"; } >"$T/neg-pe.txt"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh"; echo "C|late|echo late"; } >"$T/neg-pe.txt"
 expect fail "negative: plugins-e2e not last in lane C" "$T/neg-pe.txt" "$T/lanes.sh"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; } >"$T/neg-pe-build.txt"
+expect fail "negative: plugins-e2e without NO_BUILD" "$T/neg-pe-build.txt" "$T/lanes.sh"
 grep -v 'warmup|settle' "$good" >"$T/neg-settle.txt"
 expect fail "negative: no settle as the last warmup entry" "$T/neg-settle.txt" "$T/lanes.sh"
 expect pass "synthetic good manifest" "$good" "$T/lanes.sh"

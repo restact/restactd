@@ -54,6 +54,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -217,6 +220,11 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+mod put_create_tests;
+#[cfg(test)]
+mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
@@ -250,6 +258,11 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;
@@ -4325,20 +4338,26 @@ fn sse_subscribe(
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
-    let gap_frame = (missed > 0).then(|| {
+    // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
+    // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
+    let held_boundary = crate::events::has_incarnation_boundary(&replay);
+    let start = crate::events::current_incarnation_start(&replay);
+    let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
-        // the read decision for every other event on this topic, and gating each
-        // retained event would multiply store reads by the ring size.
+        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
+        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
+        // made the read decision for every other event on this topic, and gating each retained event would
+        // multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
                 replay
                     .into_iter()
+                    .skip(start)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )

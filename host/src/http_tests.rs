@@ -2200,7 +2200,7 @@ async fn anonymous_mutations_blocked_when_auth_configured() {
     assert_eq!(delete(&st, "/v1/thing/1").await, StatusCode::UNAUTHORIZED);
     assert_eq!(
         put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Reads stay open for anonymous (default $policy.read = public).
@@ -3188,7 +3188,7 @@ async fn strict_binding_exempts_rollback_but_not_code_deploy_for_write_grantee()
     // Strict requires the object to exist before a verb can be deployed on it.
     assert_eq!(
         put_json_as(&st, "/v1/strictrb/one", &alice, br#"{"title":"alice's"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         upload_as(&st, "verb=strictrb/one:v&kind=action", &alice, &demo).await.0,
@@ -3715,7 +3715,7 @@ async fn pg_lp_listing_is_byte_ordered() {
     ];
     for (url_tail, _) in &rows {
         let s = put_json_as(&st, &format!("/v1/{tag}/{url_tail}"), &alice, br#"{"k":"v"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {url_tail}");
+        assert_eq!(s, StatusCode::CREATED, "seed {url_tail}");
     }
     let want: Vec<String> = rows.iter().map(|(_, p)| p.clone()).collect();
     let mut sorted = want.clone();
@@ -3913,7 +3913,7 @@ async fn implicit_binding_does_not_gate_a_fresh_key_on_a_foreign_object() {
     // Alice owns the object; she has NOT deployed this verb name on it.
     assert_eq!(
         put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, body) = upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo).await;
     assert_eq!(
@@ -3943,7 +3943,7 @@ async fn strict_binding_refuses_a_fresh_key_under_a_foreign_object() {
     // assertion below is about the RESPONSE, not about the path bob supplied.
     assert_eq!(
         put_json_as(&st, "/v1/hq/one", &alice, br#"{"title":"alice's"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // (a) The object exists and bob does not own it -> 403 forbidden.
     let (s, body) = upload_as(&st, "verb=hq/one:evil&kind=action", &bob, &demo).await;
@@ -3997,7 +3997,7 @@ async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
     // Seed creates + owns the collection root, then deploys the engine verbs.
     assert_eq!(
         put_json_as(&st, "/v1/ws", &seed, br#"{"kind":"root"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action&exec=public", &seed, &demo)
@@ -4039,7 +4039,7 @@ async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
     // workspace and the seed's wildcard engine verb resolves + runs on it.
     assert_eq!(
         put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, out) = post_as(&st, "/v1/ws/bobws:pageView", &bob, b"echo hi").await;
     assert_eq!(s, StatusCode::OK, "{out}");
@@ -4068,11 +4068,11 @@ async fn strict_binding_root_owner_defines_behavior_for_foreign_entities() {
     // Alice wins the root (first PUT owns it), bob owns only his entity.
     assert_eq!(
         put_json_as(&st, "/v1/ws", &alice, br#"{}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Alice's wildcard verb resolves on BOB's object, and runs as its caller.
     assert_eq!(
@@ -4110,7 +4110,7 @@ async fn auto_create_binding_gates_a_fresh_key_on_an_existing_foreign_object() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo)
@@ -4144,7 +4144,7 @@ async fn coupled_binding_ownership_is_transparent_when_anonymous_open() {
     // deploys a fresh key on it — no 403 exists to hit.
     assert_eq!(
         send(&st, put_json("/v1/shared", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     deploy_demo(&st, "verb=shared:one&kind=action", &demo).await;
     deploy_demo(&st, "verb=shared:two&kind=action", &demo).await;
@@ -4207,7 +4207,7 @@ async fn sse_endpoint_inert_when_events_disabled() {
         .body(Body::empty())
         .unwrap();
     let (s, h, b) = send(&st, req).await;
-    assert_eq!(put, StatusCode::NO_CONTENT);
+    assert_eq!(put, StatusCode::CREATED);
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let ct = h
         .get(header::CONTENT_TYPE)
@@ -4232,7 +4232,7 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     // The topic object must exist + be readable (the SSE read-gate).
     assert_eq!(
         send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Two retained events on the bus (the SSE replay ring).
     let first = st.event_bus.publish("room/1", "enter", "{\"who\":\"a\"}");
@@ -4286,6 +4286,273 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     );
 }
 
+/// HS256 state whose `AppState` shares the executor's event bus, as `lib.rs` wires it: `mk_state` gives
+/// `AppState` a separate bus, so the data plane's lifecycle auto-publish would never reach the SSE ring.
+fn auth_state_shared_bus() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+    st
+}
+
+/// restact#983 helper: open an SSE stream on `uri` as `token` (optionally with a cursor header or `?after=`),
+/// read until `want` arrives, then drain what is already queued. Returns the text read.
+async fn sse_replay_as(st: &Arc<AppState>, uri: &str, token: &str, last_event_id: Option<&str>, want: &str) -> String {
+    use tokio_stream::StreamExt;
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(id) = last_event_id {
+        b = b.header("last-event-id", id);
+    }
+    let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the subscriber passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = read_until(&mut stream, want).await;
+    assert!(text.contains(want), "stream never delivered {want:?}: {text:?}");
+    // Replay is a single batch ahead of the live arm; drain whatever else is immediately ready.
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// restact#983: alice's private object is deleted and mallory re-creates the path. Mallory's replay (no cursor,
+/// `Last-Event-ID: 0`, `?after=0`) must start at HER object's `onCreate`: nothing alice published, no `onDelete`.
+#[tokio::test]
+async fn sse_replay_does_not_cross_an_objects_deletion() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/r1", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/r1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    // Precondition that makes the test meaningful: the bus still retains alice's history.
+    let (retained, _rx) = st.event_bus.subscribe("rooms/r1", 0);
+    assert!(
+        retained.iter().any(|e| e.name == "secret-note"),
+        "setup: alice's events are retained on the topic: {:?}",
+        retained.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &mallory, br#"{"k":"mine"}"#).await,
+        StatusCode::CREATED,
+        "mallory re-creates the path and owns it"
+    );
+
+    for (label, uri, cursor) in [
+        ("no cursor", "/v1/rooms/r1", None),
+        ("Last-Event-ID: 0", "/v1/rooms/r1", Some("0")),
+        ("?after=0", "/v1/rooms/r1?after=0", None),
+    ] {
+        let text = sse_replay_as(&st, uri, &mallory, cursor, "onCreate").await;
+        assert!(text.contains("event: onCreate"), "{label}: mallory sees her own onCreate: {text:?}");
+        assert!(!text.contains("alice"), "{label}: alice's subject crossed the deletion: {text:?}");
+        assert!(!text.contains("alice-private-payload"), "{label}: a verb-published event crossed: {text:?}");
+        assert!(!text.contains("secret-note"), "{label}: a retained event crossed: {text:?}");
+        assert!(!text.contains("event: onDelete"), "{label}: alice's onDelete crossed: {text:?}");
+        assert!(!text.contains("event: onChange"), "{label}: alice's onChange crossed: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): a BINARY re-create publishes no `onCreate` (data plane, non-JSON PUT), so the only
+/// thing separating mallory's object from alice's history is alice's `onDelete` boundary. Her replay must show
+/// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
+#[tokio::test]
+async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
+    use tokio_stream::StreamExt;
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/bin", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    let (code, _, _) = send(&st, bin).await;
+    assert!(code.is_success(), "mallory re-creates the path with a binary body: {code}");
+
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/bin")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "mallory (the new owner) passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "replay after a binary re-create carried {bad:?}: {text:?}");
+    }
+    // Control: the stream is live. A JSON write by mallory arrives as an onChange.
+    assert_eq!(put_json_as(&st, "/v1/rooms/bin", &mallory, br#"{"k":"live"}"#).await, StatusCode::NO_CONTENT);
+    let live = read_until(&mut stream, "event: onChange").await;
+    assert!(live.contains("event: onChange"), "control: the stream delivers live events: {live:?}");
+}
+
+/// restact#983 (round 2): a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
+/// nothing of alice and no `onDelete`; mallory sees her own `onCreate`.
+#[tokio::test]
+async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    for (i, body) in [
+        &br#"{"k":"v","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v2","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v3","$policy":{"read":["owner"]}}"#[..],
+    ].into_iter().enumerate() {
+        assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
+    }
+    st.event_bus.publish("rooms/cur", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/cur", 0);
+    let inside = hist.iter().find(|e| e.name == "onChange").expect("alice's first onChange").seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/cur")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/cur", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let text = sse_replay_as(&st, "/v1/rooms/cur", &mallory, Some(&inside.to_string()), "onCreate").await;
+    assert!(text.contains("event: onCreate"), "mallory sees her own onCreate: {text:?}");
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "a cursor inside the old incarnation replayed {bad:?}: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): when the replay holds a boundary, every event the ring evicted predates it, so the
+/// stream sends no `gap` frame. The control topic (same eviction, no boundary) still gets one, so the setup
+/// provably evicts.
+#[tokio::test]
+async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    // Control: 300 events overflow the 256-event ring; a resume from seq 1 is told what was evicted.
+    assert_eq!(put_json_as(&st, "/v1/rooms/ctl", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    for i in 0..300 {
+        st.event_bus.publish("rooms/ctl", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let ctl = sse_replay_as(&st, "/v1/rooms/ctl", &alice, Some("1"), "event: n").await;
+    assert!(ctl.contains("event: gap"), "control: eviction without a boundary reports a gap: {ctl:?}");
+
+    // Same eviction on alice's old incarnation, then delete + mallory re-creates.
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/gp", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    let first = st.event_bus.publish("rooms/gp", "n", "{\"i\":-1}");
+    for i in 0..300 {
+        st.event_bus.publish("rooms/gp", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/gp", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let first_cursor = first.seq.to_string();
+    for cursor in [first_cursor.as_str(), "1"] {
+        let text = sse_replay_as(&st, "/v1/rooms/gp", &mallory, Some(cursor), "onCreate").await;
+        assert!(text.contains("event: onCreate"), "cursor {cursor}: mallory sees her onCreate: {text:?}");
+        assert!(
+            !text.contains("event: gap"),
+            "cursor {cursor}: evicted events predate the boundary, so no gap frame: {text:?}"
+        );
+    }
+}
+
+/// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
+/// incarnation's `onCreate` still resumes normally.
+#[tokio::test]
+async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/keep", "note", "{\"n\":1}");
+    let text = sse_replay_as(&st, "/v1/rooms/keep", &alice, None, "event: note").await;
+    assert!(text.contains("event: onCreate"), "undeleted: onCreate replays: {text:?}");
+    assert!(text.contains("event: onChange"), "undeleted: onChange replays: {text:?}");
+    assert!(text.contains("event: note"), "undeleted: the published event replays: {text:?}");
+
+    // Delete and re-create (as the same owner), then resume from a cursor past the new onCreate.
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/keep")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await,
+        StatusCode::CREATED
+    );
+    let (all, _rx) = st.event_bus.subscribe("rooms/keep", 0);
+    let create_seq = all.iter().rev().find(|e| e.name == "onCreate").expect("new onCreate").seq;
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"newer"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let resumed = sse_replay_as(&st, "/v1/rooms/keep", &alice, Some(&create_seq.to_string()), "event: onChange").await;
+    assert!(resumed.contains("event: onChange"), "a cursor past the new onCreate resumes: {resumed:?}");
+    assert!(!resumed.contains("event: onCreate"), "the acked onCreate is not replayed: {resumed:?}");
+}
+
 /// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
 /// A topic whose object is not publicly readable answers an anonymous subscriber
 /// 404 (indistinguishable from absent — the same no-oracle contract as the
@@ -4308,7 +4575,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
             br#"{"k":"v","$policy":{"read":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     st.event_bus
         .publish("room/priv", "enter", "{\"who\":\"a\"}");
@@ -4479,13 +4746,13 @@ async fn subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // A policy-less child — real write, so `state.exec`'s read-gate resolves it
     // against the real store (bob is admitted via the anchor).
     assert_eq!(
         put_json_as(&st, "/v1/ws1/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (status, mut stream) = open_sse(&st, "ws1", &bob, true).await;
     assert_eq!(status, StatusCode::OK);
@@ -4526,7 +4793,7 @@ async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies()
             br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -4536,11 +4803,11 @@ async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies()
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/pub/secret/child", &alice, br#"{"body":"private"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         get_as(&st, "/v1/pub/secret/child", &carol).await.0,
@@ -4577,7 +4844,7 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws3", &alice, br#"{"title":"root"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -4587,7 +4854,7 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
             br#"{"body":"hi","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Sanity: bob really could read it before deletion (the object's OWN policy).
     assert_eq!(get_as(&st, "/v1/ws3/note", &bob).await.0, StatusCode::OK);
@@ -4631,7 +4898,7 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
             br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -4641,7 +4908,7 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
             br#"{"body":"shh","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Sanity: carol really could NOT read it before deletion (own policy beats the anchor).
     assert_eq!(get_as(&st, "/v1/ws4/secret", &carol).await.0, StatusCode::NOT_FOUND);
@@ -4681,7 +4948,7 @@ async fn non_opted_in_subscriber_stays_byte_identical_and_never_sees_descendant_
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (status, mut stream) = open_sse(&st, "ws5", &alice, /* subtree = */ false).await;
     assert_eq!(status, StatusCode::OK);
@@ -4712,7 +4979,7 @@ async fn an_unrecognized_scope_value_behaves_exactly_like_no_scope() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let req = Request::builder()
         .method("GET")
@@ -4896,14 +5163,14 @@ async fn data_plane_put_get_and_validation() {
         put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##),
     )
     .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, b) = get(&st, "/v1/things/1").await;
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("document") && b.contains("body"), "{b}");
 
     // A non-string member is a typed value (admitted); a non-object body and a reserved $ field → 400.
     let (s, _, _) = send(&st, put_json("/v1/things/2", br#"{"document":123}"#)).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // A reserved system field (other than the writable `$policy`/`$owner`) → 400.
@@ -4996,11 +5263,11 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
     // vault/1 has both props; vault/2 has ONLY the alice-only prop.
     assert_eq!(
         put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Count the `properties` reported for `path` in a `GET /v1` body, or None if absent.
@@ -5069,7 +5336,7 @@ async fn prop_matcher_per_instance_acl() {
             br#"{"for":"bob","body":"meet at dawn"}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -5079,7 +5346,7 @@ async fn prop_matcher_per_instance_acl() {
             br#"{"for":"carol","body":"the cake is ready"}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Each addressee reads exactly their own letter's body; the matcher resolves
@@ -5144,7 +5411,7 @@ async fn prop_matcher_per_instance_acl() {
             br#"{"for":"bob","body":"s","$policy":{"read":["prop:for","owner"]}}"#,
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, _) = get_as(&st, "/v1/mail/3", &bob).await;
     assert_eq!(s, StatusCode::OK, "addressee passes the $policy.read gate");
@@ -5177,7 +5444,7 @@ async fn object_policy_read_back_gated_by_manage_authority() {
             br#"{"color":"teal","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
         )
         .await,
-        StatusCode::NO_CONTENT,
+        StatusCode::CREATED,
     );
 
     // Owner reads it back: 200, echoes $owner + the effective tokens (incl. delegate).
@@ -5251,7 +5518,7 @@ async fn object_ownership_is_fixed() {
             br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // bob is a write-manager but NOT the owner; carol has no authority.
     assert_eq!(
@@ -5304,7 +5571,7 @@ async fn object_policy_raw_vs_effective_read() {
             br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Effective: read set + write/delete defaults filled.
     let (s, eff) = get_as(&st, "/v1/cfg?meta=policy", &alice).await;
@@ -5339,7 +5606,7 @@ async fn policy_inheritance_discovery_and_meta_source_gated_by_flag() {
     );
     assert_eq!(
         put_json_as(&off, "/v1/ws/1", &alice, br#"{"body":"x"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (_, meta_off) = get_as(&off, "/v1/ws/1?meta=policy", &alice).await;
     assert!(
@@ -5364,7 +5631,7 @@ async fn policy_inheritance_discovery_and_meta_source_gated_by_flag() {
             br#"{"body":"x","$policy":{"read":["public"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (_, meta_self) = get_as(&on, "/v1/plain/1?meta=policy", &alice).await;
     assert!(meta_self.contains("\"source\":\"self\""), "self source: {meta_self}");
@@ -5389,13 +5656,13 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Alice writes a policy-less child under the root.
     assert_eq!(
         put_json_as(&st, "/v1/ws/pages/p1", &alice, br#"{"body":"secret"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Reads: owner 200; editor bob 200; stranger carol + anonymous 404
@@ -5418,7 +5685,7 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/pages/p2", &bob, br#"{"body":"legit"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // bob's block is still governed by alice's anchor: carol still can't read it.
     assert_eq!(get_as(&st, "/v1/ws/pages/p2", &carol).await.0, StatusCode::NOT_FOUND);
@@ -5474,7 +5741,7 @@ async fn policy_inheritance_editor_cannot_rewrite_nested_objects_own_policy() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // A nested object with its OWN policy that also admits bob to write.
     assert_eq!(
@@ -5485,7 +5752,7 @@ async fn policy_inheritance_editor_cannot_rewrite_nested_objects_own_policy() {
             br#"{"body":"x","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // bob is an editor, not the anchor's owner: rewriting the nested policy is a MANAGE act.
     assert_eq!(
@@ -5570,11 +5837,11 @@ async fn governed_creation_end_to_end_matrix() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws3/child", &alice, br#"{"body":"under the new anchor"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         get_as(&st, "/v1/ws3/child", &carol).await.0,
@@ -5594,7 +5861,7 @@ async fn governed_creation_end_to_end_matrix() {
             br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         get(&st, "/v1/plain2").await.0,
@@ -5621,7 +5888,7 @@ async fn governed_creation_end_to_end_matrix() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws4/pages/p1", &carol, br#"{"body":"sneak"}"#).await,
@@ -5630,7 +5897,7 @@ async fn governed_creation_end_to_end_matrix() {
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws4/pages/p1", &bob, br#"{"body":"legit"}"#).await,
-        StatusCode::NO_CONTENT,
+        StatusCode::CREATED,
         "editor create under a governed anchor is admitted exactly as without the gate"
     );
 }
@@ -5645,7 +5912,7 @@ async fn governed_creation_flag_off_leg_is_byte_identical_over_http() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/zzz/never/seen", &alice, br#"{"body":"squat"}"#).await,
-        StatusCode::NO_CONTENT,
+        StatusCode::CREATED,
         "gate off: the same bare ungoverned create that ADR-0085 refuses succeeds unconditionally"
     );
 }
@@ -5695,7 +5962,7 @@ async fn governed_creation_atomic_foreign_create_refuses_ungoverned() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, b) = post_as(&st, "/v1/gc:atomic", &alice, b"ws5/child").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -5744,7 +6011,7 @@ async fn governed_creation_bound_set_create_refuses_ungoverned() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, b) = upload_src_as(
         &st,
@@ -5781,7 +6048,7 @@ async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // (b) bob, write-admitted, may still write an ordinary data property on the
@@ -5858,7 +6125,7 @@ async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
             br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -5881,13 +6148,13 @@ async fn object_query_filter_and_read_mask() {
         send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#))
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#))
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // filter keeps only the matching object; read_mask projects the named property.
     let (s, b) = get(&st, "/v1?filter=group=a&read_mask=name").await;
@@ -5911,7 +6178,7 @@ async fn object_listing_paginates() {
     let st = fresh_state();
     for p in ["a/1", "a/2", "a/3"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(s, StatusCode::CREATED);
     }
     let (s, b) = get(&st, "/v1?pageSize=2").await;
     assert_eq!(s, StatusCode::OK);
@@ -5966,7 +6233,7 @@ async fn sealed_listing_fixture() -> Arc<AppState> {
     let st = fresh_state();
     for p in ["a/1", "a/2", "a/3"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(s, StatusCode::CREATED);
     }
     st
 }
@@ -6053,7 +6320,7 @@ async fn listing_token_is_bound_to_the_caller_subject() {
             br#"{"k":"v","$policy":{"read":["public"],"write":["owner"]}}"#,
         )
         .await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+        assert_eq!(s, StatusCode::CREATED, "seed {p}");
     }
     let (s, b) = get_as(&st, "/v1?pageSize=1", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -6089,7 +6356,7 @@ async fn prefix_fixture() -> Arc<AppState> {
     let st = fresh_state();
     for p in ["a", "a/1", "a/2", "a/3", "a/x/1", "ab/1", "b/1"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+        assert_eq!(s, StatusCode::CREATED, "seed {p}");
     }
     st
 }
@@ -6192,7 +6459,7 @@ async fn listing_prefix_value_is_form_decoded() {
     let st = fresh_state();
     for p in ["p+q/1", "p%20q/1"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+        assert_eq!(s, StatusCode::CREATED, "seed {p}");
     }
     let (s, b) = get(&st, "/v1/p+q/1").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -6208,7 +6475,7 @@ async fn listing_prefix_is_not_normalised() {
     let st = fresh_state();
     for p in ["%C3%A9/1", "e%CC%81/1"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+        assert_eq!(s, StatusCode::CREATED, "seed {p}");
     }
     assert_eq!(prefix_paths(&st, "prefix=%C3%A9/").await, ["\u{e9}/1"]);
     assert_eq!(prefix_paths(&st, "prefix=e%CC%81/").await, ["e\u{301}/1"]);
@@ -6278,7 +6545,7 @@ async fn listing_prefix_pages_every_row_once() {
 async fn listing_prefix_composes_with_filter_and_read_mask() {
     let st = prefix_fixture().await;
     let (s, _, _) = send(&st, put_json("/v1/a/4", br#"{"k":"w","t":"x"}"#)).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, b) = get(&st, "/v1?prefix=a/&filter=k=v&read_mask=k").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(listing_paths(&b), ["a/1", "a/2", "a/3", "a/x/1"], "{b}");
@@ -6296,12 +6563,12 @@ async fn listing_prefix_never_widens_under_auth() {
     assert_eq!(
         put_json_as(&st, "/v1/vault/1", &alice,
             br#"{"sec":"s","$policy":{"read":["owner"],"write":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/vault/2", &alice,
             br#"{"sec":"s","$policy":{"read":["public"],"write":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, b) = get_as(&st, "/v1?prefix=vault/", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -6328,7 +6595,7 @@ async fn listing_prefix_sub_token_still_refused() {
     let alice = tok("alice");
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -6347,7 +6614,7 @@ async fn assert_page_token_key_unreachable(store: Arc<dyn crate::store::Store>) 
     let st = mk_state(Arc::new(exec), None, Default::default());
     for p in ["w/1", "w/2", "w/3", "w/4"] {
         let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(s, StatusCode::CREATED);
     }
     // The stored key (insert-if-absent returns the existing one, not this argument).
     let key = store.page_token_key(&[0u8; 32]).expect("the host created its key at build");
@@ -7811,7 +8078,7 @@ async fn binary_get_hardens_against_stored_xss() {
         .body(Body::from("<script>steal()</script>"))
         .unwrap();
     let (s, _, _) = send(&st, put).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
 
     let req = Request::builder().method("GET").uri("/v1/pwn").body(Body::empty()).unwrap();
     let (s, h, _) = send(&st, req).await;
@@ -7834,7 +8101,7 @@ async fn binary_get_hardens_against_stored_xss() {
         .body(Body::from(b"\x89PNGdata".to_vec()))
         .unwrap();
     let (s, _, _) = send(&st, put).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
 
     let req = Request::builder().method("GET").uri("/v1/avatar").body(Body::empty()).unwrap();
     let (s, h, _) = send(&st, req).await;
@@ -7863,7 +8130,7 @@ async fn activity_json_put_is_a_json_noun_not_a_blob() {
         .body(Body::from(r#"{"type":"Person","name":"Alice"}"#))
         .unwrap();
     let (s, _, _) = send(&st, put).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
 
     // A plain GET returns the JSON representation (had it been stored as a blob, the GET
     // would serve opaque bytes with the `application/activity+json` Content-Type instead
@@ -7962,7 +8229,7 @@ async fn conditional_delete_honors_if_match() {
     let st = fresh_state();
     assert_eq!(
         send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Stale If-Match → 412 (object not deleted).
     let req = Request::builder()
@@ -8341,15 +8608,15 @@ async fn object_capability_shape_lists_properties_children_and_verbs() {
         send(&st, put_json("/v1/lib", br#"{"title":"root"}"#))
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // shape of `this` (lib): properties {title}, children {lib/a,lib/b}, verbs {probe}.
@@ -8392,7 +8659,7 @@ async fn object_capability_set_at_intersects_caller_authority() {
     // object $policy.write = owner-only).
     assert_eq!(
         put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // bob invokes the probe (running as bob) and tries to write data.field →
@@ -8458,11 +8725,11 @@ async fn object_capability_shape_read_filters_properties_and_children() {
     // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
     assert_eq!(
         put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
@@ -8506,7 +8773,7 @@ async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
     deploy_demo(&st, "verb=tool:probe&kind=action", &obj).await;
     assert_eq!(
         send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Reserved property names ($owner / $policy) → rejected, no persistence.
@@ -8870,7 +9137,7 @@ async fn accessor_put_does_not_dispatch_to_set() {
     deploy_demo(&st, "verb=gadget:set&kind=action", &demo).await;
     assert_eq!(
         send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // The stored data is what a PUT wrote — not demo's echo output.
     let (s, body) = get(&st, "/v1/gadget").await;
@@ -8968,7 +9235,7 @@ async fn lifecycle_hooks_fire_on_create_change_and_delete() {
         send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, log) = get(&st, "/v1/hooklog").await;
     assert_eq!(s, StatusCode::OK, "hooklog after create: {log}");
@@ -9012,7 +9279,7 @@ async fn lifecycle_hook_runs_as_registrant_not_caller() {
     // bob owns hooklog (default $policy.write = owner → only bob may write it).
     assert_eq!(
         put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Confirm the gate is real: alice cannot write bob's hooklog directly.
     assert_eq!(
@@ -9034,7 +9301,7 @@ async fn lifecycle_hook_runs_as_registrant_not_caller() {
     // alice creates widget/1 → onCreate fires. The hook records on bob's hooklog.
     assert_eq!(
         put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // The hook's write LANDED on bob's hooklog → it ran as bob (registrant). Under
@@ -9142,7 +9409,7 @@ async fn lifecycle_hook_failure_keeps_the_mutation() {
     // PUT succeeds (204) even though the hook fails; the object is persisted.
     assert_eq!(
         send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, body) = get(&st, "/v1/flaky/1").await;
     assert_eq!(
@@ -9166,7 +9433,7 @@ async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
         send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // The hook never AUTO-fired → no log object.
     assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
@@ -12551,7 +12818,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     // Seed the object so $owner = alice.
     assert_eq!(
         put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // The descriptor advertises the authority switch.
@@ -12899,7 +13166,7 @@ async fn invoker_reads_the_registrant_in_a_server_initiated_tree() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let s = put_json_as(&st, "/v1/hki/z1", &bob, br#"{"v":"1"}"#).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let (_, b) = get(&st, "/v1/hookwitness").await;
     assert!(
         b.contains(r#""saw":"{\"subj\":\"alice\",\"inv\":\"alice\"}""#),
@@ -13212,7 +13479,7 @@ async fn schedules_and_subscriptions_register_and_fire() {
     // registrant) before a subscription can bind it.
     assert_eq!(
         put_json_as(&st, "/v1/rooms/bar", &alice, b"{}").await,
-        StatusCode::NO_CONTENT,
+        StatusCode::CREATED,
         "create the topic object first"
     );
     let (s, b) = post_as(
@@ -13579,7 +13846,7 @@ async fn object_binding_strict_allows_after_object_created() {
     // (the object still exists — the gate never spuriously re-fires).
     assert_eq!(
         send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
     deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
@@ -13668,7 +13935,7 @@ async fn object_binding_implicit_delete_keeps_verbs() {
     );
     assert_eq!(
         send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // DELETE removes the data only — the verb survives (no cascade).
     assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
@@ -13770,7 +14037,7 @@ async fn object_binding_strict_blocks_shadow_create_via_put_code() {
     // Create object `coll` and deploy a collection verb on it.
     assert_eq!(
         send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     deploy_demo(&st, "verb=coll:do&kind=action", &demo).await;
     // `coll/9:do` resolves to `coll:do` by inheritance, but object `coll/9` does
@@ -13792,7 +14059,7 @@ async fn object_binding_strict_blocks_shadow_create_via_put_code() {
     // After creating coll/9, the shadow-create is allowed.
     assert_eq!(
         send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let req = Request::builder()
         .method("PUT")
@@ -13829,7 +14096,7 @@ async fn object_binding_delete_owner_enforced_under_auth() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(&br#"{"k":"v"}"#[..]))
         .unwrap();
-    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
     // Bob may not delete Alice's object → 403.
     let req = Request::builder()
         .method("DELETE")
@@ -13889,7 +14156,7 @@ async fn object_binding_strict_refuses_wildcard_rooted_verb() {
     // create an object and confirm `<obj>:wild` does not resolve.
     assert_eq!(
         send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, _) = post(&st, "/v1/secret:wild", b"echo pwned").await;
     assert_eq!(
@@ -14914,7 +15181,7 @@ async fn self_path_is_a_usable_address_for_get_at_and_query() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.as_bytes().to_vec()))
             .unwrap();
-        assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
     }
     let (s, b) = get(&st, "/v1/note/n1:self").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -15039,7 +15306,7 @@ async fn self_path_under_accessor_dispatch_and_a_lifecycle_hook() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(&br#"{"v":"1"}"#[..]))
         .unwrap();
-    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
     let (s, b) = get(&st, "/v1/hookwitness").await;
     assert_eq!(s, StatusCode::OK, "the hook must have fired: {b}");
     assert!(
@@ -15120,8 +15387,11 @@ fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
     let backend = TestSecretsBackend::new();
     exec.set_secrets_backend(backend.clone());
+    // Share the executor's bus, so a test can read what the host published on a mount topic.
+    let bus = exec.event_bus();
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
     (st, backend)
 }
 
@@ -15154,7 +15424,7 @@ async fn secret_mount_put_never_returns_or_persists_the_value() {
         .body(Body::from(body.into_bytes()))
         .unwrap();
     let (status, _headers, put_body) = send(&st, req).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::CREATED);
     assert!(
         !put_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
         "the PUT response body must never carry the value"
@@ -15195,7 +15465,7 @@ async fn secret_mount_put_version_without_value_is_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // Off a mount path, `version` remains an ordinary undeclared property name.
     let status2 = put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, br#"{"version":"99"}"#).await;
-    assert_eq!(status2, StatusCode::NO_CONTENT, "off-mount: 'version' is unaffected");
+    assert_eq!(status2, StatusCode::CREATED, "off-mount: 'version' is unaffected");
 }
 
 /// R2/D6.3: `$`-prefixed members may never accompany `value` on the same PUT —
@@ -15234,7 +15504,7 @@ async fn secret_mount_put_at_member_is_refused_with_or_without_value() {
     }
     // Control: the same mediated create without an `@` member succeeds.
     let ok = serde_json::json!({"value": "x"}).to_string();
-    assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::CREATED);
 }
 
 /// R1: a non-JSON (blob) PUT on a mount path is refused.
@@ -15266,7 +15536,7 @@ async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let body = serde_json::json!({"value": "sk_live_x"}).to_string();
-    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::CREATED);
     // bob cannot read yet (born owner-only).
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND);
     // alice grants bob read (a manage act on the reference's OWN write policy —
@@ -15311,7 +15581,7 @@ async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, Stri
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob)
 }
 
@@ -15355,7 +15625,7 @@ async fn assert_slot_owner_only_for_editor(
 async fn secret_slot_valueless_put_is_born_owner_only() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "value-less create").await;
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads her own slot");
 }
@@ -15365,7 +15635,7 @@ async fn secret_slot_valueless_put_is_born_owner_only() {
 async fn secret_slot_valueless_put_then_value_stays_owner_only() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
     assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "create-then-fill").await;
     let (s, b) = get_as(&st, &uri, &alice).await;
@@ -15379,7 +15649,7 @@ async fn secret_slot_valueless_put_then_value_stays_owner_only() {
 async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
     let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
     assert_eq!(
         status,
@@ -15401,7 +15671,7 @@ async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
 async fn secret_slot_create_with_other_members_is_born_owner_only() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::CREATED);
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "create with notes").await;
 }
 
@@ -15411,7 +15681,7 @@ async fn secret_slot_create_with_other_members_is_born_owner_only() {
 async fn secret_slot_one_shot_value_put_stays_owner_only() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::CREATED);
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
 }
 
@@ -15423,7 +15693,7 @@ async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
     let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
     let (s, b) = get_as(&st, &uri, &bob).await;
     assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
     assert_eq!(
@@ -15440,7 +15710,7 @@ async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
     let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
     let (s, b) = get_as(&st, &uri, &bob).await;
     assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
 }
@@ -15493,7 +15763,7 @@ async fn secret_slot_probe_state_s(atomic: bool) -> (Arc<AppState>, Arc<TestSecr
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob, keep)
 }
 
@@ -15519,7 +15789,7 @@ async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
     let uri = format!("/v1/{MOUNT_PATH}");
     // ...so an editor's claim is a governed CREATE and is refused (F2).
     assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await, StatusCode::FORBIDDEN);
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
@@ -15541,7 +15811,7 @@ async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
     assert!(r.is_err(), "a buffered foreign set-at creating a mount object must error at the call: {r:?}");
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was planted");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
@@ -15620,7 +15890,7 @@ async fn rv2_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, Str
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     (st, backend, alice, bob, keep)
 }
 
@@ -15695,7 +15965,7 @@ async fn secret_mount_delete_over_http() {
     let (st, backend) = secrets_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let body = serde_json::json!({"value": "sk_live_x"}).to_string();
-    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::CREATED);
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
     assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT);
     assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
@@ -15821,7 +16091,7 @@ async fn sub_token_mint_refuses_a_prefix_the_caller_cannot_read() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"secret","$policy":{"read":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Bob cannot read ws/1 (owner-only) — minting for it is refused.
     let (s, b) = post_as(&st, "/v1/tokens/sub", &bob, br#"{"prefix":"ws/1"}"#).await;
@@ -15862,7 +16132,7 @@ async fn sub_token_mint_ttl_default_and_clamped() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let now = crate::store::now_unix();
 
@@ -15899,7 +16169,7 @@ async fn sub_token_mint_rate_limited_per_principal() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let mut last_status = StatusCode::OK;
     for _ in 0..40 {
@@ -15936,15 +16206,15 @@ async fn sub_token_read_in_scope_ok_out_of_scope_denied() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/1/pages/2", &alice, br#"{"title":"p2"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -15968,7 +16238,7 @@ async fn sub_token_read_resolves_owner_matcher_but_not_role_matcher() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999,"roles":["editor"]}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"secret":"yes","$policy":{"read":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -15978,7 +16248,7 @@ async fn sub_token_read_resolves_owner_matcher_but_not_role_matcher() {
             br#"{"secret":"yes","$policy":{"read":["role:editor"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v1 = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let (s, b) = get_as(&st, "/v1/ws/1", v1["token"].as_str().unwrap()).await;
@@ -16004,7 +16274,7 @@ async fn sub_token_denies_write_and_delete_even_where_minter_could() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -16029,7 +16299,7 @@ async fn sub_token_cannot_mint_a_further_sub_token() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -16046,7 +16316,7 @@ async fn sub_token_past_expiry_is_refused() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Hand-mint an already-expired sub-token with the SAME test secret (mirrors
     // `mint()`'s raw-HS256 idiom; the real endpoint always mints unexpired, so an
@@ -16097,7 +16367,7 @@ async fn sub_token_cannot_invoke_a_verb_even_in_scope() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
@@ -16126,7 +16396,7 @@ async fn sub_token_cannot_read_verb_history_or_code() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
@@ -16150,7 +16420,7 @@ async fn sub_token_cannot_read_meta_policy_facet() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -16171,7 +16441,7 @@ async fn sub_token_cannot_open_an_sse_stream() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap().to_string();
@@ -16198,7 +16468,7 @@ async fn sub_token_cannot_reach_a_custom_embedder_route() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap().to_string();
@@ -16418,7 +16688,7 @@ async fn a_sub_token_never_reaches_the_mediated_call() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/2"})).await;
     let sub = v["token"].as_str().unwrap().to_string();
@@ -16565,7 +16835,7 @@ async fn a_create_under_the_connector_prefix_must_be_born_governed() {
         br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"destination":"{}"}"#,
     )
     .await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
 /// The rule binds CREATION only. An update of an object that already exists
@@ -16587,7 +16857,7 @@ async fn the_birth_rule_leaves_updates_and_other_prefixes_alone() {
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
     // Outside the declared prefix, a policy-less create is ordinary too.
     let (s, body) = put_json_body(&st, "/v1/ws/1/rogue/api", &alice, br#"{"k":"v"}"#).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
 /// D8 again, from the write side: with the feature unconfigured the rule does
@@ -16599,7 +16869,7 @@ async fn the_birth_rule_does_not_exist_when_egress_is_unconfigured() {
     let st = egress_state(false);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
 /// N1 (fix round 2) — the birth rule must be inert AND FREE when the feature is
@@ -16633,7 +16903,7 @@ async fn the_birth_rule_costs_no_store_read_of_its_own() {
                 br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"k":"v"}"#,
             )
             .await,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         store.read_calls() - before
     }
@@ -16793,11 +17063,11 @@ async fn sub_token_sibling_prefix_denied_over_http() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/10", &alice, br#"{"name":"ten"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
     let sub = v["token"].as_str().unwrap();
@@ -16817,7 +17087,7 @@ async fn array_aud_ordinary_bearer_authenticates_over_http() {
     let token = mint(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
     assert_eq!(
         put_json_as(&st, "/v1/plain/1", &token, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, b) = get_as(&st, "/v1/plain/1", &token).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -16833,11 +17103,11 @@ async fn head_mirrors_get_and_respects_sub_token_confinement() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Ordinary bearer: HEAD succeeds with an EMPTY body.
@@ -16887,7 +17157,7 @@ async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/plain/1", &alice, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, b) = get_as(&st, "/v1/plain/1", &alice).await;
     assert_eq!(s, StatusCode::OK);
@@ -18072,7 +18342,7 @@ async fn object_binding_gate_precedes_create_only_precondition() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(&br#"{"k":"v"}"#[..]))
         .unwrap();
-    assert_eq!(send(&st, put_obj).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_obj).await.0, StatusCode::CREATED);
     deploy_demo_as(&st, "verb=sgate:v", &alice, &comp).await;
     let (s, _, b) = vreq(&st, "PUT", "/v1/sgate:v/policy", &alice, &[], br#"{"write":"public"}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
@@ -18204,7 +18474,7 @@ async fn rg_put(st: &Arc<AppState>, path: &str, who: &str, tag: &str, policy: Op
         None => format!(r#"{{"v":"{tag}"}}"#),
     };
     let s = put_json_as(st, &format!("/v1/{path}"), who, body.as_bytes()).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "PUT {path}");
+    assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "PUT {path}: {s}");
 }
 
 /// The counter `n` on `/v1/<path>` as `who` (0 when absent).
@@ -18352,7 +18622,7 @@ async fn sub_registration_on_absent_topic_is_404_even_for_its_future_owner() {
     assert_eq!(rg_live_len(&st), 0);
 
     let s = put_json_as(&st, "/v1/alice/notyet", &alice, b"{}").await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let (s, b) = rg_subscribe(&st, &alice, "alice/notyet", "alicew:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "once created it registers: {b}");
 }
@@ -18409,7 +18679,7 @@ async fn sub_registration_honours_inherited_anchor_and_own_policy_opt_out() {
     rg_put(&st, "alicews", &alice, "a", Some(anchor)).await;
     assert_eq!(
         put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     rg_put(&st, "alicews/private", &alice, "p", Some(RG_OWNER_ONLY)).await;
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;
@@ -18669,7 +18939,7 @@ async fn delivery_tracks_anchor_policy_changes() {
     rg_put(&st, "alicews", &alice, "a1", Some(open)).await;
     assert_eq!(
         put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;
     let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
@@ -19033,7 +19303,7 @@ async fn readers_matcher_refused_in_object_policy() {
     // Control: the same body with a supported matcher is accepted.
     assert_eq!(
         put_json_as(&st, "/v1/rdobj/0", &alice, br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     for action in ["read", "write", "delete"] {
         // The other two actions stay valid, so only `readers:` can cause the 400.
@@ -19093,7 +19363,7 @@ async fn rd_put_object(st: &Arc<AppState>, path: &str, token: &str, read: &[&str
     })
     .to_string();
     let s = put_json_as(st, &format!("/v1/{path}"), token, body.as_bytes()).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "PUT {path}");
+    assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "PUT {path}: {s}");
 }
 
 /// Deploy `verb` (demo component) as `token` and set a FULL explicit verb policy,
@@ -19283,9 +19553,9 @@ async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
-    assert_eq!(put_json_as(&st, "/v1/rdf/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rdf/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::CREATED);
     rd_deploy_with_policy(
         &st,
         &demo,
@@ -19614,7 +19884,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
         br#"{"count":"0","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
     )
     .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
     let (s, b) = upload_src_as(&st, "verb=rdnpc:tick&kind=action&lang=text/javascript", &alice, "text/javascript", tick).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -19726,12 +19996,12 @@ async fn readers_resolves_through_an_inherited_anchor_policy_live() {
     };
     assert_eq!(
         put_json_as(&st, "/v1/rdi", &alice, anchor(r#"["owner","sub:bob"]"#).as_bytes()).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // A policy-less child: its read decision is the anchor's.
     assert_eq!(
         put_json_as(&st, "/v1/rdi/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     rd_deploy_with_policy(
         &st,
@@ -19949,7 +20219,7 @@ async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
                 br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#
             )
             .await,
-            StatusCode::NO_CONTENT,
+            StatusCode::CREATED,
             "{backend:?}"
         );
         let (s, before) = get_as(&st, "/v1/alicedata", &alice).await;
@@ -19978,7 +20248,7 @@ async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
         // A bare PUT creates the object (carol's :update must not swallow it)...
         assert_eq!(
             put_json_as(&st, "/v1/bobdata", &bob, br#"{"k":"bob-stored"}"#).await,
-            StatusCode::NO_CONTENT,
+            StatusCode::CREATED,
             "{backend:?}: bob's PUT must reach storage"
         );
         let (s, b) = get_as(&st, "/v1/bobdata", &bob).await;
@@ -19988,7 +20258,7 @@ async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
         // ... and alice's PUT is stored as written, not rewritten by carol's verb.
         assert_eq!(
             put_json_as(&st, "/v1/alicecfg", &alice, br#"{"mine":"alice-value"}"#).await,
-            StatusCode::NO_CONTENT,
+            StatusCode::CREATED,
             "{backend:?}"
         );
         let (_, b) = get_as(&st, "/v1/alicecfg", &alice).await;
@@ -20006,7 +20276,7 @@ async fn reserved_accessor_bound_to_an_owned_object_still_works() {
         let alice = tok("alice");
         assert_eq!(
             put_json_as(&st, "/v1/ownedobj", &alice, br#"{"k":"v"}"#).await,
-            StatusCode::NO_CONTENT,
+            StatusCode::CREATED,
             "{backend:?}"
         );
         let req = Request::builder()
@@ -20262,7 +20532,7 @@ async fn refused_wildcard_accessor_leaves_bare_get_and_put_served_from_storage()
                     br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#
                 )
                 .await,
-                StatusCode::NO_CONTENT,
+                StatusCode::CREATED,
                 "{ctx}"
             );
             let _ = deploy_route_js(&st, &carol, "{id}:get", "function").await;
@@ -20284,7 +20554,7 @@ async fn refused_wildcard_accessor_leaves_bare_get_and_put_served_from_storage()
 
             assert_eq!(
                 put_json_as(&st, "/v1/alicecfg", &alice, br#"{"mine":"alice-value"}"#).await,
-                StatusCode::NO_CONTENT,
+                StatusCode::CREATED,
                 "{ctx}"
             );
             let (_, b) = get_as(&st, "/v1/alicecfg", &alice).await;
@@ -20370,7 +20640,7 @@ async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
             let alice = tok("alice");
             assert_eq!(
                 put_json_as(&st, "/v1/ownedobj", &alice, br#"{"k":"v"}"#).await,
-                StatusCode::NO_CONTENT,
+                StatusCode::CREATED,
                 "{backend:?}/{bname}"
             );
             for route in ["ownedobj:onCreate", "ownedobj/{id}:onChange"] {
@@ -20613,7 +20883,7 @@ async fn canonical_paths_still_deploy() {
             let (ops, carol) = (tok("ops"), tok("carol"));
             assert_eq!(
                 put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await,
-                StatusCode::NO_CONTENT,
+                StatusCode::CREATED,
                 "{backend:?}/{bname}"
             );
             let (s, b) = c1_deploy(&st, &carol, "carolobj:zap", "function", C1_HIJACK_SRC).await;
@@ -20916,7 +21186,7 @@ async fn operator_still_declares_at_root_and_non_root_declarations_are_unchanged
             let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"[{"name":"note","default":"x"}]"#).await;
             assert!(ps.is_success(), "{ctx}: operator PUT :rootprops/props at root: {ps} {pb}");
 
-            assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT, "{ctx}");
+            assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::CREATED, "{ctx}");
             let (ds, db) = c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
             let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"[{"name":"note","default":"x"}]"#).await;
@@ -21574,7 +21844,7 @@ async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, Str
     );
     assert_eq!(
         put_json_as(st, "/v1/cnar/1", &alice, br#"{"seed":"0"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     (alice, bob, carol)
 }
@@ -21681,7 +21951,7 @@ async fn narrow_http_operator_root_declaration_cannot_widen() {
     );
     assert_eq!(
         put_json_as(&st, "/v1/anyobj", &alice, br#"{"seed":"0"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/anyobj", &bob, br#"{"pub":"x"}"#).await,
@@ -21797,7 +22067,7 @@ async fn hb_query_fixture(writer: &str) -> Option<Arc<AppState>> {
             r#"{{"secret":"{sec}","note":"n","$policy":{{"read":["public"],"write":["owner","sub:zedmarker"],"delete":["owner"]}}}}"#
         );
         let s = put_json_as(&st, &format!("/v1/ordq/{id}"), &w, body.as_bytes()).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "seed ordq/{id}");
+        assert_eq!(s, StatusCode::CREATED, "seed ordq/{id}");
     }
     Some(st)
 }
@@ -22385,11 +22655,11 @@ async fn issue_205_ancestor_store_fault_answers_5xx_not_the_public_default() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"SECRET205"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // Control (no fault): the anchor hides ws/p1 from a stranger; the owner reads it.
     assert_eq!(get_as(&st, "/v1/ws/p1", &bob).await.0, StatusCode::NOT_FOUND);
@@ -22470,7 +22740,7 @@ async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
             br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let mut bob_stream = sse_open_as(&st, "room/rev", &bob).await;
     let mut alice_stream = sse_open_as(&st, "room/rev", &alice).await;
@@ -22520,7 +22790,7 @@ async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
@@ -22558,7 +22828,7 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(
         put_json_as(&st, "/v1/room/snap", &alice, br#"{"k":"v"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
@@ -22594,9 +22864,9 @@ async fn faulted_anchor() -> (Arc<AppState>, Arc<crate::fault_store_tests::Fault
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
-    assert_eq!(put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"v"}"#).await, StatusCode::CREATED);
     fs.fail_get_attrs("ws");
     (st, fs, alice)
 }
@@ -22780,7 +23050,7 @@ async fn sse_replay_of_a_crlf_named_event_is_skipped_and_the_stream_survives() {
         let st = fresh_state();
         assert_eq!(
             send(&st, put_json("/v1/room/408", br#"{"k":"v"}"#)).await.0,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         st.event_bus.publish("room/408", bad, "{\"n\":1}");
         st.event_bus.publish("room/408", "good-event", "{\"n\":2}");
@@ -22810,7 +23080,7 @@ async fn sse_live_crlf_named_event_is_skipped_and_the_stream_survives() {
     let st = fresh_state();
     assert_eq!(
         send(&st, put_json("/v1/room/408live", br#"{"k":"v"}"#)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let resp = router(&st)
         .oneshot(
@@ -22844,11 +23114,11 @@ async fn subtree_stream_skips_a_crlf_named_descendant_event_and_survives() {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/ws408/pages/p1", &alice, br#"{"body":"hi"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (status, mut stream) = open_sse(&st, "ws408", &alice, /* subtree = */ true).await;
     assert_eq!(status, StatusCode::OK);
@@ -22961,7 +23231,7 @@ async fn hb_407_setup(st: &Arc<AppState>, alice: &str) {
     hb_c1_deploy(st, alice, "ih:decl", HB407_NOOP, HB407_PROPS).await;
     assert_eq!(
         put_json_as(st, "/v1/ih", alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     hb_c1_deploy(
         st,
@@ -23005,7 +23275,7 @@ async fn s407_js_data_plane_child_owned() {
     let Some(st) = hb_c1_state(false) else { return };
     let (alice, bob) = (tok("alice"), tok("bob"));
     hb_407_setup(&st, &alice).await;
-    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     let (s, b) = get_as(&st, "/v1/ih/8", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("OPEN"), "vacuity: {b}");
@@ -23052,7 +23322,7 @@ async fn s407_js_set_at_if_is_no_oracle() {
     let Some(st) = hb_c1_state(false) else { return };
     let (alice, bob) = (tok("alice"), tok("bob"));
     hb_407_setup(&st, &alice).await;
-    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
         &st,
         &bob,
@@ -23087,7 +23357,7 @@ async fn hb_407_m1a(atomic: bool) {
     let blob = r#"{"name":"blob","inherit":true,"acl":{"read":["public"],"write":["owner"]}}"#;
     hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!("[{blob}]")).await;
     let body = format!(r#"{{"blob":"{}"}}"#, "z".repeat(700_000));
-    assert_eq!(put_json_as(&st, "/v1/big", &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/big", &alice, body.as_bytes()).await, StatusCode::CREATED);
     hb_c1_deploy(
         &st,
         &alice,
@@ -23191,7 +23461,7 @@ async fn hb_407_m3b(atomic: bool) {
         r#"[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]"#,
     )
     .await;
-    assert_eq!(put_json_as(&st, "/v1/f1b/1", &alice, br#"{"pub":"hidden"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/f1b/1", &alice, br#"{"pub":"hidden"}"#).await, StatusCode::CREATED);
     let (s, b) = post_as(&st, "/v1/f1b/1:rd", &alice, b"").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("hidden"), "the object's owner reads it: {b}");
@@ -23253,10 +23523,10 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
     )
     .await;
     let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
-    assert_eq!(put_json_as(&st, "/v1/po", &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/po", &alice, body.as_bytes()).await, StatusCode::CREATED);
     assert_eq!(
         put_json_as(&st, "/v1/po/c", &bob, br#"{"x":"1","blocked":"bob"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     hb_c1_deploy(
         &st,
@@ -23312,7 +23582,7 @@ async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
         r#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#,
     )
     .await;
-    assert_eq!(put_json_as(&st, "/v1/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::CREATED);
     let (s, b) = post_as(&st, "/v1/nw/1:cas", &bob, b"").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("refused:"), "bob is refused: {b}");
@@ -23356,7 +23626,7 @@ async fn n2_448_setup(st: &Arc<AppState>, alice: &str, obj: &str) {
             br#"{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(put_json_as(st, &format!("/v1/{obj}"), alice, br#"{"doc":"orig"}"#).await, StatusCode::NO_CONTENT);
 }
@@ -23384,7 +23654,7 @@ async fn n2_448_bound(atomic: bool) {
     // The data plane's verdict for the same two members in one PUT (the rule to match).
     assert_eq!(
         put_json_as(&st, "/v1/dd/2", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(&st, "/v1/dd/2", &bob, br#"{"editor":"bob","doc":"x"}"#).await,
@@ -23435,7 +23705,7 @@ async fn n2_448_bound(atomic: bool) {
     .await;
     assert_eq!(
         put_json_as(&st, "/v1/dd/3", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(put_json_as(&st, "/v1/dd/3", &alice, br#"{"doc":"orig"}"#).await, StatusCode::NO_CONTENT);
     let (s, b) = post_as(&st, "/v1/dd/3:solo", &alice, b"").await;
@@ -23562,7 +23832,7 @@ async fn n2_451(atomic: bool) {
     hb_c1_deploy(&st, &alice, "ih:decl", r#"function invoke(i){ return "d"; }"#, N2_451_PROPS).await;
     assert_eq!(
         put_json_as(&st, "/v1/ih", &alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     // The reader declares neither member; they are declared only by `ih:decl`.
     hb_c1_deploy(
@@ -23574,7 +23844,7 @@ async fn n2_451(atomic: bool) {
     )
     .await;
     // An existing child with data of its own.
-    assert_eq!(put_json_as(&st, "/v1/ih/7", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ih/7", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     // The data plane resolves inheritance registry-wide (the rule to match).
     let (_, d) = get_as(&st, "/v1/ih/7", &bob).await;
     assert!(d.contains("OPEN"), "vacuity: GET /v1/ih/7 shows the inherited public value: {d}");
@@ -23614,9 +23884,9 @@ async fn n2_449(atomic: bool) {
     let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
     hb_c1_deploy(&st, &alice, "rs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `rs` holds FAR; the nearer `rs/m` holds NEAR; `rs/m/c` stores no `pub`.
-    assert_eq!(put_json_as(&st, "/v1/rs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/rs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/rs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/rs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/rs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     let (s, b) = upload_src_as(
         &st,
         &format!(
@@ -23670,8 +23940,8 @@ async fn n2_final(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
     hb_c1_deploy(&st, &alice, "fz:decl", r#"function invoke(i){ return "d"; }"#, N2_FINAL_PROPS).await;
-    assert_eq!(put_json_as(&st, "/v1/fz/1", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/fz/9", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/fz/1", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/fz/9", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
         &st,
         &alice,
@@ -23728,9 +23998,9 @@ async fn n2_449_surfaces(atomic: bool) {
     let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
     hb_c1_deploy(&st, &alice, "qs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `qs` holds FAR; the nearer `qs/m` holds NEAR; `qs/m/c` stores no `pub`.
-    assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/qs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/qs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/qs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/qs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     for (name, src, shows) in [
         ("query", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"qs/m/", limit:10}).objects); }"#, "NEAR"),
         ("shape", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m/c")); }"#, "\"pub\""),
@@ -23918,7 +24188,7 @@ async fn private_and_shared_state() -> (Arc<AppState>, String, String) {
             br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         put_json_as(
@@ -23928,7 +24198,7 @@ async fn private_and_shared_state() -> (Arc<AppState>, String, String) {
             br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     (st, alice, bob)
 }
@@ -23978,9 +24248,9 @@ async fn governed_private_state() -> (Arc<AppState>, String, String) {
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
-    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
     assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
     (st, alice, bob)
 }
@@ -24140,7 +24410,7 @@ async fn put_if_none_match_star_is_create_only() {
     let inm: &[(&str, &str)] = &[("if-none-match", "*")];
 
     let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"first"}"#, inm)).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "create-only on an absent object: {}", String::from_utf8_lossy(&b));
+    assert_eq!(s, StatusCode::CREATED, "create-only on an absent object: {}", String::from_utf8_lossy(&b));
 
     let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"second"}"#, inm)).await;
     let text = String::from_utf8_lossy(&b).to_string();
@@ -24161,7 +24431,7 @@ async fn put_without_precondition_still_overwrites_after_refused_create_only() {
     let inm: &[(&str, &str)] = &[("if-none-match", "*")];
     assert_eq!(
         send(&st, put_json_with("/v1/co182/b", br#"{"v":"1"}"#, inm)).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(
         send(&st, put_json_with("/v1/co182/b", br#"{"v":"2"}"#, inm)).await.0,
@@ -24186,7 +24456,7 @@ async fn put_if_match_with_if_none_match_star_is_refused() {
     let st = fresh_state();
     assert_eq!(
         send(&st, put_json_with("/v1/co182/c", br#"{"v":"1"}"#, &[])).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (_, etag, _) = body_of(&st, "/v1/co182/c").await;
     let etag = etag.expect("object ETag");
@@ -24208,7 +24478,7 @@ async fn put_if_none_match_other_etag_proceeds() {
     let st = fresh_state();
     assert_eq!(
         send(&st, put_json_with("/v1/co182/d", br#"{"v":"1"}"#, &[])).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (s, _, b) = send(
         &st,
@@ -24227,7 +24497,7 @@ async fn put_if_none_match_current_etag_is_refused() {
     let st = fresh_state();
     assert_eq!(
         send(&st, put_json_with("/v1/co182/e", br#"{"v":"1"}"#, &[])).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let (_, etag, _) = body_of(&st, "/v1/co182/e").await;
     let etag = etag.expect("object ETag");
@@ -24250,7 +24520,7 @@ async fn put_blob_if_none_match_star_is_create_only() {
     let st = fresh_state();
     let inm: &[(&str, &str)] = &[("if-none-match", "*")];
     let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"first-bytes", inm)).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
     let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"second-bytes", inm)).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
     let (s, _, b) = body_of(&st, "/v1/co182/blob").await;
@@ -24259,7 +24529,7 @@ async fn put_blob_if_none_match_star_is_create_only() {
 }
 
 /// Of N concurrent first-creates with `If-None-Match: *` on one path, exactly
-/// one is `204` and the rest are `412`; the winner's body is what is stored.
+/// one is `201` and the rest are `412`; the winner's body is what is stored.
 #[tokio::test]
 async fn concurrent_create_only_puts_admit_exactly_one() {
     let st = fresh_state();
@@ -24278,7 +24548,7 @@ async fn concurrent_create_only_puts_admit_exactly_one() {
     while let Some(r) = set.join_next().await {
         let (i, s) = r.unwrap();
         match s {
-            StatusCode::NO_CONTENT => winners.push(i),
+            StatusCode::CREATED => winners.push(i),
             StatusCode::PRECONDITION_FAILED => refused += 1,
             other => panic!("unexpected status {other}"),
         }
@@ -24301,7 +24571,7 @@ async fn create_only_put_does_not_bypass_write_authority() {
     let (alice, bob) = alice_bob();
     assert_eq!(
         put_json_as(&st, "/v1/co182/owned", &alice, br#"{"v":"alice"}"#).await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let req = Request::builder()
         .method("PUT")
@@ -24369,9 +24639,9 @@ async fn non_writer_gets_403_not_412_for_either_precondition_header() {
             br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
-    assert_eq!(put_json_as(&st, "/v1/gv182/child", &alice, br#"{"v":"alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/gv182/child", &alice, br#"{"v":"alice"}"#).await, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/gv182/child", Some(&alice)).await;
 
     let cases: [(&str, &str, &[u8]); 5] = [
@@ -24407,7 +24677,7 @@ async fn non_writer_gets_403_not_412_for_either_precondition_header() {
 #[tokio::test]
 async fn blob_put_honours_if_match_and_if_none_match_against_the_blob_etag() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_blob_with("/v1/bl182/b", b"v1-bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_blob_with("/v1/bl182/b", b"v1-bytes", &[])).await.0, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/bl182/b", None).await;
 
     // If-None-Match: <current blob ETag> -> 412, unchanged.
@@ -24437,7 +24707,7 @@ async fn blob_put_precondition_does_not_bypass_write_authority() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let (s, _, _) = send(&st, raw_req("PUT", "/v1/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[])).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/bl182/own", Some(&alice)).await;
     for (name, val) in [("if-match", etag.as_bytes()), ("if-match", b"\"nope\""), ("if-none-match", b"*"), ("if-none-match", b"\"nope\"")] {
         let (s, _, b) = send(
@@ -24471,9 +24741,9 @@ async fn secrets_mount_put_honours_create_only_and_refuses_other_preconditions()
         }
     };
 
-    // Absent value + `*` -> 204 (created).
+    // Absent value + `*` -> 201 (created).
     let (s, b) = put(vec![("if-none-match", b"*")], "sk_first").await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     let v1 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     assert_eq!(v1.map(|x| x.0), Some(1));
 
@@ -24516,7 +24786,7 @@ async fn put_to_an_undeployed_verb_is_404() {
 #[tokio::test]
 async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_json_with("/v1/m3/x", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json_with("/v1/m3/x", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::CREATED);
     let bad: [(&str, &[u8]); 5] = [
         ("if-none-match", b"*, \"x\""),
         ("if-none-match", b"abc"),
@@ -24546,7 +24816,7 @@ async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
 #[tokio::test]
 async fn repeated_if_none_match_lines_combine_on_put_and_get() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/m3/y", None).await;
     let lines: [(&str, &[u8]); 2] = [("if-none-match", b"\"nope\""), ("if-none-match", etag.as_bytes())];
     let (s, _, b) = send(&st, raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &lines)).await;
@@ -24600,7 +24870,7 @@ fn body_str(r: &(StatusCode, HeaderMap, Vec<u8>)) -> String {
 async fn get_if_match_applies_only_to_a_readable_object() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/g13/pub", None).await;
     let stale = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", b"\"nope\"")])).await;
     assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale If-Match on a readable object: {}", body_str(&stale));
@@ -24614,7 +24884,7 @@ async fn get_if_match_applies_only_to_a_readable_object() {
         assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "If-Match on an absent object: {}", body_str(&r));
     }
     // Unreadable to bob: the same answer with and without the header, never 412.
-    assert_eq!(put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
     let plain = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[])).await;
     assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
     for v in [&b"\"nope\""[..], b"*"] {
@@ -24627,7 +24897,7 @@ async fn get_if_match_applies_only_to_a_readable_object() {
 #[tokio::test]
 async fn delete_if_match_uses_the_blob_etag() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_blob_with("/v1/d182/blob", b"\x00\x01\x02bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_blob_with("/v1/d182/blob", b"\x00\x01\x02bytes", &[])).await.0, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/d182/blob", None).await;
     let stale = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", b"\"nope\"")])).await;
     assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale tag on a blob");
@@ -24641,7 +24911,7 @@ async fn delete_if_match_uses_the_blob_etag() {
 #[tokio::test]
 async fn delete_if_none_match_star_on_an_existing_object_is_412() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_json_with("/v1/d182/inm", br#"{"v":"keep"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json_with("/v1/d182/inm", br#"{"v":"keep"}"#, &[])).await.0, StatusCode::CREATED);
     let r = send(&st, raw_req("DELETE", "/v1/d182/inm", None, "", b"", &[("if-none-match", b"*")])).await;
     assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "{}", body_str(&r));
     let (s, _, b) = body_of(&st, "/v1/d182/inm").await;
@@ -24653,7 +24923,7 @@ async fn delete_if_none_match_star_on_an_existing_object_is_412() {
 #[tokio::test]
 async fn delete_honours_combined_if_match_lines() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_json_with("/v1/d182/lines", br#"{"v":"x"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json_with("/v1/d182/lines", br#"{"v":"x"}"#, &[])).await.0, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/d182/lines", None).await;
     let lines: [(&str, &[u8]); 2] = [("if-match", b"\"nope\""), ("if-match", etag.as_bytes())];
     let r = send(&st, raw_req("DELETE", "/v1/d182/lines", None, "", b"", &lines)).await;
@@ -24678,7 +24948,7 @@ async fn delete_if_match_on_an_absent_object_is_404() {
 async fn delete_by_a_non_deleter_is_403_whatever_the_precondition() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/d182/owned", &alice, NO_DELETE_FOR_BOB).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/d182/owned", &alice, NO_DELETE_FOR_BOB).await, StatusCode::CREATED);
     let etag = etag182(&st, "/v1/d182/owned", None).await;
     let cases: [(&str, &[u8]); 5] = [
         ("if-match", b"\"nope\""),
@@ -24706,7 +24976,7 @@ async fn delete_by_a_non_deleter_is_403_whatever_the_precondition() {
 async fn delete_by_the_owner_with_a_malformed_header_is_400() {
     let st = auth_state();
     let (alice, _) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/d182/mal", &alice, br#"{"v":"a"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/d182/mal", &alice, br#"{"v":"a"}"#).await, StatusCode::CREATED);
     let r = send(&st, raw_req("DELETE", "/v1/d182/mal", Some(&alice), "", b"", &[("if-match", b"abc")])).await;
     assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
     assert_eq!(get_as(&st, "/v1/d182/mal", &alice).await.0, StatusCode::OK);
@@ -24718,7 +24988,7 @@ async fn delete_by_the_owner_with_a_malformed_header_is_400() {
 async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/p182/owned", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/p182/owned", &alice, OWNER_ONLY).await, StatusCode::CREATED);
     for (name, val) in [
         ("if-match", &b"abc"[..]),
         ("if-match", b"\"\xff\""),
@@ -24745,7 +25015,7 @@ async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
 async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/p182/hidden", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/p182/hidden", &alice, WRITE_ONLY_BOB).await, StatusCode::CREATED);
     let plain = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[])).await;
     assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
     for (name, val) in [("if-match", &b"abc"[..]), ("if-none-match", b"abc")] {
@@ -24762,7 +25032,7 @@ async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
 async fn if_match_star_works_for_a_write_only_caller() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
-    assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::CREATED);
     let plain = send(&st, raw_req("GET", "/v1/w182/wo", Some(&bob), "", b"", &[])).await;
     assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
     // The existence test is the same one If-None-Match: * already exposes.
@@ -24771,7 +25041,7 @@ async fn if_match_star_works_for_a_write_only_caller() {
     let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
     assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
     // Negative: no write authority, no pass.
-    assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::CREATED);
     let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
     assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
     // `If-Match: *` never creates an absent object: the answer is a refusal, not a 2xx.
@@ -24846,7 +25116,7 @@ async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, 
     let (alice, bob) = alice_bob();
     let uri = format!("/v1/{MOUNT_PATH}");
     let body = serde_json::json!({ "value": "sk_live_r3" }).to_string();
-    assert_eq!(put_json_as(&st, &uri, &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, body.as_bytes()).await, StatusCode::CREATED);
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
     // Bob may read the reference but neither write nor delete it, so a refusal is an
     // honest 403 rather than the absent-looking 404 a stranger gets.
@@ -24874,8 +25144,44 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
             "{name}: {}: a refused DELETE must not purge the secret",
             String::from_utf8_lossy(val)
         );
+        // restact#983: the onDelete boundary is recorded only for a delete that is not refused.
+        let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+        assert!(
+            replay.iter().all(|e| e.name != "onDelete"),
+            "{name}: {}: a refused DELETE must not publish an onDelete: {:?}",
+            String::from_utf8_lossy(val),
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
     }
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
+}
+
+/// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
+/// and the object survives.
+#[tokio::test]
+async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
+    struct Failing;
+    impl crate::events::EventTransport for Failing {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    let (alice, _bob) = alice_bob();
+    let uri = "/v1/rooms/r983";
+    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    bus.set_transport(Arc::new(Failing));
+    let r = send(&st, raw_req("DELETE", uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::SERVICE_UNAVAILABLE, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
+    assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
 }
 
 /// Guard: an unconditional mount DELETE by the owner still purges.
@@ -24885,6 +25191,9 @@ async fn secrets_mount_delete_without_a_header_still_204s() {
     let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
     assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
     assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+    // Positive control for the refusal test above: a real delete does record its boundary.
+    let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+    assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
 }
 
 /// Negative: a caller with no delete authority gets 403 for a malformed header, and
@@ -24984,9 +25293,9 @@ async fn verb_write_state(atomic: bool, cas: bool) -> Option<(Arc<AppState>, Str
             br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
-    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
     assert_eq!(
         put_json_as(
             &st,
@@ -24995,7 +25304,7 @@ async fn verb_write_state(atomic: bool, cas: bool) -> Option<(Arc<AppState>, Str
             br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     let call = if cas { r#"obj.setAtIf(String(i),"x","y",undefined)"# } else { r#"obj.setAt(String(i),"x","y")"# };
     let src = format!(
@@ -25172,7 +25481,7 @@ impl R3Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let s = self.put(who, path, body).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "setup PUT {path}");
+        assert_eq!(s, StatusCode::CREATED, "setup PUT {path}");
     }
     async fn json_as(&self, who: &str, path: &str, body: &str) -> Answer {
         answer(&self.st, req_as("PUT", path, who, "application/json", body.as_bytes()), path).await
@@ -25352,7 +25661,7 @@ async fn r3_governed_creation_without_an_anchor_answers_a_policy_write_as_not_fo
         let fx = r3_governed_no_anchor_fixture(b.store.clone()).await;
         let hidden = fx.p("priv");
         let before = fx.snapshot(&hidden).await;
-        assert_eq!(fx.put(&fx.bob, &fx.p("free2"), R3_CREATE_WITH_POLICY_FOR_BOB).await, StatusCode::NO_CONTENT, "[{n}] vacuity: a free path admits it");
+        assert_eq!(fx.put(&fx.bob, &fx.p("free2"), R3_CREATE_WITH_POLICY_FOR_BOB).await, StatusCode::CREATED, "[{n}] vacuity: a free path admits it");
         let with_policy = fx.json_as(&fx.bob, &hidden, R3_CREATE_WITH_POLICY_FOR_BOB).await;
         assert_eq!(with_policy.status, StatusCode::NOT_FOUND, "[{n}] {}", with_policy.body);
         assert!(with_policy.body.contains("not-found"), "[{n}] {}", with_policy.body);
@@ -25377,7 +25686,7 @@ async fn r3_a_write_a_free_path_would_accept_is_not_found_for_a_non_reader_on_a_
         let (hidden, free) = (fx.p("priv"), fx.p("free"));
         fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
         let before = fx.snapshot(&hidden).await;
-        assert_eq!(fx.put(&fx.bob, &free, r#"{"k":"m"}"#).await, StatusCode::NO_CONTENT, "[{n}] a free path is created");
+        assert_eq!(fx.put(&fx.bob, &free, r#"{"k":"m"}"#).await, StatusCode::CREATED, "[{n}] a free path is created");
         let json = fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await;
         assert_eq!(json.status, StatusCode::NOT_FOUND, "[{n}] json: {}", json.body);
         assert!(json.body.contains("not-found"), "[{n}] {}", json.body);
@@ -25682,7 +25991,7 @@ async fn r3_mount_fixture(
     }
     let (alice, bob) = (tok("alice"), tok("bob"));
     let anchor = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
-    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::CREATED);
     let mut attrs = std::collections::BTreeMap::new();
     attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -25975,7 +26284,7 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
     st.coordinator = coord;
     let st = Arc::new(st);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_json_as(&st, "/v1/o1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/o1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
     let (route, url_route, q) = if pattern {
         ("o1/{id}:w", "o1/%7Bid%7D:w", "verb=o1/%7Bid%7D:w&kind=action")
     } else {
@@ -26293,7 +26602,7 @@ async fn r3p_mount_fixture(
     let (alice, bob) = (tok("alice"), tok("bob"));
     let anchor_body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     if anchor {
-        assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor_body).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor_body).await, StatusCode::CREATED);
     }
     let mut attrs = std::collections::BTreeMap::new();
     attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
@@ -26419,7 +26728,7 @@ const R4_ABSENT_SLOT: &str = "ws/w1/secrets/r4-absent-sibling";
 async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the editor cannot read the slot");
     let before = get_as(&st, &uri, &alice).await;
     let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
@@ -26594,7 +26903,7 @@ mod gap_669 {
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         assert_eq!(
             put_json_as(&st, "/v1/room/g1", &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
-            StatusCode::NO_CONTENT
+            StatusCode::CREATED
         );
         let mut bob_stream = sse_open_as(&st, "room/g1", &bob).await;
         let mut alice_stream = sse_open_as(&st, "room/g1", &alice).await;
@@ -26621,7 +26930,7 @@ mod gap_669 {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         for p in ["room/g2", "room/g2ok"] {
-            assert_eq!(put_json_as(&st, &format!("/v1/{p}"), &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+            assert_eq!(put_json_as(&st, &format!("/v1/{p}"), &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
         }
         let mut gone = sse_open_as(&st, "room/g2", &alice).await;
         let mut ok = sse_open_as(&st, "room/g2ok", &alice).await;
@@ -26715,7 +27024,7 @@ impl Pc {
     }
     async fn seed(&self, path: &str) {
         let (s, _, b) = self.hreq("PUT", path, Some(&self.alice), &[], br#"{"v":"0"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{}] seed {path}: {b}", self.n);
+        assert_eq!(s, StatusCode::CREATED, "[{}] seed {path}: {b}", self.n);
     }
     async fn deploy(&self, verb: &str, kind: &str, src: &str) {
         let (s, b) = upload_src_as(
@@ -27025,7 +27334,7 @@ async fn pc576_sse_subscribe_with_a_precondition_is_400_after_the_read_gate() {
                 br#"{"v":"0","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
             )
             .await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
         let sse = [("Accept", "text/event-stream")];
         let (s, h) = pc_head(&fx, &path, &fx.alice, &sse).await;
         assert_eq!(s, StatusCode::OK, "[{n}] control: the owner subscribes");
@@ -27246,23 +27555,24 @@ async fn unlabelled_json_put_is_415_and_writes_nothing() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         // A new object stays absent.
-        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/new", None, br#"{"k":"v"}"#).await;
+        let (s, body) = put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/new"), None, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
         assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
         assert!(body.contains("application/json"), "[{n}] the detail asks for application/json: {body}");
         assert_eq!(
-            get_as(&st, "/v1/nolabel660/new", &crate::grants_tests::token("alice")).await.0,
+            get_as(&st, &format!("/v1/nolabel660{t}/new"), &crate::grants_tests::token("alice")).await.0,
             StatusCode::NOT_FOUND,
             "[{n}] nothing was written"
         );
         // An existing object keeps its old value.
         let (s, body) =
-            put_typed_as_alice(&st, "/v1/nolabel660/old", Some("application/json"), br#"{"k":"old"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
-        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/old", None, br#"{"k":"new"}"#).await;
+            put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), Some("application/json"), br#"{"k":"old"}"#).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
+        let (s, body) = put_typed_as_alice(&st, &format!("/v1/nolabel660{t}/old"), None, br#"{"k":"new"}"#).await;
         assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
-        let (s, got) = get_as(&st, "/v1/nolabel660/old", &crate::grants_tests::token("alice")).await;
+        let (s, got) = get_as(&st, &format!("/v1/nolabel660{t}/old"), &crate::grants_tests::token("alice")).await;
         assert_eq!(s, StatusCode::OK, "[{n}]");
         assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
     }
@@ -27274,10 +27584,11 @@ async fn labelled_json_puts_still_merge() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         for (i, ct) in ["application/json", "application/merge-patch+json", "text/json"].iter().enumerate() {
-            let uri = format!("/v1/labelled660/o{i}");
+            let uri = format!("/v1/labelled660{t}/o{i}");
             let (s, body) = put_typed_as_alice(&st, &uri, Some(ct), br#"{"k":"v"}"#).await;
-            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {ct}: {body}");
+            assert_eq!(s, StatusCode::CREATED, "[{n}] {ct}: {body}");
             let (s, got) = get_as(&st, &uri, &crate::grants_tests::token("alice")).await;
             assert_eq!(s, StatusCode::OK, "[{n}] {ct}");
             assert!(got.contains("\"k\""), "[{n}] {ct} stored as properties: {got}");
@@ -27291,12 +27602,13 @@ async fn binary_put_with_a_type_still_stores_a_blob() {
     for b in crate::grants_tests::backends() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
+        let t = crate::ancestry_guard_tests::tag();
         let (s, body) =
-            put_typed_as_alice(&st, "/v1/blob660/x", Some("application/octet-stream"), &[1, 2, 3]).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+            put_typed_as_alice(&st, &format!("/v1/blob660{t}/x"), Some("application/octet-stream"), &[1, 2, 3]).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] {body}");
         let req = Request::builder()
             .method("GET")
-            .uri("/v1/blob660/x")
+            .uri(format!("/v1/blob660{t}/x"))
             .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")))
             .body(Body::empty())
             .unwrap();
@@ -27360,7 +27672,7 @@ async fn repeated_content_type_put_is_415_and_writes_nothing() {
             assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {cts:?}: nothing was written");
         }
         let (s, body) = put_cts_as_alice(&st, "/v1/rep660/one", &["application/json"], br#"{"k":"v"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] one line still works: {body}");
+        assert_eq!(s, StatusCode::CREATED, "[{n}] one line still works: {body}");
     }
 }
 
@@ -27474,7 +27786,7 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
         }
         let (s, body) =
             put_cts_as_alice(&st, "/v1/mal660/ok", &["application/json; charset=utf-8"], br#"{"k":"v"}"#).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] control: {body}");
+        assert_eq!(s, StatusCode::CREATED, "[{n}] control: {body}");
     }
 }
 
@@ -27521,7 +27833,7 @@ async fn issue_815_data_plane_stores_non_string_members_typed() {
             .unwrap();
         let (s, _, b) = send(&st, req).await;
         let b = String::from_utf8_lossy(&b).to_string();
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {b}");
+        assert_eq!(s, StatusCode::CREATED, "[{n}] {b}");
         let (s, got) = get_as(&st, &uri, &alice).await;
         assert_eq!(s, StatusCode::OK, "[{n}] {got}");
         let got: serde_json::Value = serde_json::from_str(&got).unwrap();
@@ -27658,7 +27970,7 @@ async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
 async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
     let (st, backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "control: bob cannot read the slot");
     let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     for body in [&br#"{"$policy":null}"#[..], &br#"{"notes":"x","$policy":null}"#[..]] {
@@ -27682,7 +27994,7 @@ async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
     for (i, body) in [&br#"{"$policy":null}"#[..], &br#"{"notes":null}"#[..]].into_iter().enumerate() {
         let path = format!("ws/w1/secrets/pn-free-{i}");
         let (s, b) = put_json_body(&st, &format!("/v1/{path}"), &alice, body).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(get_as(&st, &format!("/v1/{path}"), &alice).await.0, StatusCode::OK, "the owner reads the empty slot");
         assert_eq!(get_as(&st, &format!("/v1/{path}"), &bob).await.0, StatusCode::NOT_FOUND, "born owner-only, not inheriting the anchor's editor grant");
         assert!(backend.versions.lock().unwrap().get(&path).is_none(), "no value was written to the backend");
@@ -27852,7 +28164,7 @@ async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
         if out.contains(SENTINEL) || out.contains("\"restact_verb\":\":") {
             fails.push(format!("[{route} {method}] the accessor ran or echoed the slot value ({s}): {out}"));
         }
-        let want = if method == "PUT" { StatusCode::NO_CONTENT } else { StatusCode::METHOD_NOT_ALLOWED };
+        let want = if method == "PUT" { StatusCode::CREATED } else { StatusCode::METHOD_NOT_ALLOWED };
         if s != want {
             fails.push(format!("[{route} {method}] answered {s}, wanted {want}: {out}"));
         }
@@ -27914,7 +28226,7 @@ async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (st, _backend) = secrets_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::CREATED);
     for route in ["ws/{ws}:get", "ws/{ws}/secrets/{name}:get"] {
         let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=function&wall_ms=30000"), &alice, &demo).await;
         assert!(ds == StatusCode::CREATED || ds.is_client_error(), "{route}: {ds} {dbody}");
@@ -27941,7 +28253,7 @@ async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
     attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -27987,7 +28299,7 @@ async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dro
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let uri = format!("/v1/{MOUNT_PATH}");
-    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
     // Plant the pre-mount state directly in the store.
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
     attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
@@ -28009,7 +28321,7 @@ async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
         let (st, backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let put = put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await;
-        if put != StatusCode::NO_CONTENT {
+        if put != StatusCode::CREATED {
             fails.push(format!("[{route}] slot create answered {put}"));
             continue;
         }
@@ -28068,7 +28380,7 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
     attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -28092,15 +28404,15 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
         StatusCode::NO_CONTENT
     );
     let child = format!("/v1/{MOUNT_PATH}/x");
-    assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
     let (s, out) = get_as(&st, &child, &alice).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"), "the child inherited the slot's value: {out}");
     let (s, out) = post_as(&st, &format!("{child}:rd"), &alice, b"{}").await;
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(out.starts_with("rd=") && !out.contains("LEGACY-PLAINTEXT"), "bound get / get-at inherited it: {out}");
-    assert_eq!(put_json_as(&st, "/v1/ws/w1/a", &alice, br#"{"value":"Z"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/ws/w1/z", &alice, br#"{"value":"A"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/a", &alice, br#"{"value":"Z"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/z", &alice, br#"{"value":"A"}"#).await, StatusCode::CREATED);
     let (s, b) = upload_src_as(
         &st,
         "verb=ws/{ws}:q&kind=action&exec=public&lang=text/javascript",

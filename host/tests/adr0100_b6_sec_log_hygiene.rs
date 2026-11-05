@@ -288,6 +288,10 @@ impl HostProc {
                 panic!("restactd exited ({status}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -859,7 +863,7 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
             r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
             Some((ID_HEADER, "alice")),
         ),
-        204,
+        201,
         "alice creates the governing anchor"
     );
     assert_eq!(
@@ -1061,7 +1065,7 @@ fn sec_p1_hook_max_depth_is_one_escaped_record() {
     );
     assert_eq!(
         host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None),
-        204,
+        201,
         "create (onCreate: no hook)"
     );
     assert_eq!(
@@ -1085,7 +1089,7 @@ fn sec_p1_hook_max_depth_ordinary_path_byte_identical() {
         host.deploy_js("things/{id}:onChange", SELF_WRITING_HOOK),
         201
     );
-    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
+    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 201);
     assert_eq!(host.put_json("things/plain", r#"{"a":"c"}"#, None), 204);
     let expected = "[hook things/plain:onChange] not fired: max hook depth 4 reached";
     let stderr = host.stderr_when(|s| has_line(s, expected));
@@ -1124,7 +1128,7 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
     );
     assert_eq!(
         host.put_json(raw_path, r#"{"a":"b"}"#, Some((ID_HEADER, "writer"))),
-        204
+        201
     );
     // True before the fix (the split record's second half) and after (the
     // one escaped record) alike.
@@ -1182,7 +1186,7 @@ fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
-    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None), 204);
+    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None), 201);
     let stderr =
         host.stderr_when(|s| record_seen("[hook things/x")(s) && s.contains("at invoke ("));
     assert_one_escaped_record(
@@ -1204,7 +1208,7 @@ fn sec_p1_hook_not_fired_ordinary_route_single_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
-    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
+    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 201);
     let expected = "[hook things/plain:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:31)\\x0a";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
@@ -1248,7 +1252,7 @@ fn sec_p1_hook_error_message_newline_is_one_escaped_record() {
         host.deploy_js("c7shookmsg/{id}:onCreate", THROWING_HOOK_FORGED_MESSAGE),
         201
     );
-    assert_eq!(host.put_json("c7shookmsg/plain", r#"{"a":"b"}"#, None), 204);
+    assert_eq!(host.put_json("c7shookmsg/plain", r#"{"a":"b"}"#, None), 201);
     let stderr = host.stderr_when(|s| s.contains(MARK));
     assert_one_escaped_record(
         &stderr,
