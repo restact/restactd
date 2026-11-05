@@ -552,38 +552,55 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
 /// never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
-    prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
+    prune(
+        conn,
+        "DELETE FROM idempotency WHERE ck IN \
+         (SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        cutoff,
+    )
+    .await;
     // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
     // neither wait on nor deadlock with each other; it skips only rows an eviction is deleting.
     prune(
         conn,
         "DELETE FROM operations WHERE id IN \
-         (SELECT id FROM operations WHERE done AND created_at < $1 FOR UPDATE SKIP LOCKED)",
-        Some(cutoff),
+         (SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        cutoff,
     )
     .await;
 }
 
-/// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
-/// failure rather than aborting the loop.
+/// Rows per prune statement: each batch is its own transaction, so it stays far under
+/// `statement_timeout` and holds its rows only briefly, whatever the backlog.
+const PRUNE_BATCH: i64 = 1000;
+
+/// Batches per table per tick, so one tick is bounded (1000 x PRUNE_BATCH = 1M rows); a larger
+/// backlog drains over the following ticks.
+const PRUNE_MAX_BATCHES: usize = 1000;
+
+/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
+/// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
+/// propagated. A short batch can mean rows held by an eviction were skipped; the next tick takes them.
 ///
 /// `sql` is `&'static str` deliberately, not `&str`: sqlx 0.9's `SqlSafeStr` bound
 /// admits only literal SQL unless the caller wraps the string in `AssertSqlSafe`.
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
-/// the bound WITHOUT asserting anything — and it keeps a future caller from
-/// handing this helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: Option<i64>) {
-    let q = sqlx::query(sql);
-    let q = match bound {
-        Some(b) => q.bind(b),
-        None => q,
-    };
-    if let Err(e) = q.execute(&mut *conn).await {
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} delete_failed sql={sql:?} err={e}",
-            crate::telemetry::facade::LOG_PG_PRUNE
-        );
+/// the bound WITHOUT asserting anything, and keeps a future caller from handing this
+/// helper a runtime-built string without noticing.
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64) {
+    for _ in 0..PRUNE_MAX_BATCHES {
+        match sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH).execute(&mut *conn).await {
+            Ok(done) if (done.rows_affected() as i64) < PRUNE_BATCH => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "{} delete_failed sql={sql:?} err={e}",
+                    crate::telemetry::facade::LOG_PG_PRUNE
+                );
+                return;
+            }
+        }
     }
 }
 
