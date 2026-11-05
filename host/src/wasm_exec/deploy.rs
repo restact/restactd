@@ -49,6 +49,12 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
             kind.as_str()
         )));
     }
+    if is_hook_name(verb) && kind != VerbKind::Action {
+        return Err(DeployError::InvalidAccessor(format!(
+            "'{verb}' is a lifecycle hook name and must be an action (got {})",
+            kind.as_str()
+        )));
+    }
     Ok(())
 }
 

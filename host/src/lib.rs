@@ -3658,7 +3658,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }

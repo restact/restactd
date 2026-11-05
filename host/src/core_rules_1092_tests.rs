@@ -618,3 +618,31 @@ async fn c1092_input_query_does_not_invoke_an_action_over_get() {
     assert!(!s.is_success(), "GET of an action must not succeed: {s} {b}");
     assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0, "the action ran over GET");
 }
+
+// =========================================================================
+// Item 3 -- discovery tags EVERY hook name `role: lifecycle-hook`
+// =========================================================================
+
+/// An `onFoo` action is tagged `lifecycle-hook` in discovery (the schema's `^on[A-Z]` branch), while
+/// `online` and `onboardUser` stay application verbs (no `role`).
+#[tokio::test]
+async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("executor");
+    for name in ["onFoo", "onCreate", "online", "onboardUser"] {
+        native(&exec, &format!("d1092/{{id}}:{name}"), crate::wasm_exec::VerbKind::Action, None, false, |_| Ok(b"{}".to_vec()));
+    }
+    let st = state_with(exec, false, false);
+    let (s, _, b) = get(&st, "/.well-known/restact", "").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let doc: Value = serde_json::from_str(&b).expect("discovery json");
+    let verbs = doc["verbs"].as_array().expect("verbs");
+    let role = |name: &str| -> Value {
+        let route = format!("d1092/{{id}}:{name}");
+        verbs.iter().find(|e| e["route"] == route.as_str()).unwrap_or_else(|| panic!("{route} in discovery: {b}"))["verb"]["role"].clone()
+    };
+    assert_eq!(role("onFoo"), json!("lifecycle-hook"));
+    assert_eq!(role("onCreate"), json!("lifecycle-hook"));
+    assert_ne!(role("online"), json!("lifecycle-hook"));
+    assert_ne!(role("onboardUser"), json!("lifecycle-hook"));
+}

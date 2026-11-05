@@ -9,7 +9,7 @@ A lifecycle hook is a verb that restactd runs for you when an object is created,
 
 ## 1. Write the hook
 
-A hook is an ordinary action verb with one of three reserved names: `onCreate`, `onChange` or `onDelete`. The host passes it a JSON event as the input. Save this as `audit.js`:
+A hook is an ordinary action verb with one of three reserved names: `onCreate`, `onChange` or `onDelete`. Any other `on` plus uppercase name (`onFoo`) is also a hook name: it must be an action (a function is refused `400`), and discovery tags it `lifecycle-hook`, but the host never fires it and it gets none of the owner-authority treatment below. The host passes it a JSON event as the input. Save this as `audit.js`:
 
 ```js
 function invoke(input) {
