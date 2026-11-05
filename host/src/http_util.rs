@@ -129,7 +129,7 @@ const REGISTERED_CODES: &[&str] = &[
     "unsupported-feature", "unsupported-consistency", "conflict", "precondition-failed",
     "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
     "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
-    "invalid-source", "invalid-input", "delegation-bound", "trap",
+    "invalid-source", "invalid-input", "delegation-bound", "trap", "application-error",
     // The `llm` discovery codes the draft registers.
     "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
     "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
@@ -147,7 +147,8 @@ const REGISTERED_CODES: &[&str] = &[
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
 const HOST_SIDE_CODES: &[&str] = &[
     "store-error", "connector-typed-not-http", "egress-method-refused", "egress-busy",
-    "egress-unavailable-in-worker", "mediated-egress-unavailable",
+    "egress-unavailable-in-worker", "mediated-egress-unavailable", "host-error", "too-large",
+    "module-too-large", "quota-exceeded", "route-error",
 ];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
@@ -783,25 +784,11 @@ mod tests {
 
     #[test]
     fn every_code_in_the_status_table_is_kept_or_internal_exactly_once() {
-        let src = include_str!("http_util.rs");
-        let from = src.find("fn restact_status(code: &str)").expect("the table");
-        let body = &src[from..];
-        let body = &body[..body.find("\n}\n").expect("end of the table")];
-        let mut codes = std::collections::BTreeSet::new();
-        for line in body.lines() {
-            let line = line.split("//").next().unwrap_or("");
-            let mut rest = line;
-            while let Some(a) = rest.find('"') {
-                let tail = &rest[a + 1..];
-                let Some(b) = tail.find('"') else { break };
-                codes.insert(tail[..b].to_string());
-                rest = &tail[b + 1..];
-            }
-        }
-        assert!(codes.len() > 40, "the scan found the table: {}", codes.len());
-        for c in &codes {
-            let kept = REGISTERED_CODES.contains(&c.as_str());
-            let internal = HOST_SIDE_CODES.contains(&c.as_str());
+        let codes: Vec<&str> = CODES.iter().map(|(c, _, _)| *c).collect();
+        assert!(codes.len() > 40, "the status table holds {} codes", codes.len());
+        for c in codes {
+            let kept = REGISTERED_CODES.contains(&c);
+            let internal = HOST_SIDE_CODES.contains(&c);
             // The scripting tiers' own failures are the verb's, so they are in neither list.
             let verb_side = c == "script-runtime" || c == "script-frame";
             assert_eq!(
