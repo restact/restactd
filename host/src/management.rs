@@ -94,6 +94,44 @@ fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
     (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
 }
 
+/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim,
+/// before de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
+const MAX_DECLARED_CALLS: usize = 256;
+
+/// The longest `produces` value, in bytes as received (query-decoded).
+const MAX_PRODUCES_BYTES: usize = 256;
+
+/// Bound the deploy-time `calls` entries and `produces` value; never truncates.
+fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
+    let max = state.max_route_bytes;
+    let mut count = 0usize;
+    for e in p.calls.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        count += 1;
+        if e.len() > max {
+            return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
+        }
+    }
+    if count > MAX_DECLARED_CALLS {
+        return Some(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
+            &p.verb,
+        ));
+    }
+    if let Some(pr) = &p.produces {
+        if pr.len() > MAX_PRODUCES_BYTES {
+            return Some(problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()),
+                &p.verb,
+            ));
+        }
+    }
+    None
+}
+
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
@@ -764,6 +802,9 @@ async fn upload_module_inner(
         return non_canonical_problem(&p.verb);
     }
     if let Some(resp) = route_too_long(&state, &p.verb) {
+        return resp;
+    }
+    if let Some(resp) = declared_bounds_problem(&state, &p) {
         return resp;
     }
     if body.len() > MAX_MODULE_BYTES {
