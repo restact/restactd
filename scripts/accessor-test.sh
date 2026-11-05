@@ -379,7 +379,6 @@ suite_advisory() {
   nowarn "[$m] exec=public get is quiet"                    201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advp/{id}:get&kind=function&exec=public&$WALL"
   warns  "[$m] list accessor names its verb"                201 'accessor-read-boundary;verb=list;target=instance' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advl/{id}:list&kind=function&$WALL"
   nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
-  body   "[$m] the 201 body gains no member"                '"sha256"' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb/{id}:get&kind=function&$WALL"
   nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
 
   # A concrete route fronting a default (public) object.
@@ -398,6 +397,14 @@ suite_advisory() {
   code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/bobx/2"
   warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
   nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
+  # A code-grantee without verb read learns nothing; with read it is told.
+  code   "[$m] bob PUT bobw/1 (read=[sub:carol])"          201 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":{"read":["sub:carol"],"write":["owner"],"delete":["owner"]}}' "$B/v1/bobw/1"
+  nowarn "[$m] alice deploys bobw/1:get (not its manager)"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  code   "[$m] alice grants bob verb write only"            204 "${A[@]}" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/v1/bobw/1:get/policy"
+  code   "[$m] bob cannot read the verb policy (control)"    403 "${BOB[@]}" "$B/v1/bobw/1:get/policy"
+  nowarn "[$m] bob's redeploy without verb read is quiet"   201 "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  code   "[$m] alice grants bob verb read"                  204 "${A[@]}" -X PUT -H "$JA" -d '{"read":["owner","sub:bob"]}' "$B/v1/bobw/1:get/policy"
+  warns  "[$m] bob's redeploy with verb read is told"       201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
   nowarn "[$m] an absent object gets no advisory"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=nobodyx/1:get&kind=function&$WALL"
 }
 

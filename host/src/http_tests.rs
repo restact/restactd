@@ -29977,6 +29977,32 @@ async fn adv_deep_pattern(st: Arc<AppState>, t: &str) {
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
 }
 
+
+/// A write-grantee on the verb who lacks verb `read` must not learn its execute policy through
+/// the advisory, however it is provoked.
+async fn adv_verb_read_gate(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, bob) = alice_bob();
+    // Bob owns the object and makes its read a probe nobody the verb admits.
+    adv_put_obj(&st, &format!("{t}vg1"), &bob, &adv_pol(r#"["sub:carol"]"#, false)).await;
+    let route = format!("{t}vg1:get");
+    // Alice deploys born-private (execute=[owner]); she is not the object's manager.
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w, None, "alice does not manage the object");
+    // Alice grants bob verb write (a code grant) but not read.
+    let w = adv_put_policy(&st, &route, Some(&alice), r#"{"write":["owner","sub:bob"]}"#).await;
+    assert_eq!(w, None);
+    let (s, _) = get_as(&st, &format!("/v1/{route}/policy"), &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "control: bob cannot read the verb policy");
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&bob), &demo).await;
+    assert_eq!(w, None, "a caller who cannot read the verb policy gets no advisory");
+    // Control: with verb read the same redeploy is told.
+    let w = adv_put_policy(&st, &route, Some(&alice), r#"{"read":["owner","sub:bob"]}"#).await;
+    assert_eq!(w, None);
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&bob), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "a caller holding verb read is told");
+}
+
 macro_rules! adv_case {
     ($mem:ident, $pg:ident, $scenario:ident) => {
         #[tokio::test(flavor = "multi_thread")]
@@ -29992,6 +30018,7 @@ adv_case!(accessor_advisory_core_mem, accessor_advisory_core_pg, adv_core);
 adv_case!(accessor_advisory_policy_write_mem, accessor_advisory_policy_write_pg, adv_policy_write);
 adv_case!(accessor_advisory_non_manager_mem, accessor_advisory_non_manager_pg, adv_non_manager);
 adv_case!(accessor_advisory_readers_mem, accessor_advisory_readers_pg, adv_readers);
+adv_case!(accessor_advisory_verb_read_gate_mem, accessor_advisory_verb_read_gate_pg, adv_verb_read_gate);
 adv_case!(accessor_advisory_deep_pattern_mem, accessor_advisory_deep_pattern_pg, adv_deep_pattern);
 
 // ---- inheritance on ----------------------------------------------------------------
@@ -30020,9 +30047,63 @@ async fn adv_inherit(st: Arc<AppState>, t: &str) {
     let w = adv_deploy_ok(&st, &format!("verb={t}banc/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(w, None, "a foreign anchor gives no advisory");
 
+    // The anchor above a managed, unmarked C is gated on its own: C is alice's by write grant,
+    // the marked anchor is bob's, and its read must not be probed through her accessor.
+    adv_put_obj(&st, &format!("{t}fanc"), &bob, &adv_pol(r#"["public"]"#, true)).await;
+    adv_put_obj(
+        &st,
+        &format!("{t}fanc/mine"),
+        &bob,
+        r#"{"$policy":{"read":["public"],"write":["owner","sub:alice"],"delete":["owner"]}}"#,
+    )
+    .await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}fanc/mine/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "a foreign marked anchor above a managed C gives no advisory");
+    // Control: the same shape under an anchor alice manages warns.
+    adv_put_obj(&st, &format!("{t}oanc"), &alice, &adv_pol(r#"["public"]"#, true)).await;
+    adv_put_obj(
+        &st,
+        &format!("{t}oanc/mine"),
+        &alice,
+        r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}oanc/mine/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: both managed");
+
     // The governing anchor may sit under a wildcard: indeterminate, so silent.
     let w = adv_deploy_ok(&st, &format!("verb={t}dp/%7Bw%7D/pages/%7Bp%7D:get&kind=function"), a, &demo).await;
     assert_eq!(w, None, "wildcard before the last segment under inheritance");
+}
+
+/// The PostgreSQL-backed state with prefix-policy inheritance on.
+#[cfg(feature = "postgres")]
+fn pg_inherit_state() -> Option<Arc<AppState>> {
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())?;
+    let pg = {
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        crate::pg::connect(&url).expect("connect postgres")
+    };
+    let mut exec = WasmtimeExecutor::new(pg.store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    Some(st)
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_inheritance_pg() {
+    let Some(st) = pg_inherit_state() else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP accessor_advisory_inheritance_pg: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    adv_inherit(st, &pg_tag()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -30043,6 +30124,15 @@ async fn accessor_advisory_store_fault_is_silent() {
     fs.fail_get_attrs("ws");
     let w = adv_deploy_ok(&st, "verb=ws/%7Bid%7D:list&kind=function", a, &demo).await;
     assert_eq!(w, None, "an unreadable anchor yields no advisory");
+
+    // A fault on the anchor above a readable C is silent too.
+    fs.heal();
+    adv_put_obj(&st, "ws/mid", &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: the walk past C works unfaulted");
+    fs.fail_get_attrs("ws");
+    let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:list&kind=function", a, &demo).await;
+    assert_eq!(w, None, "a fault above C yields no advisory");
 }
 
 // ---- switches and universes -----------------------------------------------------------
