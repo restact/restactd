@@ -139,6 +139,7 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("predicate key", format!("q {pre} - asc co\0lor red")),
             ("predicate value", format!("q {pre} - asc color re\0d")),
             ("order-by and predicate value", format!("q {pre} ra\0nk asc color re\0d")),
+            ("prefix", format!("q {root}\0/ - asc - -")),
         ] {
             assert_eq!(run(line), empty, "[{n}] native query {what}: an empty page, as Mem and Fs answer");
         }

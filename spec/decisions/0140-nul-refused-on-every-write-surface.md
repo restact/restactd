@@ -95,6 +95,10 @@ page, an order-by key with a NUL is never bound and reads as a property no objec
 keyed lookup (grant, token-exchange `subject_token`, blob, deployment, attrs, registration) answers
 not found, so the exchange is `401 invalid_grant` as on Mem and Fs.
 
+Exceptions: `GET /v1?prefix=` and URL paths are refused `400` on every store (D3), before any
+store is reached. A verb-tier prefix (`obj.query`, native `query`) has no such guard in front of it
+and Mem and Fs answer it with an empty page, so PostgreSQL does too.
+
 ## References
 
 restactd#863, #808, #862, #937; ADR-0050, ADR-0102, ADR-0120 D2, ADR-0126 D3, ADR-0136.
