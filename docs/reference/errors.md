@@ -72,6 +72,7 @@ The host pins the WebAssembly features it accepts, and a newer proposal does not
 | exception handling | C++ built with `-fwasm-exceptions`; Rust built with `-C panic=unwind` and `-C target-feature=+exception-handling` (needs a rebuilt standard library) |
 | garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
 | wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
+| threads (shared memory and atomics) | Rust built for `wasm32-wasip1-threads` or with `-C target-feature=+atomics`; C built with `-pthread` |
 | component-model async | a component that lifts or lowers with the `async` canonical option |
 | compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
