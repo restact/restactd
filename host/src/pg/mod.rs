@@ -736,6 +736,10 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     Ok(opts)
 }
 
+// The test connection budget's contract (restact#1166); the fix adds `test_support`.
+#[cfg(test)]
+mod budget_tests;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{connect_audit, connect_options, parse_resync_interval, run_blocking};
