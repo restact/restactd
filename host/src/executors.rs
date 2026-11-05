@@ -77,17 +77,12 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
-    /// Whether the registration found is a NATIVE default (ADR-0052) rather than
-    /// a previously uploaded verb. Informational — the write-ACL gate applies
-    /// identically either way (stock natives ship anonymous-owned, so they are
-    /// unshadowable on an auth host unless the embedder opens `write`).
-    pub is_native: bool,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
-pub trait Executor: Send + Sync {
+pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
     /// the import allow-list, persist (content-addressed), and index it.
     fn deploy(
@@ -425,6 +420,7 @@ pub trait Executor: Send + Sync {
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
     /// against `principal`. `None` if absent, not binary, or read-denied.
+    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
     fn object_get_blob(
         &self,
         object_path: &str,
@@ -643,7 +639,7 @@ pub trait Executor: Send + Sync {
 /// to [`Executor::readers_can_read`], which reads the live store on
 /// every call (no cache) and answers `false` for an absent object or a store
 /// error, for exactly the principal passed.
-pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
+pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {

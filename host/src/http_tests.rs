@@ -27855,7 +27855,7 @@ async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_ran
     }
     let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
     match r {
-        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        Err(e) => assert_eq!(e.code, "invalid-input"),
         other => panic!("expected invalid-input, got {other:?}"),
     }
     assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");

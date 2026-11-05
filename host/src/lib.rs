@@ -27,7 +27,7 @@
 //! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
 //! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
 //! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
-//! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
+//! …). Everything else stays crate-private and may churn (0.x).
 //!
 //! `Executor` is not part of the surface (#845; `ExecutorReaders` is already unreachable,
 //! the `executors` module being private):
@@ -38,8 +38,8 @@
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
+pub(crate) use executors::Executor;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
@@ -683,10 +683,10 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
-    ) -> Result<bool, wasm_exec::InvokeError> {
+    ) -> Result<bool, InvocationError> {
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None)
+        self.inner.object_put(path, principal, incoming, None).map_err(wasm_exec::invoke_error_to_ie)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -708,8 +708,8 @@ impl RouteExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes, None)
+    ) -> Result<bool, InvocationError> {
+        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(wasm_exec::invoke_error_to_ie)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -733,8 +733,8 @@ impl RouteExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> Result<Vec<u8>, wasm_exec::InvokeError> {
-        self.inner.invoke(route, required, principal, input)
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.inner.invoke(route, required, principal, input).map_err(wasm_exec::invoke_error_to_ie)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {

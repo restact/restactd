@@ -147,6 +147,7 @@ impl WasmtimeExecutor {
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
+    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
     pub fn object_get_blob(
         &self,
         path: &str,
@@ -2141,6 +2142,7 @@ impl ExecCtx {
     /// policy against `principal`. `None` if the object is absent, not binary, or
     /// read-denied (absent-indistinguishable). Backs the data-plane binary GET and the
     /// native `get_bytes` (ADR-0053).
+    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
     pub(crate) fn object_get_blob(
         &self,
         path: &str,

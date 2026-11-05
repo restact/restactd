@@ -33,7 +33,7 @@ fn handler() -> RouteHandler {
     Arc::new(|ctx: RouteContext| {
         let p = Principal::anonymous();
         // A refused write: an invalid media type.
-        let refused = match ctx.exec.object_put_blob("/embed845/blob", &p, "a/b, c/d", b"x".to_vec()) {
+        let refused = match ctx.exec.object_put_blob("embed845/blob", &p, "a/b, c/d", b"x".to_vec()) {
             Err(InvocationError { code, message }) => format!("{code}|{}", !message.is_empty()),
             Ok(_) => "ok".to_string(),
         };
