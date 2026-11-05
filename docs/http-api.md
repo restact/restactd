@@ -182,6 +182,12 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
+- A store failure while a verb's buffered writes commit (reloading or writing the bound object, or the
+  verb's shared state) fails the call with `503` `unavailable`, never a success for a write that did not
+  happen. Under `atomic-invocation` nothing of the write set is stored. Under `conditional`, writes to other
+  objects that already committed (each `set-at`) stay, so a `503` can follow stored writes. No lifecycle
+  hook, change event or provenance stamp follows the failed write. Policy refusals at commit (a `final`
+  property, a `$policy` veto, a size cap) are not store failures and are unchanged.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)

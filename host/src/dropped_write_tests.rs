@@ -570,7 +570,7 @@ fn native_commit_fault(atomic: bool) -> Result<Vec<u8>, crate::wasm_exec::Invoke
 
 fn is_unavailable(e: &crate::wasm_exec::InvokeError) -> bool {
     use crate::wasm_exec::InvokeError::*;
-    matches!(e, Unavailable(_)) || matches!(e, Guest { code, .. } if code == "unavailable")
+    matches!(e, Unavailable(_))
 }
 
 #[test]

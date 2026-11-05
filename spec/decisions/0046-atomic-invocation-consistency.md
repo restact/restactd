@@ -69,5 +69,6 @@ The draft's §consistency-txn and the `set-at-if` doc comment in `wit/object.wit
 - `conditional` deployments are untouched: the default keeps every existing path byte-identical.
 - The factored `check_object_write`/`check_object_size` make the data plane, the buffered capability checks and the atomic commit the same decision core (the C1 posture).
 - Coverage: `scripts/atomic-test.sh` (default and atomic adverts, the discard/commit matrix, the `set-at-if` refusal and `object-cas` withdrawal, on both backends) and conformance `CONS/ATOMIC-DISCARD`, keyed on the ADVERTISED level (a service property, not a feature token).
+- Amendment (2026-11-04, restact#947): a store failure at commit (a reload or a write of any key in the set) fails the call with `503` `unavailable`; at this level nothing of the set is stored. Under `conditional`, the bound-instance and shared-scope reload and write failures at commit answer the same `503`, and a `503` there can follow writes to other keys that already committed (each foreign `set-at` writes through). Policy drops at commit (`final`, `$policy`, size caps) stay silent per-key drops under `conditional`.
 
 [ADR-0013]: 0013-consistency-and-transactions.md

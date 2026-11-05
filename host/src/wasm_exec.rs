@@ -1128,7 +1128,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
     // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
     // `error` or `restact.wasm=off`.
-    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| {
+    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
+        let mut failure: Option<InvokeError> = None;
         let _ = ctx.coordinator.with_locks(&[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
@@ -1142,6 +1143,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
                     );
+                    failure = Some(commit_store_failure());
                     return Ok(());
                 }
             };
@@ -1190,9 +1192,11 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: object-data persist failed for '{key}': {e}"
                 );
+                failure = Some(commit_store_failure());
             }
             Ok(())
         });
+        failure
     };
     // The instance write captures whether this was a create (no prior stored data)
     // for the lifecycle reaction below. The lock is released (with_locks returns)
@@ -1477,6 +1481,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         "warning: object-data persist failed for '{}': {e}",
                         object_path_esc
                     );
+                    claim = Some(commit_store_failure());
                 } else {
                     instance_change = Some(created);
                 }
@@ -1489,6 +1494,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     object_path_esc
                 );
+                claim = Some(commit_store_failure());
             }
         }
         Ok(())
@@ -1497,7 +1503,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // A refused creation discards the whole invocation, shared scope included.
     if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
-        merge(&key, &d.wrote_shared, &d.shared_attrs);
+        claim = merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
     // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
     // publish + fire guest hooks. Done after the lock is released (see above).
@@ -1505,6 +1511,12 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
+/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+fn commit_store_failure() -> InvokeError {
+    InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -1616,7 +1628,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         key_esc
                     );
-                    return Err(InvokeError::Trap("atomic-invocation reload failed".into()));
+                    return Err(commit_store_failure());
                 }
             };
             let created = fresh.is_empty();
@@ -1809,7 +1821,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            return Err(InvokeError::Trap("atomic-invocation persist failed".into()));
+            return Err(commit_store_failure());
         }
         Ok(())
     });
@@ -1829,6 +1841,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
+        Err(e @ InvokeError::Unavailable(_)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -4317,6 +4330,8 @@ fn invoke_native(
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
+    // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code.
+    let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
         // Persist buffered object-data writes only on success (same as the wasm path); the
@@ -4330,6 +4345,10 @@ fn invoke_native(
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) => ie("forbidden", m),
+                        InvokeError::Unavailable(m) => {
+                            store_fault = Some(InvokeError::Unavailable(m.clone()));
+                            ie("unavailable", m)
+                        }
                         other => ie("trap", other.to_string()),
                     });
                 }
@@ -4341,7 +4360,17 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
-    result.map_err(|g| guest_error(g.code, g.message))
+    if let Some(e) = store_fault {
+        return Err(e);
+    }
+    result.map_err(|g| {
+        // A store fault a buffered `set-at` raised inside the handler is the typed `Unavailable`.
+        if g.code == "unavailable" {
+            InvokeError::Unavailable(g.message)
+        } else {
+            guest_error(g.code, g.message)
+        }
+    })
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
