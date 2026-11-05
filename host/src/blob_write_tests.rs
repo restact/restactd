@@ -183,6 +183,10 @@ struct Opts {
     storage_cap: Option<u64>,
     /// Policy inheritance + the ancestor-creation guard.
     ancestry: bool,
+    /// Worker quotas (`Quotas::for_worker`) holding this storage cap: a process-isolation worker.
+    worker_storage_cap: Option<u64>,
+    /// `alice` is the host operator (a root-scope verb deploys only for the operator).
+    operator: bool,
 }
 
 struct Resp {
@@ -218,6 +222,9 @@ impl Fx {
         if let Some(c) = o.storage_cap {
             exec.set_storage_quota(Some(c));
         }
+        if let Some(c) = o.worker_storage_cap {
+            exec.set_worker_storage_quota(Some(c));
+        }
         if o.ancestry {
             exec.set_policy_inheritance(true);
             exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::Objects);
@@ -226,6 +233,9 @@ impl Fx {
         let st = crate::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = dynstore;
+        if o.operator {
+            st.reset_policy = Some(crate::policy::parse_subjects(&["sub:alice".to_string()]));
+        }
         if o.ancestry {
             st.policy_inheritance = true;
             st.ancestry_guard = true;
@@ -259,6 +269,22 @@ impl Fx {
             "deploy obj-probe as {verb}: rebuild it with scripts/build-examples.sh ({})",
             String::from_utf8_lossy(&body)
         );
+    }
+
+    /// Deploy the probe as an UNBOUND (service-root) action `:{verb}`.
+    async fn deploy_unbound(&self, wasm: &[u8], verb: &str) {
+        let q = format!("verb=:{verb}&kind=action&exec=public&wall_ms=30000&object=allow");
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/modules?{q}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(wasm.to_vec()))
+            .unwrap();
+        let resp = crate::grants::test_router(&self.st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "deploy unbound {verb}: {}", String::from_utf8_lossy(&body));
     }
 
     fn p(&self, rest: &str) -> String {
@@ -367,7 +393,7 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(&wasm, b.store.clone(), Opts { secrets_mount: true, ..Opts::default() }).await;
+        let fx = Fx::new(&wasm, b.store.clone(), Opts { secrets_mount: true, operator: true, ..Opts::default() }).await;
         let (home, other) = (fx.p("h1"), fx.p("h1-other"));
         fx.seed(&home, json!({"a":"1"}), OPEN).await;
         fx.seed(&other, json!({"a":"1"}), OPEN).await;
@@ -399,6 +425,13 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
             assert_eq!(fx.store.blob_puts(), puts, "[{n}] {label}: a refusal must not reach put_blob");
         }
         assert_eq!((fx.attrs(&home), fx.attrs(&other)), before_attrs, "[{n}] nothing was written");
+        // An unbound (service-root) verb has no bound object: `set-bytes` is `forbidden`, as `set` is.
+        fx.deploy_unbound(&wasm, "unb").await;
+        let puts = fx.store.blob_puts();
+        let out = fx.run("bob", "unb", "", "setbytes text/plain x");
+        assert_eq!(out.len(), 1, "[{n}] unbound: {out:?}");
+        assert_eq!(code(&out[0]), "forbidden", "[{n}] an unbound verb's set-bytes: {out:?}");
+        assert_eq!(fx.store.blob_puts(), puts, "[{n}] the unbound refusal did not reach put_blob");
         // The `@` namespace: refused exactly as `set-at` refuses it (the code is the funnel's).
         let puts = fx.store.blob_puts();
         let out = fx.run("bob", "run", &home, "setatj @shared/x k 1\nsetbytesat @shared/x text/plain x");
@@ -564,6 +597,94 @@ async fn sb3_the_verb_decides_as_a_binary_put_by_the_caller_does() {
         // non-reader row does (http-api: "the creation rules' 403 or 404 where they refuse it, else 404").
         assert_eq!(line_code(&out[0]), put_codes[3], "[{n}] {out:?}");
     }
+}
+
+/// The authorization matrix over both consistency levels and both entry points: `set-bytes` of the
+/// verb's own bound object (the target's `:run` verb) and `set-bytes-at` from a home verb. Each row
+/// answers as the caller's binary PUT does; a refusal changes no attrs, makes no `put_blob` call
+/// and leaves no reference; an allowed write is stored. Guards the bound gate in
+/// `stage_bound_blob` and the foreign policy gate in `buffer_foreign_blob`.
+#[tokio::test]
+async fn sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry() {
+    let Some(wasm) = have_probe() else { return };
+    let rows: [(&str, Option<&str>, &str); 7] = [
+        ("owner writes", Some(OPEN), "alice"),
+        ("a listed writer", Some(OPEN), "bob"),
+        ("a reader without write", Some(PUBLIC_READ), "bob"),
+        ("a non-reader without write", Some(OWNER_ONLY), "bob"),
+        ("a writer who cannot read", Some(WRITE_ONLY), "bob"),
+        ("a free path", None, "bob"),
+        ("a free path, owner", None, "alice"),
+    ];
+    for atomic in [false, true] {
+        for b in backends() {
+            let n0 = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
+            let home = fx.p("x-home");
+            fx.seed(&home, json!({"a":"1"}), OPEN).await;
+            // Control: the data plane's side of the table.
+            let mut put_codes = Vec::new();
+            for (i, (_, policy, who)) in rows.iter().enumerate() {
+                let target = fx.p(&format!("x{i}-put"));
+                if let Some(pol) = policy {
+                    fx.seed(&target, json!({"k":"v"}), pol).await;
+                }
+                let tok = if *who == "alice" { fx.alice.clone() } else { fx.bob.clone() };
+                put_codes.push(code_of_status(fx.put_bin(&tok, &target, "image/png", b"matrix").await.status));
+            }
+            assert_eq!(put_codes[..3], ["ok", "ok", "forbidden"], "[{n0}] control: {put_codes:?}");
+            assert!(put_codes[3] != "ok", "[{n0}] control: the data plane refuses a non-reader: {put_codes:?}");
+            assert_eq!(put_codes[4..], ["ok", "ok", "ok"], "[{n0}] control: {put_codes:?}");
+            for bound in [true, false] {
+                let mut refusals = 0;
+                for (i, (label, policy, who)) in rows.iter().enumerate() {
+                    let entry = if bound { "bound" } else { "at" };
+                    let n = format!("{n0} {entry}");
+                    let target = fx.p(&format!("x{i}-{entry}"));
+                    if let Some(pol) = policy {
+                        fx.seed(&target, json!({"k":"v"}), pol).await;
+                    }
+                    let want = put_codes[i];
+                    let before = fx.attrs(&target);
+                    let puts = fx.store.blob_puts();
+                    let out = if bound {
+                        fx.run(who, "run", &target, "setbytes image/png matrix")
+                    } else {
+                        fx.run(who, "run", &home, &format!("setbytesat {target} image/png matrix"))
+                    };
+                    assert_eq!(line_code(&out[0]), want, "[{n}] {label}: the verb answers as the PUT does: {out:?}");
+                    if want == "ok" {
+                        assert!(fx.blob_ref(&target).is_some(), "[{n}] {label}: an allowed write is stored");
+                    } else {
+                        refusals += 1;
+                        assert_eq!(fx.attrs(&target), before, "[{n}] {label}: a refusal writes nothing");
+                        assert_eq!(fx.store.blob_puts(), puts, "[{n}] {label}: a refusal does not reach put_blob");
+                        assert!(fx.blob_ref(&target).is_none(), "[{n}] {label}: no reference");
+                    }
+                }
+                assert!(refusals >= 2, "[{n0}] bound={bound}: the table must contain refusals");
+            }
+        }
+    }
+}
+
+/// Fail closed: a worker's quotas holding a storage cap cannot meter a binary write, so `set-bytes`
+/// and `set-bytes-at` answer `unavailable` and never reach `put_blob`.
+#[tokio::test]
+async fn sb1_a_worker_under_a_storage_cap_fails_closed() {
+    let Some(wasm) = have_probe() else { return };
+    let b = backends().into_iter().next().unwrap();
+    let fx = Fx::new(&wasm, b.store.clone(), Opts { worker_storage_cap: Some(1 << 20), ..Opts::default() }).await;
+    let (home, other) = (fx.p("w-home"), fx.p("w-other"));
+    fx.seed(&home, json!({"a":"1"}), OPEN).await;
+    fx.seed(&other, json!({"a":"1"}), OPEN).await;
+    let before = (fx.attrs(&home), fx.attrs(&other));
+    let puts = fx.store.blob_puts();
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain x\nsetbytesat {other} text/plain x"));
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(out.iter().all(|l| code(l) == "unavailable"), "both entries fail closed: {out:?}");
+    assert_eq!(fx.store.blob_puts(), puts, "no put_blob call");
+    assert_eq!((fx.attrs(&home), fx.attrs(&other)), before, "nothing was written");
 }
 
 /// Governed creation: an ownerless legacy object, and a free path under no governing anchor, are
@@ -940,7 +1061,8 @@ async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
                 "set $blob {fake}\nset $blob-type text/evil\nset $blob-size 1\nsetat {other} $blob {fake}\nsetatj {other} $blob-type \"text/evil\"\nsetatj {other} $blob-size 1"
             );
             let out = fx.run("bob", "run", &home, &ops);
-            assert!(out.iter().all(|l| l.starts_with("ERR:")), "[{n}] every write of a $blob* name is refused: {out:?}");
+            assert_eq!(out.len(), 6, "[{n}] {out:?}");
+            assert!(out.iter().all(|l| code(l) == "forbidden"), "[{n}] every write of a $blob* name is refused with forbidden: {out:?}");
             assert_eq!(fx.attrs(&other), before, "[{n}] the stored reference is untouched");
             assert!(!fx.attrs(&home).contains_key("$blob"), "[{n}] and none was minted on the bound object");
         }

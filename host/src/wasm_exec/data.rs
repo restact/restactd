@@ -2239,16 +2239,15 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         cap: usize,
     ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
-        let attrs = attrs.clone();
         if attrs.is_empty() {
             return Ok(None);
         }
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
-        if !self.object_read_allowed(path, &attrs, principal) {
+        if !self.object_read_allowed(path, attrs, principal) {
             // A denial caused by an unresolvable governing policy is a store fault, as on the
             // data plane (`object_get_repr`, restact#205); a resolved denial is no value.
-            if matches!(self.effective_object_policy(path, &attrs).source, PolicySource::Unresolvable) {
+            if matches!(self.effective_object_policy(path, attrs).source, PolicySource::Unresolvable) {
                 return Err(BlobReadError::Fault(InvokeError::Unavailable(
                     "the governing policy could not be resolved".to_string(),
                 )));
@@ -4298,12 +4297,6 @@ pub(crate) fn check_object_write(
     Ok(())
 }
 
-/// The per-object size caps, applied to the candidate post-merge map (shared by
-/// `write_object_props` and the atomic-invocation buffered/commit paths).
-/// The per-blob size ceiling for binary object values (ADR-0053),
-/// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
-/// live in the content-addressed blob store, so this is independent of the per-object
-/// attribute-map cap (which only sees the tiny `$blob` reference).
 /// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
 /// that writes them, and the host derives them from the bytes (#227).
 pub(crate) const BLOB_REF_KEYS: [&str; 3] = ["$blob", "$blob-type", "$blob-size"];
@@ -4320,6 +4313,10 @@ pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &s
     attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
 }
 
+/// The per-blob size ceiling for binary object values (ADR-0053),
+/// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
+/// live in the content-addressed blob store, so this is independent of the per-object
+/// attribute-map cap (which only sees the tiny `$blob` reference).
 fn max_blob_bytes() -> usize {
     std::env::var("RESTACT_MAX_BLOB_BYTES")
         .ok()
@@ -4328,6 +4325,8 @@ fn max_blob_bytes() -> usize {
         .unwrap_or(8 * 1024 * 1024)
 }
 
+/// The per-object size caps, applied to the candidate post-merge map (shared by
+/// `write_object_props` and the atomic-invocation buffered/commit paths).
 /// The object-size caps (keys and bytes) over the attribute map about to be stored.
 /// The host-owned provenance record (ADR-0109 D10) is excluded from BOTH counts: it is
 /// stamped after this check at every write site, so counting it here would let one write

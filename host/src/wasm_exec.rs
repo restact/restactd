@@ -4691,6 +4691,14 @@ impl WasmtimeExecutor {
         self.ctx.quotas = Arc::new(q);
     }
 
+    /// Test seam (#227): the quotas of a process-isolation worker holding this storage cap.
+    #[cfg(test)]
+    pub(crate) fn set_worker_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_worker(None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
+    }
+
     /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
     #[cfg(test)]
     pub(crate) fn set_egress_quota_caps(

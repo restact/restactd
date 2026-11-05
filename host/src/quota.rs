@@ -680,6 +680,18 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_with_a_storage_cap_is_unmetered_and_one_without_is_not() {
+        let mut q = Quotas::for_worker(None);
+        q.set_storage_cap(None);
+        assert!(!q.worker_storage_unmetered(), "no cap: nothing to meter");
+        q.set_storage_cap(Some(1));
+        assert!(q.worker_storage_unmetered(), "a worker under a cap cannot meter it: fail closed");
+        let mut parent = Quotas::for_test(None, None);
+        parent.set_storage_cap(Some(1));
+        assert!(!parent.worker_storage_unmetered(), "the parent owns the tally: it meters");
+    }
+
+    #[test]
     fn worker_ledger_gates_hooks_on_the_remaining_allowance_and_records_usage_for_the_parent() {
         let allow = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel, calls };
         let q = Quotas::for_worker(Some(vec![
