@@ -4,8 +4,8 @@ amends: [48, 50, 53, 100, 125]
 summary: >-
   Binary object values are deleted when nothing references them. Each store keeps an exact reference
   count in the write's own critical section (Mem mutex, Fs index flock, PostgreSQL triggers), plus pins
-  for bytes written before their row commits. A commit that names absent bytes is refused with 503. Fs
-  checkpoints hold reclaim. Adds two reclaim counters. No feature token, WIT or schema change.
+  for bytes written before their row commits. A commit naming absent bytes gets 503. Fs
+  checkpoints hold reclaim. Two reclaim counters. No feature token, WIT or schema change but PG migration 0014.
 ---
 # ADR-0151 - Blob reference counting and reclamation (restactd#722)
 
@@ -13,7 +13,7 @@ Proposed 2026-11-05, from the design for restactd#722; Chris Byrd decided its op
 restactd#722 the same day. Amends ADR-0053 (the blob store is no longer write-once), ADR-0125 (D2: what
 makes a snapshot reference-closed), ADR-0050 (schema, the first database triggers, mixed-version safety),
 ADR-0048 (the checkpoint now holds reclaim) and ADR-0100 (two metric rows). Replaces restactd#1000's B2
-"one deleter"; its B1, B3 and B5 stand. **No feature token and no `wit/`, schema or discovery change.**
+"one deleter"; its B1, B3 and B5 stand. **No feature token and no `wit/`, x-restact extension schema or discovery change** (PostgreSQL does gain a database migration, 0014).
 Behaviour is unchanged except that disk is freed and a few rare `503`s are new.
 
 ## Context
@@ -34,8 +34,12 @@ version in a rolling upgrade, write the same rows.
 
 ### D1. An exact reference count, kept where the row is written
 
-Each blob has a count of rows that name it (`refs`), a sticky `code` mark (a deployment or runner names it)
-and a set of pins. A blob is reclaimable exactly when `refs = 0`, it is not code, and nothing pins it.
+Each blob has a count of rows that name it (`refs`), a `code` mark (a deployment, a deployment's history entry
+or a runner names it) and a set of pins. **Code roots** are exactly those three. The mark is not cleared
+while the store runs, but the two backends part ways when nothing roots the blob any more. On Fs the boot
+pass frees code bytes that are no longer rooted (an undeployed component, or one that fell out of the
+history ring), because the marks are rebuilt from the deployments at every start. PostgreSQL keeps them:
+the mark is never cleared and `reclaim_unreferenced_blobs` is a no-op there (D5). A blob is reclaimable exactly when `refs = 0`, it is not code, and nothing pins it.
 There is no periodic sweep in the normal path.
 
 | Store | Where the count moves | The per-blob lock |
@@ -47,7 +51,7 @@ There is no periodic sweep in the normal path.
 A write's net change per blob is computed once for the whole write (a batch may repeat a path): gains apply
 first, then drops, and a drop that leaves a blob unheld reclaims it in the same critical section. A drop
 below zero is clamped, logged as a drift warning, and the blob is kept (the count is known wrong; the next
-boot rebuild repairs Fs).
+boot rebuild repairs Fs, and on PostgreSQL an operator can inspect `blob_refs` and run the recount).
 
 ### D2. Rules C, D and P
 
@@ -73,7 +77,7 @@ parent sends in the internal `WireRequest.blob_scope` field (not the public prot
 `run_tree`: composed children share their root's tree, a lifecycle hook is a tree of its own so it cannot
 release its caller's pins, and the blob funnel uses a one-call tree.
 
-`run_tree` releases its tree on drop (return, error or unwind). Under process isolation the parent also
+`run_tree` releases its tree on drop (return, error or unwind), but only if the tree pinned something: a JSON-only invocation makes no store call (on PostgreSQL that is a round trip saved). Under process isolation the parent also
 releases the worker's whole scope after it reaps the worker, on every exit class (ok, error, timeout kill,
 signal, decode failure). The pins live in the shared store, so the parent needs no list of hashes from a
 worker that may have been killed; that is why a worker does not report what it wrote. A release fault is
@@ -103,7 +107,7 @@ missing blob the reader re-reads the attributes: an unchanged `$blob` is a genui
 `BLOB_READ_ATTEMPTS` (3) misses it answers `503`. The data-plane `GET` builds the bytes, `$blob-type` and
 the ETag from one attributes read. Reads against caller-held attributes (an invocation's staged `set-bytes`
 view) do not re-resolve: this invocation's tree pins those blobs, and re-reading the store would serve a
-value the invocation has not committed. A pin per snapshot read was rejected: a store write per read.
+value the invocation has not committed. A miss there can only be a pin that expired, so it answers `503`, not the damaged-value `500`. A pin per snapshot read was rejected: a store write per read.
 
 ### D5. PostgreSQL: triggers, a lock order, and the mixed-version case
 
@@ -143,7 +147,7 @@ or migration path rewrites it).
 
 **`reclaim_unreferenced_blobs` is a no-op on PostgreSQL.** The triggers reclaim as the last reference goes,
 and a scan cannot be made safe: a code blob stored by an older node has no mark yet, so it cannot be told
-from an orphan. The boot recount only ever adds code marks and never deletes. Pin expiry is therefore the
+from an orphan. The PostgreSQL recount (`recount_blob_refs`) only ever adds code marks and never deletes, and nothing in production runs it: it is a repair path for an operator or a test. Pin expiry is therefore the
 only cleanup for a crashed `put_data_blob`, which is enough: a crash leaves bytes and a pin, and the pin
 expires.
 
