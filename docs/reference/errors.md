@@ -34,7 +34,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 
 | Status | When | Typical `restact_code` |
 |---|---|---|
-| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
+| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export, or one that uses a refused WebAssembly feature), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
@@ -62,20 +62,21 @@ An operation that ends in an error carries the same problem document in its `err
 A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the engine's own explanation in `detail`, so you can see which feature was refused:
 
 ```json
-{"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":"","status":400,"title":"Bad Request","type":"about:blank"}
+{"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":":summarize","status":400,"title":"Bad Request","type":"about:blank"}
 ```
 
-The host pins the WebAssembly features it accepts, and a newer proposal does not turn on by itself when a dependency is upgraded. An upload that uses one of these is refused:
+The host pins the WebAssembly features it accepts, and a newer proposal does not turn on by itself when a dependency is upgraded. An upload that uses a proposal outside the accepted set is refused. These are the ones a toolchain is most likely to emit:
 
 | Refused feature | Typical source |
 |---|---|
-| exception handling | C and C++ built with `-fwasm-exceptions`; Rust built with `-C target-feature=+exception-handling` |
+| exception handling | C++ built with `-fwasm-exceptions`; Rust built with `-C panic=unwind` and `-C target-feature=+exception-handling` (needs a rebuilt standard library) |
 | garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
 | wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
 | component-model async | a component that lifts or lowers with the `async` canonical option |
+| compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
 
-The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters removed, cut to 512 characters with a trailing `…` when longer. It never names a path on the host. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
+The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
 
 ## Resource limits
 

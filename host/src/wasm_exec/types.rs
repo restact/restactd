@@ -220,14 +220,29 @@ pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
 impl DeployError {
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
-    /// chain, with control characters dropped (the chain can echo uploaded bytes) and cut on a
-    /// character boundary, with an ellipsis, so the whole problem detail (the management lead
-    /// plus `lead`) stays within [`INVALID_COMPONENT_DETAIL_CAP`]. `Component::from_binary` is
-    /// the only caller, and its errors carry byte offsets and names from the upload, never a
-    /// host path (the compiled-component cache reports its own faults separately).
-    pub(crate) fn invalid_component(lead: &str, e: &dyn std::fmt::Display) -> Self {
+    /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
+    /// file) and the engine's own limits (a memory ceiling), but never a host path: the
+    /// compiled-component cache reports its own faults separately. Control characters and the
+    /// line and paragraph separators become a space and runs of whitespace collapse to one;
+    /// invisible formatting characters (bidi controls, zero-width characters, tags) are
+    /// dropped. The result is cut on a character boundary, with an ellipsis, so the whole
+    /// problem detail (the management lead plus `context`) stays within
+    /// [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a `Component::from_binary`
+    /// error) and the verb-world check at deploy.
+    pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
+        let lead = context;
         // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
-        let text: String = format!("{e:#}").chars().filter(|c| !c.is_control()).collect();
+        let mut text = String::new();
+        for c in format!("{e:#}").chars() {
+            if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+                continue;
+            }
+            let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
+            if c == ' ' && text.ends_with(' ') {
+                continue;
+            }
+            text.push(c);
+        }
         let budget = INVALID_COMPONENT_DETAIL_CAP
             .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + lead.chars().count());
         let body = if text.chars().count() > budget {
@@ -676,7 +691,7 @@ mod tests {
     #[test]
     fn invalid_component_detail_cut_inside_a_multibyte_char() {
         for ch in ['\u{20ac}', '\u{65e5}', '\u{1F600}'] {
-            let e: String = std::iter::repeat(ch).take(2000).collect();
+            let e: String = std::iter::repeat_n(ch, 2000).collect();
             let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &e) else {
                 panic!("not InvalidComponent")
             };
