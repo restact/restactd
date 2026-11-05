@@ -26,16 +26,16 @@ use crate::sync::LockExt;
 /// Caps on the idempotency cache and operations table. Both hold attacker-
 /// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
 /// bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past the cap
-/// keeps them best-effort and ephemeral. (On the PostgreSQL backend the bound is
-/// re-established by background prune jobs — ADR-0050.)
+/// keeps them best-effort and ephemeral. (On the PostgreSQL backend a background prune
+/// job drops idempotency keys and settled operations by age, and `op_create` also
+/// bounds each owner's operations as [`MAX_OPERATIONS`] says — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
-/// NOTE — this constant means two different things by backend (ADR-0050):
-/// in-process [`InProcessSharedState`] applies it to the WHOLE operations table
-/// (FIFO-evicting settled ops, refusing once full of in-flight ops); the
-/// PostgreSQL [`PgSharedState`] reuses it as a PER-TENANT in-flight cap (so one
-/// tenant flooding async ops can't starve the cluster, while a background prune
-/// bounds total growth). It also bounds the rows `op_list` returns on PG, keeping
-/// `GET /operations` responses in line with the in-process ≤1024.
+/// The operations bound. In-process [`InProcessSharedState`] applies it to the WHOLE
+/// operations table (evicting the oldest settled entry, refusing once full of in-flight
+/// ones). The PostgreSQL [`PgSharedState`] applies it per owner: `op_create` refuses at
+/// MAX_OPERATIONS in-flight rows and deletes the owner's settled rows beyond the newest
+/// MAX_OPERATIONS, so an owner holds at most twice this on PG and `op_list` returns them
+/// all (ADR-0050).
 pub(crate) const MAX_OPERATIONS: usize = 1024;
 
 /// Result of claiming an Idempotency-Key for single-flight (M4).
@@ -104,8 +104,9 @@ pub(crate) trait SharedState: Send + Sync {
     /// done (if not already done) and returns the post-cancel view; `None` if absent
     /// or not owned.
     fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView>;
-    /// The caller's operations, oldest-first (insertion order).
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)>;
+    /// All of the caller's operations, oldest-first (insertion order), or the store
+    /// error that kept the list from being read in full.
+    fn op_list(&self, owner: &str) -> std::io::Result<Vec<(String, OperationView)>>;
 
     /// The operator clean-reset (ADR-0047): drop the idempotency cache + operations
     /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
@@ -267,13 +268,14 @@ impl SharedState for InProcessSharedState {
         }
     }
 
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
-        self.operations
+    fn op_list(&self, owner: &str) -> std::io::Result<Vec<(String, OperationView)>> {
+        Ok(self
+            .operations
             .lock_safe()
             .entries()
             .filter(|(_, op)| op.owner == owner)
             .map(|(id, op)| (id.clone(), op.view()))
-            .collect()
+            .collect())
     }
 
     fn reset(&self) {
@@ -324,8 +326,8 @@ pub(crate) mod tests {
         let v = s.op_get(&id, "alice").unwrap();
         assert!(v.done && v.result.as_deref() == Some(&b"out"[..]));
         // Listing is owner-scoped.
-        assert_eq!(s.op_list("alice").len(), 1);
-        assert_eq!(s.op_list("bob").len(), 0);
+        assert_eq!(s.op_list("alice").unwrap().len(), 1);
+        assert_eq!(s.op_list("bob").unwrap().len(), 0);
     }
 
     #[test]
