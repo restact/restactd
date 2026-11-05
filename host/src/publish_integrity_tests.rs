@@ -151,7 +151,7 @@ async fn the_gap_frame_carries_the_host_stamp_and_the_missed_count() {
     let exec = exec();
     let st = crate::http_tests::mk_state(exec, None, Default::default());
     let put = Request::builder().method("PUT").uri("/v1/gap311/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
-    assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
     let req = Request::builder().method("GET").uri("/v1/gap311/t").header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
     let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

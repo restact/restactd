@@ -4,7 +4,7 @@
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 200/204
+  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 201 created, 204 replaced
 curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
@@ -87,7 +87,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   `get_blob {path, file, overwrite?, inline?}` saves one, returning
   `{bytes, contentType, etag}`. `file` is relative to the root — an absolute
   path, a `..` segment or a symlink out of it is refused; `get_blob` never
-  overwrites unless `overwrite: true` and never creates directories;
+  overwrites unless `overwrite: true` (which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`; the replaced file is written 0600) and never creates directories;
   `inline: true` returns base64 (at most 64 KiB) instead of writing a file;
   `put_blob` needs `RESTACT_MCP_ALLOW_DATA_WRITES` and refuses a file over
   `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) before sending. It also refuses a

@@ -843,19 +843,52 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
-/// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
-/// the bus and fire the object's guest `onDelete` hook under registrant authority.
-/// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
-/// removed — so a hook bound to the deleted path was itself cascade-removed and
-/// won't fire, while an ancestor/`{id}` hook still resolves and runs.
+/// The prefix of the refusal [`publish_delete_boundary`] returns; the audit tells an event-log refusal apart by it.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
+/// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
+/// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
+/// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
+/// transport cannot record it (PostgreSQL reports seq 0), the delete is refused as a store fault and
+/// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
+/// which is the safe direction. A no-op when events are disabled.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin)
-/// is the object's own attrs the instant before removal, captured under
-/// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
-/// It is carried ONLY in-memory on the published [`crate::events::Event`]
-/// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection
-/// read-gate can evaluate the PRE-DELETE effective policy — never serialized, never
-/// part of the client-visible `{event, object, subject}` payload below.
+/// The boundary is published before the delete completes, so a delete that FAILS after it (the store
+/// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
+/// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
+/// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
+///
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
+/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
+/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+fn publish_delete_boundary(
+    ctx: &ExecCtx,
+    object_path: &str,
+    subject: Option<&str>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+) -> std::result::Result<(), InvokeError> {
+    if !ctx.events_enabled {
+        return Ok(());
+    }
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
+    let stamped = crate::events::with_host_publisher(payload);
+    ctx.event_bus
+        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .map(|_| ())
+        .map_err(|()| {
+            InvokeError::Unavailable(format!(
+                "{EVENT_LOG_REFUSAL} the deletion, so the object was not deleted"
+            ))
+        })
+}
+
+/// React to a successful object DELETE (ADR-0035/0039): fire the object's guest `onDelete` hook under
+/// registrant authority (the bus event was already published by [`publish_delete_boundary`], before the
+/// store delete). Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are removed, so a
+/// hook bound to the deleted path was itself cascade-removed and won't fire, while an ancestor/`{id}` hook
+/// still resolves and runs.
 fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
@@ -865,15 +898,6 @@ fn on_object_delete(
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    if ctx.events_enabled {
-        let stamped = crate::events::with_host_publisher(payload.clone());
-        ctx.event_bus.publish_delete(
-            object_path,
-            "onDelete",
-            &stamped.to_string(),
-            pre_delete_attrs.clone(),
-        );
-    }
     fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
 }
 
@@ -890,10 +914,15 @@ fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
 
 /// Per-`Store` host state.
 struct HostState {
+    /// restact#976: this frame's wall-clock limit, armed by `instantiate_and_call`. A WASI clock
+    /// subscription is cut to it so a guest cannot park inside a host call past its limit.
+    wall: WallGuard,
     // WASI (capability-denied) + memory limiter bookkeeping.
     wasi: WasiCtx,
     table: ResourceTable,
     max_memory: usize,
+    /// Store-wide linear-memory and table totals (the limiter below bounds the SUM, not each one).
+    tally: LimitTally,
     oom: bool,
     // Shared execution context (engine, linker, pre-cache, registry).
     ctx: ExecCtx,
@@ -1813,39 +1842,62 @@ impl WasiView for HostState {
     }
 }
 
-/// Max elements a single guest table may grow to (MOD-D2). Tables live in host
+/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
 /// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
 /// for legitimate verbs (function/element tables rarely exceed thousands).
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+/// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
+///
+/// A component can hold many core instances, each with a memory and tables of its own, so comparing
+/// each against the cap on its own would let one invocation hold N times the verb's `memory_bytes`.
+/// Each frame (a compose callee included) has its own store, so the bound is per frame, like fuel's
+/// per-frame wall; across a compose tree the total is bounded by depth x cap.
+///
+/// The tally only ever grows, and `memory_grow_failed` / `table_grow_failed` are deliberately not
+/// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
+/// delta, a memory growth the engine refuses before asking), so backing out "the last approved grow" would let a guest
+/// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
+/// an approved grow fails only past the guest's own declared maximum.
+#[derive(Default)]
+struct LimitTally {
+    mem: usize,
+    tables: usize,
+}
+
 impl wasmtime::ResourceLimiter for HostState {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if desired > self.max_memory {
+        // Memories never shrink, so `desired >= current`; the initial allocation arrives with
+        // `current == 0`. Saturating so a hostile size cannot wrap the sum.
+        let delta = desired.saturating_sub(current);
+        if self.tally.mem.saturating_add(delta) > self.max_memory {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.mem += delta;
             Ok(true)
         }
     }
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        // MOD-D2: bound table growth too. A table's elements live in host memory
-        // OUTSIDE the linear-memory limiter, so an unconditional `Ok(true)` let a
-        // guest grow a funcref/externref table toward exhaustion (and the on-demand
-        // allocator fallback has no pool cap). Refuse past `MAX_TABLE_ELEMENTS`.
-        if desired > MAX_TABLE_ELEMENTS {
+        // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
+        // linear-memory limiter, so the elements of ALL the store's tables together are held to
+        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        let delta = desired.saturating_sub(current);
+        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.tables += delta;
             Ok(true)
         }
     }
@@ -3476,6 +3528,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     use wasmtime::component::HasSelf;
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+    clamp_monotonic_clock(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3552,9 +3605,12 @@ fn instantiate_and_call(
     pre: &VerbPre,
     state: HostState,
     deadline: u64,
+    tick_ms: u64,
     fuel: u64,
     payload: Vec<u8>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
+    let mut state = state;
+    state.wall.arm(deadline, tick_ms);
     let mut store = Store::new(engine, state);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
@@ -3571,7 +3627,84 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
+    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
+    // deadline and may return before the next epoch check. A success past the limit is a timeout.
+    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
+    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
     (r, store)
+}
+
+/// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
+/// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
+/// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
+/// never produces an unbounded wait.
+#[derive(Default)]
+struct WallGuard {
+    deadline: Option<std::time::Instant>,
+    slack: std::time::Duration,
+    clamped: bool,
+}
+
+impl WallGuard {
+    fn arm(&mut self, ticks: u64, tick_ms: u64) {
+        let tick = std::time::Duration::from_millis(tick_ms.max(1));
+        let wall = tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
+        self.deadline = std::time::Instant::now().checked_add(wall);
+        self.slack = tick;
+    }
+
+    /// The longest a subscription may wait, from now, given the guest asked for `want`.
+    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+        let Some(deadline) = self.deadline else { return want };
+        let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
+        if want > cap {
+            self.clamped = true;
+            cap
+        } else {
+            want
+        }
+    }
+
+    fn expired_in_host_call(&self) -> bool {
+        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+/// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
+/// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
+/// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
+/// another version, this would shadow a stray instance and leave the stock one unclamped; the
+/// `wasi_wall_tests` wat cells import `@0.2.0` and then fail, which is what flags the bump.
+fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::Resource;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::clocks::WasiClocksView as _;
+    use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as _;
+    use wasmtime_wasi::p2::DynPollable;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    inst.func_wrap(
+        "subscribe-duration",
+        |mut c: StoreContextMut<'_, HostState>, (ns,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let ns = u64::try_from(st.wall.clamp(std::time::Duration::from_nanos(ns)).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    inst.func_wrap(
+        "subscribe-instant",
+        |mut c: StoreContextMut<'_, HostState>, (when,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let now = st.clocks().now()?;
+            let want = std::time::Duration::from_nanos(when.saturating_sub(now));
+            let ns = u64::try_from(st.wall.clamp(want).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
 }
 
 /// What a calling frame contributes to a sub-invocation: its effective (attenuated)
@@ -3904,9 +4037,11 @@ fn invoke_core_resolved(
                 None
             };
             let state = HostState {
+                wall: WallGuard::default(),
                 wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
+                tally: LimitTally::default(),
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
@@ -3946,7 +4081,7 @@ fn invoke_core_resolved(
                     return (Err(InvokeError::Timeout), store);
                 }
                 let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
-                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() {
@@ -4151,9 +4286,11 @@ fn invoke_native(
         None
     };
     let state = HostState {
+        wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: dv.limits.memory_bytes,
+        tally: LimitTally::default(),
         oom: false,
         ctx: ctx.clone(),
         pool: pool.clone(),
@@ -4770,26 +4907,27 @@ mod llm_call_site_tests {
     /// tests assert on connection COUNT, never request content (that's
     /// `llm.rs`'s own suite's job). Replies immediately so a mutated
     /// (guard-deleted) run doesn't hang waiting for a response.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct CountingListener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         count: Arc<AtomicUsize>,
-        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for CountingListener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl CountingListener {
         fn start() -> Self {
-            use std::net::ToSocketAddrs as _;
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
                 count_w.fetch_add(1, Ordering::SeqCst);
@@ -4797,7 +4935,7 @@ mod llm_call_site_tests {
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle) }
+            Self { server, count }
         }
 
         fn port(&self) -> u16 {
@@ -4809,14 +4947,27 @@ mod llm_call_site_tests {
         }
     }
 
-    impl Drop for CountingListener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = CountingListener::start();
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
@@ -4923,9 +5074,11 @@ mod llm_call_site_tests {
     /// `llm_calls` counter at zero, the caller-supplied kind/grant.
     fn frame(exec: &Arc<WasmtimeExecutor>, kind: VerbKind, effective_llm: bool) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
@@ -5112,9 +5265,11 @@ mod script_blob_read_tests {
         bound: Option<&str>,
     ) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
