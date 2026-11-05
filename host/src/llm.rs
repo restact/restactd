@@ -1471,7 +1471,7 @@ mod tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        crate::test_support::assert_port_released(addr);
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
