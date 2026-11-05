@@ -566,11 +566,11 @@ pub trait Executor: Send + Sync {
     /// 429 can carry an honest `Retry-After` and detail (ADR-0057).
     fn quota_exceeded(&self, tenant: &str) -> Option<QuotaHit>;
 
-    /// Whether `owner` already owns the deployed-verb cap (`RESTACT_QUOTA_VERBS`) many records, so
-    /// a record CREATED for them is refused. Default false (no cap). Soft: read, not reserved.
-    fn verb_cap_reached(&self, _owner: &str) -> bool {
-        false
-    }
+    /// RESTACT_QUOTA_VERBS: `Err` when a write at `route` would CREATE a stored deployment record for
+    /// `owner` while `owner` already owns the cap many (or the count cannot be read). `Ok` with no
+    /// cap, or when the route already has a stored record. Soft: read, not reserved. Required of
+    /// every executor so a new wrapper cannot silently skip the cap.
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal>;
 
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);

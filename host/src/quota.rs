@@ -56,9 +56,10 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
     parse_window(std::env::var("RESTACT_QUOTA_WINDOW_SECS").ok())
 }
 
-/// Parse a `RESTACT_QUOTA_OBJECTS` value: unset, empty and `off` mean no cap, a whole number is the
-/// cap (`0` is a cap of zero), and anything else is an error naming the variable.
-pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// Parse a per-owner cap value for the variable `var`: unset, empty and `off` mean no cap, a whole
+/// number is the cap (`0` is a cap of zero), and anything else is an error naming `var` and the
+/// counted `unit`.
+fn parse_cap(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     let Some(raw) = raw else { return Ok(None) };
     let v = raw.trim();
     if v.is_empty() || v == "off" {
@@ -71,9 +72,14 @@ pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String>
         }
     }
     Err(format!(
-        "RESTACT_QUOTA_OBJECTS='{}' is not a whole number of objects, `off` or empty; refusing to start",
+        "{var}='{}' is not a whole number of {unit}, `off` or empty; refusing to start",
         crate::egress::escape_field(raw)
     ))
+}
+
+/// Parse a `RESTACT_QUOTA_OBJECTS` value.
+pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_OBJECTS", "objects", raw)
 }
 
 /// The ONE reader of `RESTACT_QUOTA_OBJECTS` for the server: the boot refusal for an unusable value.
@@ -93,23 +99,18 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
     }
 }
 
-/// Parse a `RESTACT_QUOTA_VERBS` value (restact#988): the same rules as [`parse_object_cap`]; the
-/// refusal names `RESTACT_QUOTA_VERBS`.
+/// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
 pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
-    let Some(raw) = raw else { return Ok(None) };
-    let v = raw.trim();
-    if v.is_empty() || v == "off" {
-        return Ok(None);
-    }
-    if v.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(n) = v.parse::<u64>() {
-            return Ok(Some(n));
-        }
-    }
-    Err(format!(
-        "RESTACT_QUOTA_VERBS='{}' is not a whole number of verbs, `off` or empty; refusing to start",
-        crate::egress::escape_field(raw)
-    ))
+    parse_cap("RESTACT_QUOTA_VERBS", "verbs", raw)
+}
+
+/// Why `Executor::verb_creation_gate` refused a creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerbCapRefusal {
+    /// The owner already owns the cap many records.
+    AtCap,
+    /// The count could not be read; the creation is refused with the store-error response.
+    Store(String),
 }
 
 /// The ONE reader of `RESTACT_QUOTA_VERBS` for the server: the boot refusal for an unusable value.

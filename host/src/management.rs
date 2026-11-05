@@ -1197,10 +1197,14 @@ async fn upload_module_inner(
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
         }
-        // RESTACT_QUOTA_VERBS: a CREATE (no registration at this exact route) for an owner already
-        // at the cap is refused before anything is written. A replace is never counted.
-        if exec.verb_registration_at(&verb).is_none() && exec.verb_cap_reached(&opts.policy.owner) {
-            return Err(GateOrDeploy::Invoke(InvokeError::Quota(crate::quota::QuotaHit::verbs())));
+        // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
+        // cap is refused before anything is written. A replace is never counted.
+        match exec.verb_creation_gate(&verb, &opts.policy.owner) {
+            Ok(()) => {}
+            Err(crate::quota::VerbCapRefusal::AtCap) => {
+                return Err(GateOrDeploy::Invoke(InvokeError::Quota(crate::quota::QuotaHit::verbs())));
+            }
+            Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::Deploy(DeployError::Io(d))),
         }
         // Minting a NEW backing object (auto-create) must respect quota too, so an
         // object can't be squatted unbounded even via valid components (review
@@ -1569,15 +1573,19 @@ fn replace_hint(
     }
 }
 
-/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/{code,policy,props}` at a concrete
-/// instance path of a wildcard definition shadow-writes a NEW registration (ADR-0108 D11), owned
-/// by the definition's owner. Refused `429 quota` when that owner is at the cap; a write to an
-/// existing registration is never counted.
+/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/code` or `PUT :verb/policy` at a
+/// concrete instance path of a wildcard definition shadow-writes a NEW record (ADR-0108 D11), owned
+/// by the definition's owner. Refused `429 quota` when that owner is at the cap. Whether the write
+/// creates is decided from the STORED record, never the registry. A write to a stored record is not
+/// counted; a failing count answers the store-error response.
 fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Option<Response> {
-    if state.exec.verb_registration_at(route).is_some() || !state.exec.verb_cap_reached(&policy.owner) {
-        return None;
+    match state.exec.verb_creation_gate(route, &policy.owner) {
+        Ok(()) => None,
+        Err(crate::quota::VerbCapRefusal::AtCap) => {
+            Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
+        }
+        Err(crate::quota::VerbCapRefusal::Store(d)) => Some(store_error_problem("count the owner's verbs", &d, route)),
     }
-    Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1773,9 +1781,6 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
-                return r;
-            }
             // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
             // lending the owner's execution authority to code the owner never
             // saw — a `write`-grantee may not do that even though `write` covers
@@ -1826,6 +1831,10 @@ fn property_op_locked(
             let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
             let media = ct.split(';').next().unwrap_or(ct).trim();
             let is_wasm = media.is_empty() || media == "application/wasm";
+            // RESTACT_QUOTA_VERBS: after every 403 above, so a refused caller sees the authorization answer.
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+                return r;
+            }
             // The over-quota refusal comes before the `If-Match` answer: a replacement the
             // caller is already charged for must not be answerable as a free 412 probe.
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -1973,9 +1982,6 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
-                return r;
-            }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
@@ -1999,6 +2005,9 @@ fn property_op_locked(
                     )
                 }
             };
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+                return r;
+            }
             // A policy write re-validates the stored code or source, so it is metered like a
             // deploy: refused before that work when the tenant is over quota (restact#541).
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -2066,9 +2075,6 @@ fn property_op_locked(
         }
         ("props", &Method::PUT) => {
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
-                return r;
-            }
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
                 return r;
             }
             if let Some(im) = match parse_if_match(headers) {

@@ -4415,27 +4415,29 @@ impl WasmtimeExecutor {
         self.ctx.atomic_invocation = on;
     }
 
-    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restact#988); `None` is no cap.
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
     pub fn set_verb_cap(&mut self, cap: Option<u64>) {
         self.ctx.verb_cap = cap;
     }
 
-    /// Whether `owner` already owns at least the deployed-verb cap many records, so a NEW
-    /// record for them is refused. Always false with no cap. A soft cap: the count is read, not
+    /// Whether a write at `route` would CREATE a stored record for `owner` past the cap
+    /// (`RESTACT_QUOTA_VERBS`). Always `Ok` with no cap. Decided from the stored record, not the
+    /// registry (which holds natives and can lag on PostgreSQL). A soft cap: the count is read, not
     /// reserved, so concurrent creates by one owner can overshoot by their own number. A store
-    /// error fails closed.
-    pub fn verb_cap_reached(&self, owner: &str) -> bool {
-        let Some(cap) = self.ctx.verb_cap else { return false };
-        match self.store.deployments_where(&|_| true) {
-            Ok(all) => all.iter().filter(|r| r.owner == owner).count() as u64 >= cap,
-            Err(e) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_MGMT,
-                    "warning: verb count unreadable ({e}); refusing the creation"
-                );
-                true
-            }
+    /// error is reported, never read as "under the cap".
+    pub fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        use crate::quota::VerbCapRefusal as R;
+        let Some(cap) = self.ctx.verb_cap else { return Ok(()) };
+        match self.store.deployment(&crate::registry::canonical_route(route)) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(R::Store(e.to_string())),
         }
+        let all = self.store.deployments_where(&|_| true).map_err(|e| R::Store(e.to_string()))?;
+        if all.iter().filter(|r| r.owner == owner).count() as u64 >= cap {
+            return Err(R::AtCap);
+        }
+        Ok(())
     }
 
     /// Override prefix-policy inheritance (ADR-0062). Production derives it from
