@@ -114,7 +114,7 @@ wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
-    // through a typed host error. This import, and only it, is trappable.
+    // through a typed host error.
     // restact#999: `get-bytes`/`get-bytes-at` return an option, which cannot carry a store fault;
     // a fault traps the guest through a typed host error rather than reading as "no value".
     imports: {
@@ -123,6 +123,7 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-bytes-at": trappable,
         // restact#1011: the same for the JSON reads that touch a record other than the
         // snapshot: a store fault is an unavailable trap, never "no value" / an empty shape.
+        "rest-act:plugin/object.get": trappable,
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
@@ -2143,15 +2144,15 @@ impl HostState {
 }
 
 impl HostState {
-    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+    fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
         // restact#451: resolve (and remember, a miss included) an inherited member the
         // snapshot did not seed, so repeated gets agree and do not re-walk.
         {
-            let d = self.data.as_mut()?;
+            let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
@@ -2163,8 +2164,8 @@ impl HostState {
                 }
             }
         }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        self.ctx.buffered_prop_read_checked(
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
@@ -2499,7 +2500,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -2654,7 +2655,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -2762,8 +2763,9 @@ impl rest_act::plugin::object::Host for HostState {
         Some(p.clone())
     }
 
-    fn get(&mut self, name: String) -> Option<PropertyValue> {
-        self.get_value(name).map(|v| value_out(&v))
+    fn get(&mut self, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let v = self.get_value(name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(v.map(|v| value_out(&v)))
     }
 
     fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {

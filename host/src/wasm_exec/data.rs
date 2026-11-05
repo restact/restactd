@@ -75,7 +75,7 @@ impl WasmtimeExecutor {
     /// `ExecCtx::object_paths` core through this thin wrapper.
     #[cfg(test)]
     pub fn object_paths(&self) -> Vec<String> {
-        self.ctx.object_paths()
+        self.ctx.object_paths_checked().unwrap_or_default()
     }
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
@@ -1613,16 +1613,18 @@ impl ExecCtx {
     /// store returns raw keys (concrete paths AND internal `@shared/<def>` keys);
     /// the `@`-namespace keys are filtered out (ADR-0028). Read-ACL filtering is
     /// applied per object by the caller.
-    pub(crate) fn object_paths(&self) -> Vec<String> {
+    ///
+    /// `Err` is a store fault listing the objects (`Unavailable`), never an empty list.
+    pub(crate) fn object_paths_checked(&self) -> std::result::Result<Vec<String>, InvokeError> {
         let mut paths: Vec<String> = self
             .store
             .list_objects()
-            .unwrap_or_default()
+            .map_err(|e| store_fault("", "read", &e))?
             .into_iter()
             .filter(|p| is_addressable_object_path(p))
             .collect();
         paths.sort();
-        paths
+        Ok(paths)
     }
 
     /// Merge `incoming` into a bare object's instance-scoped data, honoring each
@@ -2401,7 +2403,7 @@ impl ExecCtx {
         // truncated result is acceptable (shape is advisory enumeration).
         let mut children: Vec<String> = Vec::new();
         for p in self
-            .object_paths()
+            .object_paths_checked()?
             .into_iter()
             .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
             // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
@@ -2600,8 +2602,11 @@ impl ExecCtx {
     /// uses the OBJECT's `$owner`, and each property's ACL is resolved REGISTRY-WIDE
     /// (so a key another verb declared on this object is honored), against that
     /// declaration's owner — never the single invoking verb's props/owner.
+    ///
+    /// `Err` is a store fault reading a foreign verb's `@shared/<def>` record (`Unavailable`),
+    /// never "no value".
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn buffered_prop_read(
+    pub(crate) fn buffered_prop_read_checked(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
@@ -2611,19 +2616,19 @@ impl ExecCtx {
         principal: &Principal,
         name: &str,
         pending_create: bool,
-    ) -> Option<serde_json::Value> {
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if is_reserved_property(name)
             || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
         {
-            return None;
+            return Ok(None);
         }
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
         observe_read(object_path);
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
         if !self.object_read_allowed(object_path, instance_attrs, principal) {
-            return None;
+            return Ok(None);
         }
-        match self.registry.resolve_property(object_path, name) {
+        Ok(match self.registry.resolve_property(object_path, name) {
             Some((p, decl_owner, p_def_path)) => {
                 // F1: `owner` in an instance-scope ACL is the bound object's `$owner`;
                 // shared state belongs to its declaration, so keeps the declaring owner.
@@ -2642,15 +2647,11 @@ impl ExecCtx {
                         .acl
                         .allows_read_ctx(principal, &decl_owner, Some(instance_attrs))
                     {
-                        return None;
+                        return Ok(None);
                     }
-                    return self
-                        .store
-                        .get_attrs(&format!("@shared/{p_def_path}"))
-                        .ok()?
-                        .get(name)
-                        .cloned()
-                        .or_else(|| p.default.clone());
+                    let key = format!("@shared/{p_def_path}");
+                    let shared = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
+                    return Ok(shared.get(name).cloned().or_else(|| p.default.clone()));
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACL,
                 // scope routing, and declared-default fallback are the same decision
@@ -2665,7 +2666,7 @@ impl ExecCtx {
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
-                        return Some(v);
+                        return Ok(Some(v));
                     }
                 }
                 let single = std::iter::once((name.to_string(), p)).collect();
@@ -2681,7 +2682,29 @@ impl ExecCtx {
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (The object `$policy.read` gate above already ran.)
             None => instance_attrs.get(name).cloned(),
-        }
+        })
+    }
+
+    /// [`buffered_prop_read_checked`](Self::buffered_prop_read_checked) read as lossy: a store
+    /// fault is no value. Test fixtures only.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn buffered_prop_read(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        shared_attrs: &crate::store::Attrs,
+        inherited: &BTreeMap<String, (String, serde_json::Value)>,
+        def_path: &str,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+    ) -> Option<serde_json::Value> {
+        self.buffered_prop_read_checked(
+            object_path, instance_attrs, shared_attrs, inherited, def_path, principal, name, pending_create,
+        )
+        .ok()
+        .flatten()
     }
 
     /// `final` (write-once) for an instance-scoped member is decided against the
@@ -3449,13 +3472,13 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(false);
         }
-        if self.object_read_allowed(path, &attrs, principal) {
-            return Ok(true);
-        }
-        if matches!(self.effective_object_policy(path, &attrs).source, PolicySource::Unresolvable) {
+        // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
+        // error cannot read as a denial.
+        let eff = self.effective_object_policy(path, &attrs);
+        if matches!(eff.source, PolicySource::Unresolvable) {
             return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
         }
-        Ok(false)
+        Ok(eff.allows_read(principal))
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read

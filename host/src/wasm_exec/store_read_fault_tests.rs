@@ -276,8 +276,8 @@ pub(crate) fn snapshot_exec_on(
     ];
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
         ran2.fetch_add(1, Ordering::SeqCst);
-        let t = ctx.get("title").unwrap_or_else(|| "<none>".into());
-        let c = ctx.get("cnt").unwrap_or_else(|| "<none>".into());
+        let t = ctx.get("title")?.unwrap_or_else(|| "<none>".into());
+        let c = ctx.get("cnt")?.unwrap_or_else(|| "<none>".into());
         Ok(format!("{t}|{c}").into_bytes())
     });
     exec.register_native_verb(&format!("{family}/{{id}}:run"), spec, handler);
@@ -545,7 +545,7 @@ fn foreign_shared_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
     a.granted_data = true;
     a.data_properties = vec![prop("title", PropScope::Instance)];
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
-        let c = ctx.get("cnt").unwrap_or_else(|| "<none>".into());
+        let c = ctx.get("cnt")?.unwrap_or_else(|| "<none>".into());
         Ok(format!("cnt={c}").into_bytes())
     });
     exec.register_native_verb("bg/{id}:run", a, handler);

@@ -51,8 +51,9 @@ impl NativeCtx {
 
     /// Read a declared property of the bound object `this` (`object.get`). A non-string value
     /// reads as its canonical JSON text; use [`Self::get_value`] for the typed value.
-    pub fn get(&mut self, name: &str) -> Option<String> {
-        self.get_value(name).map(|v| crate::store::value_text(&v))
+    /// A store fault is `unavailable`, never `None`.
+    pub fn get(&mut self, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value(name)?.map(|v| crate::store::value_text(&v)))
     }
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
@@ -69,8 +70,8 @@ impl NativeCtx {
     }
 
     /// [`Self::get`] with the stored JSON type (ADR-0136): a string is `Value::String`.
-    pub fn get_value(&mut self, name: &str) -> Option<serde_json::Value> {
-        self.inner.get_value(name.to_string())
+    pub fn get_value(&mut self, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner.get_value(name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {

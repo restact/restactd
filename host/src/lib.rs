@@ -1137,7 +1137,7 @@ fn configure_host() -> HostBuilder {
         // write performed in an isolation worker persists to the SHARED store (the
         // parent's GET reads it back).
         let bump: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
-            let n: u64 = ctx.get("count").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let n: u64 = ctx.get("count")?.and_then(|s| s.parse().ok()).unwrap_or(0);
             ctx.set("count", &(n + 1).to_string())?;
             Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
         });
