@@ -67,16 +67,21 @@ impl ClosedPort {
 /// (restact#1093): the lib tests run in one process, so another test's bound-but-unlistened
 /// socket (a [`ClosedPort`], or a connect's ephemeral source port) may hold a freed port, and
 /// the rebind then fails with AddrInUse though nothing listens. So a successful bind or a refused
-/// connect both count as released; anything else is retried until `within` runs out.
+/// connect both count as released. The connect probe runs at most once: if it is accepted,
+/// something listens there and retrying can't change that, while each further probe could use up
+/// another test's one-shot listener that took the port (restact#1033). Only a bind is retried.
 pub(crate) fn port_released(addr: SocketAddr, within: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + within;
+    let mut probed = false;
     loop {
         match std::net::TcpListener::bind(addr) {
             Ok(_) => return true,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                let probe = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200));
-                if probe.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
-                    return true;
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !probed => {
+                probed = true;
+                match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+                    Ok(_) => return false,
+                    Err(_) => {}
                 }
             }
             Err(_) => {}
