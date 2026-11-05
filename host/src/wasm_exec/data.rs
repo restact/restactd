@@ -9001,6 +9001,58 @@ mod tests {
         }
     }
 
+    /// The commit reload fails AFTER the snapshot read succeeded (the object turns unreadable in
+    /// between). Returns the `(target, message)` of every event the commit logged.
+    fn commit_reload_fault_events(atomic: bool, shared: bool) -> Vec<(String, String)> {
+        use crate::fault_store_tests::FaultStore;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        exec.set_atomic_invocation(atomic);
+        let scope = if shared { PropScope::Shared } else { PropScope::Instance };
+        let dv = verb_owned_by("alice", acl_pdef("pub", scope, Subject::Public, Subject::Public));
+        let (path, def) = ("things/f\nx", "defs/{id}");
+        let mut d = super::load_object_snapshot(&exec.ctx, path, def, &dv, &alice());
+        if shared {
+            d.shared_attrs.insert("pub".into(), "x".into());
+            d.wrote_shared.insert("pub".into());
+        } else {
+            d.instance_attrs.insert("pub".into(), "x".into());
+            d.wrote_instance.insert("pub".into());
+        }
+        // `atomic` takes the stripe locks in `persist_atomic` and reads each key once.
+        store.fail_get_attrs_nth(if shared { "@shared/defs/{id}" } else { path }, 1);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let sub = tracing_subscriber::registry().with(layer.clone());
+        tracing::subscriber::with_default(sub, || {
+            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice());
+        });
+        assert_eq!(store.injected(), 1, "the commit reload fault must fire");
+        layer
+            .events()
+            .into_iter()
+            .map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Log hygiene for the commit-path reload faults: a bound instance path is caller- or
+    /// guest-chosen and rides `restact.guest.wasm`; the deployed `@shared/{def}` key rides
+    /// `restact.wasm`. Each fault logs one record.
+    #[test]
+    fn commit_reload_fault_targets_follow_who_chose_the_key() {
+        use crate::telemetry::facade::{TARGET_GUEST_WASM, TARGET_WASM};
+        for atomic in [false, true] {
+            let ev = commit_reload_fault_events(atomic, false);
+            assert_eq!(ev.len(), 1, "atomic={atomic} instance: one record: {ev:?}");
+            assert_eq!(ev[0].0, TARGET_GUEST_WASM, "atomic={atomic} instance: {ev:?}");
+            assert!(ev[0].1.contains("things/f\\x0ax"), "atomic={atomic}: path escaped: {ev:?}");
+            let ev = commit_reload_fault_events(atomic, true);
+            assert_eq!(ev.len(), 1, "atomic={atomic} shared: one record: {ev:?}");
+            let want = if atomic { TARGET_GUEST_WASM } else { TARGET_WASM };
+            assert_eq!(ev[0].0, want, "atomic={atomic} shared: {ev:?}");
+        }
+    }
+
     fn io_err(msg: &str) -> std::io::Error {
         std::io::Error::other(msg.to_string())
     }

@@ -979,12 +979,12 @@ fn sec_p1_persist_skipped_reload_failed_is_one_escaped_record() {
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
     assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
-        "warning: object-data persist skipped for 'things/x",
+        "object store read failed for 'things/x",
     ));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: object-data persist skipped for '{FORGED_PATH_ESC}' (reload failed: expected value at line 1 column 1)"
+            "object store read failed for '{FORGED_PATH_ESC}': expected value at line 1 column 1"
         ),
         true,
     );
@@ -997,7 +997,7 @@ fn sec_p1_persist_skipped_ordinary_path_byte_identical() {
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
     assert_unavailable(host.post("things/plain:touch", ""));
-    let expected = "warning: object-data persist skipped for 'things/plain' (reload failed: expected value at line 1 column 1)";
+    let expected = "object store read failed for 'things/plain': expected value at line 1 column 1";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         has_line(&stderr, expected),
@@ -1018,12 +1018,12 @@ fn sec_p1_atomic_commit_discarded_is_one_escaped_record() {
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
     assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/x",
+        "object store read failed for 'things/x",
     ));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: atomic-invocation commit DISCARDED (reload of '{FORGED_PATH_ESC}' failed: expected value at line 1 column 1)"
+            "object store read failed for '{FORGED_PATH_ESC}': expected value at line 1 column 1"
         ),
         true,
     );
@@ -1040,7 +1040,7 @@ fn sec_p1_atomic_commit_discarded_ordinary_path_byte_identical() {
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
     assert_unavailable(host.post("things/plain:touch", ""));
     let expected =
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/plain' failed: expected value at line 1 column 1)";
+        "object store read failed for 'things/plain': expected value at line 1 column 1";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         has_line(&stderr, expected),
@@ -2816,12 +2816,10 @@ fn verb_write_reload_failed(content: &[u8], sentinel: &str, atomic: bool, json: 
         !body.contains(sentinel),
         "the HTTP body never carries the stored value: {body}"
     );
-    let prefix = if atomic {
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/f2' failed: "
-    } else {
-        "warning: object-data persist skipped for 'things/f2' (reload failed: "
-    };
-    let stderr = host.stderr_when(|s| s.contains("reload"));
+    // The unreadable bound instance fails the invocation closed at the snapshot load, so
+    // the store-fault record is the line that carries the path.
+    let prefix = "object store read failed for 'things/f2': ";
+    let stderr = host.stderr_when(|s| s.contains("read failed"));
     assert_absent_with_presence(&stderr, sentinel, prefix, json);
 }
 
