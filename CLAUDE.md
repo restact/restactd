@@ -135,6 +135,9 @@ tabulated in [`docs/configuration.md`](docs/configuration.md); read it by headin
 `RESTACT_MCP_*` variables are in [`cli/docs/mcp/README.md`](cli/docs/mcp/README.md). The postures
 below are the ones a session can break by not knowing them:
 
+- **Delegated-aud posture.** A verified token whose `aud` names `restact-delegated` is never an ordinary
+  bearer. HS256 refuses it `401` unless delegation is live and the host recognises it; an OIDC token naming it
+  is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
