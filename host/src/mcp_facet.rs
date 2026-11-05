@@ -211,35 +211,33 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// Convert a host HTTP response into an MCP tool result (D6.3: host refusals
 /// surface as tool errors carrying the `problem+json` machinery's own
 /// information, never fabricated success or silent empties) — the ONE
-/// conversion used for every tool (`invoke_verb`'s `invoke_op`/`invoke_action`
-/// response, `list_objects_op`'s, `data_plane_op`'s, and an `authenticate_request`
-/// failure alike), so they can never drift from each other.
+/// conversion used for every tool, so they can never drift from each other.
 ///
-/// Structured content follows the negotiated revision (MCP parity rule): `2026-07-28` admits any
-/// JSON value there, `2025-06-18` and `2025-11-25` only an object. A successful body that parses
-/// as strict JSON (no repeated keys) and that the revision admits is `structuredContent` plus one
-/// text block holding the body as the HTTP response carried it (a UTF-8 body unchanged; invalid
-/// UTF-8 bytes become U+FFFD); every other success body is that text alone, never re-serialized.
-/// A failure whose body is a JSON object is a structured tool error (the Problem Details object);
+/// A success body is returned exactly as the verb produced it, classified by its `Content-Type`.
+/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name
+/// (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
+/// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
+/// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
+/// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
+/// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
+/// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
 /// any other failure body is a text error.
 async fn response_to_tool_result(
     resp: axum::response::Response,
     version: Option<&ProtocolVersion>,
+    uri: &str,
 ) -> CallToolResult {
     let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
     if status.is_success() {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        return match crate::strict_json::from_slice(&bytes) {
-            Ok(v) if v.is_object() || admits_any_structured(version) => {
-                let mut result = CallToolResult::structured(v);
-                result.content = vec![ContentBlock::text(text)];
-                result
-            }
-            _ => CallToolResult::success(vec![ContentBlock::text(text)]),
-        };
+        return success_result(&bytes, content_type.as_deref(), version, uri);
     }
     match serde_json::from_slice::<Value>(&bytes).ok() {
         Some(v) if v.is_object() => CallToolResult::structured_error(v),
@@ -248,6 +246,57 @@ async fn response_to_tool_result(
             String::from_utf8_lossy(&bytes)
         ))]),
     }
+}
+
+fn success_result(bytes: &[u8], content_type: Option<&str>, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
+    use base64::Engine as _;
+    let essence = content_type
+        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let is_json = essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let textual = match essence.as_deref() {
+        None => true,
+        Some(e) => {
+            e.starts_with("text/")
+                || is_json
+                || e == "application/xml"
+                || e.ends_with("+xml")
+                || matches!(e, "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded")
+        }
+    };
+    if textual {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            // Repeated keys only: the NUL refusal protects storage, and output is not stored.
+            if is_json {
+                if let Ok(v) = crate::strict_json::from_slice_allow_nul(bytes) {
+                    if v.is_object() || admits_any_structured(version) {
+                        let mut result = CallToolResult::structured(v);
+                        result.content = vec![ContentBlock::text(text)];
+                        return result;
+                    }
+                }
+            }
+            return CallToolResult::success(vec![ContentBlock::text(text)]);
+        }
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mime = essence.as_deref().unwrap_or("application/octet-stream");
+    let block = if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
+        ContentBlock::image(data, mime)
+    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
+        ContentBlock::audio(data, mime)
+    } else {
+        // The resource keeps the response's own Content-Type, parameters included.
+        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
+        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
+    };
+    CallToolResult::success(vec![block])
+}
+
+/// `http://<Host of the /mcp request>`, the origin of the URL a tool's equivalent HTTP request has.
+fn request_origin(headers: &axum::http::HeaderMap) -> String {
+    let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    format!("http://{host}")
 }
 
 /// Whether the negotiated revision admits a non-object JSON value as `structuredContent`
@@ -478,14 +527,14 @@ impl RestactMcpServer {
         .await
         {
             Ok(p) => p,
-            Err(resp) => return Ok(response_to_tool_result(resp, version.as_ref()).await),
+            Err(resp) => return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await),
         };
 
         // ADR-0109 D7: the remote MCP facet is refused under delegation, for
         // every tool, whatever the grant (the consumer's agents use the
         // `restact mcp` bridge over HTTP instead).
         if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
-            return Ok(response_to_tool_result(resp, version.as_ref()).await);
+            return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await);
         }
 
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
@@ -512,10 +561,13 @@ impl RestactMcpServer {
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
-            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg, version.as_ref()).await,
+            INVOKE_VERB_TOOL => {
+                let origin = request_origin(&headers);
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin).await
+            }
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref()).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref()).await),
+            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -530,6 +582,7 @@ impl RestactMcpServer {
         headers: axum::http::HeaderMap,
         deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
+        origin: &str,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -597,7 +650,7 @@ impl RestactMcpServer {
         } else {
             invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
         };
-        Ok(response_to_tool_result(resp, version).await)
+        Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{route}")).await)
     }
 
     fn list_verbs(&self, principal: &Principal) -> CallToolResult {
@@ -613,7 +666,7 @@ impl RestactMcpServer {
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
-    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>) -> CallToolResult {
+    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
         let prefix = args
             .get("prefix")
             .and_then(Value::as_str)
@@ -642,7 +695,7 @@ impl RestactMcpServer {
             None,
             (!head.is_empty()).then_some(head),
         );
-        let result = response_to_tool_result(resp, version).await;
+        let result = response_to_tool_result(resp, version, &format!("{origin}/v1")).await;
         if tail.is_empty() {
             result
         } else {
@@ -650,7 +703,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -670,7 +723,7 @@ impl RestactMcpServer {
             false,
             crate::ancestry_guard::CreateOrigin::REQUEST,
         );
-        response_to_tool_result(resp, version).await
+        response_to_tool_result(resp, version, &format!("{origin}/v1/{}", path.trim_start_matches('/'))).await
     }
 }
 
@@ -956,7 +1009,10 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let handler: NativeHandler =
-            Arc::new(|_ctx| Ok(serde_json::to_vec(&json!({"ok": true})).unwrap()));
+            Arc::new(|ctx| {
+                ctx.set_content_type("application/json");
+                Ok(serde_json::to_vec(&json!({"ok": true})).unwrap())
+            });
         exec.register_native_verb(route, NativeVerbSpec::new(kind, policy), handler);
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
@@ -1057,7 +1113,10 @@ mod tests {
     fn state_with_raw_body(route: &str, body: &'static str) -> Arc<AppState> {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
-        let handler: NativeHandler = Arc::new(move |_ctx| Ok(body.as_bytes().to_vec()));
+        let handler: NativeHandler = Arc::new(move |ctx| {
+            ctx.set_content_type("application/json");
+            Ok(body.as_bytes().to_vec())
+        });
         exec.register_native_verb(
             route,
             NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
