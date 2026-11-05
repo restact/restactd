@@ -559,7 +559,9 @@ impl Store for PgStore {
             .await
             .map_err(to_io)?;
             let mut conn = pool.acquire().await.map_err(to_io)?;
-            reclaim_unheld_blobs(&mut conn, shas).await.map_err(to_io)
+            let freed = reclaim_unheld_blobs(&mut conn, shas).await.map_err(to_io)?;
+            crate::telemetry::facade::record_blob_reclaimed("pg", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
+            Ok(freed)
         })
     }
 

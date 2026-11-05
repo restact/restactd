@@ -194,9 +194,16 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
   read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
   check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
-  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  with the escaped path, never sent. A read that loses the race with an overwrite of the same object
+  (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
+  after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
+  verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
+- Bytes are deleted once no object references them (see [Binary values and
+  reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
+  reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers
+  `503` (`unavailable`, "the object store could not be written: the binary value was reclaimed before it committed; retry") and commits nothing.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)

@@ -565,12 +565,17 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         .await
     {
         Ok(shas) => {
-            if let Err(e) = store::reclaim_unheld_blobs(conn, shas).await {
-                tracing::warn!(
+            match store::reclaim_unheld_blobs(conn, shas).await {
+                Ok(freed) => crate::telemetry::facade::record_blob_reclaimed(
+                    "pg",
+                    crate::telemetry::facade::BlobReclaimPath::PinExpiry,
+                    &freed,
+                ),
+                Err(e) => tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE_PG,
                     "{} reclaim_failed err={e}",
                     crate::telemetry::facade::LOG_PG_PRUNE
-                );
+                ),
             }
         }
         Err(e) => tracing::warn!(

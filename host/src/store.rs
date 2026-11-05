@@ -1359,6 +1359,11 @@ impl std::fmt::Display for BlobGoneFault {
 impl std::error::Error for BlobGoneFault {}
 
 pub(crate) fn blob_gone_error(sha256: &str) -> io::Error {
+    // Rule C: a pin expired, or a node that does not pin raced a reclaim (ADR-0151). Rare; the caller answers 503.
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        "warning: a write named blob {sha256}, whose bytes are not stored, and was refused"
+    );
     io::Error::new(io::ErrorKind::NotFound, BlobGoneFault(format!("blob {sha256} is not stored")))
 }
 
@@ -2231,6 +2236,7 @@ impl MemStore {
             m.refs -= n;
             self.reclaim_locked(meta, sha, &mut freed);
         }
+        crate::telemetry::facade::record_blob_reclaimed("mem", crate::telemetry::facade::BlobReclaimPath::Overwrite, &freed);
     }
 
     /// Rule C: every blob a row gains must have its bytes. The caller holds `blob_meta`.
@@ -2318,6 +2324,7 @@ impl Store for MemStore {
             }
             self.reclaim_locked(&mut meta, &sha, &mut freed);
         }
+        crate::telemetry::facade::record_blob_reclaimed("mem", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
         Ok(freed)
     }
     fn recount_blob_refs(&self) -> io::Result<()> {
@@ -3414,6 +3421,7 @@ impl FsStore {
                 self.reclaim_locked(sha, &meta, &mut freed)?;
             }
         }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Checkpoint, &freed);
         Ok(freed)
     }
 
@@ -3478,6 +3486,7 @@ impl FsStore {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot drop a reference to blob {sha}: {e}");
             }
         }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Overwrite, &freed);
         freed
     }
 
@@ -3753,6 +3762,7 @@ impl Store for FsStore {
                 first_err.get_or_insert(e);
             }
         }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
         match first_err {
             Some(e) => Err(e),
             None => Ok(freed),
@@ -3779,6 +3789,7 @@ impl Store for FsStore {
             let meta = self.read_meta(sha)?.unwrap_or_default();
             self.reclaim_locked(sha, &meta, &mut freed)?;
         }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Boot, &freed);
         Ok(freed)
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
