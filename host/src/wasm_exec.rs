@@ -4402,7 +4402,10 @@ impl WasmtimeExecutor {
         match self.store.deployments_where(&|_| true) {
             Ok(all) => all.iter().filter(|r| r.owner == owner).count() as u64 >= cap,
             Err(e) => {
-                eprintln!("warning: verb count unreadable ({e}); refusing the creation");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_MGMT,
+                    "warning: verb count unreadable ({e}); refusing the creation"
+                );
                 true
             }
         }
