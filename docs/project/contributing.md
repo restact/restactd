@@ -58,6 +58,16 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
 - The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
 
+## Comments
+
+A comment says why the code can't show, in as few lines as it takes, usually one or two. When an ADR holds the reasoning, link it instead of retelling it.
+
+- No history. Leave out "previously", "no longer", "before this change" and the like; the comment describes the code as it is, and git has the rest.
+- No internal labels. Stage, tranche, round and review-finding tags (`C.7a`, `fix round 1`, `SEC-H1`) mean nothing to the next reader.
+- Keep the reason a security check exists, shortened to a line. Never delete it.
+- A manifest gets one comment line per dependency, and only when the dependency's presence or pin needs explaining.
+- Items that are part of a public API carry documentation comments that follow the same rules.
+
 ## Secrets
 
 A pre-commit hook runs [gitleaks](https://github.com/gitleaks/gitleaks) over staged changes. Enable it once per clone with `make bootstrap` or `git config core.hooksPath .githooks`. CI also scans the full history (`make secrets-scan`). If the hook flags a real secret, unstage it and rotate it. If it flags a false positive, mark the line with `gitleaks:allow` and say why in the pull request.

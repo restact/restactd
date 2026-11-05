@@ -41,6 +41,10 @@ make tests pass.
 - **Never implement production code**, even trivially. If making a test pass requires a one-line
   production change, note it in your report for the implementer instead — this is the structural
   TDD boundary the orchestrator relies on.
+- **Comments say why, briefly.** A comment states what the code can't show, in a line or two, and links the ADR
+  when one holds the reasoning. No history ("previously", "before this change"), no stage, round or
+  review-finding labels (`C.7a`, `fix round 1`, `SEC-H1`), and one line per dependency in a manifest. Keep the why of a
+  security check, shortened. See CONTRIBUTING.md "Comments".
 
 ## Definition of done
 
