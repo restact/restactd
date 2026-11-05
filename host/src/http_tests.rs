@@ -9666,10 +9666,11 @@ async fn wasm_proposal_surface_is_pinned() {
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
         ),
-        // Three of these four are off only because wasmtime's defaults leave them off, not
-        // because lifecycle.rs pins them (ADR-0082); cm-async-stackful is the exception, see
-        // below. A shared global is the shared-everything-threads surface; it must not be
-        // accepted by a future default flip or dependency bump.
+        // The rows below are off only because wasmtime's defaults leave them off, not because
+        // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
+        // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
+        // shared-everything-threads surface; it must not be accepted by a future default flip or
+        // dependency bump.
         (
             "shared-everything-threads",
             "(core module (global (shared i32) (i32.const 0)))",
