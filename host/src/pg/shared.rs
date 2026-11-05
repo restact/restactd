@@ -297,7 +297,7 @@ impl SharedState for PgSharedState {
         })
     }
 
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
+    fn op_list(&self, owner: &str) -> io::Result<Vec<(String, OperationView)>> {
         let pool = self.backend.pool();
         let owner_s = owner.to_string();
         let r: io::Result<Vec<(String, OperationView)>> = self.backend.block(async move {
@@ -320,13 +320,13 @@ impl SharedState for PgSharedState {
                 .map(|(id, done, result, error)| (id, OperationView { done, result, error }))
                 .collect())
         });
-        r.unwrap_or_else(|e| {
+        Ok(r.unwrap_or_else(|e| {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "warning: async-op list failed: {e}"
             );
             Vec::new()
-        })
+        }))
     }
 
     fn reset(&self) {
@@ -518,6 +518,8 @@ impl QuotaStore for PgQuotaStore {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// #1025: a cancelled running operation's `error` on PostgreSQL is the same full
     /// problem value the in-memory backend stores. Needs `RESTACT_DATABASE_URL`
     /// (skips without it unless `RESTACT_TEST_REQUIRE_PG` is set).
@@ -537,5 +539,140 @@ mod tests {
             crate::pg::connect(&url).expect("connect postgres")
         };
         crate::shared_state::tests::assert_cancelled_error_shape(pg.shared.as_ref());
+    }
+
+    /// The scratch connection the `op_list` tests drive directly: a `PgSharedState` over its
+    /// own backend (migrated, no prune loop), so a test can also reach the pool.
+    fn op_backend(url: &str) -> Arc<PgBackend> {
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        PgBackend::connect(url).expect("connect postgres")
+    }
+
+    fn op_url(what: &str) -> Option<String> {
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+        if url.is_none() {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+        }
+        url
+    }
+
+    fn new_op(s: &PgSharedState, owner: &str) -> String {
+        match s.op_create(owner) {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("op_create({owner}) saturated"),
+        }
+    }
+
+    /// #1097: a store failure while listing is an `Err` (the handler answers 503), not an
+    /// empty list that reads as "the caller has no operations".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_store_error_is_err() {
+        let Some(url) = op_url("pg_op_list_store_error_is_err") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let owner = format!("oplist-err-{}", random_op_suffix());
+        let _ = new_op(&s, &owner);
+        assert_eq!(s.op_list(&owner).expect("a healthy store lists").len(), 1);
+
+        let pool = backend.pool();
+        backend
+            .block(async move {
+                pool.close().await;
+                Ok(())
+            })
+            .expect("close the pool");
+        assert!(s.op_list(&owner).is_err(), "a closed pool must surface as Err, not an empty list");
+    }
+
+    /// #1097: one owner's retained operations are bounded at `MAX_OPERATIONS` settled, the
+    /// way the in-process table is: the newest survive, an in-flight operation is never
+    /// evicted, an evicted id answers `None`, and another owner is untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_keeps_the_newest_and_evicts_only_settled() {
+        let Some(url) = op_url("pg_op_list_keeps_the_newest_and_evicts_only_settled") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let tag = random_op_suffix();
+        let owner = format!("oplist-bound-{tag}");
+        let other = format!("oplist-other-{tag}");
+
+        // `created_at` has one-second resolution and ids tie-break lexically, so pin each
+        // row's age explicitly: row i is i seconds newer than row 0, all in the past.
+        let base = crate::store::now_unix() as i64 - 100_000;
+        let age = |id: &str, i: usize| {
+            let pool = backend.pool();
+            let id = id.to_string();
+            backend
+                .block(async move {
+                    sqlx::query("UPDATE operations SET created_at = $2 WHERE id = $1")
+                        .bind(&id)
+                        .bind(base + i as i64)
+                        .execute(&pool)
+                        .await
+                        .map_err(to_io)?;
+                    Ok(())
+                })
+                .expect("pin created_at");
+        };
+
+        // The other owner: one settled, one in-flight.
+        let other_done = new_op(&s, &other);
+        s.op_settle(&other_done, Ok(b"theirs".to_vec()));
+        let other_live = new_op(&s, &other);
+
+        // MAX_OPERATIONS operations; the 3 oldest stay in flight, the rest settle.
+        const IN_FLIGHT_OLDEST: usize = 3;
+        const EXTRA: usize = 10;
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..MAX_OPERATIONS {
+            let id = new_op(&s, &owner);
+            age(&id, i);
+            if i >= IN_FLIGHT_OLDEST {
+                s.op_settle(&id, Ok(format!("r{i}").into_bytes()));
+            }
+            ids.push(id);
+        }
+        // EXTRA more: each settles except the last, which stays the newest in-flight row.
+        for j in 0..EXTRA {
+            let i = MAX_OPERATIONS + j;
+            let id = new_op(&s, &owner);
+            age(&id, i);
+            if j + 1 < EXTRA {
+                s.op_settle(&id, Ok(format!("r{i}").into_bytes()));
+            }
+            ids.push(id);
+        }
+        let newest = ids.last().unwrap().clone();
+
+        let listed = s.op_list(&owner).expect("list");
+        let listed_ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+        let settled = listed.iter().filter(|(_, v)| v.done).count();
+        assert!(settled <= MAX_OPERATIONS, "{settled} settled operations retained, bound is {MAX_OPERATIONS}");
+        assert!(listed_ids.contains(&newest.as_str()), "the newest operation must be listed");
+        for id in &ids[..IN_FLIGHT_OLDEST] {
+            assert!(listed_ids.contains(&id.as_str()), "in-flight {id} must never be evicted");
+            assert!(s.op_get(id, &owner).is_some_and(|v| !v.done), "in-flight {id} still answers");
+        }
+        // Everything created is either listed or gone, and gone means evicted-settled only.
+        let evicted: Vec<&String> = ids.iter().filter(|id| !listed_ids.contains(&id.as_str())).collect();
+        assert_eq!(evicted.len(), ids.len() - listed.len());
+        assert!(!evicted.is_empty(), "{} operations created but none evicted", ids.len());
+        for id in evicted {
+            assert!(s.op_get(id, &owner).is_none(), "evicted {id} must answer None (404)");
+        }
+        // Oldest-first, as the in-process table lists.
+        let order: Vec<usize> = listed_ids.iter().map(|l| ids.iter().position(|i| i == l).unwrap()).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "list is oldest-first: {order:?}");
+
+        // The other owner's rows are untouched.
+        let theirs = s.op_list(&other).expect("list other");
+        assert_eq!(theirs.len(), 2, "another owner's operations are not evicted");
+        assert!(s.op_get(&other_done, &other).is_some_and(|v| v.done));
+        assert!(s.op_get(&other_live, &other).is_some_and(|v| !v.done));
     }
 }

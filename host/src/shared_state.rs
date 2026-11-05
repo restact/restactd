@@ -105,7 +105,7 @@ pub(crate) trait SharedState: Send + Sync {
     /// or not owned.
     fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView>;
     /// The caller's operations, oldest-first (insertion order).
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)>;
+    fn op_list(&self, owner: &str) -> std::io::Result<Vec<(String, OperationView)>>;
 
     /// The operator clean-reset (ADR-0047): drop the idempotency cache + operations
     /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
@@ -267,13 +267,14 @@ impl SharedState for InProcessSharedState {
         }
     }
 
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
-        self.operations
+    fn op_list(&self, owner: &str) -> std::io::Result<Vec<(String, OperationView)>> {
+        Ok(self
+            .operations
             .lock_safe()
             .entries()
             .filter(|(_, op)| op.owner == owner)
             .map(|(id, op)| (id.clone(), op.view()))
-            .collect()
+            .collect())
     }
 
     fn reset(&self) {
@@ -324,8 +325,8 @@ pub(crate) mod tests {
         let v = s.op_get(&id, "alice").unwrap();
         assert!(v.done && v.result.as_deref() == Some(&b"out"[..]));
         // Listing is owner-scoped.
-        assert_eq!(s.op_list("alice").len(), 1);
-        assert_eq!(s.op_list("bob").len(), 0);
+        assert_eq!(s.op_list("alice").unwrap().len(), 1);
+        assert_eq!(s.op_list("bob").unwrap().len(), 0);
     }
 
     #[test]

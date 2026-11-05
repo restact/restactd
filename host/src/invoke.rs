@@ -498,9 +498,8 @@ async fn list_operations_inner(
     if state.is_anonymous_under_auth(&principal) {
         return json_response(StatusCode::OK, serde_json::json!({ "operations": [] }));
     }
-    let mine: Vec<serde_json::Value> = state
-        .shared
-        .op_list(principal.label())
+    let listed = state.shared.op_list(principal.label()).unwrap_or_default();
+    let mine: Vec<serde_json::Value> = listed
         .iter()
         .map(|(id, op)| operation_json(id, op))
         .collect();
