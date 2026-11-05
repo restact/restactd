@@ -2,9 +2,9 @@
 status: accepted
 summary: >-
   RESTACT_QUOTA_VERBS caps the deployment records one owner holds (unset or off: no cap; a number
-  sets it; anything else refuses boot). An HTTP management write that would create a record for an
-  owner at the cap, including the wildcard instance-path shadow-writes, is refused 429 quota with no
-  Retry-After; existing records are never refused. Soft cap, boot deploys and native verbs exempt.
+  sets it; anything else refuses boot). An HTTP write that would create a record for an owner at
+  the cap, including wildcard instance-path shadow-writes, is refused 429 quota, no Retry-After.
+  Soft cap. Boot deploys and native verbs are never refused but are counted.
 ---
 # ADR-0145 - Per-owner deployed-verb quota (restactd#988)
 
@@ -31,7 +31,7 @@ object caps do not see it.
 3. **What creates.** Whether a write creates is decided from the STORED deployment record at the
    canonical route, never from the registry (which holds native verbs and can lag on PostgreSQL).
    The creating writes are `POST /v1/modules` with no stored record at the route (including
-   `If-None-Match: *`, wasm and script source alike, and an upload over a native route), and the
+   `If-None-Match: *`, wasm and script source alike, and an upload over a native route, which keeps that route's policy and so counts against the native route's owner, often `anonymous`, drawing on the shared anonymous count), and the
    `PUT :verb/code` and `PUT :verb/policy` writes at a concrete instance path of a `{id}` definition,
    which shadow-write a new record (ADR-0108 D11) owned by the definition's owner, so that owner's
    count decides, not the writer's. `PUT :verb/props` never creates: it needs a stored record and
@@ -42,7 +42,7 @@ object caps do not see it.
    delete.
 5. **Exempt, but counted.** Boot deploys (`bootstrap.rs`: the example content) and native verbs are
    never refused, which is why the check sits on the HTTP plane and not in `commit_deploy`. Boot
-   verbs are owned by `anonymous` and do count toward that owner's total (eight with
+   verbs are owned by `anonymous` and do count toward that owner's total (so do the example verbs with
    `RESTACT_EXAMPLES=1`). The JS and Python runners are not deployment records and do not count. The
    process-isolation backend needs nothing: deploys run in the parent.
 6. **Soft cap.** The count is `Store::deployments_where` filtered by owner, read at the write and

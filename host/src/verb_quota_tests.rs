@@ -340,15 +340,15 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
 }
 
 /// The creation test reads the STORED record: an upload over a native exact route stores a new
-/// record, so it counts as a creation (a registry lookup would call it a replace).
+/// record, so it counts as a creation (a registry lookup would call it a replace). The record keeps
+/// the native route's policy, so it is charged to the route's owner (carol), not the uploader (alice).
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_an_upload_over_a_native_exact_route_counts_as_a_creation() {
+async fn vq_an_upload_over_a_native_exact_route_is_charged_to_the_native_routes_owner() {
     use crate::policy::{Policy, Subject};
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let reg = |exec: &WasmtimeExecutor| {
         let handler: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
-        // The record keeps the native route's policy, so its owner (alice here) is the one charged.
-        let mut pol = Policy::default_for("alice");
+        let mut pol = Policy::default_for("carol");
         pol.write = vec![Subject::Public];
         exec.register_native_verb("nat:go", NativeVerbSpec::new(VerbKind::Action, pol), handler);
     };
@@ -357,11 +357,19 @@ async fn vq_an_upload_over_a_native_exact_route_counts_as_a_creation() {
         assert_ok(&upload_plain(&free, "alice", "nat:go").await, &format!("[{n}] control: the native route is replaceable"));
     }
     for (n, store, _d) in stores() {
+        // Carol is at her cap: alice's upload is refused.
+        let st = state_with(store, Some(1), None, reg);
+        assert_created(&deploy_wasm(&st, "carol", "q:c1", false, &[]).await, &format!("[{n}] carol 1"));
+        let r = upload_plain(&st, "alice", "nat:go").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] carol at her cap: {}", r.text);
+        assert_eq!(r.json["restact_code"], "quota", "[{n}] {}", r.text);
+    }
+    for (n, store, _d) in stores() {
+        // Alice is at her cap, carol is under hers: allowed.
         let st = state_with(store, Some(1), None, reg);
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1"));
         let r = upload_plain(&st, "alice", "nat:go").await;
-        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] an upload over a native route at the cap: {}", r.text);
-        assert_eq!(r.json["restact_code"], "quota", "[{n}] {}", r.text);
+        assert_created(&r, &format!("[{n}] alice at her cap, carol under hers"));
     }
 }
 

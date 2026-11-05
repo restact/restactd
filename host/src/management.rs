@@ -510,6 +510,8 @@ enum GateOrDeploy {
     Deploy(DeployError),
     /// A refusal by the engine (the auto-create materialization), rendered by its own code.
     Invoke(InvokeError),
+    /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
+    CountFailed(String),
 }
 
 /// ADR-0108 D11: the per-verb critical section. One lock per canonical
@@ -1204,7 +1206,7 @@ async fn upload_module_inner(
             Err(crate::quota::VerbCapRefusal::AtCap) => {
                 return Err(GateOrDeploy::Invoke(InvokeError::Quota(crate::quota::QuotaHit::verbs())));
             }
-            Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::Deploy(DeployError::Io(d))),
+            Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
         }
         // Minting a NEW backing object (auto-create) must respect quota too, so an
         // object can't be squatted unbounded even via valid components (review
@@ -1346,6 +1348,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
+        Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
