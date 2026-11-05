@@ -16,7 +16,7 @@ restactd resolves the caller in a fixed order and uses the first source that ide
 3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
 4. Anonymous.
 
-A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous.
+A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous. A token whose `aud` names `restact-delegated` is refused `401` ("delegated tokens are not accepted by this server") on every credential carrier when delegation is not live, and an OIDC token naming that audience is refused `401` always, because delegated tokens are HS256-only on this host.
 
 | Mode | Use it for |
 |---|---|

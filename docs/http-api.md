@@ -72,6 +72,21 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
 is the exception and gets the synchronous result).
 
+### Store failures at commit
+
+A store failure while a verb's buffered writes commit (a reload, a write, or a write lock that cannot be
+taken) fails the call with `503` `unavailable`; the caller never sees success for a write that did not
+happen. No lifecycle hook, change event or provenance stamp follows the failed write.
+
+- `atomic-invocation`: a reload or lock failure stores nothing. The write set commits in one transaction
+  on PostgreSQL; on the filesystem store a batch that fails part-way can leave earlier keys written.
+- `conditional`: the bound object commits first (with its hook, event and stamp), then the verb's shared
+  scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
+  committed at its call. A retry can therefore re-apply writes that already landed.
+- Composed frames commit per frame in both modes.
+- Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
+  call answers as it would without them.
+
 ## Data plane (the noun)
 
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
@@ -531,7 +546,7 @@ book-API demo's data plane).
 `kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
 **UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
 catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
-is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
+is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
 the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).

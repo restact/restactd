@@ -20,7 +20,7 @@
 
 **Function.** A verb called with `GET`. It cannot write, publish or call an action, so its result is safe to cache. Compare *action*.
 
-**Lifecycle hook.** A verb named `onCreate`, `onChange` or `onDelete` that runs after a write or delete to its object commits. It runs as its registrant. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
+**Lifecycle hook.** A hook name is `on` plus an uppercase letter (`onCreate`, `onFoo`); it deploys only as an action. The server fires three of them, `onCreate`, `onChange` and `onDelete`, after a write or delete to the object commits, and each runs as its registrant. See [Lifecycle hooks](../guides/lifecycle-hooks.md).
 
 **Object.** A path in the server's tree. It holds data and may have verbs bound to it.
 
