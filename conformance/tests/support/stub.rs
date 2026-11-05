@@ -182,6 +182,11 @@ fn strip_ansi(s: &str) -> String {
 /// Run the conformance binary against `base`. `env` is added to a clean baseline (every
 /// `RESTACT_*` knob the runner reads is removed first).
 pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
+    run_conformance_args(base, env, &[])
+}
+
+/// `run_conformance` with command-line arguments (e.g. `--profile core`).
+pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> Report {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-conformance"));
     for k in [
         "RESTACT_CONFORMANCE_TOKEN",
@@ -201,6 +206,7 @@ pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
     ] {
         cmd.env_remove(k);
     }
+    cmd.args(args);
     cmd.env("RESTACT_BASE_URL", base);
     for (k, v) in env {
         cmd.env(k, v);

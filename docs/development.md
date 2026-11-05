@@ -344,5 +344,5 @@ A new image pinned outside a Dockerfile or compose file needs a `FROM` line in t
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)
