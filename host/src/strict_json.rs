@@ -4,7 +4,8 @@
 //! could otherwise disagree about what the body says. The rule follows I-JSON (RFC 7493
 //! section 2.3).
 //!
-//! A string or member name holding U+0000 is refused too (#863: PostgreSQL cannot store it).
+//! [`from_slice`] refuses a string or member name holding U+0000 too (#863: PostgreSQL cannot store it).
+//! [`from_slice_allow_nul`] admits it, for output the host does not store.
 //!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
 //! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.
@@ -214,6 +215,12 @@ pub(crate) fn typed_from_slice<T: serde::de::DeserializeOwned>(body: &[u8]) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nul_is_refused_by_from_slice_and_admitted_by_allow_nul() {
+        assert!(super::from_slice(br#""\u0000""#).is_err());
+        assert_eq!(super::from_slice_allow_nul(br#""\u0000""#).unwrap(), serde_json::json!("\u{0}"));
+    }
+
     use super::*;
 
     #[test]
