@@ -979,6 +979,9 @@ impl WasmtimeExecutor {
 }
 
 #[cfg(test)]
+mod runner_frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::MemStore;

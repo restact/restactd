@@ -1110,6 +1110,39 @@ mod tests {
         assert!(script.is_empty() && input.is_empty());
     }
 
+    /// #1088: a payload the host would never build is a host fault, so the runner answers
+    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
+    #[test]
+    fn a_malformed_frame_answers_internal() {
+        use super::{Component, Guest};
+        let mut oob = vec![0x52, 0x41, FRAME_RUN];
+        oob.extend_from_slice(&100u32.to_le_bytes());
+        oob.extend_from_slice(b"short");
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("empty", Vec::new()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
+            ("length out of bounds", oob),
+            ("unknown mode", frame(0x7f, b"code", b"")),
+        ];
+        for (label, payload) in cases {
+            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            assert_eq!(e.code, "internal", "{label}");
+            assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
+    }
+
+    /// #1088: the retired codes are gone from the runner. The engine-setup failures that used to
+    /// raise `script-runtime` cannot be forced natively (they are allocation failures), so the
+    /// literal is checked at the source. The string is assembled so this test does not match itself.
+    #[test]
+    fn the_retired_runner_codes_are_not_raised() {
+        let src = include_str!("lib.rs");
+        for retired in [format!("{}-{}", "script", "runtime"), format!("{}-{}", "script", "frame")] {
+            let quoted = format!("\"{retired}\"");
+            assert!(!src.contains(&quoted), "the runner still raises {retired}");
+        }
+    }
+
     #[test]
     fn parse_frame_fails_closed_on_bad_input() {
         assert!(parse_frame(b"").is_err());
