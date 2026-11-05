@@ -54,6 +54,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -220,6 +223,8 @@ mod secret_slot_path_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
 #[cfg(test)]
 mod put_create_tests;
+#[cfg(test)]
+mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
