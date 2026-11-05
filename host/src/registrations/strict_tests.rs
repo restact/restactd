@@ -134,9 +134,7 @@ async fn discovery_advertises_the_outcomes_token_alongside_its_base() {
 fn the_x_restact_schema_declares_the_outcomes_token() {
     let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
-    for t in ["registration-outcomes"] {
-        assert!(tokens.iter().any(|v| v == t), "featureToken lacks {t}");
-    }
+    assert!(tokens.iter().any(|v| v == "registration-outcomes"), "featureToken lacks registration-outcomes");
 }
 
 // ---- strict create bodies ---------------------------------------------------------------
