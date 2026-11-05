@@ -292,10 +292,18 @@ impl OidcKey {
     }
 
     pub(crate) fn token(&self, sub: &str) -> String {
+        self.token_with(sub, json!({}))
+    }
+
+    /// As [`OidcKey::token`], with `extra` claims merged over the defaults (e.g. a different `aud`).
+    pub(crate) fn token_with(&self, sub: &str, extra: Value) -> String {
         let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         h.kid = Some("sp-ec-1".into());
         let now = crate::store::now_unix();
-        let claims = json!({"sub": sub, "iss": "https://issuer.test/", "aud": "restact-test", "exp": now + 600, "nbf": now - 60, "iat": now});
+        let mut claims = json!({"sub": sub, "iss": "https://issuer.test/", "aud": "restact-test", "exp": now + 600, "nbf": now - 60, "iat": now});
+        for (k, v) in extra.as_object().expect("extra claims object") {
+            claims[k] = v.clone();
+        }
         jsonwebtoken::encode(&h, &claims, &self.enc).expect("sign")
     }
 }

@@ -124,7 +124,7 @@ The common settings:
 | `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. It is not sent to the unchosen default `http://127.0.0.1:8080`, so set a server too (for example `RESTACT_MCP_HOST_URL`). `RESTACT_MCP_LISTEN` refuses to start with no chosen server. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server named by `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS`. `1` accepts plain http for those. A context follows its own `allow-plaintext` setting, and `RESTACT_URL` and `--url` are never covered. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy, rollback and delete tools and give the agent a read and invoke bridge only. |
-| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object`. |
+| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object` and to refuse `get_blob` with `overwrite: true`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 | `RESTACT_MCP_ALLOW_SHARED_LISTENER` | Needed to listen with `RESTACT_MCP_BEARER` (or another fallback token) or `RESTACT_MCP_FILE_ROOT` set. Takes `1`/`true`/`on`/`yes`. |

@@ -36,7 +36,7 @@ Each invocation runs under three limits, enforced by Wasmtime:
 | Resource | Mechanism | When it runs out |
 |---|---|---|
 | CPU | Fuel, a deterministic instruction count | `429` |
-| Wall clock | Epoch interruption, a deadline in milliseconds | `408` |
+| Wall clock | Epoch interruption, a deadline in milliseconds; a sleep or WASI clock wait is cut at the same deadline | `408` |
 | Memory | A cap on guest linear memory | `507` |
 
 A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. The memory limit bounds the total across all of the verb's linear memories, not each one, and a verb's tables together hold at most 100,000 elements. The limit applies to each verb in a composition separately, so a call tree can hold up to its depth times the limit. It may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.

@@ -184,16 +184,9 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set specpaths --set bridge --check
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/check-old-name.sh, scripts/rebrand)
+	./scripts/check-old-name.sh
 	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
-	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
-	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
-	@out=$$(git grep -nIP 'restact-mcp(?!:|-blackbox)' -- '*.sh' '*.json' ':!scripts/rebrand' ':!scripts/check-old-name-selftest.sh' ':!spec/decisions'; [ $$? -le 1 ]) || exit 2; \
-	  out=$$(printf '%s\n' "$$out" | grep -v 'serverInfo'; true); out=$$(printf '%s' "$$out" | sed '/^$$/d'); \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
 
 .PHONY: check-old-name-selftest
 check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not
@@ -311,11 +304,14 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
-check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest
+sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest Dependabot tracks (after a Dependabot image PR), then check
+	bash scripts/ci/check-image-pins.sh --fix
+
+check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
@@ -370,6 +366,10 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
+
+# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
+# extends the list do not conflict.
+STATIC_GATES += check-c4
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
@@ -514,7 +514,7 @@ bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes) + the mcp bridge suites
+suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -678,7 +678,7 @@ c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/worksp
 	node docs-site/scripts/gen-c4.mjs --out $(C4_DSL)
 
 .PHONY: check-c4
-check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (no Docker; not in make ci)
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (Node only, no Docker; one of the static gates)
 	node docs-site/scripts/gen-c4.mjs --check
 
 .PHONY: c4-validate

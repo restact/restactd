@@ -54,6 +54,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -221,6 +224,8 @@ mod secret_slot_path_tests;
 #[cfg(test)]
 mod put_create_tests;
 #[cfg(test)]
+mod cron_tests;
+#[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
@@ -241,6 +246,10 @@ mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+mod core_rules_1092_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -253,6 +262,8 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
 #[cfg(test)]
 mod invocation_memory_tests;
@@ -3652,7 +3663,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }
@@ -4331,20 +4346,26 @@ fn sse_subscribe(
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
-    let gap_frame = (missed > 0).then(|| {
+    // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
+    // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
+    let held_boundary = crate::events::has_incarnation_boundary(&replay);
+    let start = crate::events::current_incarnation_start(&replay);
+    let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
-        // the read decision for every other event on this topic, and gating each
-        // retained event would multiply store reads by the ring size.
+        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
+        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
+        // made the read decision for every other event on this topic, and gating each retained event would
+        // multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
                 replay
                     .into_iter()
+                    .skip(start)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )
