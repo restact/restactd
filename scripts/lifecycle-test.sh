@@ -189,13 +189,51 @@ gate_checks() {
   if tail -n +$((mark + 1)) "$LOG" | grep 'not-readable' | grep -q 'widget/closed'; then bad "[$p] the not-readable line names the object path"; else ok "[$p] the not-readable line does not name the object"; fi
 }
 
+# sse_replay_checks <label>: alice's private object is written and deleted, mallory re-creates the path; mallory's
+# SSE replay (no cursor, Last-Event-ID: 0) must start at her own onCreate (restact#983). The control
+# asserts the stream is live and shows mallory's onCreate, so an empty read cannot pass.
+sse_replay_checks() {
+  local p="$1" A M out
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  code "[$p] alice creates rooms983/r1 (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
+  code "[$p] alice re-PUTs rooms983/r1" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/r1"
+  code "[$p] alice deletes rooms983/r1" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/r1"
+  code "[$p] mallory re-creates rooms983/r1" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "${B_URL}/v1/rooms983/r1"
+  for cur in none 0; do
+    if [ "$cur" = none ]; then out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"
+    else out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${B_URL}/v1/rooms983/r1" 2>/dev/null || true)"; fi
+    case "$out" in *"event: onCreate"*) ok "[$p] control ($cur): mallory's replay shows her own onCreate";; *) bad "[$p] control ($cur): no onCreate on the stream (got: $out)";; esac
+    case "$out" in *alice*) bad "[$p] ($cur): alice's subject crossed the deletion (got: $out)";; *) ok "[$p] ($cur): nothing of alice's reached mallory's replay";; esac
+    case "$out" in *"event: onDelete"*) bad "[$p] ($cur): alice's onDelete reached mallory's replay";; *) ok "[$p] ($cur): no onDelete in mallory's replay";; esac
+    case "$out" in *"event: onChange"*) bad "[$p] ($cur): alice's onChange reached mallory's replay";; *) ok "[$p] ($cur): no onChange in mallory's replay";; esac
+  done
+  # Binary re-create: a non-JSON PUT publishes no onCreate, so alice's onDelete boundary alone separates the two
+  # objects. The stream must open (200, the control) and carry nothing of alice and no onDelete.
+  code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
+  code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
+  code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"
+  code "[$p] mallory re-creates rooms983/b with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "${B_URL}/v1/rooms983/b"
+  local sf hc
+  sf="$(mktemp "${TMPDIR:-/tmp}/sse983.XXXXXX")"
+  hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/b" 2>/dev/null || true)"
+  out="$(cat "$sf")"; rm -f "$sf"
+  [ "$hc" = 200 ] && ok "[$p] binary re-create: mallory's stream opens (200)" || bad "[$p] binary re-create: stream answered '$hc' (want 200)"
+  case "$out" in *alice*) bad "[$p] binary re-create: alice's subject crossed the deletion (got: $out)";; *) ok "[$p] binary re-create: nothing of alice's in the replay";; esac
+  case "$out" in *"event: onDelete"*|*"event: onChange"*) bad "[$p] binary re-create: alice's lifecycle events reached the replay (got: $out)";; *) ok "[$p] binary re-create: no onDelete/onChange in the replay";; esac
+}
+
 say "Hook read gate: a registrant that cannot read the object is skipped (HS256, in-process)"
 B_URL="$B"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 gate_checks "gate-inproc" plane
+say "SSE replay does not cross an object deletion (in-process)"
+sse_replay_checks "sse-inproc"
 say "Hook read gate: process isolation, data plane then a verb's capability write"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso" plane
+say "SSE replay does not cross an object deletion (process isolation)"
+sse_replay_checks "sse-iso"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso-verb" verb
 

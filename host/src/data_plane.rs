@@ -607,9 +607,9 @@ pub(crate) fn data_plane_op(
                 cascade,
                 (pre != Preconditions::default()).then_some(&pre),
             ) {
-                // The `onDelete` hook (registrant authority + event auto-publish,
-                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
-                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // The `onDelete` bus event is recorded inside the executor BEFORE the store delete
+                // (restact#983), and the `onDelete` hook (registrant authority, ADR-0035/0039) fires
+                // there after the delete (and any coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
