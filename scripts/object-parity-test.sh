@@ -11,7 +11,11 @@
 #   (2) a bound `get` of a member that only ANOTHER verb declares `inherit` returns the
 #       holder's value the data plane shows, and never an owner-only holder member;
 #   (3) (in-process only: the request context does not cross to the worker) a `ui+json` verb that reads an inherited value names the holder that supplied it
-#       (and only that one) in `Restact-Read-Set`.
+#       (and only that one) in `Restact-Read-Set`;
+#   (6) an object whose stored `$owner` is not a string, or whose own `$policy` is unparseable (a store edit made
+#       with the host stopped), fails closed with 503 / `unavailable` on the JSON PUT (control), the binary PUT,
+#       and a verb's bound `set` and `remove`, never a landed write or a `not-found`. No secrets mount is
+#       configured here; that path is covered by the host's unit tests.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -275,15 +279,83 @@ typed_matrix() {
   jbody "[$p] control: js obj.set of the text backslash-u0000 is accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
 }
 
+# ---- (6) an unresolvable governing policy fails closed on every write path ------------------------
+#
+# The stored record is rewritten with the host stopped: the data plane validates `$policy` and a verb cannot
+# write `$owner`, so the bad shapes only arise from a store edit or a restored snapshot.
+BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } else { obj.set("x","1"); } return "ok"; } catch(e){ return "err:" + (e.code || e.message); } }'
+
+# corrupt_store <owner7-path> <badpolicy-path>: set $owner to the number 7 on the first, an unparseable
+# $policy string on the second. A failed edit fails the suite loudly. FsStore keeps one file per object,
+# named by the sha256 of its path.
+corrupt_store() {
+  python3 -I - "$DATA/state" "$1" "$2" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
+import hashlib, json, sys
+state, o7, bp = sys.argv[1:4]
+def edit(path, key, val):
+    f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
+    d = json.load(open(f))
+    assert "x" in d, f
+    d[key] = val
+    json.dump(d, open(f, "w"))
+edit(o7, "$owner", 7)
+edit(bp, "$policy", '{"read":["public"],"deny":[]}')
+PY
+}
+
+corrupt_matrix() {
+  local p="$1" A B_ AH BH
+  A="$(mint alice)"; B_="$(mint bob)"
+  AH=(-H "Authorization: Bearer $A"); BH=(-H "Authorization: Bearer $B_")
+  local J=(-H 'Content-Type: application/json')
+  say "[$p] (6) an unresolvable own policy fails closed on the blob PUT and the bound set / remove"
+  deploy "$A" 'cr/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy "$A" 'cp/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  # cr/1: a non-string $owner. cp/1: an unparseable own $policy. Both are public-write at birth.
+  code "[$p] alice seeds cr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cr/1"
+  code "[$p] alice seeds cp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cp/1"
+  body  "[$p] vacuity: before the edit bob's bound set lands on cr/1" 'ok' "${BH[@]}" -X POST --data set "$B/v1/cr/1:op"
+  local blob; blob="$(mktemp "${TMPDIR:-/tmp}/restact-object-parity-blob.XXXXXX")"; printf 'PNG' >"$blob"
+
+  # Keep the same data directory across the restart.
+  local flags=(); case "$p" in isolation/*) flags+=(RESTACT_ISOLATION=process);; esac
+  case "$p" in */atomic-invocation) flags+=(RESTACT_CONSISTENCY=atomic-invocation);; *) flags+=(RESTACT_CONSISTENCY=conditional);; esac
+  stop_host
+  corrupt_store cr/1 cp/1 || return
+  restart_host "${flags[@]}" || return
+
+  for o in cr/1 cp/1; do
+    code "[$p] control: the JSON PUT on $o is 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/v1/$o"
+    code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$blob" "$B/v1/$o"
+    body "[$p] a bound set on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
+  done
+  rm -f "$blob"
+}
+
+# restart_host <env...>: start a host on the existing data directory (start_host would wipe it).
+restart_host() {
+  stop_host
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
+      RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to restart (see $LOG)"; return 1; }
+}
+
 for CONS in conditional atomic-invocation; do
   say "In-process backend, consistency=$CONS"
   start_host RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "inproc/$CONS"
   typed_matrix "inproc/$CONS"
+  corrupt_matrix "inproc/$CONS"
   say "Process isolation, consistency=$CONS"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "isolation/$CONS"
   typed_matrix "isolation/$CONS"
+  corrupt_matrix "isolation/$CONS"
 done
 
 say "Results: $PASS passed, $FAIL failed"
