@@ -26,8 +26,9 @@ use crate::sync::LockExt;
 /// Caps on the idempotency cache and operations table. Both hold attacker-
 /// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
 /// bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past the cap
-/// keeps them best-effort and ephemeral. (On the PostgreSQL backend the bound is
-/// re-established by background prune jobs — ADR-0050.)
+/// keeps them best-effort and ephemeral. (On the PostgreSQL backend a background prune
+/// job drops idempotency keys and settled operations by age, and `op_create` also
+/// bounds each owner's operations as [`MAX_OPERATIONS`] says — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
 /// The operations bound. In-process [`InProcessSharedState`] applies it to the WHOLE
 /// operations table (evicting the oldest settled entry, refusing once full of in-flight
