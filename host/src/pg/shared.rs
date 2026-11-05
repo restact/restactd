@@ -1044,4 +1044,76 @@ mod tests {
         })
         .await;
     }
+
+    /// Seeds `table` with `seed`, makes each row's deletion cost 3 ms of wall time (a trigger), and runs one
+    /// `prune_tick` on a connection with a 6 s `statement_timeout`. Returns the row count from `count`.
+    /// A batch size above about 1500 rows would make the bounded delete time out too.
+    /// Deterministic because the cost is `pg_sleep`, which load does not stretch: with 3000 rows at 3 ms the
+    /// whole backlog needs 9 s (over the 6 s timeout) while a batch of up to 1500 rows needs at most 4.5 s.
+    async fn prune_with_slow_deletes(url: &str, table: &str, seed: &'static str, count: &'static str) -> i64 {
+        use sqlx::Connection as _;
+        let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
+        sqlx::query(
+            "CREATE FUNCTION slow_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.003); RETURN OLD; END $$",
+        )
+        .execute(&mut c)
+        .await
+        .expect("create trigger function");
+        let trig: &'static str = if table == "operations" {
+            "CREATE TRIGGER slow BEFORE DELETE ON operations FOR EACH ROW EXECUTE FUNCTION slow_delete()"
+        } else {
+            "CREATE TRIGGER slow BEFORE DELETE ON idempotency FOR EACH ROW EXECUTE FUNCTION slow_delete()"
+        };
+        sqlx::query(trig).execute(&mut c).await.expect("create trigger");
+        let now = crate::store::now_unix() as i64;
+        sqlx::query(seed).bind(now).execute(&mut c).await.expect("seed");
+        let mut pc = sqlx::PgConnection::connect(url).await.expect("prune connection");
+        sqlx::query("SET statement_timeout = 6000").execute(&mut pc).await.expect("set timeout");
+        crate::pg::prune_tick(&mut pc, now - 1_000).await;
+        sqlx::query_scalar(count).fetch_one(&mut c).await.expect("count")
+    }
+
+    /// #1154: the operations prune is a series of bounded statements, so a backlog too big for one
+    /// `statement_timeout` still drains. In-flight and recent rows survive.
+    /// Kills: a single unbounded DELETE, which exceeds the timeout, rolls back, and clears nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_operations_deletes_in_bounded_batches() {
+        with_scratch("pg_prune_operations_deletes_in_bounded_batches", None, |url| async move {
+            let _backend = lock_test_backend(&url);
+            // 3000 old settled rows, one old in-flight row, one recent settled row.
+            let left: i64 = prune_with_slow_deletes(
+                &url,
+                "operations",
+                "INSERT INTO operations (id, owner, done, created_at) \
+                 SELECT 'old-' || i, 'o', true, 100 + i FROM generate_series(1::bigint, 3000) AS i \
+                 UNION ALL SELECT 'inflight', 'o', false, 100 \
+                 UNION ALL SELECT 'recent', 'o', true, $1",
+                "SELECT count(*) FROM operations",
+            )
+            .await;
+            assert_eq!(left, 2, "the backlog must drain in batches, leaving only the in-flight and the recent row");
+        })
+        .await;
+    }
+
+    /// #1154: the idempotency prune is bounded the same way (its key column is `ck`, not `id`).
+    /// Kills: a single unbounded DELETE on the idempotency table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_idempotency_deletes_in_bounded_batches() {
+        with_scratch("pg_prune_idempotency_deletes_in_bounded_batches", None, |url| async move {
+            let _backend = lock_test_backend(&url);
+            let left: i64 = prune_with_slow_deletes(
+                &url,
+                "idempotency",
+                "INSERT INTO idempotency (ck, state, owner, created_at) \
+                 SELECT 'old-' || i, 'done', 'o', 100 + i FROM generate_series(1::bigint, 3000) AS i \
+                 UNION ALL SELECT 'recent', 'done', 'o', $1",
+                "SELECT count(*) FROM idempotency",
+            )
+            .await;
+            assert_eq!(left, 1, "the backlog must drain in batches, leaving only the recent key");
+        })
+        .await;
+    }
 }
