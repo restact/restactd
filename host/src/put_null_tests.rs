@@ -117,7 +117,7 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "setup PUT {path}: {}", r.body);
+        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
     }
     async fn get(&self, who: Option<&str>, path: &str) -> Resp {
         self.call("GET", path, who, None, "").await
@@ -276,7 +276,7 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
         let fx = Fx::new(b.store.clone(), false, false, None).await;
         let o = fx.p("free-allnull");
         let r = fx.put(&fx.bob, &o, r#"{"a":null,"b":null}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.body);
         let g = fx.get(Some(&fx.bob), &o).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] the object exists: {}", g.body);
         let attrs = fx.stored(&o).expect("stored object");
@@ -524,7 +524,7 @@ async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
         assert_eq!(fx.get(Some(&fx.alice), &c).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
         let empty = fx.put(&fx.bob, &d, "{}").await;
-        assert_eq!(empty.status, StatusCode::NO_CONTENT, "[{n}] control: an empty PUT creates: {}", empty.body);
+        assert_eq!(empty.status, StatusCode::CREATED, "[{n}] control: an empty PUT creates: {}", empty.body);
     }
 }
 
@@ -699,7 +699,7 @@ async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
         let fx = Fx::new(b.store.clone(), false, false, None).await;
         let o = fx.p("free-pol-null");
         let r = fx.put(&fx.alice, &o, r#"{"$policy":null}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.body);
         let attrs = fx.stored(&o).expect("created");
         assert_eq!(attrs.str_of("$owner"), Some("alice"), "[{n}] {attrs:?}");
         assert!(!attrs.contains_key("$policy"), "[{n}] no policy of its own: {attrs:?}");

@@ -155,13 +155,14 @@ scratch_bootstrap() {
   printf '%s' "$dir/restact-bootstrap.sh"
 }
 
-# write_pins <dir> <tag> [sha]  — a pins.env fixture with the SAME sha for
+# write_pins <dir> <tag> [sha] [rev]  — a pins.env fixture with the SAME sha for
 # all three targets (tests fix the platform to x86_64-unknown-linux-gnu via
 # FAKE_UNAME_S/M, so only that one is ever consulted).
 write_pins() {
-  local dir="$1" tag="$2" sha="${3:-}"
+  local dir="$1" tag="$2" sha="${3:-}" rev="${4:-}"
   cat >"$dir/restact-pins.env" <<EOF
 RESTACT_MCP_RELEASE_TAG="$tag"
+RESTACT_MCP_RELEASE_REV="$rev"
 SHA256_X86_64_UNKNOWN_LINUX_GNU="$sha"
 SHA256_AARCH64_UNKNOWN_LINUX_GNU="$sha"
 SHA256_AARCH64_APPLE_DARWIN="$sha"
@@ -247,6 +248,16 @@ else
 fi
 # The package installed is `restact` (the CLI with its default features, which carry the bridge), the
 # last argument before the log's trailing marker, and never the retired bridge package.
+if [ -f "$CARGO_LOG2" ] && grep -q -- ' --locked ' "$CARGO_LOG2"; then
+  pass "empty-tag cargo fallback: cargo install --locked builds the committed Cargo.lock"
+else
+  fail "empty-tag cargo fallback: expected cargo install --locked, got: $(cat "$CARGO_LOG2" 2>/dev/null)"
+fi
+if [ -f "$CARGO_LOG2" ] && grep -q -- "--root [^ ]*/cargo-install/head " "$CARGO_LOG2"; then
+  pass "empty-tag cargo fallback: the install is cached under cargo-install/head"
+else
+  fail "empty-tag cargo fallback: expected --root .../cargo-install/head, got: $(cat "$CARGO_LOG2" 2>/dev/null)"
+fi
 if [ -f "$CARGO_LOG2" ] && grep -qE '^cargo install .* restact \[CARGO_NET' "$CARGO_LOG2" \
   && ! grep -q 'restact''-mcp' "$CARGO_LOG2" && ! grep -q -- '--no-default-features' "$CARGO_LOG2"; then
   pass "empty-tag cargo fallback: installs the package restact with its default features"
@@ -255,36 +266,42 @@ else
 fi
 
 # ============================================================================
-# 3. sha256 mismatch on a downloaded release -> NEVER execs the bad binary;
-#    falls through to the cargo fallback (pinned to the release tag this
-#    time, since RESTACT_MCP_RELEASE_TAG is non-empty).
+# 3. sha256 mismatch on a downloaded release -> a hard failure: NEVER execs the
+#    bad binary, and never builds from source instead (a mismatch means the
+#    download or the pin is wrong, and a fallback would hide it).
 # ============================================================================
 S3="$(scratch_bootstrap s3-shamismatch)"
-write_pins "$(dirname "$S3")" "v1.2.3" "0000000000000000000000000000000000000000000000000000000000000000"
+write_pins "$(dirname "$S3")" "v1.2.3" "0000000000000000000000000000000000000000000000000000000000000000" "1111111111111111111111111111111111111111"
 CACHE3="$(fresh_cache_home s3-shamismatch)"
 CARGO_LOG3="$TMP/s3-cargo.log"
 CURL_LOG3="$TMP/s3-curl.log"
 
+rc=0
 out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE3" \
   CARGO_LOG="$CARGO_LOG3" CURL_LOG="$CURL_LOG3" \
   CURL_FIXTURE_CONTENT="totally-not-the-pinned-release" \
   FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
-  "$S3" mcp 2>"$TMP/s3.err")"
+  "$S3" mcp 2>"$TMP/s3.err")" || rc=$?
 
-if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
-  pass "sha256 mismatch never execs the unverified download; falls back to cargo"
+if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
+  pass "sha256 mismatch exits nonzero and runs nothing"
 else
-  fail "sha256-mismatch fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s3.err"))"
+  fail "sha256 mismatch: expected a nonzero exit and no output, got rc $rc, '$out' (stderr: $(cat "$TMP/s3.err"))"
 fi
-if grep -q "sha256 mismatch" "$TMP/s3.err"; then
-  pass "sha256 mismatch is diagnosed on stderr"
+if [ ! -e "$CARGO_LOG3" ]; then
+  pass "sha256 mismatch never falls back to cargo"
+else
+  fail "sha256 mismatch must not fall back to cargo, but cargo ran: $(cat "$CARGO_LOG3")"
+fi
+if grep -q "sha256 mismatch" "$TMP/s3.err" && grep -q "not retried as a source build" "$TMP/s3.err"; then
+  pass "sha256 mismatch is diagnosed on stderr, and says it is not retried"
 else
   fail "expected a 'sha256 mismatch' diagnostic on stderr, got: $(cat "$TMP/s3.err")"
 fi
-if [ -f "$CARGO_LOG3" ] && grep -q -- '--tag v1.2.3' "$CARGO_LOG3"; then
-  pass "sha256-mismatch fallback pins cargo install to the release tag (v1.2.3)"
+if [ -z "$(find "$CACHE3" -name 'restact-bootstrap.*' 2>/dev/null)" ]; then
+  pass "sha256 mismatch removes its work dir"
 else
-  fail "expected cargo install --tag v1.2.3, got: $(cat "$CARGO_LOG3" 2>/dev/null)"
+  fail "sha256 mismatch left a work dir: $(find "$CACHE3" -name 'restact-bootstrap.*')"
 fi
 # The downloaded (bad) tarball must not be left executable/mistaken for the real thing.
 downloaded_tarball="$CACHE3/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
@@ -292,6 +309,67 @@ if [ -e "$downloaded_tarball" ] && [ -x "$downloaded_tarball" ]; then
   fail "the failed-verification download was left executable: $downloaded_tarball"
 else
   pass "the failed-verification download is not left as an executable artifact"
+fi
+
+# ============================================================================
+# 3b. A failed download with a pinned rev -> cargo install --locked --rev <rev>
+#     (never --tag: a tag can move), cached under cargo-install/<rev>.
+# 3c. A pinned tag with no rev -> --locked --tag, cached under cargo-install/<tag>.
+# 3d. A binary cached under another key (the old unkeyed cargo-install/bin, or
+#     cargo-install/head) is never run once the pins name a rev.
+# ============================================================================
+REV="2222222222222222222222222222222222222222"
+run_dl_fail() { # <name> <tag> <rev> -> stdout in $out, logs in $TMP/<name>-{cargo,curl}.log
+  local s; s="$(scratch_bootstrap "$1")"
+  write_pins "$(dirname "$s")" "$2" "abababababababababababababababababababababababababababababababab" "$3"
+  out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$TMP/$1/cache" \
+    CARGO_LOG="$TMP/$1-cargo.log" CURL_LOG="$TMP/$1-curl.log" CURL_SHOULD_FAIL=1 GH_SHOULD_FAIL=1 \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$s" mcp 2>"$TMP/$1.err")"
+}
+run_dl_fail s3b-rev v1.2.3 "$REV"
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] \
+  && grep -q -- " --locked " "$TMP/s3b-rev-cargo.log" && grep -q -- "--rev $REV " "$TMP/s3b-rev-cargo.log" \
+  && ! grep -q -- '--tag' "$TMP/s3b-rev-cargo.log"; then
+  pass "failed download with a pinned rev: cargo install --locked --rev <rev>, no --tag"
+else
+  fail "failed download with a pinned rev: expected --locked --rev $REV and no --tag, got '$out': $(cat "$TMP/s3b-rev-cargo.log" 2>/dev/null)"
+fi
+if grep -q -- "--root [^ ]*/cargo-install/$REV " "$TMP/s3b-rev-cargo.log" 2>/dev/null; then
+  pass "failed download with a pinned rev: cached under cargo-install/<rev>"
+else
+  fail "failed download with a pinned rev: expected --root .../cargo-install/$REV, got: $(cat "$TMP/s3b-rev-cargo.log" 2>/dev/null)"
+fi
+
+run_dl_fail s3c-tag v1.2.3 ""
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] \
+  && grep -q -- " --locked " "$TMP/s3c-tag-cargo.log" && grep -q -- "--tag v1.2.3 " "$TMP/s3c-tag-cargo.log" \
+  && grep -q -- "--root [^ ]*/cargo-install/v1.2.3 " "$TMP/s3c-tag-cargo.log"; then
+  pass "failed download with a tag and no rev: cargo install --locked --tag, cached under cargo-install/<tag>"
+else
+  fail "failed download with a tag and no rev: expected --locked --tag v1.2.3 under cargo-install/v1.2.3, got '$out': $(cat "$TMP/s3c-tag-cargo.log" 2>/dev/null)"
+fi
+
+S3D="$(scratch_bootstrap s3d-stale)"
+write_pins "$(dirname "$S3D")" v1.2.3 "abababababababababababababababababababababababababababababababab" "$REV"
+for stale in "$TMP/s3d-stale/cache/restact/restact/cargo-install" "$TMP/s3d-stale/cache/restact/restact/cargo-install/head"; do
+  mkdir -p "$stale/bin"
+  printf '#!/usr/bin/env bash\necho stale-binary-ran\n' >"$stale/bin/restact"; chmod +x "$stale/bin/restact"
+done
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$TMP/s3d-stale/cache" \
+  CARGO_LOG="$TMP/s3d-cargo.log" CURL_SHOULD_FAIL=1 GH_SHOULD_FAIL=1 FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S3D" mcp 2>"$TMP/s3d.err")"
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] && grep -q -- "--rev $REV " "$TMP/s3d-cargo.log" 2>/dev/null; then
+  pass "a binary cached under another key is not run; the pinned rev is built"
+else
+  fail "stale cache: expected the pinned rev to be built, got '$out' (stderr: $(cat "$TMP/s3d.err"))"
+fi
+# A second launch reuses the rev's own build without running cargo again.
+rm -f "$TMP/s3d-cargo.log"
+out="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$TMP/s3d-stale/cache" \
+  CARGO_LOG="$TMP/s3d-cargo.log" CURL_SHOULD_FAIL=1 GH_SHOULD_FAIL=1 FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S3D" mcp 2>"$TMP/s3d2.err")"
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] && [ ! -e "$TMP/s3d-cargo.log" ]; then
+  pass "a second launch reuses the rev's cached build without running cargo"
+else
+  fail "rev cache reuse: expected the cached build and no cargo run, got '$out': $(cat "$TMP/s3d-cargo.log" 2>/dev/null)"
 fi
 
 # ============================================================================
@@ -766,6 +844,23 @@ for PLANT in valid broken late; do
     fail "placement race ($PLANT): leftovers: $(find "$CACHE13" -name 'restact-bootstrap.*' | tr '\n' ' ')"
   fi
 done
+
+# ============================================================================
+# The install commands the plugin docs hand to a reader build the committed
+# Cargo.lock too: every `cargo install ... --git` line in plugins/**/*.md
+# carries --locked.
+# ============================================================================
+if lines="$(git -C "$REPO_ROOT" grep -n -E 'cargo +install( +[^ `]+)* +--git' -- 'plugins/*.md')" \
+  && [ "$(printf '%s\n' "$lines" | wc -l)" -ge 4 ]; then
+  unlocked="$(printf '%s\n' "$lines" | grep -v -- '--locked' || true)"
+  if [ -z "$unlocked" ]; then
+    pass "every cargo install --git line in the plugin docs is --locked"
+  else
+    fail "plugin docs install without --locked: $unlocked"
+  fi
+else
+  fail "plugin docs: expected at least 4 cargo install --git lines to check, got: ${lines:-none (or git grep failed)}"
+fi
 
 if [ "$FAILURES" -gt 0 ]; then
   echo "test-restact-bootstrap: $FAILURES failure(s)" >&2

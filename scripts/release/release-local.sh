@@ -75,7 +75,7 @@ else
 fi
 bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --no-images --dispatch >/dev/null
 if [ -f "$OUT/assets/checksums.txt" ] && [ "$(ls "$OUT"/assets/restact-v"${V}"-*.tar.gz 2>/dev/null | wc -l)" -eq 3 ]; then
-  plugins/tools/update-restact-pins.sh "v$V" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"
+  plugins/tools/update-restact-pins.sh "v$V" --rev "$(git rev-parse HEAD)" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"
 else
   echo "release-local: the pins parse (update-restact-pins.sh) needs checksums.txt and the restact tarball of all three targets (skipped)"
 fi

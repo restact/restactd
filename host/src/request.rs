@@ -20,7 +20,8 @@
 //! safe for the reused blocking pool. NOTE: under `RESTACT_ISOLATION=process` the
 //! context does not cross to the worker, so Accept-negotiation by a native verb (and
 //! ADR-0083 read-set observation) is in-process for now (documented; the request
-//! would ride the worker IPC to extend it).
+//! would ride the worker IPC to extend it). The one exception is the `produces` of the definition
+//! that ran, which comes back on the worker's reply and is recorded on the parent's context.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -53,6 +54,11 @@ pub struct RequestContext {
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
     response_content_type: Mutex<Option<String>>,
+    /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
+    /// records it, then `Some(declared type or None)`. Exactly one root records per request
+    /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
+    /// only a guard.
+    ran_produces: Mutex<Option<Option<String>>>,
     /// ADR-0083 half 1: every DISTINCT object path this invocation's call tree read
     /// through the `object` capability (bound `get`, `get-at`, `get-bytes`(`-at`),
     /// `shape`(`-at`), and each row a `query`/verb-object-query page returned).
@@ -74,6 +80,7 @@ impl RequestContext {
             method: method.into(),
             headers,
             response_content_type: Mutex::new(None),
+            ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
         }
@@ -100,6 +107,18 @@ impl RequestContext {
     /// The Content-Type a verb chose this invocation, if any.
     pub fn response_content_type(&self) -> Option<String> {
         self.response_content_type.lock_safe().clone()
+    }
+
+    /// Record the `produces` of the definition this request's root run ran. Exactly one root
+    /// records per request context; the first record wins only as a guard.
+    pub fn record_ran_produces(&self, produces: Option<String>) {
+        self.ran_produces.lock_safe().get_or_insert(produces);
+    }
+
+    /// The `produces` of the definition that ran (`None` when the definition declares none, or
+    /// when no root run recorded one).
+    pub fn ran_produces(&self) -> Option<String> {
+        self.ran_produces.lock_safe().clone().flatten()
     }
 
     /// ADR-0083: record that this invocation's call tree read object `path` through

@@ -648,21 +648,24 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
+fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
+    let detail = host_err_text(err);
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "request timed out",
+        "detail": detail,
+    }));
+    result.content = vec![ContentBlock::text(format!("Host request timed out: {detail}"))];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
-        let detail = host_err_text(&err);
-        let mut result = CallToolResult::structured_error(json!({
-            "title": "request timed out",
-            "detail": detail,
-        }));
-        result.content = vec![ContentBlock::text(format!(
-            "Host request timed out: {detail}"
-        ))];
-        return Ok(result);
+        return Ok(timeout_tool_error(&err));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -679,6 +682,52 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         format!("host call failed: {}", host_err_text(&err)),
         None,
     ))
+}
+
+/// The protocol-error text for a discovery failure that stays a protocol error (`tools/list`,
+/// resources: a listing is not a tool call), built from the typed error's fields so
+/// "discovery failed" is said once. `host_idx` names the host in a multi-host catalog build.
+pub(crate) fn discovery_failed_text(err: &anyhow::Error, host_idx: Option<usize>) -> String {
+    let detail = match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => format!("HTTP {} body={}", failure.status, failure.body_text()),
+        None => host_err_text(err),
+    };
+    match host_idx {
+        Some(idx) => format!("discovery failed for host {idx}: {detail}"),
+        None => format!("discovery failed: {detail}"),
+    }
+}
+
+/// A discovery failure inside a TOOL call that has an answer for the caller: a deadline overrun,
+/// or any HTTP answer from the host (a problem body as a problem tool error, anything else as
+/// the usual `HTTP <status>` problem line). `Err` hands back a failure with no HTTP answer
+/// (refused, DNS, TLS), which stays a protocol error. Decided by type, never by message text.
+pub(crate) fn discovery_tool_error(err: anyhow::Error) -> Result<CallToolResult, anyhow::Error> {
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        return Ok(timeout_tool_error(&err));
+    }
+    match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => Ok(restact::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        )
+        .into_tool_error()),
+        None => Err(err),
+    }
+}
+
+/// A discovery fetch made by a tool call: the document, or the tool error to return.
+pub(crate) fn discovery_for_tool(
+    outcome: anyhow::Result<DiscoveryDoc>,
+) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
+    match outcome {
+        Ok(doc) => Ok(Ok(doc)),
+        Err(err) => match discovery_tool_error(err) {
+            Ok(result) => Ok(Err(result)),
+            Err(err) => Err(McpError::internal_error(discovery_failed_text(&err, None), None)),
+        },
+    }
 }
 
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
@@ -1300,7 +1349,7 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
 /// invocation surface by construction), and the data-plane reads
 /// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
-/// host response is always an empty 204 (see `put_object_success_result`/
+/// host response is always an empty 2xx (201 on create, 204 on replace; see `put_object_success_result`/
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
@@ -1427,7 +1476,7 @@ pub async fn get_object_impl(
 }
 
 /// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 204 (no representation to shape
+/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
 pub async fn put_object_impl(
     host: &HostCall<'_>,
@@ -2965,6 +3014,27 @@ mod tests {
         );
     }
 
+    /// restact#1017: the host answers `201 Created` to a PUT that creates the object, with an
+    /// empty body; the bridge treats it as the same success as the `204` of a replace.
+    #[tokio::test]
+    async fn put_object_impl_treats_a_201_create_as_success() {
+        let (url, handle) = mock_once(201, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/2".to_string(),
+                value: json!({"title": "Emma"}),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_ne!(result.is_error, Some(true), "a 201 create is a success");
+        assert_eq!(result.structured_content, Some(json!({"path": "library/book/2"})));
+    }
+
     #[tokio::test]
     async fn put_object_impl_problem_becomes_tool_error() {
         let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;
@@ -3519,6 +3589,42 @@ mod tests {
                 "{t} leaked through ALLOW_VERB_ADMIN"
             );
         }
+    }
+
+    fn get_blob_overwrite_state(allow_data_writes: bool) -> (bool, String) {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_data_writes,
+            file_root: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let tool = find_tool(&catalog, "get_blob");
+        let listed = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key("overwrite"));
+        (listed, tool.description.clone().unwrap_or_default().to_string())
+    }
+
+    /// #1012: with data writes off get_blob is listed but offers no `overwrite`, and its
+    /// description does not promise it; with them on, both are unchanged.
+    #[test]
+    fn get_blob_hides_overwrite_when_data_writes_are_off() {
+        let (listed, description) = get_blob_overwrite_state(false);
+        assert!(!listed, "overwrite must not be in get_blob's inputSchema");
+        assert!(
+            !description.contains("overwrite"),
+            "description must not promise overwrite: {description}"
+        );
+    }
+
+    #[test]
+    fn get_blob_offers_overwrite_when_data_writes_are_on() {
+        let (listed, description) = get_blob_overwrite_state(true);
+        assert!(listed, "overwrite must be in get_blob's inputSchema");
+        assert!(description.contains("overwrite"), "{description}");
     }
 
     #[test]

@@ -37,7 +37,7 @@ fn start(isolation: bool, extra: &[(&str, &str)]) -> Option<HostProc> {
 }
 
 fn setup(host: &HostProc) {
-    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 204);
+    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 201);
     let r = http()
         .post(&format!("{}/v1/modules", host.base))
         .header("Content-Type", "text/javascript")
@@ -299,7 +299,7 @@ fn deploy(host: &HostProc, verb: &str, code: &str) {
 fn hook_shares_the_total(isolation: bool) {
     let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
     setup(&host);
-    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 204);
+    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 201);
     deploy(&host, "evt645:chain", CHAIN);
     deploy(&host, "evt645hk:onChange", HOOK);
     let body = serde_json::json!({ "t": TOPIC, "k": 3, "n": 61440, "v": 1 }).to_string();

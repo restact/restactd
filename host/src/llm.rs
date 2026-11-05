@@ -243,7 +243,7 @@ pub(crate) fn complete(
         requested_model.as_deref(),
         &outcome,
     );
-    meter(ctx, principal, &outcome);
+    meter(ctx, billed_principal, &outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
@@ -551,7 +551,7 @@ fn dispatch(
     };
     // D6: the caller's own egress quota, checked BEFORE the call — the SAME
     // ledger a mediated HTTP call debits (Tier 0, ADR-0095 D5's table).
-    if let Some(hit) = ctx.quotas().egress_exceeded(principal.label()) {
+    if let Some(hit) = ctx.quotas().egress_exceeded(billed_principal.label()) {
         return Err(EgressError::new(
             egress::QUOTA,
             format!("{}; rule quota", hit.detail()),
@@ -1364,30 +1364,34 @@ mod tests {
         }
     }
 
-    // ---- a tiny loopback stub (mirrors egress.rs's own `Listener`, kept
-    // minimal since this module cannot reach that one's test-private items)
+    // ---- a tiny loopback stub (its own handler: egress.rs's `Listener` is test-private
+    // there, and this one reads until `Content-Length` is satisfied)
 
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct Listener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         seen: Arc<Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
-            // Pin this thread's egress resolver to exactly this address
-            // (restact#888): two lookups of "localhost" can disagree on which of
-            // `::1` / `127.0.0.1` comes first under concurrent load, and the call
-            // then dials the family nothing listens on. Every test here calls
-            // `complete` on its own thread, after its latest `Listener::start`.
-            crate::egress::tests::set_resolver_override(vec![addr]);
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
+            // address (restact#888): two lookups of "localhost" can disagree on which of `::1` /
+            // `127.0.0.1` comes first under concurrent load, and the call then dials the family
+            // nothing listens on. Every test here calls `complete` on its own thread, after its
+            // latest `Listener::start`.
+            let server = crate::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
                 // A single `read()` can return only the headers when ureq
@@ -1434,11 +1438,8 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
-            Self {
-                addr,
-                seen,
-                handle: Some(handle),
-            }
+            crate::egress::set_resolver_override(vec![server.addr]);
+            Self { server, seen }
         }
 
         fn port(&self) -> u16 {
@@ -1450,14 +1451,27 @@ mod tests {
         }
     }
 
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = Listener::start(ok_reply("{}"));
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
@@ -2728,6 +2742,72 @@ mod tests {
             "bob (the billed principal) was charged"
         );
         assert!(!by_subject.contains_key("alice"), "alice (the acting principal) was never charged");
+    }
+
+    const OK_BODY: &str = r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
+    /// [`executor_with`] with ADR-0094 D6 egress-call cap `cap` installed.
+    fn executor_with_egress_cap(port: u16, cap: u64) -> Arc<WasmtimeExecutor> {
+        let mut exec = executor_with(port, &[]);
+        Arc::get_mut(&mut exec)
+            .expect("sole owner of the fresh executor")
+            .set_egress_quota_caps(Some(cap), None, None);
+        exec
+    }
+
+    /// Billing rule (ADR-0044 rule 4, ADR-0095 D6.5): under a switched frame
+    /// (acting = owner `alice`, billed = real caller `bob`) the egress ledger
+    /// debit lands on `bob`, never on the owner.
+    #[test]
+    fn egress_debit_lands_on_the_billed_caller_not_the_acting_owner() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
+        assert_eq!(listener.requests().len(), 1, "the call reached the provider");
+        let q = exec.ctx().quotas();
+        assert_eq!(q.egress_usage("bob").0, 1, "the billed caller was debited");
+        assert_eq!(q.egress_usage("alice"), (0, 0, 0), "the acting owner's ledger is untouched");
+    }
+
+    /// A caller already at their own egress cap is refused (`quota`) before
+    /// dispatch even though the acting owner is far under it.
+    #[test]
+    fn egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        exec.ctx().quotas().debit_egress("bob", 1, 1);
+        let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect_err("bob is over his own egress cap");
+        assert_eq!(err.code, egress::QUOTA);
+        assert!(err.detail.contains("rule quota"), "got {}", err.detail);
+        assert!(listener.requests().is_empty(), "the refusal never reached the provider");
+    }
+
+    /// An owner over the egress cap must NOT block a caller who is under it
+    /// (the owner's ledger is not the caller's).
+    #[test]
+    fn egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        exec.ctx().quotas().debit_egress("alice", 1, 1);
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect("bob is under his own cap; alice's usage is irrelevant");
+        assert_eq!(listener.requests().len(), 1);
+        assert_eq!(exec.ctx().quotas().egress_usage("bob").0, 1);
+    }
+
+    /// Guard: an unswitched frame (acting == billed) still gates and debits
+    /// that one principal.
+    #[test]
+    fn egress_quota_unswitched_frame_gates_and_debits_the_one_principal() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_egress_cap(listener.port(), 1);
+        complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("first call");
+        assert_eq!(exec.ctx().quotas().egress_usage("alice").0, 1, "debited");
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("alice is now at her cap");
+        assert_eq!(err.code, egress::QUOTA);
+        assert_eq!(listener.requests().len(), 1, "the second call never reached the provider");
     }
 
     /// The tier ladder's Tier-0 rung: `Usage.meter_tier == 0` and

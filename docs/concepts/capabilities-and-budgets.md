@@ -11,7 +11,7 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 | Interface | Kind | What it lets a verb do |
 |---|---|---|
 | `host` (`log`) | ambient | Write a structured log record. Rate limited per tenant. |
-| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`. It grants no authority the verb does not already have. |
+| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim` and `actor`. `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
 | `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values, run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |
@@ -36,10 +36,10 @@ Each invocation runs under three limits, enforced by Wasmtime:
 | Resource | Mechanism | When it runs out |
 |---|---|---|
 | CPU | Fuel, a deterministic instruction count | `429` |
-| Wall clock | Epoch interruption, a deadline in milliseconds | `408` |
+| Wall clock | Epoch interruption, a deadline in milliseconds; a sleep or WASI clock wait is cut at the same deadline | `408` |
 | Memory | A cap on guest linear memory | `507` |
 
-A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. It may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
+A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. The memory limit bounds the total across all of the verb's linear memories, not each one, and a verb's tables together hold at most 100,000 elements. The limit applies to each verb in a composition separately, so a call tree can hold up to its depth times the limit. It may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
 
 A JavaScript or Python verb is parsed again on every call, and the parse uses part of the run fuel before the verb's own code starts. A large source can use up the default 200,000,000 units on loading alone and answer `429`. Roughly, depending on the source, Python hits this at about 73 KB and JavaScript at about 185 KB; both are accepted at upload up to 256 KiB. Deploy a large source with a higher `?fuel=`, up to the operator's ceiling.
 
@@ -49,7 +49,7 @@ Beyond the per-invocation limits, operators can set per-tenant quotas on cumulat
 
 A verb in a composing world can call other verbs with `compose.invoke`. Each call must be listed in the calling verb's declared call graph (`?calls=a,b` at deploy), and the host refuses an undeclared edge before anything runs. An action may also declare a pattern like `*:audit`, which names a verb of that name on any object. A function that declares a pattern is rejected at deploy with `400 invalid-call-graph`.
 
-The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, never more. Functions chain freely, and a function may call only functions.
+The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
 
 ## What a caller sees
 

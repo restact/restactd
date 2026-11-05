@@ -93,15 +93,20 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    `file://`, which `scripts/plugins-e2e.sh` uses for a local fixture. The
    pinned sha256 gates whatever any path fetched, so the override cannot
    run an unverified binary.
-3. A no-release-yet tag, an unsupported platform, or a failed
-   download/sha-verify falls back to `cargo install --git
-   https://github.com/stackumi/restactd` (pinned to the release tag when
-   one exists, else plain `HEAD`) into the same cache dir, with
+3. A no-release-yet tag, an unsupported platform, or a failed download
+   falls back to `cargo install --locked --git
+   https://github.com/stackumi/restactd`, so the build uses the committed
+   `Cargo.lock` rather than resolving dependencies afresh. It builds the
+   commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
+   tag, else `HEAD` before the first release, into
+   `cargo-install/<commit|tag|head>/` under the same cache dir, so a build of
+   an older pin is never run once the pins move. It sets
    `CARGO_NET_GIT_FETCH_WITH_CLI=true` so the fetch uses your git credential
-   helper. A bad sha256 is
-   never `exec`'d — it always falls through to this cargo path instead, with a
-   stderr warning. Every diagnostic goes to stderr; stdout is reserved for the
-   MCP stdio JSON-RPC channel the whole script exists to hand off to.
+   helper. A sha256 mismatch is a hard failure: the bootstrap exits nonzero
+   and never runs the download or builds from source instead, because a
+   mismatch means the download or the pin is wrong. Every diagnostic goes to
+   stderr; stdout is reserved for the MCP stdio JSON-RPC channel the whole
+   script exists to hand off to.
 
 **Cold start:** the pinned-release path is near-instant on a cache hit; a
 first `cargo install` build compiles restact and its dependencies from source and can take several minutes — see
@@ -114,12 +119,13 @@ arm64 prebuilt). Build once ahead of time instead of during the first MCP
 connect:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact/cargo-install" restact
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact/cargo-install/head" restact
 ```
 
-Add `--tag <release tag>` (the one in `restact-pins.env`) to match the pinned
-release. The bootstrap picks the binary up from that directory, so no override is
-needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
+That is the build before the first release. Once `restact-pins.env` names a
+release, use `--rev <RESTACT_MCP_RELEASE_REV>` and the root
+`.../cargo-install/<RESTACT_MCP_RELEASE_REV>` instead. The bootstrap picks the
+binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
 
@@ -136,15 +142,18 @@ is refreshed by hand after each release, not automatically:
 2. Run `./plugins/tools/update-restact-pins.sh <tag>` locally. It downloads the
    release's `checksums.txt` (`gh release download`, falling back to a plain
    `curl` of the public download URL) and rewrites `restact-pins.env` with
-   the tag and one sha256 per target. `--check` verifies the pins file against
+   the tag, the commit it points at on GitHub (asked of the API via `gh`, else
+   `git ls-remote`, never a local tag; `--rev <commit>` sets it) and one
+   sha256 per target. `--check` verifies the pins file against
    a checksums.txt without writing (used by the fixture test below).
-3. Review the diff (a real sha change per target, plus the new tag) and commit
-   it.
+3. Review the diff (a real sha change per target, the new tag, and
+   `RESTACT_MCP_RELEASE_REV` the commit the tag points at) and commit it.
 
 **Pre-first-release posture:** `restact-pins.env` ships with
-`RESTACT_MCP_RELEASE_TAG=""` and every `SHA256_*` empty — the bootstrap script
-reads an empty tag as "no release yet" and always falls back to `cargo
-install --git` (HEAD) until step 2 above has run at least once.
+`RESTACT_MCP_RELEASE_TAG=""`, `RESTACT_MCP_RELEASE_REV=""` and every `SHA256_*`
+empty — the bootstrap script reads an empty tag as "no release yet" and always
+falls back to `cargo install --locked --git` (HEAD) until step 2 above has run
+at least once.
 
 The updater itself is covered by a network-free fixture test
 (`plugins/tools/test-update-restact-pins.sh`, driven off

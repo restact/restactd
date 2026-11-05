@@ -152,6 +152,17 @@ fn status(r: &Resp, want: u16) -> Result<(), String> {
         Err(format!("status {} (wanted {want}); body={}", r.status, truncate(&r.body)))
     }
 }
+/// A data-plane `PUT` that stored its object: `201` when it created the object, `200`/`204`
+/// when it replaced one (RFC 9110 9.3.4). Checks that only need the write to have landed use
+/// this, so they hold on a host that answers either way; `OPT/DATAPLANE-CREATE-201` pins the
+/// create-vs-replace split.
+fn stored(r: &Resp) -> Result<(), String> {
+    if [200, 201, 204].contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!("status {} (wanted 200, 201 or 204); body={}", r.status, truncate(&r.body)))
+    }
+}
 fn contains(hay: &str, needle: &str) -> Result<(), String> {
     if hay.contains(needle) {
         Ok(())
@@ -281,7 +292,7 @@ fn evt_deploy(c: &Client, route_q: &str, src: &[u8]) -> Result<(), String> {
 /// Create the topic object `<ns>/t<run>`.
 fn evt_topic(c: &Client, ns: &str) -> Result<String, String> {
     let topic = format!("{ns}/t{}", run_uid());
-    status(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+    stored(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
     Ok(topic)
 }
 
@@ -723,7 +734,7 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             };
             if lifecycle {
                 // A lifecycle event from a data-plane write is the server's.
-                status(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?, 204)?;
+                stored(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?)?;
                 let input = wait_for(&e.topic, None)?;
                 let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
                 if pub_kind(&p) != "host" {
@@ -1027,8 +1038,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // Two objects: the function's OWN bound object and a foreign one. The
             // bound (`set`) and foreign (`set-at`) paths are distinct enforcement
             // points in a server, so both are probed.
-            status(&c.send("PUT", "/v1/confpure", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
-            status(&c.send("PUT", "/v1/confpurefgn", &hj, Some(br#"{"b":"1"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confpure", &hj, Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send("PUT", "/v1/confpurefgn", &hj, Some(br#"{"b":"1"}"#))?)?;
             // `eval` is deliberate: a write reached indirectly must be refused too,
             // since the refusal is the host's, not the source's.
             let src = br#"function invoke(i){ if (i === "at") { obj.setAt("confpurefgn","b","2"); } else { var e = eval; e('obj.set("a","2")'); } return "wrote"; }"#;
@@ -1037,7 +1048,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // pass on a server whose write path is simply broken, or whose runner never
             // reached the write at all — the refusal must be attributable to the verb's
             // KIND, and nothing else.
-            status(&c.send("PUT", "/v1/confpureact", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confpureact", &hj, Some(br#"{"a":"1"}"#))?)?;
             status(
                 &c.send("POST", "/v1/modules?verb=confpureact:actwrite&kind=action&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
                 201,
@@ -1075,7 +1086,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/OBJWRITE-RESERVED-NAME", "§Object Data Access", Optional("source-languages"), |c| {
             let hj = [("content-type", "application/json")];
             let hs = [("content-type", "text/javascript")];
-            status(&c.send("PUT", "/v1/cres748/1", &hj, Some(br#"{"seed":"0"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/cres748/1", &hj, Some(br#"{"seed":"0"}"#))?)?;
             status(
                 &c.send(
                     "POST",
@@ -1195,9 +1206,38 @@ fn checks(r: &mut Runner, disc: &Resp) {
             &[("content-type", "application/json")],
             Some(br#"{"title":"hello"}"#),
         )?;
-        status(&put, 204)?;
+        stored(&put)?;
         let got = c.send("GET", "/v1/conf-things/1", &[], None)?;
         status(&got, 200).and_then(|_| contains(&got.body, "hello"))
+    });
+    // RFC 9110 9.3.4 (restact#1017): a PUT that creates the target answers 201 Created; one that
+    // replaces an existing object answers 200 or 204. The draft gives PUT its RFC 9110 meaning.
+    r.run("OPT/DATAPLANE-CREATE-201", "§Object data", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/v1/conf-create201/j{}", run_uid());
+        let first = c.send("PUT", &path, j, Some(br#"{"v":"1"}"#))?;
+        if first.status != 201 {
+            return Err(format!("a PUT that creates the object must answer 201, got {}: {}", first.status, truncate(&first.body)));
+        }
+        let second = c.send("PUT", &path, j, Some(br#"{"v":"2"}"#))?;
+        if ![200, 204].contains(&second.status) {
+            return Err(format!("a PUT that replaces the object must answer 200 or 204, got {}", second.status));
+        }
+        Ok(())
+    });
+    r.run("OPT/DATAPLANE-CREATE-201-BLOB", "§Object data", Optional("binary-values"), |c| {
+        // A binary representation follows the same rule.
+        let b = &[("content-type", "application/octet-stream")];
+        let path = format!("/v1/conf-create201/b{}", run_uid());
+        let first = c.send("PUT", &path, b, Some(b"abc"))?;
+        if first.status != 201 {
+            return Err(format!("a binary PUT that creates the object must answer 201, got {}", first.status));
+        }
+        let second = c.send("PUT", &path, b, Some(b"abcd"))?;
+        if ![200, 204].contains(&second.status) {
+            return Err(format!("a binary PUT that replaces the object must answer 200 or 204, got {}", second.status));
+        }
+        Ok(())
     });
     r.run("OPT/DATAPLANE-02", "§Object data", Optional("data-plane"), |c| {
         status(&c.send("GET", "/v1/conf-things/absent", &[], None)?, 404)
@@ -1234,7 +1274,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             &[("content-type", "application/json")],
             Some(br#"{"a":"1","$policy":{"read":["public"],"write":["owner","role:admin"],"delete":["owner"]}}"#),
         )?;
-        status(&put, 204)?;
+        stored(&put)?;
         let got = c.send("GET", "/v1/conf-pol/1?meta=policy", &[], None)?;
         status(&got, 200)?;
         contains(&got.body, "role:admin").and_then(|_| contains(&got.body, "\"owner\""))
@@ -1263,7 +1303,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             &[("content-type", "application/json")],
             Some(br#"{"k":"v"}"#),
         )?;
-        status(&put, 204)?;
+        stored(&put)?;
         let got = c.send("GET", "/v1", &[], None)?;
         status(&got, 200)?;
         // Parse the body and assert the entry carries a numeric property count
@@ -1288,7 +1328,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OBJLIST-TOKEN-01", "§Collections", Optional("object-listing"), |c| {
         let h = [("content-type", "application/json")];
         for i in 1..=3 {
-            status(&c.send("PUT", &format!("/v1/conf-tok/{i}"), &h, Some(br#"{"k":"v"}"#))?, 204)?;
+            stored(&c.send("PUT", &format!("/v1/conf-tok/{i}"), &h, Some(br#"{"k":"v"}"#))?)?;
         }
         let first = c.send("GET", "/v1?pageSize=1", &[], None)?;
         status(&first, 200)?;
@@ -1314,9 +1354,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let h = [("content-type", "application/json")];
         // Two objects share a `group`; a third differs. Filtering on the shared
         // value must return exactly the first two, with names projected.
-        status(&c.send("PUT", "/v1/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
+        stored(&c.send("PUT", "/v1/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
+        stored(&c.send("PUT", "/v1/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
         let got = c.send("GET", "/v1?filter=group=g&read_mask=name", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
@@ -1343,7 +1383,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/OBJLIST-PREFIX-01", "§Object collection listing", Optional("object-listing-prefix"), |c| {
         let h = [("content-type", "application/json")];
         for p in ["confpfx/a/1", "confpfx/a/2", "confpfx/ab/1", "confpfx/b/1"] {
-            status(&c.send("PUT", &format!("/v1/{p}"), &h, Some(br#"{"k":"v"}"#))?, 204)?;
+            stored(&c.send("PUT", &format!("/v1/{p}"), &h, Some(br#"{"k":"v"}"#))?)?;
         }
         // Collect every page under the prefix: pagination is optional, so follow the
         // token with the same prefix until it ends.
@@ -1391,12 +1431,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // PUT body removes that property. Gated on the put-null-removes feature.
     r.run("OPT/PUTNULL-01", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
         let before = c.send("GET", "/v1/confnull/1", &[], None)?;
         status(&before, 200)?;
         let e0 = before.etag.clone();
         // `a` is restated so a server whose PUT replaces rather than merges passes too.
-        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":null}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":null}"#))?)?;
         let after = c.send("GET", "/v1/confnull/1", &[], None)?;
         status(&after, 200)?;
         let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
@@ -1411,8 +1451,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A null for an absent member is a no-op write: still 204, nothing else changes.
     r.run("OPT/PUTNULL-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1","nope":null}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1"}"#))?)?;
+        stored(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1","nope":null}"#))?)?;
         let got = c.send("GET", "/v1/confnull/2", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
@@ -1424,8 +1464,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A PUT mixing a set and a removal is one write: one request, both effects.
     r.run("OPT/PUTNULL-03", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"9","b":null,"c":"3"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
+        stored(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"9","b":null,"c":"3"}"#))?)?;
         let got = c.send("GET", "/v1/confnull/3", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
@@ -1437,7 +1477,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Ownership is fixed: a null `$owner` is refused, and the refused write leaves the object alone.
     r.run("OPT/PUTNULL-04", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confnull/4", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/4", j, Some(br#"{"a":"1"}"#))?)?;
         let got = c.send("PUT", "/v1/confnull/4", j, Some(br#"{"$owner":null,"a":"2"}"#))?;
         status(&got, 400)?;
         let after = c.send("GET", "/v1/confnull/4", &[], None)?;
@@ -1446,7 +1486,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A non-null, non-string member never removes anything: it is refused (or coerced), and `a` survives.
     r.run("OPT/PUTNULL-05", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":"1"}"#))?)?;
         let put = c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":1}"#))?;
         if ![204, 400, 422].contains(&put.status) {
             return Err(format!("PUT {{\"a\":1}} must be 204, 400 or 422, got {}: {}", put.status, put.body));
@@ -1463,7 +1503,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/TYPED-01", "§Object data (typed values)", Optional("typed-values"), |c| {
         let j = &[("content-type", "application/json")];
         let put = c.send("PUT", "/v1/conftyped/1", j, Some(br#"{"n":5,"b":true,"a":[1,"x"],"o":{"x":null},"s":"str","w":5.0}"#))?;
-        if ![200, 204].contains(&put.status) {
+        if ![200, 201, 204].contains(&put.status) {
             return Err(format!("a typed PUT must be admitted, got {}: {}", put.status, put.body));
         }
         let got = c.send("GET", "/v1/conftyped/1", &[], None)?;
@@ -1493,9 +1533,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // The filter literal matches a string byte for byte and a non-string by canonical JSON.
     r.run("OPT/TYPED-03", "§Object data (typed values)", Optional("typed-values"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
+        stored(&c.send("PUT", "/v1/conftypedf/n", j, Some(br#"{"n":5}"#))?)?;
+        stored(&c.send("PUT", "/v1/conftypedf/x", j, Some(br#"{"n":"abc"}"#))?)?;
         let five = c.send("GET", "/v1?prefix=conftypedf/&filter=n=5", &[], None)?;
         status(&five, 200)?;
         contains(&five.body, "conftypedf/s")?;
@@ -1598,7 +1638,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             .unwrap_or(0);
         let path = format!("/v1/conf-co/{}-{uniq}", std::process::id());
         let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
-        status(&c.send("PUT", &path, h, Some(br#"{"v":"first"}"#))?, 204)?;
+        stored(&c.send("PUT", &path, h, Some(br#"{"v":"first"}"#))?)?;
         status(&c.send("PUT", &path, h, Some(br#"{"v":"second"}"#))?, 412)?;
         let after = c.send("GET", &path, &[], None)?;
         status(&after, 200)?;
@@ -1609,6 +1649,153 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    // Binary object values (feature `binary-values`, registry feature-tokens.md): a non-JSON `PUT
+    // /v1/<obj>` stores the body, and a `GET` serves the bytes with the stored content type and an
+    // entity tag. The payload is deliberately not UTF-8 and not JSON. The tag-changes-on-overwrite
+    // checks rest on the registry's "content-addressed" wording (different bytes cannot share a
+    // tag); the `If-None-Match` -> 304 checks rest on RFC 9110 13.1.2 / 15.4.5 and are also gated on
+    // `conditional-requests`, which owns conditional handling on the data plane.
+    const BIN: &str = "registry: binary-values";
+    const BIN_A: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0xc0, 0x00];
+    const BIN_B: &[u8] = &[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff, 0xfe];
+    fn bin_path(tag: &str) -> String {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("/v1/conf-bin/{tag}-{}-{uniq}", std::process::id())
+    }
+    // RFC 9110 9.3.4: 201 when the PUT creates, 200 or 204 on update.
+    fn bin_put(c: &Client, path: &str, ctype: &str, body: &[u8]) -> Result<(), String> {
+        let r = c.send("PUT", path, &[("content-type", ctype)], Some(body))?;
+        if matches!(r.status, 200 | 201 | 204) {
+            Ok(())
+        } else {
+            Err(format!("binary PUT: status {} (wanted 200, 201 or 204); body={}", r.status, truncate(&r.body)))
+        }
+    }
+    fn bin_get(c: &Client, path: &str, inm: Option<&str>) -> Result<Resp, String> {
+        match inm {
+            Some(t) => c.send("GET", path, &[("if-none-match", t)], None),
+            None => c.send("GET", path, &[], None),
+        }
+    }
+    r.run("OPT/BINARY-01", BIN, Optional("binary-values"), |c| {
+        let path = bin_path("rt");
+        let checked = (|| {
+            bin_put(c, &path, "image/png", BIN_A)?;
+            let got = bin_get(c, &path, None)?;
+            status(&got, 200)?;
+            if got.body_bytes != BIN_A {
+                return Err(format!("GET did not return the stored bytes: {:?}", got.body_bytes));
+            }
+            let ct = got.ctype.clone().unwrap_or_default();
+            if !ct.to_ascii_lowercase().starts_with("image/png") {
+                return Err(format!("GET Content-Type is '{ct}', wanted image/png"));
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+    r.run("OPT/BINARY-02", BIN, Optional("binary-values"), |c| {
+        let path = bin_path("etag");
+        let checked = (|| {
+            bin_put(c, &path, "application/octet-stream", BIN_A)?;
+            let got = bin_get(c, &path, None)?;
+            status(&got, 200)?;
+            got.etag.ok_or("a binary GET carries no ETag")?;
+            // A tag that does not match must not 304.
+            let miss = bin_get(c, &path, Some("\"conf-not-the-tag\""))?;
+            status(&miss, 200)?;
+            if miss.body_bytes != BIN_A {
+                return Err("a non-matching If-None-Match did not return the bytes".into());
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+    if gate(r, "OPT/BINARY-COND-01", BIN, "conditional-requests") {
+        r.run("OPT/BINARY-COND-01", BIN, Optional("binary-values"), |c| {
+            let path = bin_path("cond");
+            let checked = (|| {
+                bin_put(c, &path, "application/octet-stream", BIN_A)?;
+                let etag = bin_get(c, &path, None)?.etag.ok_or("a binary GET carries no ETag")?;
+                let cond = bin_get(c, &path, Some(&etag))?;
+                status(&cond, 304)?;
+                // RFC 9110 15.4.5: a 304 MUST repeat the ETag the 200 would have carried.
+                if cond.etag.as_deref() != Some(etag.as_str()) {
+                    return Err(format!("the 304 carried ETag {:?}, wanted {etag}", cond.etag));
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    // Same content type, different bytes: the tag must follow the bytes.
+    r.run("OPT/BINARY-03", BIN, Optional("binary-values"), |c| {
+        let path = bin_path("over");
+        let checked = (|| {
+            bin_put(c, &path, "image/png", BIN_A)?;
+            let old_tag = bin_get(c, &path, None)?.etag.ok_or("no ETag before the overwrite")?;
+            bin_put(c, &path, "image/png", BIN_B)?;
+            let second = bin_get(c, &path, None)?;
+            status(&second, 200)?;
+            if second.body_bytes != BIN_B {
+                return Err(format!("GET after overwrite returned {:?}", second.body_bytes));
+            }
+            let new_tag = second.etag.ok_or("no ETag after the overwrite")?;
+            if new_tag == old_tag {
+                return Err("an overwrite with different bytes kept the same ETag".into());
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+    if gate(r, "OPT/BINARY-COND-02", BIN, "conditional-requests") {
+        r.run("OPT/BINARY-COND-02", BIN, Optional("binary-values"), |c| {
+            let path = bin_path("stale");
+            let checked = (|| {
+                bin_put(c, &path, "image/png", BIN_A)?;
+                let old_tag = bin_get(c, &path, None)?.etag.ok_or("no ETag before the overwrite")?;
+                bin_put(c, &path, "image/png", BIN_B)?;
+                // The superseded tag must no longer validate.
+                let stale = bin_get(c, &path, Some(&old_tag))?;
+                status(&stale, 200)?;
+                if stale.body_bytes != BIN_B {
+                    return Err("a stale If-None-Match did not return the new bytes".into());
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    // A different content type with different bytes: the new type and bytes are served. The tag is
+    // not asserted here (RFC 9110 8.8.1 says only that it "might" change).
+    r.run("OPT/BINARY-04", BIN, Optional("binary-values"), |c| {
+        let path = bin_path("retype");
+        let checked = (|| {
+            bin_put(c, &path, "image/png", BIN_A)?;
+            bin_put(c, &path, "application/octet-stream", BIN_B)?;
+            let got = bin_get(c, &path, None)?;
+            status(&got, 200)?;
+            if got.body_bytes != BIN_B {
+                return Err(format!("GET after overwrite returned {:?}", got.body_bytes));
+            }
+            let ct = got.ctype.clone().unwrap_or_default();
+            if !ct.to_ascii_lowercase().starts_with("application/octet-stream") {
+                return Err(format!("Content-Type after overwrite is '{ct}'"));
+            }
+            Ok(())
+        })();
+        let _ = c.send("DELETE", &path, &[], None);
+        checked
+    });
+
     // Atomic conditional writes (draft §Consistency, ADR-0061): a server advertising
     // `atomic-conditional` guarantees a single-resource `If-Match` check-and-write is
     // one atomic compare-and-swap. Observable single-writer guarantees: a matching
@@ -1617,12 +1804,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // two-racing-`If-Match`-writers guarantee is in the host's `cas-test.sh` + unit suite.)
     r.run("OPT/ATOMICCOND-01", "§Consistency", Optional("atomic-conditional"), |c| {
         let j = &[("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/conf-cas/1", j, Some(br#"{"v":"1"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/conf-cas/1", j, Some(br#"{"v":"1"}"#))?)?;
         let g = c.send("GET", "/v1/conf-cas/1", &[], None)?;
         let etag = g.etag.ok_or("no ETag on object")?;
         // A matching If-Match commits.
         let hm: &[(&str, &str)] = &[("content-type", "application/json"), ("if-match", &etag)];
-        status(&c.send("PUT", "/v1/conf-cas/1", hm, Some(br#"{"v":"2"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/conf-cas/1", hm, Some(br#"{"v":"2"}"#))?)?;
         // The now-stale validator is refused, and the refused write left state.
         status(&c.send("PUT", "/v1/conf-cas/1", hm, Some(br#"{"v":"3"}"#))?, 412)?;
         let after = c.send("GET", "/v1/conf-cas/1", &[], None)?;
@@ -1812,7 +1999,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     &[("content-type", "application/json")],
                     Some(br#"{"secret":"hidden","shown":"ok"}"#),
                 )?;
-                status(&put, 204)?;
+                stored(&put)?;
                 let got = c.send("GET", "/v1/dp-read/1", &[], None)?;
                 status(&got, 200)?;
                 contains(&got.body, "shown")?;
@@ -1838,7 +2025,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         let h = [("content-type", "application/json")];
         // A child with its OWN unrelated data and no `hue` stored.
-        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"x":"1"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"x":"1"}"#))?)?;
         let got = c.send("GET", "/v1/dp-default/1", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
@@ -1846,7 +2033,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             return Err(format!("expected inherited default hue=amber: {}", got.body));
         }
         // A stored value shadows the default.
-        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"hue":"violet"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"hue":"violet"}"#))?)?;
         let got2 = c.send("GET", "/v1/dp-default/1", &[], None)?;
         status(&got2, 200)?;
         let v2: serde_json::Value = serde_json::from_str(&got2.body).map_err(|e| e.to_string())?;
@@ -1888,7 +2075,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let src = br#"function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }"#;
             dp_deploy(c, "confrm/%7Bid%7D:rm", src)?;
             let j = &[("content-type", "application/json")];
-            status(&c.send("PUT", "/v1/confrm/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confrm/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
             status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm b"))?, 200)?;
             let got = c.send("GET", "/v1/confrm/1", &[], None)?;
             status(&got, 200)?;
@@ -1897,7 +2084,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err(format!("obj.remove(b) must remove b and keep a: {}", got.body));
             }
             // removeAt on another object.
-            status(&c.send("PUT", "/v1/confrm/other", j, Some(br#"{"x":"1","y":"2"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confrm/other", j, Some(br#"{"x":"1","y":"2"}"#))?)?;
             status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"at confrm/other x"))?, 200)?;
             let o = c.send("GET", "/v1/confrm/other", &[], None)?;
             status(&o, 200)?;
@@ -1912,13 +2099,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let miss = c.send("POST", "/v1/confrm/1:rm", &[], Some(format!("at confrm/absent-{uniq} x").as_bytes()))?;
             status(&miss, 404).and_then(|_| contains(&miss.body, "not-found"))?;
             // Removing the last member leaves an empty object, still readable.
-            status(&c.send("PUT", "/v1/confrm/last", j, Some(br#"{"only":"1"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confrm/last", j, Some(br#"{"only":"1"}"#))?)?;
             status(&c.send("POST", "/v1/confrm/last:rm", &[], Some(b"rm only"))?, 200)?;
             status(&c.send("GET", "/v1/confrm/last", &[], None)?, 200)?;
             // A function (read-only kind) cannot remove: 403 forbidden-side-effect, nothing removed.
             let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
-            status(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
             let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
@@ -1948,12 +2135,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 &[("content-type", "application/json")],
                 Some(br#"{"x":"1"}"#),
             )?;
-            status(&put, 204)?;
+            stored(&put)?;
             let got = c.send("GET", "/v1/confhook/1", &[], None)?;
             status(&got, 200).and_then(|_| contains(&got.body, "hooked"))
         });
         // A hook that traps must NOT fail the triggering write (fire-and-observe):
-        // the create still succeeds (204) and the object persists.
+        // the create still succeeds (201) and the object persists.
         r.run("OPT/HOOK-NO-FAIL-TRIGGER", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
             let hook = br#"function invoke(i){ throw new Error("boom"); }"#;
             dp_deploy(c, "confhookfail/%7Bid%7D:onCreate", hook)?;
@@ -1963,7 +2150,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 &[("content-type", "application/json")],
                 Some(br#"{"x":"1"}"#),
             )?;
-            status(&put, 204)?;
+            stored(&put)?;
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
@@ -2159,7 +2346,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let ct = [("content-type", "application/wasm")];
         let j = [("content-type", "application/json")];
         for obj in ["objcas", "objcas2"] {
-            status(&c.send("PUT", &format!("/v1/{obj}"), &j, Some(br#"{"k":"v"}"#))?, 204)?;
+            stored(&c.send("PUT", &format!("/v1/{obj}"), &j, Some(br#"{"k":"v"}"#))?)?;
         }
         status(&c.send("POST", "/v1/modules?verb=objcas:v&kind=function", &ct, Some(&wc))?, 201)?;
         status(&c.send("POST", "/v1/modules?verb=objcas/%7Bid%7D:w&kind=function", &ct, Some(&wc))?, 201)?;
@@ -2183,7 +2370,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.run("CORE/OBJBIND-IMPLICIT-DELETE", "§Object binding", Must, |c| {
                 let wc = fixture("RESTACT_FIX_WC")?;
                 let ct = [("content-type", "application/wasm")];
-                status(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
                 status(&c.send("POST", "/v1/modules?verb=objimp:v&kind=function", &ct, Some(&wc))?, 201)?;
                 let del = c.send("DELETE", "/v1/objimp", &[], None)?;
                 if !(200..300).contains(&del.status) {
@@ -2223,7 +2410,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-FALLBACK", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let j = [("content-type", "application/json")];
-            status(&c.send("PUT", "/v1/cfb/1", &j, Some(br#"{"stored":"yes"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/cfb/1", &j, Some(br#"{"stored":"yes"}"#))?)?;
             status(&c.send("POST", "/v1/modules?verb=cfb/%7Bid%7D:create&kind=action", &ct_wasm, Some(&demo))?, 201)?;
             let r = c.send("GET", "/v1/cfb/1", &[], None)?;
             status(&r, 200).and_then(|_| contains(&r.body, "\"stored\":\"yes\""))
@@ -2251,7 +2438,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let wc = fixture("RESTACT_FIX_WC")?;
         let demo = fixture("RESTACT_FIX_DEMO")?;
         // Binding-aware: the object exists first, so a coupled server's 409 cannot stand in for the kind refusal.
-        status(&c.send("PUT", "/v1/cacck", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cacck", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         for (route, kind, bytes) in [
             ("cacck:get", "action", &demo),
             ("cacck:list", "action", &demo),
@@ -2653,7 +2840,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 // ADR-0110: a subscription binds an EXISTING, readable topic, so
                 // the topic object is created first and the firing is its next
                 // write (an `onChange`), not its creation.
-                status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"0"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"0"}"#))?)?;
                 let reg = c.send(
                     "POST",
                     "/v1/subscriptions",
@@ -2666,7 +2853,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 // is asynchronous (a worker spawn under process isolation), so poll
                 // up to 30 s and exit on the first sighting; a delivery that never
                 // arrives still fails (restact#332).
-                status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?)?;
                 let mut fired = false;
                 for _ in 0..300 {
                     let g = c.send("GET", "/v1/confsub", &[], None)?;
@@ -3036,7 +3223,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("PUT", "/v1/confrd1", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confrd1", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?, 201)?;
         status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
         // The refusal replaced nothing: alice still owns and runs it.
@@ -3106,7 +3293,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("PUT", "/v1/fkobj", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/fkobj", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=fkobj:a&kind=action", &aw, Some(&demo))?, 201)?;
         // A fresh key on alice's object, by bob.
         status(&c.send("POST", "/v1/modules?verb=fkobj:b&kind=action", &bw, Some(&demo))?, 403)?;
@@ -3117,7 +3304,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        status(&c.send("PUT", "/v1/fkroot", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/fkroot", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?, 201)?;
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
@@ -3128,7 +3315,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     r.run("AUTHZ/ANCESTOR-CLAIM", "§Object binding", Level::Optional("ancestor-creation-guard"), |c| {
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/acgx/inner", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/acgx/inner", &aj, Some(br#"{"k":"v"}"#))?)?;
         let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
         status(&refused, 409)?;
         contains(&refused.body, "ancestor-claim")?;
@@ -3137,7 +3324,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
             .map_err(|e| format!("the refused create stored nothing: {e}"))?;
-        status(&c.send("PUT", "/v1/acgx", &aj, Some(br#"{"k":"v"}"#))?, 204)
+        stored(&c.send("PUT", "/v1/acgx", &aj, Some(br#"{"k":"v"}"#))?)
             .map_err(|e| format!("the descendant's owner may create the ancestor: {e}"))
     });
     // ADR-0118 D1: a verb frame is never exempt, whoever invokes it. An operator invoking a verb whose
@@ -3153,13 +3340,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
                 let aw = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
                 // A coupled binding mode needs the verb's anchor object first.
-                status(&c.send("PUT", "/v1/acgv", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/acgv", &aj, Some(br#"{"k":"v"}"#))?)?;
                 status(
                     &c.send("POST", "/v1/modules?verb=acgv/%7Bid%7D:bump&kind=action&exec=public&lang=text/javascript&wall_ms=30000", &aw, Some(&counter))?,
                     201,
                 )?;
                 status(&c.send("PUT", "/v1/acgv/%7Bid%7D:bump/props", &aj, Some(br#"[{"name":"count"}]"#))?, 204)?;
-                status(&c.send("PUT", "/v1/acgv/1/inner", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/acgv/1/inner", &aj, Some(br#"{"k":"v"}"#))?)?;
                 let refused = c.send("POST", "/v1/acgv/1:bump", &[("authorization", oh.as_str())], None)?;
                 status(&refused, 409).map_err(|e| format!("an operator invoking a verb that creates above alice's object: {e}"))?;
                 contains(&refused.body, "ancestor-claim")?;
@@ -3174,7 +3361,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         // alice opens `delete` on her object to everyone, then binds a verb only she can remove.
-        status(&c.send("PUT", "/v1/fkdel", &aj, Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/fkdel", &aj, Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=fkdel:v&kind=action", &aw, Some(&demo))?, 201)?;
         // bob may delete the object but not the verb: the cascade is refused and nothing is removed.
         let del = c.send("DELETE", "/v1/fkdel", &[("authorization", bh.as_str())], None)?;
@@ -3195,14 +3382,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     r.run("OPT/PROPDEF-02", "§Declared Data Properties", Level::Optional("property-inheritance"), |c| {
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"seed":"0"}"#))?)?;
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?, 201)?;
         let props = br#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
         status(&c.send("PUT", "/v1/cinh:decl/props", &aj, Some(props))?, 204)?;
-        status(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"sec":"C-SECRET","pub":"C-OPEN"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/cinh/1", &bj, Some(br#"{"x":"1"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"sec":"C-SECRET","pub":"C-OPEN"}"#))?)?;
+        stored(&c.send("PUT", "/v1/cinh/1", &bj, Some(br#"{"x":"1"}"#))?)?;
         let got = c.send("GET", "/v1/cinh/1", &[("authorization", bh.as_str())], None)?;
         status(&got, 200)?;
         contains(&got.body, "C-OPEN")?;
@@ -3219,7 +3406,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     let objpol_read = r.features.contains("object-policy-read");
     r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed", Must, |c| {
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?)?;
         // The owner cannot give the object away, even to a named subject.
         // The refused write also carries a data change: it must apply nothing.
         status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"changed","$owner":"alice"}"#))?, 403)?;
@@ -3227,7 +3414,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&kept, 200)?;
         contains(&kept.body, "\"k\":\"v\"")?;
         // Restating the current owner is a no-op.
-        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v2","$owner":"bob"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v2","$owner":"bob"}"#))?)?;
         if objpol_read {
             let got = c.send("GET", "/v1/confown/1?meta=policy", &[("authorization", bh.as_str())], None)?;
             status(&got, 200)?;
@@ -3273,7 +3460,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&vbefore.body), truncate(&vafter.body)));
         }
         contains(&vafter.body, "\"owner\":\"bob\"")?;
-        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?)?;
         let obefore = c.send("GET", "/v1/confown/2", &b_only, None)?;
         status(&obefore, 200)?;
         status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"$owner":"client:abc123"}"#))?, 403)?;
@@ -3490,7 +3677,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let put = |read: &str| -> Result<(), String> {
             let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
-            status(&c.send("PUT", "/v1/confdvr/ws", &hj, Some(body.as_bytes()))?, 204)
+            stored(&c.send("PUT", "/v1/confdvr/ws", &hj, Some(body.as_bytes()))?)
         };
         put(r#"["owner"]"#)?;
         dv_deploy(c, "confdv:readers", r#"{"read":["owner"],"execute":["owner","readers:confdvr/ws"],"write":["owner"]}"#)?;
@@ -3510,7 +3697,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     });
     r.run("DISCOVERY/SUBTOKEN-EMPTY", "§Discovery", Level::Optional("path-scoped-tokens"), |c| {
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", "/v1/confdvs/1", &hj, Some(br#"{"n":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confdvs/1", &hj, Some(br#"{"n":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?)?;
         let m = c.send("POST", "/v1/tokens/sub", &hj, Some(br#"{"prefix":"confdvs/1"}"#))?;
         status(&m, 200)?;
         let sub = json_of(&m)["token"].as_str().ok_or("sub-token response has no token")?.to_string();
@@ -3567,7 +3754,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             // A fresh tag succeeds and the response carries the new validator.
             let fresh = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", e0.as_str())];
             let w = c.send("PUT", &uri, &fresh, Some(body))?;
-            status(&w, 204)?;
+            stored(&w)?;
             let e1 = w.etag.clone().ok_or(format!("no ETag on PUT {facet}"))?;
             if e1 == e0 {
                 return Err(format!("{facet}: validator did not change with the value"));
@@ -3577,7 +3764,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 return Err(format!("{facet}: PUT ETag differs from the next GET's"));
             }
             // Absent If-Match stays unconditional.
-            status(&c.send("PUT", &uri, &hj, Some(body))?, 204)?;
+            stored(&c.send("PUT", &uri, &hj, Some(body))?)?;
         }
         Ok(())
     });
@@ -3631,7 +3818,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let body = format!("{{\"sha256\":\"{}\"}}", tag.trim_matches('"'));
         for u in ["/v1/confhk/%7Bid%7D:onChange/policy", "/v1/conf:hkctl/policy"] {
             let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
-            status(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?, 204)?;
+            stored(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?)?;
         }
         for u in ["/v1/confhk/%7Bid%7D:onChange", "/v1/conf:hkctl"] {
             status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
@@ -3671,7 +3858,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let b_js = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
             let a_only = [("authorization", ah.as_str())];
             let b_only = [("authorization", bh.as_str())];
-            status(&c.send("PUT", "/v1/confhglog/1", &bj, Some(br#"{"seed":"1"}"#))?, 204)?;
+            stored(&c.send("PUT", "/v1/confhglog/1", &bj, Some(br#"{"seed":"1"}"#))?)?;
             for (parent, side) in [("confhgc", "c"), ("confhgo", "o")] {
                 for hook in ["onCreate", "onChange", "onDelete"] {
                     let tag = format!("{side}{uid}_{hook}");
@@ -3689,10 +3876,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let closed2 = format!(r#"{{"color":"blue","$policy":{pol}}}"#);
             // Interleave closed and open, so a hook fired for the closed object has the same
             // chance to land as the open object's.
-            status(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed.as_bytes()))?, 204)?;
-            status(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"red"}"#))?, 204)?;
-            status(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed2.as_bytes()))?, 204)?;
-            status(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"blue"}"#))?, 204)?;
+            stored(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed.as_bytes()))?)?;
+            stored(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"red"}"#))?)?;
+            stored(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed2.as_bytes()))?)?;
+            stored(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"blue"}"#))?)?;
             status(&c.send("DELETE", &format!("/v1/confhgc/{id}"), &a_only, None)?, 204)?;
             status(&c.send("DELETE", &format!("/v1/confhgo/{id}"), &a_only, None)?, 204)?;
             // A server may fire hooks after the write returns, so wait for the open parent's tags.
@@ -3786,7 +3973,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     let rdput = |c: &Client, path: &str, who: &str, read: &str| -> Result<(), String> {
         let hj = [("authorization", who), ("content-type", "application/json")];
         let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
-        status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
+        stored(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?)
     };
     r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -3906,10 +4093,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.run("AUTHZ/VND-HIDDEN", "§Resolution", Level::Optional("verb-not-deployed"), |c| {
             let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let b = [("authorization", bh.as_str())];
-            status(
-                &c.send("PUT", "/v1/vndpriv", &hj, Some(br#"{"k":"topsecret","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?,
-                204,
-            )?;
+            stored(&c.send("PUT", "/v1/vndpriv", &hj, Some(br#"{"k":"topsecret","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#))?)?;
             // Control: bob cannot read it.
             status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
             let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
@@ -4021,7 +4205,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             &jh,
             Some(br#"{"secret":"s","$policy":{"read":["owner"]}}"#),
         )?;
-        status(&put, 204)?;
+        stored(&put)?;
         // The owner reads it; a non-owner gets 404 (denied, absent-indistinguishable).
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
@@ -4037,7 +4221,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware: create the holder `cnar` BEFORE deploying on `cnar/{id}`,
         // so a strict (or foreign-owner auto-create) server passes too.
-        status(&c.send("PUT", "/v1/cnar", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"seed":"0"}"#))?)?;
         status(&c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         status(
@@ -4049,7 +4233,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"seed":"0"}"#))?)?;
         let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/v1/cnar/1", &hb_json, Some(br#"{"pub":"x"}"#))?, 403)?;
         let got = c.send("GET", "/v1/cnar/1", &[("authorization", ah.as_str())], None)?;
@@ -4057,7 +4241,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         if got.body.contains("\"x\"") {
             return Err("a refused declared-member write persisted".to_string());
         }
-        status(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"pub":"mine"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"pub":"mine"}"#))?)?;
         let got = c.send("GET", "/v1/cnar/1", &[("authorization", ah.as_str())], None)?;
         status(&got, 200).and_then(|_| contains(&got.body, "mine"))
     });
@@ -4070,7 +4254,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware, as in NARROW-01: the holder exists before the deploy.
-        status(&c.send("PUT", "/v1/cnar", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar", &h_json, Some(br#"{"seed":"0"}"#))?)?;
         let _ = c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?;
         status(
             &c.send(
@@ -4081,7 +4265,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/cnar/2", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar/2", &h_json, Some(br#"{"seed":"0"}"#))?)?;
         status(
             &c.send(
                 "PUT",
@@ -4091,7 +4275,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?)?;
         status(&c.send("PUT", "/v1/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
     });
     // The verb plane: bob invokes alice's public-execute verb bound to
@@ -4117,7 +4301,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/cnarv/1", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/cnarv/1", &h_json, Some(br#"{"seed":"0"}"#))?)?;
         // Bound `set` by bob.
         status(&c.send("POST", "/v1/cnarv/1:setter", &[("authorization", bh.as_str())], Some(b"x"))?, 403)?;
         // `set-at` from bob's own verb.
@@ -4160,7 +4344,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/confvault/1", &h_json, Some(br#"{"sec":"s"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
         // alice (can read `sec`) sees it; bob (cannot) must not.
         let la = c.send("GET", "/v1", &[("authorization", ah.as_str())], None)?;
         status(&la, 200).and_then(|_| contains(&la.body, "confvault/1"))?;
@@ -4188,7 +4372,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?,
             204,
         )?;
-        status(&c.send("PUT", "/v1/confpvault/1", &h_json, Some(br#"{"sec":"s"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confpvault/1", &h_json, Some(br#"{"sec":"s"}"#))?)?;
         let la = c.send("GET", "/v1?prefix=confpvault/", &[("authorization", ah.as_str())], None)?;
         status(&la, 200).and_then(|_| contains(&la.body, "confpvault/1"))?;
         let lb = c.send("GET", "/v1?prefix=confpvault/", &[("authorization", bh.as_str())], None)?;
@@ -4272,7 +4456,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?;
         // A letter addressed to bob: bob reads the body; alice (writer, not the
         // addressee) does not — the matcher resolves against the instance.
-        status(&c.send("PUT", "/v1/confmail/1", &h_json, Some(br#"{"for":"bob","body":"private note"}"#))?, 204)?;
+        stored(&c.send("PUT", "/v1/confmail/1", &h_json, Some(br#"{"for":"bob","body":"private note"}"#))?)?;
         let rb = c.send("GET", "/v1/confmail/1", &[("authorization", bh.as_str())], None)?;
         status(&rb, 200).and_then(|_| contains(&rb.body, "private note"))?;
         let ra = c.send("GET", "/v1/confmail/1", &[("authorization", ah.as_str())], None)?;
@@ -4412,7 +4596,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
                 let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
                 let b_only = [("authorization", bh.as_str())];
-                status(&c.send("PUT", "/v1/confrw1/o", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+                stored(&c.send("PUT", "/v1/confrw1/o", &bj, Some(br#"{"k":"v"}"#))?)?;
                 let demo = fixture("RESTACT_FIX_DEMO")?;
                 let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
                 status(&c.send("POST", "/v1/modules?verb=confrw1:v&kind=action", &bw, Some(&demo))?, 201)?;
@@ -4471,7 +4655,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     status(&hk, 200)?;
                     contains(&hk.body, "\"paused\":true")?;
                     // A write under the hook's pattern does not run the paused hook.
-                    status(&c.send("PUT", "/v1/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?, 204)?;
+                    stored(&c.send("PUT", "/v1/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?)?;
                     status(&c.send("GET", "/v1/confrw2hits/h", &a_only, None)?, 404)?;
                     // Alice redeploying the hook's code resumes it.
                     status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&wall_ms=30000", &ha, Some(hook))?, 201)?;
@@ -4480,7 +4664,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     if hk.body.contains("paused") {
                         return Err(format!("a code act by the new owner must clear paused: {}", truncate(&hk.body)));
                     }
-                    status(&c.send("PUT", "/v1/confrw2/c2", &a_json, Some(br#"{"k":"v"}"#))?, 204)?;
+                    stored(&c.send("PUT", "/v1/confrw2/c2", &a_json, Some(br#"{"k":"v"}"#))?)?;
                     let ran = c.send("GET", "/v1/confrw2hits/h", &a_only, None)?;
                     status(&ran, 200)?;
                     contains(&ran.body, "ran")
@@ -4654,7 +4838,7 @@ fn deploy_js_as(c: &Client, auth: &str, verb: &str, src: &[u8]) -> Result<(), St
 
 fn put_obj_as(c: &Client, auth: &str, path: &str, body: &str) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "application/json")];
-    status(&c.send("PUT", &format!("/v1/{path}"), &h, Some(body.as_bytes()))?, 204)
+    stored(&c.send("PUT", &format!("/v1/{path}"), &h, Some(body.as_bytes()))?)
 }
 
 fn subscribe_as(c: &Client, auth: &str, topic: &str, target: &str, event: Option<&str>) -> Result<Resp, String> {
@@ -6176,7 +6360,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Nothing above changed anything; and after PATCH read_only:false the same token's PUT works.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
                 wait();
-                status(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"after"}"#))?, 204)
+                stored(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"after"}"#))?)
             })();
             reap.reap(c);
             res
@@ -6233,7 +6417,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                     is_delegation_bound(&any(c).send("PUT", &format!("/v1/{path}"), &hj, Some(br#"{"value":"s3cret"}"#))?)?;
                     // A metadata-only create is allowed.
-                    status(&any(c).send("PUT", &format!("/v1/{path}-meta"), &hj, Some(br#"{"label":"x"}"#))?, 204)
+                    stored(&any(c).send("PUT", &format!("/v1/{path}-meta"), &hj, Some(br#"{"label":"x"}"#))?)
                 })();
                 reap.reap(c);
                 res
@@ -6269,7 +6453,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 }
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                status(&any(c).send("PUT", "/v1/dgtr/deleg", &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                stored(&any(c).send("PUT", "/v1/dgtr/deleg", &hj, Some(br#"{"v":"1"}"#))?)?;
                 if !poll_body(c, ah, "dgtrm/mark", "dgtr/deleg", 15)? {
                     return Err("the hook did not fire for the delegated create".into());
                 }
@@ -6494,7 +6678,7 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 // A delegated create and update carry the actor beside the subject.
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                status(&any(c).send("PUT", &format!("/v1/{dlg}"), &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                stored(&any(c).send("PUT", &format!("/v1/{dlg}"), &hj, Some(br#"{"v":"1"}"#))?)?;
                 let f = facet(ah, &dlg)?;
                 status(&f, 200)?;
                 let b = json_of(&f);
@@ -6504,7 +6688,7 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     return Err(format!("a grant id appeared in the facet: {}", truncate(&f.body)));
                 }
                 // A delegated UPDATE of alice's own object: `updated` gains the actor, `created` keeps none.
-                status(&any(c).send("PUT", &format!("/v1/{own}"), &hj, Some(br#"{"v":"2"}"#))?, 204)?;
+                stored(&any(c).send("PUT", &format!("/v1/{own}"), &hj, Some(br#"{"v":"2"}"#))?)?;
                 let f = facet(ah, &own)?;
                 status(&f, 200)?;
                 let b = json_of(&f);
@@ -6692,7 +6876,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 };
                 want(&seen_of(c), Some("alice"), None, "a hook fired by a non-delegated write")?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                status(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                stored(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?)?;
                 if !poll_body(c, ah, &mark, "bob", 15)? {
                     return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
                 }

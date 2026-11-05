@@ -300,6 +300,8 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: no bare mktemp, and the temp-dir tests leave TMPDIR empty (+ self-test)
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
+      - name: the demos publish an open host on loopback only (+ self-test)
+        run: make check-loopback-publish check-loopback-publish-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Last on purpose: an ADR typo must never hide the guard results above.
@@ -754,7 +756,9 @@ jobs:
         # commit and gap tests, and `gap_669` the SSE gap delivery tests; without the URL they SKIP
         # (restact#669).
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_
+        # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
+        # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ pg::shared::tests::pg_ put_create
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -881,8 +885,10 @@ jobs:
       # both trees (validated locally; the licenses allow-list covers the whole
       # graph). RustSec covers the Rust crates only — the vendored QuickJS C is
       # watched by scripts/quickjs-watch.sh.
+      # --locked: a stale Cargo.lock fails here, before the plugin bootstrap's
+      # `cargo install --locked` source build fails for every user of HEAD.
       - name: deny — workspace
-        run: cargo deny check
+        run: cargo deny --locked check
       # The optional `postgres` backend (ADR-0050) pulls sqlx + its rustls TLS chain,
       # which the default workspace check does not exercise as compiled deps. `--all-features`
       # brings the sqlx/rustls graph into the advisory gate (review 4B-M5).

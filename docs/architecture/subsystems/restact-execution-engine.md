@@ -35,9 +35,9 @@ which answers `verb-not-deployed` when no verb is deployed at the route, then `i
 then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
 `not-found`), `invoke_core_resolved` (execute-policy check against the real caller, the `runs_as=owner`
 switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
-(one composition tree under one shared fuel budget). `build_linker` wraps `compose.invoke` by hand
+(one composition tree under one shared fuel budget). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). `HostState` is the per-store state carrying the
+shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. `HostState` is the per-store state carrying the
 principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 

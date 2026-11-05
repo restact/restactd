@@ -440,7 +440,7 @@ async fn no_oracle(w: &W) {
     let put = w
         .req("PUT", &format!("/v1/{private}"), Some(&at), Some(json!({"k": "topsecret", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})))
         .await;
-    assert_eq!(put.status, StatusCode::NO_CONTENT, "setup: {}", put.text);
+    assert_eq!(put.status, StatusCode::CREATED, "setup: {}", put.text);
     let read = get(w, Some(&bt), &private).await;
     assert_eq!(read.status, StatusCode::NOT_FOUND, "control: bob cannot read alice's private object");
 

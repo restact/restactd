@@ -92,9 +92,9 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | What | Request |
 |---|---|
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
-| List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
+| List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
-| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running → `409` |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
@@ -114,7 +114,7 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 |---|---|
 | Service manifest | `GET /.well-known/restact` |
 | Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too; a verb with declared schemas has them once under `components.schemas`) |
-| Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
+| Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
 | Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |

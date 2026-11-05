@@ -4,7 +4,7 @@ A verb is itself an object; its facets are properties operated on with plain
 HTTP. Discover what exists and which methods each accepts — never guess:
 
 ```sh
-curl -is -X OPTIONS "$BASE/v1/docs:summarize"        # methods + accepted source languages
+curl -is -X OPTIONS "$BASE/v1/docs:summarize"        # 204 + Allow: the verb's method and OPTIONS
 curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a property
 ```
 
