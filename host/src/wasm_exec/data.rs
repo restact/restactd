@@ -1619,7 +1619,7 @@ impl ExecCtx {
         let mut paths: Vec<String> = self
             .store
             .list_objects()
-            .map_err(|e| store_fault("", "read", &e))?
+            .map_err(|e| store_fault("(object listing)", "read", &e))?
             .into_iter()
             .filter(|p| is_addressable_object_path(p))
             .collect();
@@ -3473,12 +3473,21 @@ impl ExecCtx {
             return Ok(false);
         }
         // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
-        // error cannot read as a denial.
+        // error cannot read as a denial. The same `restact.policy` span as object_read_allowed.
+        let span = crate::telemetry::facade::policy_span();
+        let _entered = span.enter();
         let eff = self.effective_object_policy(path, &attrs);
         if matches!(eff.source, PolicySource::Unresolvable) {
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
             return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
         }
-        Ok(eff.allows_read(principal))
+        let allowed = eff.allows_read(principal);
+        if allowed {
+            crate::telemetry::facade::record_policy_allow(&span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
+        }
+        Ok(allowed)
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
