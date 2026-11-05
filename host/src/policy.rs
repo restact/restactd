@@ -1189,7 +1189,7 @@ mod read_gap_tests {
             (Anon, Sub(s("alice"))),
         ];
         for (r, e) in cases {
-            assert!(read_gap(&[r.clone()], &[e.clone()], false), "{r:?} over {e:?} must warn");
+            assert!(read_gap(std::slice::from_ref(&r), std::slice::from_ref(&e), false), "{r:?} over {e:?} must warn");
         }
     }
 
@@ -1204,7 +1204,7 @@ mod read_gap_tests {
             Scope(s("x")),
             Claim(s("k"), s("v")),
         ] {
-            assert!(!read_gap(&[a.clone()], &[a.clone()], false), "{a:?} covers itself");
+            assert!(!read_gap(std::slice::from_ref(&a), std::slice::from_ref(&a), false), "{a:?} covers itself");
         }
     }
 
