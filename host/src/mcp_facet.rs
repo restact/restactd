@@ -214,6 +214,12 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// conversion used for every tool (`invoke_verb`'s `invoke_op`/`invoke_action`
 /// response, `list_objects_op`'s, `data_plane_op`'s, and an `authenticate_request`
 /// failure alike), so they can never drift from each other.
+///
+/// Structured content is a JSON object only. A successful JSON object body is both
+/// `structuredContent` and one text block holding the body exactly as the HTTP response carried
+/// it; every other success body (a non-object JSON value, or not JSON) is that same original text
+/// alone, never re-serialized. A failure whose body is a JSON object is a structured tool error
+/// (the Problem Details object); any other failure body is a text error.
 async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResult {
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -221,12 +227,16 @@ async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResu
         .unwrap_or_default();
     let value: Option<Value> = serde_json::from_slice(&bytes).ok();
     match (status.is_success(), value) {
-        (true, Some(v)) => CallToolResult::structured(v),
-        (true, None) => CallToolResult::success(vec![ContentBlock::text(
+        (true, Some(v)) if v.is_object() => {
+            let mut result = CallToolResult::structured(v);
+            result.content = vec![ContentBlock::text(String::from_utf8_lossy(&bytes).into_owned())];
+            result
+        }
+        (true, _) => CallToolResult::success(vec![ContentBlock::text(
             String::from_utf8_lossy(&bytes).into_owned(),
         )]),
-        (false, Some(v)) => CallToolResult::structured_error(v),
-        (false, None) => CallToolResult::error(vec![ContentBlock::text(format!(
+        (false, Some(v)) if v.is_object() => CallToolResult::structured_error(v),
+        (false, _) => CallToolResult::error(vec![ContentBlock::text(format!(
             "HTTP {status}: {}",
             String::from_utf8_lossy(&bytes)
         ))]),
