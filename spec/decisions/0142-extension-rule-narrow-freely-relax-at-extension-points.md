@@ -2,7 +2,7 @@
 status: proposed
 amends: [115]
 summary: >-
-  An extension may narrow the core freely and relax it only at the ten extension points (E1 to E10) the
+  An extension may narrow the core freely and relax it only at the eight extension points (E1, E2, E4 to E7, E9, E10) the
   core lists, and only while its token is advertised. Its requirements bind servers that advertise its
   tokens and every server that offers a feature or mechanism it defines. Two named rules also bind a
   server that implements a feature without advertising it. No feature token.
@@ -44,13 +44,13 @@ under the old rule would make the extensions non-conforming.
 
 1. **An extension may narrow the core freely.** While a server advertises an extension's token, the
    extension MAY add requirements for that server, including refusals of requests the core defines.
-2. **It relaxes the core only at an extension point.** The core lists ten: E1 an operator act that
+2. **It relaxes the core only at an extension point.** The core lists eight: E1 an operator act that
    reassigns an owner; E2 invocations the server starts with no request caller, under the registrant's
-   subject alone; E3 bounds on a credential narrower than its principal's authority; E4 withdrawing a
+   subject alone; E4 withdrawing a
    runs-as-owner opt-in by an E1 act; E5 a meaning for a `null` member of a `PUT`; E6 the policy for an
    object with no `$policy` of its own; E7 serving a data-plane method other than by reading or writing
-   stored data; E8 coupling the verb and data planes; E9 an `identity` value other than the runs-as-caller
-   principal; E10 a path deeper than a verb property. The list is closed. A new point is a change to the
+   stored data; E9 an `identity` value other than the runs-as-caller
+   principal; E10 a path deeper than a verb property. E3 and E8 are retired and not reused, so the numbers keep their gaps. The list is closed. A new point is a change to the
    core, which needs a maintainer's approval like any change to the standard. An extension relaxes at a
    point only while its token is advertised.
 3. **Whom an extension binds.** Its requirements on a mechanism one of its tokens covers bind a server
@@ -116,5 +116,5 @@ Per stackumi ADR-0052: no change to the wire, so none for the HTTP API, the host
 
 ## References
 
-stackumi/restact#40, stackumi/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0109 (E3), ADR-0083
+stackumi/restact#40, stackumi/restact#64; ADR-0114, ADR-0115, ADR-0111 (E1, E4), ADR-0083
 (`targeted-invalidation`), ADR-0087 (secrets mount). The core draft's "Extension specifications" section.

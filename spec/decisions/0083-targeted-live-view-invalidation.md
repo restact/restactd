@@ -191,3 +191,10 @@ does not consume them.
   [ADR-0071](0071-verb-object-query.md); ADR-0110 (Residual 1).
 - Events draft §Publishing events, §Delivering events to clients (SSE) and
   §"The read set of an invocation".
+
+## Amendment (2026-11-05, stackumi/restact#64): where the read-set requirement lives
+
+The spec split moved the `Restact-Read-Set` and `Restact-Read-Set-Coarse` requirements out of the core
+draft. The events draft defines them in "The read set of an invocation" and binds them to the
+`targeted-invalidation` token. A server that does not advertise it emits neither header. The presentation
+draft only reserves the two header names and repeats that rule. The reference host's behavior is unchanged.
