@@ -220,7 +220,7 @@ impl NativeCtx {
                     code: "unavailable".into(),
                     message: e.to_string(),
                 },
-                _ => InvocationError { code: "host-error".into(), message: e.to_string() },
+                _ => InvocationError { code: "internal".into(), message: e.to_string() },
             })
     }
 

@@ -271,8 +271,8 @@ pub(crate) async fn mint_sub_token(
             // Fail closed: a store that cannot answer is not a licence to mint.
             Ok(Err(_)) | Err(_) => {
                 return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
                     "grant store unavailable".into(),
                     ROUTE,
                 )
@@ -331,8 +331,8 @@ pub(crate) async fn mint_sub_token(
         // drifting.
         None => {
             return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported-feature",
                 "no HS256 issuer configured; sub-tokens cannot be minted".into(),
                 ROUTE,
             )

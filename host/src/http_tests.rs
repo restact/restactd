@@ -3247,8 +3247,8 @@ async fn rollback_stale_echo_refuses_409() {
 /// D7 / PR #71 review item 5 — a history entry naming a blob the store no
 /// longer has (the EXPECTED state after `/admin/reset` or a partial
 /// checkpoint-restore, not a server malfunction) must refuse `409 conflict`
-/// with a detail saying the version's bytes are gone — never `500
-/// store-error`, which would wrongly read as an operator-fixable fault.
+/// with a detail saying the version's bytes are gone — never `503
+/// unavailable`, which would wrongly read as an operator-fixable fault.
 #[tokio::test]
 async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -3275,7 +3275,7 @@ async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
 
     let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
-    assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 500 store-error: {b}");
+    assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");
     assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
     assert!(b.to_lowercase().contains("gone") || b.to_lowercase().contains("missing"), "{b}");
 }

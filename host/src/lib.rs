@@ -3676,7 +3676,7 @@ async fn authenticate_request_inner(
                 Err(join) => {
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("auth task failed: {join}"),
                         "",
                     ))
@@ -3797,7 +3797,7 @@ async fn delegated_principal(
         .map_err(|e| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("auth task failed: {e}"),
                 "",
             )
@@ -3805,8 +3805,8 @@ async fn delegated_principal(
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
             problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 "grant store unavailable".into(),
                 "",
             )
@@ -3942,7 +3942,7 @@ async fn list_objects_handler_inner(
     .unwrap_or_else(|j| {
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("object-listing task failed: {j}"),
             "",
         )
@@ -4683,7 +4683,7 @@ async fn handle_v1_inner(
                     .unwrap_or_else(|j| {
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "host-error",
+                            "internal",
                             format!("meta task failed: {j}"),
                             &path,
                         )
@@ -4829,7 +4829,7 @@ async fn handle_v1_inner(
             .unwrap_or_else(|j| {
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("data-plane task failed: {j}"),
                     &path,
                 )
@@ -4964,7 +4964,7 @@ async fn handle_v1_inner(
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("management task failed: {j}"),
                         &route,
                     )

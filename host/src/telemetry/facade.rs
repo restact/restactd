@@ -247,7 +247,7 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
-        // `"host-error"` sentinel now — every OTHER case this used to
+        // `"internal"` sentinel now — every OTHER case this used to
         // classify by `code` (a guest's own chosen code, an execute
         // refusal, a busy loop) is tagged NATIVELY, in-process, on the
         // worker, via `invoke_outcome`/`wire_tag_for` and sent on the wire,
@@ -1905,7 +1905,7 @@ mod tests {
     /// is ever flattened to a `code` string — so the only `Remote` the
     /// parent's `invoke_outcome` ever sees (reached only for host-side
     /// failures that never got a worker to classify anything) is
-    /// `host_err`'s own `"host-error"` sentinel. An earlier design
+    /// `host_err`'s own `"internal"` sentinel. An earlier design
     /// re-derived a tag from `Remote`'s `code` (`"forbidden"` →
     /// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) — retired,
     /// because `code` can be a guest's own chosen string, so classifying by
@@ -1915,11 +1915,12 @@ mod tests {
     /// that used to steer, now classifies `WorkerFailed`.
     #[test]
     fn remote_always_classifies_worker_failed_regardless_of_code() {
-        for code in ["forbidden", "cpu-budget", "quota", "host-error", "script-error", ""] {
+        for code in ["forbidden", "cpu-budget", "quota", "internal", "script-error", ""] {
             let err = InvokeError::Remote {
                 status: 500,
                 code: code.to_string(),
                 detail: String::new(),
+                over_limit: false,
             };
             assert_eq!(
                 invoke_outcome(&Err(err)),
@@ -2005,7 +2006,7 @@ mod tests {
         // one of these codes, regardless of which one the guest chose.
         let guest_reserved_codes = [
             "forbidden",
-            "host-error",
+            "internal",
             "cpu-budget",
             "quota",
             "timeout",

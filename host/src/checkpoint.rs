@@ -326,7 +326,7 @@ pub(crate) async fn admin_checkpoint(
         ),
         Err(CheckpointError::Failed(e)) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("checkpoint failed: {e}"),
             ROUTE,
         ),

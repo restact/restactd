@@ -1178,8 +1178,8 @@ mod r3_i1_tests {
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
 
         let (status, body) = call_create_schedule(&state, br#"{"target":"thing:poke","intervalSeconds":60}"#).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("\"unavailable\""), "expected restact_code=unavailable, got: {body}");
         assert!(
             !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
             "the data-dir path must never reach the response body: {body}"
@@ -1204,8 +1204,8 @@ mod r3_i1_tests {
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
 
         let (status, body) = call_delete_schedule(&state, &id).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("\"unavailable\""), "expected restact_code=unavailable, got: {body}");
         assert!(
             !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
             "the data-dir path must never reach the response body: {body}"

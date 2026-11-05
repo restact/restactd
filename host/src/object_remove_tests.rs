@@ -997,8 +997,8 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
         let out = fx.run("bob", "run", &home, &ops.join("\n"));
         assert!(out[..32].iter().all(|l| l == "ok"), "[{n}] the first 32 distinct paths are accepted: {out:?}");
         assert_eq!(out[32], "ok", "[{n}] a path already buffered does not count again");
-        assert_eq!(code(&out[33]), "too-large", "[{n}] the 33rd distinct path is refused: {}", out[33]);
-        assert_eq!(code(&out[34]), "too-large", "[{n}] control: a set-at is refused by the same cap: {}", out[34]);
+        assert_eq!(code(&out[33]), "object-too-large", "[{n}] the 33rd distinct path is refused: {}", out[33]);
+        assert_eq!(code(&out[34]), "object-too-large", "[{n}] control: a set-at is refused by the same cap: {}", out[34]);
     }
 }
 

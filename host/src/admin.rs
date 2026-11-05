@@ -133,7 +133,7 @@ pub(crate) async fn admin_reset(
             Ok(Err(e)) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset failed: {e:?}"),
                     ROUTE,
                 ))
@@ -141,7 +141,7 @@ pub(crate) async fn admin_reset(
             Err(join) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset task failed: {join}"),
                     ROUTE,
                 ))
@@ -157,7 +157,7 @@ pub(crate) async fn admin_reset(
         tokio::task::spawn_blocking(move || crate::bootstrap::bootstrap_all(&st3)).await.map_err(|join| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("post-reset bootstrap task failed: {join}"),
                 ROUTE,
             )
@@ -169,7 +169,7 @@ pub(crate) async fn admin_reset(
         Err(join) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("reset task failed: {join}"),
                 ROUTE,
             )

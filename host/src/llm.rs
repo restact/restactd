@@ -368,7 +368,7 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
 /// variant is a should-never-happen host fault (a reserved-name collision, a
 /// store I/O error surfacing through `write_object_props_pre`) — refused
 /// rather than `unwrap`/`panic`ed (the host's own zero-panic-on-request-paths
-/// rule), under an unregistered code the D8 status-map default (422) covers.
+/// rule), as `internal` (500), or `unavailable` (503) when the store or backend failed.
 fn budget_err(e: InvokeError) -> LlmError {
     match e {
         InvokeError::Refused { code, detail } => {
@@ -377,12 +377,14 @@ fn budget_err(e: InvokeError) -> LlmError {
                 budget::BUDGET_UNGOVERNED => budget::BUDGET_UNGOVERNED,
                 budget::BUDGET_EXHAUSTED => budget::BUDGET_EXHAUSTED,
                 egress::EGRESS_BUSY => egress::EGRESS_BUSY,
-                _ => "budget-internal-error",
+                "unavailable" => "unavailable",
+                _ => "internal",
             };
             EgressError::new(static_code, detail)
         }
+        InvokeError::Unavailable(m) => EgressError::new("unavailable", m),
         other => EgressError::new(
-            "budget-internal-error",
+            "internal",
             format!("the budget plane faulted unexpectedly: {other:?}"),
         ),
     }

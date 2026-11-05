@@ -243,8 +243,8 @@ fn not_found() -> Response {
 fn host_error(what: &str, e: impl std::fmt::Display) -> Response {
     tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "grants: {what}: {e}");
     ns(problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "host-error",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
         "grant store unavailable".into(),
         ROUTE,
     ))
@@ -1130,8 +1130,8 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
     };
     let Some(signing_key) = state.jwt_secret.clone() else {
         return ns(problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
             "no HS256 issuer configured; delegated tokens cannot be minted".into(),
             TOKEN_ROUTE,
         ));

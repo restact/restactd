@@ -209,7 +209,7 @@ pub(crate) async fn admin_reown(
         Err(join) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("reown task failed: {join}"),
                 ROUTE,
             )
@@ -222,8 +222,8 @@ pub(crate) async fn admin_reown(
             // A store error part-way: the counts already done ride in the problem body; a retry
             // completes the move.
             let mut body = problem_value(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 format!("reown stopped part-way (retry to finish): {detail}"),
                 ROUTE,
             );

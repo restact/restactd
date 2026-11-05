@@ -104,7 +104,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         // A worker process already mapped the failure; honor it verbatim.
-        Remote { status, code, detail } => {
+        Remote { status, code, detail, .. } => {
             (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
         }
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
@@ -192,10 +192,9 @@ fn restact_status(code: &str) -> StatusCode {
         }
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
         // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
-        // typed-connector interface — same status as ADR-0094's own
-        // `egress-unavailable-in-worker` (an isolation worker never resolves a
-        // secret value; the linker-level seam).
-        "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
+        // typed-connector interface (an isolation worker never resolves a
+        // secret value; the linker-level seam). A standing gap, so 501.
+        "typed-call-unavailable-under-isolation" => StatusCode::NOT_IMPLEMENTED, // 501
         // D2/D6: the connector carries no `budget` member at all — an
         // admission check AND, past presence,
         // ADR-0095 D8's error taxonomy for the budget plane itself
@@ -227,12 +226,7 @@ fn restact_status(code: &str) -> StatusCode {
         // bound.
         "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
-        // `store-error` (I-1): a durable-store write refusal —
-        // the same code/status the deploy-management plane's own
-        // `DeployError::Io` handling uses (`management.rs`'s
-        // `store_error_problem`), reached here via `InvokeError::Refused` on
-        // the object-data plane's cascade delete (`wasm_exec/data.rs`).
-        "script-runtime" | "script-frame" | "trap" | "store-error" | "internal" => {
+        "script-runtime" | "script-frame" | "trap" | "internal" => {
             StatusCode::INTERNAL_SERVER_ERROR
         } // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -527,10 +521,10 @@ mod tests {
         assert_eq!(restact_status("unsupported-feature"), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
         // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
-        // — same status family as ADR-0094's `egress-unavailable-in-worker`.
+        // — a standing gap in what this server does, so 501.
         assert_eq!(
             restact_status("typed-call-unavailable-under-isolation"),
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::NOT_IMPLEMENTED
         );
         // D8's own `llm` typed-connector codes.
         assert_eq!(
@@ -599,6 +593,7 @@ mod tests {
             status: 409,
             code: "conflict".into(),
             detail: "clash".into(),
+            over_limit: false,
         });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::CONFLICT, "conflict", "clash"));
     }

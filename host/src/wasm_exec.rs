@@ -2500,7 +2500,7 @@ impl HostState {
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
-                    "too-large",
+                    "object-too-large",
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
@@ -2657,7 +2657,7 @@ impl HostState {
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
-                    "too-large",
+                    "object-too-large",
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
@@ -3766,7 +3766,7 @@ fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
     match e {
         InvokeError::VerbNotDeployed => InvokeError::Guest { code: "not-found".into(), message: "no verb deployed".into() },
         InvokeError::Guest { code, message } if is_not_deployed_code(&code) => InvokeError::Guest { code: "not-found".into(), message },
-        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
+        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false },
         InvokeError::Refused { code, detail } if is_not_deployed_code(&code) => InvokeError::Refused { code: "not-found".into(), detail },
         other => other,
     }
@@ -5677,13 +5677,13 @@ mod frame_boundary_tests {
         let c = "verb-not-deployed\u{1}x".to_string();
         let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
         assert_eq!(code_of(&g), "not-found");
-        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into() });
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
         let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
         assert_eq!(code_of(&f), "not-found");
         // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
-        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into() });
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
         assert_eq!(code_of(&f), "not-found");
