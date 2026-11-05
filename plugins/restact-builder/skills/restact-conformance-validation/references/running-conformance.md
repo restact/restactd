@@ -81,18 +81,18 @@ the advertised feature set.
 `restact-conformance --profile core` runs only the checks whose document is `core` and lists the
 ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
-profile or flag exits 2 before any request. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it. `CORE/LIM-02`
-expects `429 cpu-budget` and is a SHOULD check: the core requires wall-clock and memory limits and
-recommends a compute limit, so a server without one gets a warning, not a failure.
+profile or flag exits 2 before any request. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 
 ## Coverage (what it asserts)
 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`
   bound-verb patterns, literal-entity-overrides-wildcard determinism, unbound `/:verb`; the
   function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
-  resource-limit triad (wall-clock `408`, compute `429`, memory `507`); discovery + `OPTIONS` +
+  required resource limits (wall-clock `408`, memory `507`), and a composed runaway ending at either
+  the compute or the wall-clock limit; discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result (a WARN if not).
+- **`SHOULD`:** Idempotency-Key replays the original result, and a compute limit answers a runaway
+  loop with `429 cpu-budget` (`CORE/LIM-02`); each is a WARN if not.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —

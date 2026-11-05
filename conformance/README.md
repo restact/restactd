@@ -29,7 +29,7 @@ extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN`
 ## Profiles
 
 `restact-conformance --profile core` runs only the checks whose defining document is `core`, which
-is the definition of passing the core. The profile differs from a full run in three ways:
+is the definition of passing the core. The profile differs from a full run in these ways:
 
 - Checks defined by an extension document (`objects`, `events`, `delegation`, ...) are not run and
   not listed.
@@ -38,9 +38,6 @@ is the definition of passing the core. The profile differs from a full run in th
   when the token is missing, so it fails instead of skipping.
 - Every other token still gates its checks as before.
 - A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
-- `CORE/LIM-02` expects `429 cpu-budget` and is a SHOULD check: the core requires wall-clock and
-  memory limits and recommends a compute limit in a deterministic unit, so a server without one
-  gets a warning, not a failure.
 
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
 or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
@@ -52,10 +49,11 @@ or flag is a usage error: the runner exits 2, naming the text, before it sends a
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
   deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
-  on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
-  `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
+  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `408`,
+  memory `507`), and a composed runaway ending at either the compute or the wall-clock limit; discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result.
+- **`SHOULD`:** Idempotency-Key replays the original result; a compute limit in a deterministic
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
