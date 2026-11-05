@@ -240,9 +240,9 @@ A request that carries the bearer follows no redirect, so a verb that answers `3
 the token or a request body elsewhere. `invoke_verb` and a verb's own tool report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
 `HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
-A `301`, `307` or `308` is a tool error naming the status and `Location`. Only a discovery
-request that carries no bearer follows redirects; with a bearer, a discovery `3xx` is a failure
-naming the status and `Location`.
+A `301`, `307` or `308` is a tool error naming the status and `Location`. Only requests that
+carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
+With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
 
 ## Troubleshooting
 
