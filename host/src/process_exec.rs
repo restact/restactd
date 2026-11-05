@@ -3762,6 +3762,56 @@ mod tests {
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
     }
 
+    /// The metering guard for the error-code consolidation (#1088): a worker whose reply is over the
+    /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
+    /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
+    /// of the code the over-limit refusal happens to use.
+    #[test]
+    #[cfg(unix)]
+    fn an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger() {
+        let pad = "x".repeat(8 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stub-worker.sh");
+        let flood = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{pad}'\n");
+        let quiet = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"ok\":true,\"output_b64\":\"\",\"consumed_fuel\":0}'\n";
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(Some(500), None); // far below the verb's fuel limit
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script.clone());
+        pe.set_stdout_limit(4 * 1024);
+        let write_script = |body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let mut o = opts();
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        o.limits = Limits { fuel: 10_000_000, ..Limits::default() };
+        pe.deploy("charge:flood", &const_globals_component(0), o).expect("deploy");
+        let who = tenant("flooder");
+
+        // Control: a worker that answers within the limit and reports no fuel is charged nothing.
+        write_script(quiet);
+        let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
+        assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
+
+        // A reply the parent refuses to read in full is a failure, and it is charged the whole limit.
+        write_script(&flood);
+        let err = pe
+            .invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new())
+            .expect_err("an over-long reply is a worker failure");
+        assert!(matches!(err, InvokeError::Remote { status: 500, .. }), "got {err:?}");
+        assert!(
+            pe.quota_exceeded("flooder").is_some(),
+            "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
+        );
+    }
+
     #[test]
     fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
         let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);

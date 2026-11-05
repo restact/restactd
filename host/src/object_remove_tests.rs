@@ -1002,6 +1002,25 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
     }
 }
 
+/// #1088: the 33-path cap is the same kind of limit as the per-object cap, so it carries the same
+/// code, `object-too-large`, and the 413 that goes with it. `too-large` is gone.
+#[tokio::test]
+async fn vr_atomic_path_cap_refusal_is_object_too_large() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let home = fx.p("cap2-home");
+        fx.seed(&home, json!({"a":"1"})).await;
+        for i in 0..33 {
+            fx.seed(&fx.p(&format!("cp{i}")), json!({"a":"1"})).await;
+        }
+        let ops: Vec<String> = (0..33).map(|i| format!("setat {} a 2", fx.p(&format!("cp{i}")))).collect();
+        let out = fx.run("bob", "run", &home, &ops.join("\n"));
+        assert!(out[..32].iter().all(|l| l == "ok"), "[{n}] the first 32 distinct paths are accepted: {out:?}");
+        assert_eq!(code(&out[32]), "object-too-large", "[{n}] the 33rd distinct path is refused: {}", out[32]);
+    }
+}
+
 /// A removal the commit refuses discards the whole write set, as a refused `set-at` does.
 #[tokio::test]
 async fn vr_atomic_a_removal_refused_at_commit_discards_everything() {

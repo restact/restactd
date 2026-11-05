@@ -193,6 +193,9 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+/// restact_code consolidation (#1088): internal / unavailable.
+#[cfg(test)]
+mod error_codes_r1_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;
