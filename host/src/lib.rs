@@ -270,6 +270,9 @@ mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;
+/// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
+#[cfg(test)]
+mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 #[cfg(test)]
