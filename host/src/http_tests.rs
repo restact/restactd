@@ -6867,7 +6867,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
         .object_put_blob("media/logo", &anon, "image/png", png.clone(), None)
         .expect("put blob");
     assert!(created, "first write creates the object");
-    let (ct, back) = exec.object_get_blob("media/logo", &anon).expect("get blob");
+    let (ct, back) = exec.object_get_blob_checked("media/logo", &anon).unwrap().expect("get blob");
     assert_eq!(ct, "image/png");
     assert_eq!(back, png);
 
@@ -8144,8 +8144,8 @@ fn binary_object_value_honors_read_and_write_policy() {
     let png = b"\x89PNGdata".to_vec();
     exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None)
         .expect("owner write ok");
-    assert!(exec.object_get_blob("media/x", &subj("alice")).is_some());
-    assert!(exec.object_get_blob("media/x", &subj("bob")).is_none(), "read-denied");
+    assert!(exec.object_get_blob_checked("media/x", &subj("alice")).unwrap().is_some());
+    assert!(exec.object_get_blob_checked("media/x", &subj("bob")).unwrap().is_none(), "read-denied");
     assert!(
         matches!(
             exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
@@ -28070,7 +28070,7 @@ async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_ran
     }
     let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
     match r {
-        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        Err(e) => assert_eq!(e.code, "invalid-input"),
         other => panic!("expected invalid-input, got {other:?}"),
     }
     assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
@@ -28723,14 +28723,14 @@ async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
 }
 
 /// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
-/// (`object_get_blob`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+/// (`object_get_blob_checked`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
 /// path, for the owner too.
 #[tokio::test]
 async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
     use crate::executors::{Executor, ObjectRepr};
     let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice).is_none(), "get-bytes served the blob");
+    assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice).unwrap().is_none(), "get-bytes served the blob");
     assert!(
         !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
         "the data plane's representation read is still binary"
@@ -28751,7 +28751,7 @@ async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
         assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");
     }
     let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice_p).is_none());
+    assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice_p).unwrap().is_none());
     let (s, out) = get_as(&st, &uri, &alice).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
@@ -28775,7 +28775,7 @@ async fn blob_outside_the_mount_is_still_served() {
     assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
     assert_eq!(body, PRE_MOUNT_BLOB);
     let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert_eq!(Executor::object_get_blob(&*exec, path, &alice_p).map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
+    assert_eq!(Executor::object_get_blob_checked(&*exec, path, &alice_p).unwrap().map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
 }
 
 /// The `If-Match`/`If-None-Match` answers on a slot are those of a mount object with no blob: the
@@ -28838,7 +28838,7 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
     let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
     assert!(
-        matches!(&r, Err(crate::wasm_exec::InvokeError::Remote { status: 400, code, .. }) if code == "invalid-input"),
+        matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
         "{r:?}"
     );
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());

@@ -1810,6 +1810,25 @@ input schema (2020-12 allows it only at a resource root).
 Known limit: merging `__path` into an object-rooted recursive schema (`$ref: "#"`) on a templated
 route makes the nested nodes require `__path` too.
 
+### D30 — a bearer-carrying request follows no redirect
+
+`HostClient` holds two clients. The one every data, verb, admin and blob request uses follows no
+redirect, because a verb can choose a `3xx` and its `Location`, and following would replay the
+bearer and, on 307/308, the body. The other keeps the https-to-http refusal and the hop cap for
+a discovery request that carries no bearer. A discovery request that does carry one, the route
+probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
+failure naming the status and `Location`, with the "configure the https URL" advice when an
+`http` target points at `https`. A `302`/`303` from
+`invoke_verb` or a verb tool renders as a success (`structuredContent` `{status, location,
+contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
+`resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
+given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
+accepts.
+
+Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
+`structuredContent` `{status, location, contentType}`, which does not match that schema. The
+bridge task of the verb-redirect program decides how to render it.
+
 ## `subscriptions/listen` (MCP 2026-07-28)
 
 A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
