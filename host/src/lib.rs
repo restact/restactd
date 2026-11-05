@@ -28,6 +28,13 @@
 //! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
 //! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
 //! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
+//!
+//! `Executor` is not part of the surface (#845; `ExecutorReaders` is already unreachable,
+//! the `executors` module being private):
+//!
+//! ```compile_fail,E0432
+//! use restactd::Executor;
+//! ```
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
