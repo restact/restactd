@@ -107,7 +107,7 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
     for b in backends() {
         let n = b.name;
         let store: Arc<dyn Store> = b.store.clone();
-        let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         let root = format!("n{}", tag());
         let mut s = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("alice"));
         s.granted_data = true;
