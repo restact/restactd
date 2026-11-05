@@ -79,7 +79,7 @@ fn checkpoint_and_wipe_all_share_one_artifact_list() {
     let store = populated(root.path());
     let artifacts: Vec<String> = top(root.path())
         .into_iter()
-        .filter(|n| !["locks", "snapshots", "page-token.key"].contains(&n.as_str()))
+        .filter(|n| !["locks", "snapshots", "page-token.key", "blob-refs"].contains(&n.as_str()))
         .collect();
     assert!(artifacts.len() >= 5, "setup: the store holds every artifact kind: {artifacts:?}");
 

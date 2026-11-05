@@ -493,7 +493,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
                 // the file may be absent or stale (a restored checkpoint). Rebuild them from the
                 // rows now, while the data-directory lock is held and before anything is served
                 // or bootstrapped. Workers and the offline commands never recount.
-                if let Err(e) = s.recount_owner_objects() {
+                //
+                // The blob reference counts and code flags are derived the same way and are rebuilt in
+                // the same pass over the rows. The unreferenced blobs are deleted later, once the
+                // bootstrap has registered the runners.
+                if let Err(e) = s.rebuild_derived_state() {
                     fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}"));
                 }
                 Arc::new(s)
@@ -2111,6 +2115,23 @@ async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state);
+
+    // The runners are code blobs again now, so every stored blob that no row, deployment or runner
+    // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).
+    // No other process exists yet, hence no pin.
+    match state.store.reclaim_unreferenced_blobs() {
+        Ok(r) if r.blobs > 0 => tracing::info!(
+            target: telemetry::facade::TARGET_BOOT,
+            "reclaimed {} unreferenced blobs ({} bytes)",
+            r.blobs,
+            r.bytes
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: cannot reclaim unreferenced blobs: {e}"
+        ),
+    }
 
     // Cross-node sync (ADR-0050): start this node's PostgreSQL LISTEN loops — event
     // fan-out, deployment-registry propagation, and registration (schedule/subscription)
