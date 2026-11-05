@@ -122,9 +122,9 @@ const BACKSTOP_EXIT: i32 = 97;
 /// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
 /// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
 /// a host with no fuel still needs its own wall-clock bound.
-fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
+fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
-    rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
+    rt.set_memory_limit(heap); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
@@ -750,9 +750,19 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
     run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)
 }
 
+/// `run` with an explicit heap (the seam the engine-setup test drives with a tiny one).
+#[cfg(test)]
+fn run_with_heap(script: &[u8], input: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
+    run_with_limits(script, input, MAX_INTERRUPT_TICKS, heap)
+}
+
 /// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
 fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
-    let (rt, tripped) = new_runtime(max_ticks)?;
+    run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)
+}
+
+fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> Result<Vec<u8>, InvocationError> {
+    let (rt, tripped) = new_runtime(max_ticks, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
@@ -790,7 +800,11 @@ fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS)?;
+    validate_with_heap(script, SCRIPT_HEAP_BYTES)
+}
+
+fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
+    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
@@ -868,16 +882,15 @@ mod tests {
         }
     }
 
-    /// #1088: the retired codes are gone from the runner. The engine-setup failures that used to
-    /// raise `script-runtime` cannot be forced natively (they are allocation failures), so the
-    /// literal is checked at the source. The string is assembled so this test does not match itself.
+    /// An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
+    /// A heap below what a fresh context needs makes `Runtime::new` or `Context::full` fail.
     #[test]
-    fn the_retired_runner_codes_are_not_raised() {
-        let src = include_str!("lib.rs");
-        for retired in [format!("{}-{}", "script", "runtime"), format!("{}-{}", "script", "frame")] {
-            let quoted = format!("\"{retired}\"");
-            assert!(!src.contains(&quoted), "the runner still raises {retired}");
-        }
+    fn an_engine_that_cannot_be_set_up_answers_internal() {
+        use super::{run_with_heap, validate_with_heap};
+        let r = run_with_heap(b"function invoke(i){ return 1; }", b"", 1024).expect_err("run");
+        assert_eq!(r.code, "internal");
+        let v = validate_with_heap(b"function invoke(i){ return 1; }", 1024).expect_err("validate");
+        assert_eq!(v.code, "internal");
     }
 
     #[test]

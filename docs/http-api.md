@@ -571,7 +571,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
 | `429` | quota / rate / fuel budget exhausted |
-| `500` | the guest trapped or a script failed at run time (`trap`), the store failed (`store-error`), a runner or frame fault, or a binary value's `$blob` reference that is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped (`trap`), the store failed (`store-error`), the script runner failed or a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |

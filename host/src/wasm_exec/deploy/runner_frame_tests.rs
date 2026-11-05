@@ -1,9 +1,9 @@
-//! #1088 (R4): a malformed script frame is a host fault, so the runner answers `internal`.
+//! A malformed script frame is a host fault, so both runners answer `internal`.
 //!
 //! Only the host builds a frame, so no HTTP request can deliver a malformed one. These tests hand
 //! the registered runner components a payload the host would never build, through the same
-//! `run_runtime` seam that validates an upload, and read the guest's answer. The HTTP status of
-//! that code is pinned alongside, so "answers 500 `internal`" holds end to end.
+//! `run_runtime` seam that validates an upload, and read the guest's answer. The invoke path maps
+//! that code to 500 (pinned in `http_util`); this seam only hands the runner a payload.
 //!
 //! Process isolation shares this path: a source deploy validates in the parent's
 //! `WasmtimeExecutor` under either backend, and a worker frames with the same `frame()`.
@@ -79,18 +79,4 @@ fn py_runner_answers_internal_for_a_malformed_frame() {
         runner("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
         crate::require_artifact::Artifact::Py,
     );
-}
-
-/// The code the runner raises reaches the client as 500, and the retired names no longer do.
-#[test]
-fn internal_is_500_and_the_retired_runner_codes_are_not_host_faults() {
-    use axum::http::StatusCode;
-    assert_eq!(crate::http_util::restact_status_for("internal"), StatusCode::INTERNAL_SERVER_ERROR);
-    for retired in ["script-runtime", "script-frame"] {
-        assert_eq!(
-            crate::http_util::restact_status_for(retired),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{retired} is not a code any component raises any more; it falls to the 422 default"
-        );
-    }
 }

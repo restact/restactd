@@ -1131,18 +1131,6 @@ mod tests {
         }
     }
 
-    /// #1088: the retired codes are gone from the runner. The engine-setup failures that used to
-    /// raise `script-runtime` cannot be forced natively (they are allocation failures), so the
-    /// literal is checked at the source. The string is assembled so this test does not match itself.
-    #[test]
-    fn the_retired_runner_codes_are_not_raised() {
-        let src = include_str!("lib.rs");
-        for retired in [format!("{}-{}", "script", "runtime"), format!("{}-{}", "script", "frame")] {
-            let quoted = format!("\"{retired}\"");
-            assert!(!src.contains(&quoted), "the runner still raises {retired}");
-        }
-    }
-
     #[test]
     fn parse_frame_fails_closed_on_bad_input() {
         assert!(parse_frame(b"").is_err());

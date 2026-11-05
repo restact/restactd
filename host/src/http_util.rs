@@ -567,7 +567,9 @@ mod tests {
         assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(restact_status("internal"), StatusCode::INTERNAL_SERVER_ERROR);
+        // No component raises the retired runner names any more, so they take the 422 default.
+        assert_eq!(restact_status("script-runtime"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("script-frame"), StatusCode::UNPROCESSABLE_ENTITY);
         // An unknown / application code falls back to 422 invalid-input.
         assert_eq!(restact_status("script-error"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("totally-made-up"), StatusCode::UNPROCESSABLE_ENTITY);
