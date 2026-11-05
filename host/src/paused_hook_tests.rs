@@ -267,6 +267,7 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         assert_eq!(r.status, StatusCode::CREATED, "register the schedule: {}", r.text);
         let t0 = crate::store::now_unix();
         assert_eq!(crate::registrations::fire_due_schedules(&fx.st, t0 + 10).await, 1);
+        fx.st.regs.firings_idle().await;
         assert!(fx.fired("h", &target).await, "the schedule ran the paused hook as its registrant: {}", fx.hits().await);
         assert!(fx.hits().await.contains("bob"), "as bob: {}", fx.hits().await);
     });
