@@ -82,6 +82,12 @@ pub struct ExactRegistration {
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
+///
+/// Crate-private: it is not part of the embedding surface.
+///
+/// ```compile_fail,E0603
+/// use restactd::executors::Executor;
+/// ```
 pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
     /// the import allow-list, persist (content-addressed), and index it.
@@ -418,17 +424,9 @@ pub(crate) trait Executor: Send + Sync {
         self.object_put_blob(object_path, principal, content_type, bytes, pre)
     }
 
-    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
-    /// against `principal`. `None` if absent, not binary, or read-denied.
-    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)>;
-
-    /// `object_get_blob` that reports a store fault (`Unavailable`, 503) or a dangling or corrupt
-    /// `$blob` reference (`Internal`, 500) as `Err` (restact#999).
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated against `principal`.
+    /// `Ok(None)` if absent, not binary, or read-denied; a store fault (`Unavailable`, 503) or a dangling or
+    /// corrupt `$blob` reference (`Internal`, 500) is `Err` (restact#999).
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -439,7 +437,7 @@ pub(crate) trait Executor: Send + Sync {
     /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
     /// to answer from its own in-process `inner` rather than a worker round-trip,
-    /// exactly like `object_get_blob` above.
+    /// exactly like `object_get_blob_checked`.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
     /// restact#205: did a denial of `object_path` come from the object store failing

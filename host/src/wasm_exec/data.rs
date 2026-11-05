@@ -146,18 +146,8 @@ impl WasmtimeExecutor {
         self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
     }
 
-    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
-    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
-    pub fn object_get_blob(
-        &self,
-        path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        self.ctx.object_get_blob(path, principal)
-    }
-
-    /// `object_get_blob` that reports a store fault (503) or a dangling or corrupt ref (500)
-    /// as `Err` instead of reading it as no value (restact#999).
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated. A store fault (503)
+    /// or a dangling or corrupt ref (500) is `Err` (restact#999); absent or read-denied is `Ok(None)`.
     pub fn object_get_blob_checked(
         &self,
         path: &str,
@@ -2137,23 +2127,9 @@ impl ExecCtx {
         Ok(created)
     }
 
-    /// Read object `path`'s BINARY representation — the `$blob` reference resolved to
-    /// `(content_type, bytes)` from the blob store — gated by the object-level read
-    /// policy against `principal`. `None` if the object is absent, not binary, or
-    /// read-denied (absent-indistinguishable). Backs the data-plane binary GET and the
-    /// native `get_bytes` (ADR-0053).
-    #[cfg_attr(not(test), allow(dead_code))] // only tests read it since the Executor went crate-private (#845)
-    pub(crate) fn object_get_blob(
-        &self,
-        path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        // Lossy by signature (`Option`): a fault is logged by the capped read and reads as no
-        // value here. The verb imports and the data plane use the typed forms (restact#999).
-        self.object_get_blob_capped(path, principal, usize::MAX).ok().flatten()
-    }
-
-    /// `object_get_blob` that reports a fault: `Err` is a store fault (`Unavailable`, 503) or a
+    /// Read object `path`'s BINARY representation (the `$blob` reference resolved to `(content_type, bytes)`),
+    /// gated by the object-level read policy against `principal`. Backs the data-plane binary GET and the
+    /// native `get_bytes` (ADR-0053). `Err` is a store fault (`Unavailable`, 503) or a
     /// dangling or corrupt `$blob` reference (`Internal`, 500); absent and unreadable are `Ok(None)`.
     pub(crate) fn object_get_blob_checked(
         &self,
@@ -2168,7 +2144,7 @@ impl ExecCtx {
         }
     }
 
-    /// `object_get_blob` with a size cap (ADR-0126 D2). The order is the uncapped read's:
+    /// `object_get_blob_checked` with a size cap (ADR-0126 D2). The order is the uncapped read's:
     /// addressable path, record the read, attrs, absent, read gate, `$blob`; only then the
     /// size, so a refusal is no existence or size oracle. `BlobReadError::OverCap` means the value
     /// is over `cap`: `$blob-size` is checked before the blob is read, the real length after (a
@@ -6975,7 +6951,7 @@ mod tests {
         let reqctx = Arc::new(crate::request::RequestContext::new("GET", Vec::new()));
         crate::request::with_request(reqctx.clone(), || {
             let _ = exec.ctx.object_get_at("things/a", "k", &alice());
-            let _ = exec.ctx.object_get_blob("things/b", &alice()); // absent (no `$blob`); still observed
+            let _ = exec.ctx.object_get_blob_checked("things/b", &alice()).unwrap(); // absent (no `$blob`); still observed
             let _ = exec.ctx.object_shape("things/a", &alice());
             let _ = exec.ctx.buffered_prop_read(
                 "things/a",

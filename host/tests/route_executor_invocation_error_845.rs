@@ -38,11 +38,20 @@ fn handler() -> RouteHandler {
             Ok(_) => "ok".to_string(),
         };
         // A failing call: no such verb.
-        let failing = match ctx.exec.invoke("/embed845/nope:missing", None, &p, Vec::new()) {
+        let failing = match ctx.exec.invoke("embed845/nope:missing", None, &p, Vec::new()) {
             Err(e) => format!("{}|{}", e.code, !e.message.is_empty()),
             Ok(_) => "ok".to_string(),
         };
-        Ok(RouteResponse::ok("text/plain", format!("refused={refused};failing={failing}").into_bytes()))
+        // A path no client can address: the data plane's `invalid-input`.
+        let slash = match ctx.exec.object_put("/x", &p, Default::default()) {
+            Err(e) => e.code,
+            Ok(_) => "ok".to_string(),
+        };
+        let slash_blob = match ctx.exec.object_put_blob("/x", &p, "text/plain", Vec::new()) {
+            Err(e) => e.code,
+            Ok(_) => "ok".to_string(),
+        };
+        Ok(RouteResponse::ok("text/plain", format!("refused={refused};failing={failing};slash={slash};slash_blob={slash_blob}").into_bytes()))
     })
 }
 
@@ -107,5 +116,7 @@ fn route_executor_errors_are_matchable_invocation_errors() {
     let body = raw.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
     assert!(raw.starts_with("HTTP/1.1 200"), "probe route served: {raw}");
     assert!(body.contains("refused=invalid-input|true"), "bad media type is refused invalid-input: {body}");
-    assert!(body.contains("failing=") && !body.contains("failing=ok"), "unknown verb is an Err with a code: {body}");
+    assert!(body.contains("failing=verb-not-deployed|true"), "unknown verb is verb-not-deployed: {body}");
+    assert!(body.contains("slash=invalid-input;"), "a leading-slash object_put is invalid-input: {body}");
+    assert!(body.contains("slash_blob=invalid-input"), "a leading-slash object_put_blob is invalid-input: {body}");
 }
