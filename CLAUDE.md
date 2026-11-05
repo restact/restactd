@@ -159,8 +159,10 @@ below are the ones a session can break by not knowing them:
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
 - **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
-- **`RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned.** It is safe only when restact is reachable
-  solely through the proxy that sets it.
+- **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
+  configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
+  restactd is reachable solely through a proxy that removes the client's copy of every one of those
+  headers, including ones it never sets itself.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
   `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
   `RESTACT_BIND` without that variable refuses to start, and so does one with no authentication
