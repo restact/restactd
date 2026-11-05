@@ -234,6 +234,9 @@ mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+mod nul_937_tests;
 /// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
 /// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
 #[cfg(test)]
