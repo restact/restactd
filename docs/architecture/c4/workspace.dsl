@@ -24,6 +24,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     lib = component "lib" "REST:ACT reference host." "Rust module" "Component"
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
+                    principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                 }
@@ -291,6 +292,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
         r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses" "" "Minor"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
+        r_principal_inflight_app_state = restactd.host.principal_inflight -> restactd.host.app_state "uses" "" "Minor"
+        r_principal_inflight_auth = restactd.host.principal_inflight -> restactd.host.auth "uses" "" "Minor"
+        r_principal_inflight_sync = restactd.host.principal_inflight -> restactd.host.sync "uses" "" "Minor"
         r_process_exec_auth = restactd.host.process_exec -> restactd.host.auth "uses" "" "Minor"
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
@@ -473,6 +477,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.principal_inflight
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.telemetry
