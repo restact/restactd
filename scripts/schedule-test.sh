@@ -189,6 +189,27 @@ say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR
 start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 nbody "events off: discovery omits verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
 nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
+# #1092: Restact-Read-Set(-Coarse) rides the same switch as `targeted-invalidation`, so with eventing off a
+# ui+json view that reads an object carries neither header (the control below proves it carries one with eventing on).
+RSV='function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }'
+rs_headers() {
+  curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z'
+}
+rs_setup() {
+  code "[$1] seed rs1092/data" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  code "[$1] deploy rs1092:view (ui+json)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RSV" \
+    "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+}
+rs_setup "events off"
+H="$(rs_headers)"
+case "$H" in *"application/vnd.restact.ui+json"*) ok "events off: the ui+json view ran" ;; *) bad "events off: the view did not answer ui+json: $H" ;; esac
+nbody "events off: discovery omits targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$H" in *"restact-read-set"*) bad "events off: a Restact-Read-Set header was emitted without targeted-invalidation (#1092)" ;; *) ok "events off: no Restact-Read-Set(-Coarse) header" ;; esac
+start_host || exit 1
+rs_setup "events on"
+body "events on: discovery advertises targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$(rs_headers)" in *"restact-read-set: rs1092/data"*) ok "events on (control): the exact Restact-Read-Set is emitted" ;; *) bad "events on (control): no Restact-Read-Set for rs1092/data" ;; esac
+start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"

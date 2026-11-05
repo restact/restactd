@@ -9,7 +9,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 
 | Status | Typical `restact_code` | Meaning | Do this |
 |---|---|---|---|
-| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb`, an `If-Match`/`If-None-Match` on an action or an accessor-served write (`invalid-input`) | fix the request; don't retry as-is |
+| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, an `on` + uppercase name (`onFoo`, a hook name) deployed as a `function` (it must be `kind=action`), oversize `mem_mb`, an `If-Match`/`If-None-Match` on an action or an accessor-served write (`invalid-input`) | fix the request; don't retry as-is |
 | `401` | — | unauthenticated. Once ANY auth is configured, anonymous callers may not MUTATE (deploy, `:verb` writes, data-plane PUT/PATCH/DELETE) | obtain/pass a bearer token (restact-auth-tokens skill) |
 | `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch (or a subscription topic only a role/group matcher lets you read), not the owner, a wasm upload importing outside the allow-list or something the host does not provide, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
 | `403` | `delegation-bound` | the credential is bound by delegation: a sub-token or delegated token calling the grants API, the exchange or sub-token minting, or the actor of a live grant it has exchanged creating/renewing a grant or minting a sub-token; or a delegated request outside its grant (read-only grant + write) | use the subject's own ordinary credential; or widen the grant (`PATCH /v1/tokens/grants/{id}`) |
@@ -28,7 +28,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
 | `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
-| `503` | `unavailable` | the store is unreachable, at capacity (e.g. SSE stream cap), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
+| `503` | `unavailable` | the store is unreachable, at capacity (e.g. SSE stream cap), a store failure while a verb's buffered writes commit (under `conditional` a retry can re-apply writes that already landed), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 
