@@ -808,7 +808,6 @@ impl WasmtimeExecutor {
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
-            effective.require_resolved()?;
             // A stored slot the caller may not read is judged by the creation rule a write at an
             // absent slot meets (the manage gate below), so both paths reach the same refusal
             // and no state of the stored slot shows through.
@@ -843,6 +842,9 @@ impl WasmtimeExecutor {
             // is ABOUT to establish its own `$policy` below.
             self.ctx
                 .check_creation_gate(object_path, &fresh, principal, ownerless)?;
+            // After the stateless refusals and the creation gate, in the JSON core's order: an
+            // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
+            effective.require_resolved()?;
 
             // D6.2/D6.3: the SAME manage-tightening gate an ordinary
             // `$policy`-bearing PUT would clear — under a marked anchor this
@@ -2066,14 +2068,18 @@ impl ExecCtx {
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
+        // An unresolvable policy on any stored object, owned or not, is a store fault
+        // (503), answered before any span so a fault records no allow or deny.
+        let existing = (!current.is_empty()).then(|| self.effective_object_policy(path, current));
+        if let Some(e) = &existing {
+            e.require_resolved()?;
+        }
+        // A present `$owner` of any type means an owned object: a non-string one is
+        // unresolvable above, so it never reads as unowned.
         // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
-        // A present `$owner` of any type means an owned object: a non-string one is a corrupt
-        // record, which must fail closed (503) rather than read as unowned.
-        if current.contains_key("$owner") {
+        if let (true, Some(effective)) = (current.contains_key("$owner"), existing) {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
-            let effective = self.effective_object_policy(path, current);
-            effective.require_resolved()?;
             let allowed = effective.allows_write(principal);
             // A caller who may not READ the object is answered as at a free
             // path; a reader who may not write gets the 403.
@@ -2793,15 +2799,6 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
-        // An unresolvable governing policy is a store fault for every caller, readers and
-        // non-readers alike, so it is answered before any hidden or forbidden rule.
-        if !pending_create && instance_attrs.contains_key("$owner") {
-            if let Err(InvokeError::Unavailable(detail)) =
-                self.effective_object_policy(object_path, instance_attrs).require_resolved()
-            {
-                return Err(Deny::Refused { code: "unavailable".to_string(), detail });
-            }
-        }
         let shared = self.buffered_prop_write_authz(
             object_path,
             instance_attrs,
@@ -2828,6 +2825,35 @@ impl ExecCtx {
                 })?;
         }
         Ok(shared)
+    }
+
+    /// A stored object whose governing policy cannot be resolved is a store fault for every
+    /// caller, readers and non-readers alike, so it is answered before the hidden or forbidden
+    /// rule. Only instance-scope writes reach it: shared state writes no object.
+    fn bound_policy_resolved(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        pending_create: bool,
+    ) -> Result<(), Deny> {
+        match self.require_existing_resolved(object_path, instance_attrs, pending_create) {
+            Err(InvokeError::Unavailable(detail)) => Err(Deny::Refused { code: "unavailable".to_string(), detail }),
+            _ => Ok(()),
+        }
+    }
+
+    /// `Unavailable` when the object stored at `path` (`attrs`, non-empty and not a creation
+    /// still being staged) has a governing policy that cannot be resolved.
+    pub(crate) fn require_existing_resolved(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        pending_create: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        if pending_create || attrs.is_empty() {
+            return Ok(());
+        }
+        self.effective_object_policy(path, attrs).require_resolved()
     }
 
     /// Creation admission for a bound write, decided AT THE CALL so the guest sees the
@@ -2947,6 +2973,7 @@ impl ExecCtx {
                     decl_owner
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
+                    self.bound_policy_resolved(object_path, instance_attrs, pending_create)?;
                     let eff = instance_attrs
                         .contains_key("$owner")
                         .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -2989,6 +3016,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
+                self.bound_policy_resolved(object_path, instance_attrs, pending_create)?;
                 let eff = instance_attrs
                     .contains_key("$owner")
                     .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -9932,7 +9960,7 @@ mod tests {
     }
 
     /// A blob PUT on an owned object with an unparseable own `$policy` is unavailable for the owner
-    /// and for a stranger alike (not-found today).
+    /// and for a stranger alike.
     #[test]
     fn blob_put_on_an_unparseable_own_policy_is_unavailable() {
         for who in [alice(), bob()] {

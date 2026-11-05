@@ -1113,7 +1113,8 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
 /// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
-/// commit (`final`, `$policy`, the size caps) stay silent.
+/// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
+/// governing policy cannot be resolved fails the commit with `Unavailable`.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1363,13 +1364,11 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         // narrowing makes the racing write drop rather than land.
                         // An unresolvable policy is a store fault, not a narrowing: failing
                         // visibly commits nothing, where a silent drop would hide the corruption.
-                        let object_vetoed = if fresh.contains_key("$owner") {
-                            let eff = ctx.effective_object_policy(&d.object_path, &fresh);
-                            eff.require_resolved()?;
-                            !eff.allows_write(principal)
-                        } else {
-                            false
-                        };
+                        ctx.require_existing_resolved(&d.object_path, &fresh, false)?;
+                        let object_vetoed = fresh.contains_key("$owner")
+                            && !ctx
+                                .effective_object_policy(&d.object_path, &fresh)
+                                .allows_write(principal);
                         let acl_vetoed = match &prop {
                             Some((p, _, _)) if p.scope != PropScope::Shared => {
                                 let acl_owner = data::acl_owner_of(

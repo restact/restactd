@@ -49,7 +49,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, a store write error, a binary value whose stored bytes are missing or corrupt, a host-side failure while serving the request, or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `script-runtime`, `script-frame`, `store-error`, `host-error`, `internal`, `verb-unlinkable` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
-| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), or a feature needs configuration that is missing, such as a token issuer. | `unavailable` |
+| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), a feature needs configuration that is missing, such as a token issuer, or a stored object's governing policy cannot be resolved (a non-string `$owner`, an unparseable own `$policy`), which a write answers (a verb's bound write gets code `unavailable`). | `unavailable` |
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
@@ -76,7 +76,7 @@ The mediated outbound call and the `llm` interface add their own codes. They fal
 - A `403` means the call was refused by policy: the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
 - A `422` means the connector or request is invalid (`egress-connector-invalid`, `egress-method-refused`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`).
 - A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `egress-busy`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`).
-- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`). It also means the object's governing policy could not be resolved (a non-string `$owner`, an unparseable own `$policy`): every write path answers `503`, and a verb's bound `set` or `remove` gets code `unavailable`.
+- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`).
 
 See [Outbound calls and secrets](../guides/egress.md).
 
