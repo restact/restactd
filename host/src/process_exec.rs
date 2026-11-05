@@ -65,6 +65,11 @@ pub struct WireRequest {
     /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    /// The blob-pin scope (`<node-instance>/w<n>`) the worker pins under. The parent releases it after
+    /// reaping the worker, whatever the exit. Internal to this IPC; an older payload without it makes
+    /// the worker use its own process scope.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_scope: String,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -219,9 +224,13 @@ const WORKER_POLL_MS: u64 = 5;
 /// before the worker's events are republished and before its response is returned
 /// — so no client-observable effect of a worker's write can precede the
 /// invalidation. Dropping without having fired fires it then.
+///
+/// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
+/// reclaimed on every exit, including a kill that left no report.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
+    blob_scope: &'a str,
 }
 
 impl ReapGuard<'_> {
@@ -229,6 +238,13 @@ impl ReapGuard<'_> {
         if !self.fired {
             self.fired = true;
             self.store.note_foreign_write();
+            if let Err(e) = self.store.release_blob_pins(self.blob_scope, None) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "worker blob pin release failed for {}: {e}",
+                    self.blob_scope
+                );
+            }
         }
     }
 }
@@ -439,6 +455,12 @@ impl ProcessExecutor {
             .flatten()
             .map(|a| a.owner.clone())
             .collect();
+        static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let blob_scope = format!(
+            "{}/w{}",
+            crate::store::process_blob_scope(),
+            WORKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -453,6 +475,7 @@ impl ProcessExecutor {
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            blob_scope: blob_scope.clone(),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -496,7 +519,7 @@ impl ProcessExecutor {
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
-        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false };
+        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false, blob_scope: &blob_scope };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
         match child.stdin.take() {
@@ -1416,6 +1439,7 @@ mod tests {
             compile_cache_key_b64: None,
             hook_allowance: None,
             deadline_unix_ms: None,
+            blob_scope: String::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();

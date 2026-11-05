@@ -3450,6 +3450,9 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if let Some(ms) = req.deadline_unix_ms {
             wasm_exec::set_worker_deadline(ms);
         }
+        if !req.blob_scope.is_empty() {
+            store::set_worker_blob_scope(&req.blob_scope);
+        }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap)?;
         exec.set_ancestry_guard(ancestry_guard);
         // Native verbs (ADR-0052) are host code, not stored — register them in the

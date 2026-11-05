@@ -95,11 +95,22 @@ struct CountingStore {
     /// Blobs this wrapper reports absent though the store holds them: bytes lost out of band, under a
     /// reference the store committed (Rule C keeps the store itself from ever writing one).
     hidden: Mutex<std::collections::HashSet<String>>,
+    /// Set: the next row write first drops every pin of this process on the store, as an expired pin or a
+    /// racing reclaim would, so the unreferenced bytes are gone when the commit names them (Rule C).
+    reclaim_before_commit: std::sync::atomic::AtomicBool,
 }
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()) })
+        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default() })
+    }
+    fn reclaim_before_next_commit(&self) {
+        self.reclaim_before_commit.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn lose_pins_if_armed(&self) {
+        if self.reclaim_before_commit.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.release_blob_pins(crate::store::process_blob_scope(), None).expect("drop the pins");
+        }
     }
     fn before_get_blob(&self, sha: &str, f: impl FnOnce() + Send + 'static) {
         *self.on_get_blob.lock().unwrap() = Some((sha.to_string(), Box::new(f)));
@@ -151,10 +162,12 @@ impl Store for CountingStore {
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.lose_pins_if_armed();
         self.bump(p);
         self.inner.put_attrs(p, a)
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
+        self.lose_pins_if_armed();
         for (p, _) in w {
             self.bump(p);
         }
@@ -1286,5 +1299,38 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
         fx.store.hide_blob(&sha256(real.as_bytes()));
         let r = fx.get("alice", &dangling).await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a genuinely dangling reference is still a 500");
+    }
+}
+
+/// #722 OQ-2: a binary PUT whose bytes were reclaimed before its row committed answers 503, writes no
+/// reference and leaves no blob. The same for `set-bytes` at its commit, at both consistency levels.
+#[tokio::test]
+async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
+            let t = uniq("g503");
+
+            let put = fx.p("g503-put");
+            let bytes = format!("put-{t}");
+            fx.store.reclaim_before_next_commit();
+            let r = fx.put_bin(&fx.alice, &put, "text/plain", bytes.as_bytes()).await;
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] the binary PUT: {}", String::from_utf8_lossy(&r.body));
+            assert!(fx.blob_ref(&put).is_none(), "[{n}] no reference was committed by the refused PUT");
+            assert!(!fx.blob_present(&sha256(bytes.as_bytes())), "[{n}] and no blob is left behind");
+
+            let home = fx.p("g503-home");
+            fx.seed(&home, json!({"a":"1"}), OPEN).await;
+            let text = format!("sb-{t}");
+            fx.store.reclaim_before_next_commit();
+            match fx.try_run("bob", "run", &home, &format!("setbytes text/plain {text}")) {
+                Err(InvokeError::Unavailable(_)) => {}
+                other => panic!("[{n}] set-bytes at its commit must be unavailable (503), got {other:?}"),
+            }
+            assert!(fx.blob_ref(&home).is_none(), "[{n}] no dangling reference");
+            assert!(!fx.blob_present(&sha256(text.as_bytes())), "[{n}] and no blob is left behind");
+        }
     }
 }

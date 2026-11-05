@@ -642,7 +642,7 @@ impl WasmtimeExecutor {
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),

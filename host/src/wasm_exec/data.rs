@@ -2145,7 +2145,7 @@ impl ExecCtx {
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
         let actor = crate::delegation::request_actor();
-        let pin = crate::store::BlobPin::call_local();
+        let pin = crate::store::BlobPin::new_tree();
         let written = self.coordinator.with_locks(&[path], &mut || {
             let mut attrs = self
                 .store
@@ -4065,6 +4065,11 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
 /// that logs its own record (restact#947) uses this.
 pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     let what = if op == "read" { "read" } else { "written" };
+    // Rule C (#722): the bytes this write named were reclaimed before it committed. Nothing was stored,
+    // and a retry writes them again.
+    if crate::store::is_blob_gone_fault(e) {
+        return InvokeError::Unavailable("the object store could not be written: the binary value was reclaimed before it committed; retry".into());
+    }
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
         return InvokeError::Unavailable(format!(

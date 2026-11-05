@@ -1247,9 +1247,28 @@ pub const OBJECT_COUNTS_FILE: &str = "object-counts.json";
 /// Directory under the Fs data directory holding one [`BlobMeta`] file per blob.
 const BLOB_REFS_DIR: &str = "blob-refs";
 
+/// Directory under the Fs data directory holding, per pin scope, one empty file per pinned blob
+/// (`blob-pins/<scope-escaped>/<sha>`). It lets a scope release read one directory instead of every
+/// meta file. Derived state like `blob-refs/`: the boot rebuild wipes it.
+const BLOB_PINS_DIR: &str = "blob-pins";
+
+/// A scope as a directory name: anything outside `[A-Za-z0-9_-]` is `%XX`, so `/` and a leading `.`
+/// cannot leave or hide the directory.
+fn escape_pin_scope(scope: &str) -> String {
+    let mut out = String::with_capacity(scope.len() + 1);
+    out.push('s');
+    for b in scope.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Who holds a pending (written-through, not yet committed) data blob: the process `scope` and the
 /// invocation `tree` within it. A pin keeps the bytes from being reclaimed until its holder releases it.
-#[cfg_attr(not(test), allow(dead_code))] // the executor takes pins once the data writers move to `put_data_blob`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobPin {
     /// The process scope: the node instance id, or in an isolation worker the id the parent sent.
@@ -1258,18 +1277,36 @@ pub struct BlobPin {
     pub tree: String,
 }
 
+/// The process scope, set once: a worker takes the id its parent sent, any other process draws a random
+/// one on first use.
+static BLOB_SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static BLOB_TREE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This process's blob-pin scope (the node instance id).
+pub fn process_blob_scope() -> &'static str {
+    BLOB_SCOPE.get_or_init(|| {
+        let mut raw = [0u8; 8];
+        if getrandom::fill(&mut raw).is_err() {
+            // No entropy source: the pid and the clock still keep two live processes apart.
+            let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            raw = (t as u64 ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes();
+        }
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        format!("n{hex}")
+    })
+}
+
+/// A worker adopts the scope its parent chose. It must run before the worker's first frame; a scope
+/// already in use is kept.
+pub(crate) fn set_worker_blob_scope(scope: &str) {
+    let _ = BLOB_SCOPE.set(scope.to_string());
+}
+
 impl BlobPin {
-    /// A pin for one call that releases it before returning (the blob funnel). The scope is unique per
-    /// process and call, so a release by one never drops another's pin.
-    pub fn call_local() -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = format!(
-            "call-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        Self { scope: id.clone(), tree: id }
+    /// A pin for a new tree in this process's scope (an invocation tree, or one call of the blob funnel).
+    pub fn new_tree() -> Self {
+        let n = BLOB_TREE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { scope: process_blob_scope().to_string(), tree: format!("t{n}") }
     }
 }
 
@@ -1326,7 +1363,6 @@ pub(crate) fn blob_gone_error(sha256: &str) -> io::Error {
 }
 
 /// Whether `e` is the refusal of a row that names an absent blob.
-#[allow(dead_code)] // the edge maps it to a 503 once the executor pins land
 pub fn is_blob_gone_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BlobGoneFault>())
 }
@@ -2111,6 +2147,9 @@ pub struct MemStore {
     /// Reference count, code flag and pins per blob; this mutex is the per-blob lock. Lock order:
     /// `attrs`, then `counts`, then `blob_meta`, then `blobs`.
     blob_meta: Mutex<HashMap<String, BlobMeta>>,
+    /// The blobs each (scope, tree) pinned, so a release touches those blobs and not every blob. Taken
+    /// only while `blob_meta` is held, and after it.
+    pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, Attrs>>,
     /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
@@ -2252,6 +2291,11 @@ impl Store for MemStore {
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
         let mut meta = self.blob_meta.lock_safe();
         meta.entry(sha256.to_string()).or_default().pins.insert((pin.scope.clone(), pin.tree.clone()));
+        self.pin_index
+            .lock_safe()
+            .entry((pin.scope.clone(), pin.tree.clone()))
+            .or_default()
+            .insert(sha256.to_string());
         #[cfg(test)]
         self.blob_gc_hooks.fire_after_pin();
         self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
@@ -2259,11 +2303,14 @@ impl Store for MemStore {
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let mut meta = self.blob_meta.lock_safe();
-        let held: Vec<String> = meta
-            .iter()
-            .filter(|(_, m)| m.pins.iter().any(|(s, t)| s == scope && tree.is_none_or(|want| want == t)))
-            .map(|(sha, _)| sha.clone())
-            .collect();
+        let mut held: BTreeSet<String> = BTreeSet::new();
+        self.pin_index.lock_safe().retain(|(s, t), shas| {
+            let mine = s == scope && tree.is_none_or(|want| want == t);
+            if mine {
+                held.append(shas);
+            }
+            !mine
+        });
         let mut freed = Reclaimed::default();
         for sha in held {
             if let Some(m) = meta.get_mut(&sha) {
@@ -2536,6 +2583,7 @@ impl Store for MemStore {
         {
             let mut meta = self.blob_meta.lock_safe();
             meta.clear();
+            self.pin_index.lock_safe().clear();
             self.blobs.lock_safe().clear();
         }
         drop(rows);
@@ -2621,6 +2669,9 @@ pub struct FsStore {
     /// artifacts: the boot rebuild recreates it from the rows and the deployments. Read and written only
     /// under the index flock, which is the per-blob lock across processes, and never cached.
     blob_refs_dir: PathBuf,
+    /// The per-scope pin index (`blob-pins/<scope>/<sha>`), written under the index flock beside the meta
+    /// pin, so a scope release reads one directory.
+    blob_pins_dir: PathBuf,
     /// The blobs each (scope, tree) pinned through this handle, so releasing a tree touches those
     /// blobs only. The pins themselves live in the meta files.
     pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
@@ -2861,6 +2912,7 @@ impl FsStore {
         let grants_path = root.join("grants.json");
         let counts_path = root.join(OBJECT_COUNTS_FILE);
         let blob_refs_dir = root.join(BLOB_REFS_DIR);
+        let blob_pins_dir = root.join(BLOB_PINS_DIR);
         let index_lock_path = root.join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock");
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
@@ -2974,6 +3026,7 @@ impl FsStore {
             index_lock_path,
             object_cap,
             blob_refs_dir,
+            blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
@@ -3209,6 +3262,11 @@ impl FsStore {
             Err(e) => return Err(e),
         }
         fs::create_dir_all(&self.blob_refs_dir)?;
+        match fs::remove_dir_all(&self.blob_pins_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         for (sha, meta) in &metas {
             check_blob_name(sha)?;
             // Derived and rebuilt at every boot: no fsync per file.
@@ -3261,6 +3319,26 @@ impl FsStore {
             let _ = fs::remove_file(&tmp);
         }
         staged
+    }
+
+    fn pin_scope_dir(&self, scope: &str) -> PathBuf {
+        self.blob_pins_dir.join(escape_pin_scope(scope))
+    }
+
+    /// Record `sha256` in `scope`'s pin index. Caller holds the index lock.
+    fn index_pin(&self, scope: &str, sha256: &str) -> io::Result<()> {
+        check_blob_name(sha256)?;
+        let dir = self.pin_scope_dir(scope);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(sha256), b"")
+    }
+
+    /// Drop `sha256` from `scope`'s pin index; an emptied directory goes too. Caller holds the index lock.
+    fn unindex_pin(&self, scope: &str, sha256: &str) {
+        let dir = self.pin_scope_dir(scope);
+        if fs::remove_file(dir.join(sha256)).is_ok() {
+            let _ = fs::remove_dir(&dir);
+        }
     }
 
     /// Caller holds the index lock.
@@ -3561,6 +3639,8 @@ impl Store for FsStore {
             let _guard = self.index_lock()?;
             let mut meta = self.read_meta(sha256)?.unwrap_or_default();
             meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
+            // The index first: an entry without a pin is harmless, a pin without an entry would leak.
+            self.index_pin(&pin.scope, sha256)?;
             self.write_meta(sha256, &meta)?;
             self.pin_index
                 .lock_safe()
@@ -3576,48 +3656,47 @@ impl Store for FsStore {
         write_atomic(&path, bytes)
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
-        let _guard = self.index_lock()?;
         let held: BTreeSet<String> = match tree {
-            Some(t) => self
-                .pin_index
-                .lock_safe()
-                .remove(&(scope.to_string(), t.to_string()))
-                .unwrap_or_default(),
+            Some(t) => {
+                let held = self.pin_index.lock_safe().remove(&(scope.to_string(), t.to_string()));
+                match held {
+                    Some(h) => h,
+                    None => return Ok(Reclaimed::default()),
+                }
+            }
             // A scope also holds the pins a worker took through its own handle, which only the
-            // meta files know.
+            // on-disk index knows. A scope that wrote no blob has no directory.
             None => {
-                let mut held = BTreeSet::new();
-                self.pin_index.lock_safe().retain(|(s, _), shas| {
-                    let mine = s == scope;
-                    if mine {
-                        held.append(shas);
-                    }
-                    !mine
-                });
-                match fs::read_dir(&self.blob_refs_dir) {
+                self.pin_index.lock_safe().retain(|(s, _), _| s != scope);
+                match fs::read_dir(self.pin_scope_dir(scope)) {
                     Ok(rd) => {
+                        let mut held = BTreeSet::new();
                         for entry in rd {
-                            let name = entry?.file_name();
-                            let Some(sha) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
-                            if let Some(m) = self.read_meta(sha)? {
-                                if m.pins.iter().any(|(s, _)| s == scope) {
-                                    held.insert(sha.to_string());
-                                }
+                            if let Some(sha) = entry?.file_name().to_str() {
+                                held.insert(sha.to_string());
                             }
                         }
+                        held
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Reclaimed::default()),
                     Err(e) => return Err(e),
                 }
-                held
             }
         };
+        let _guard = self.index_lock()?;
         let mut freed = Reclaimed::default();
         let mut first_err = None;
         for sha in held {
             let mut step = || -> io::Result<()> {
-                let Some(mut m) = self.read_meta(&sha)? else { return Ok(()) };
-                if !m.unpin(scope, tree) {
+                let Some(mut m) = self.read_meta(&sha)? else {
+                    self.unindex_pin(scope, &sha);
+                    return Ok(());
+                };
+                let changed = m.unpin(scope, tree);
+                if !m.pins.iter().any(|(s, _)| s == scope) {
+                    self.unindex_pin(scope, &sha);
+                }
+                if !changed {
                     return Ok(());
                 }
                 if m.reclaimable() {
@@ -4181,6 +4260,11 @@ impl Store for FsStore {
                 Err(e) => return Err(e),
             }
             match fs::remove_dir_all(&self.blob_refs_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            match fs::remove_dir_all(&self.blob_pins_dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
