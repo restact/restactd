@@ -554,8 +554,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(
         conn,
-        "DELETE FROM idempotency WHERE ck IN \
-         (SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM idempotency WHERE ck = ANY(ARRAY(\
+         SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
     )
     .await;
@@ -563,16 +563,16 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     // neither wait on nor deadlock with each other; it skips only rows an eviction is deleting.
     prune(
         conn,
-        "DELETE FROM operations WHERE id IN \
-         (SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        "DELETE FROM operations WHERE id = ANY(ARRAY(\
+         SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
     )
     .await;
 }
 
 /// Rows per prune statement: each batch is its own transaction, so it stays far under
-/// `statement_timeout` and holds its rows only briefly, whatever the backlog.
-const PRUNE_BATCH: i64 = 1000;
+/// `statement_timeout` and holds its rows only briefly.
+pub(crate) const PRUNE_BATCH: i64 = 1000;
 
 /// Batches per table per tick, so one tick is bounded (1000 x PRUNE_BATCH = 1M rows); a larger
 /// backlog drains over the following ticks.
@@ -580,7 +580,7 @@ const PRUNE_MAX_BATCHES: usize = 1000;
 
 /// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
 /// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
-/// propagated. A short batch can mean rows held by an eviction were skipped; the next tick takes them.
+/// propagated. A short batch can mean rows another statement holds were skipped; the next tick takes them.
 ///
 /// `sql` is `&'static str` deliberately, not `&str`: sqlx 0.9's `SqlSafeStr` bound
 /// admits only literal SQL unless the caller wraps the string in `AssertSqlSafe`.
