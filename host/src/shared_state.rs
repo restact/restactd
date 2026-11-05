@@ -29,12 +29,12 @@ use crate::sync::LockExt;
 /// keeps them best-effort and ephemeral. (On the PostgreSQL backend the bound is
 /// re-established by background prune jobs — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
-/// The most settled operations one owner retains, and the most in-flight ones it may
-/// hold. In-process [`InProcessSharedState`] applies it to the WHOLE operations table
-/// (evicting the oldest settled entry, refusing once full of in-flight ones); the
-/// PostgreSQL [`PgSharedState`] applies it per owner: `op_create` deletes the owner's
-/// settled rows beyond the newest MAX_OPERATIONS and refuses at MAX_OPERATIONS in-flight
-/// rows, so `op_list` holds at most twice this on PG (ADR-0050).
+/// The operations bound. In-process [`InProcessSharedState`] applies it to the WHOLE
+/// operations table (evicting the oldest settled entry, refusing once full of in-flight
+/// ones). The PostgreSQL [`PgSharedState`] applies it per owner: `op_create` refuses at
+/// MAX_OPERATIONS in-flight rows and deletes the owner's settled rows beyond the newest
+/// MAX_OPERATIONS, so an owner holds at most twice this on PG and `op_list` returns them
+/// all (ADR-0050).
 pub(crate) const MAX_OPERATIONS: usize = 1024;
 
 /// Result of claiming an Idempotency-Key for single-flight (M4).
@@ -103,7 +103,8 @@ pub(crate) trait SharedState: Send + Sync {
     /// done (if not already done) and returns the post-cancel view; `None` if absent
     /// or not owned.
     fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView>;
-    /// The caller's operations, oldest-first (insertion order).
+    /// All of the caller's operations, oldest-first (insertion order), or the store
+    /// error that kept the list from being read in full.
     fn op_list(&self, owner: &str) -> std::io::Result<Vec<(String, OperationView)>>;
 
     /// The operator clean-reset (ADR-0047): drop the idempotency cache + operations

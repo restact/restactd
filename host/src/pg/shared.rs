@@ -2,16 +2,16 @@
 //! PostgreSQL (ADR-0050) — cross-node idempotency single-flight, async operations,
 //! and cumulative quota.
 //!
-//! The `SharedState` trait is infallible by design (it mirrors the in-memory
-//! contract, which cannot fail). The PostgreSQL impl can hit a DB error; it degrades
-//! gracefully — logged, then a SAFE default chosen per seam by its risk:
-//! `idem_claim` fails **closed** (`InProgress` → the HTTP layer 409s and the client
-//! retries; review SEC-H3 — a refusal beats letting a transient blip during a
-//! double-submit run BOTH side-effecting actions), `op_create` fails closed
-//! (`Saturated`), `op_get` returns none, and `op_list` returns an error (the HTTP layer
-//! answers 503). Quota
-//! ([`PgQuotaStore`]) fails **open** — the cumulative circuit breaker opens on a DB
-//! blip rather than blocking everyone (a soft cap, not a hard gate).
+//! The `SharedState` trait mirrors the in-memory contract, which cannot fail, so every
+//! seam but `op_list` is infallible. The PostgreSQL impl can hit a DB error; it logs it
+//! and chooses a SAFE outcome per seam by its risk: `idem_claim` fails **closed**
+//! (`InProgress` → the HTTP layer 409s and the client retries; review SEC-H3 — a
+//! refusal beats letting a transient blip during a double-submit run BOTH
+//! side-effecting actions), `op_create` fails closed (`Saturated`), `op_get` returns
+//! none, and `op_list` returns the error (the HTTP layer answers 503, since an empty
+//! list would claim the caller has no operations). Quota ([`PgQuotaStore`]) fails
+//! **open** — the cumulative circuit breaker opens on a DB blip rather than blocking
+//! everyone (a soft cap, not a hard gate).
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,11 @@ use super::{to_io, PgBackend};
 type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>);
 /// The same, prefixed with the id (the listing query).
 type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
+
+/// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
+/// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
+/// grants and the prune leader take.
+const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
 
 pub struct PgSharedState {
     backend: Arc<PgBackend>,
@@ -158,14 +163,28 @@ impl SharedState for PgSharedState {
         let id_s = id.clone();
         let now = crate::store::now_unix() as i64;
         let r: io::Result<bool> = self.backend.block(async move {
-            // ONE statement, so concurrent creates cannot overshoot. The insert is
-            // refused (no row) once `owner` holds MAX_OPERATIONS in-flight operations
-            // (the `operations_inflight` partial index keeps that count cheap), and a
-            // tenant flooding async ops cannot deny them to any other tenant. An
-            // accepted insert also deletes the owner's SETTLED operations beyond the
-            // newest MAX_OPERATIONS (`created_at DESC, id DESC`, served by
-            // `operations_owner`), the way the in-process table evicts its oldest
-            // settled entry; an in-flight row is never deleted.
+            // One owner's creates run one at a time across nodes: the transaction takes a
+            // per-owner advisory lock (the two-key space under OP_CREATE_LOCK_CLASS, apart
+            // from the single-key locks the coordinator, grants and prune take) before the
+            // statement below starts, so its snapshot sees every earlier create for that
+            // owner. Without it, READ COMMITTED creators racing at the bound each count
+            // the same rows and all insert.
+            //
+            // The insert is refused (no row) once `owner` holds MAX_OPERATIONS in-flight
+            // operations (the `operations_inflight` partial index keeps that count cheap),
+            // so a tenant flooding async ops cannot deny them to any other tenant. An
+            // accepted insert also deletes the owner's SETTLED operations beyond the newest
+            // MAX_OPERATIONS (`created_at DESC, id DESC`), the way the in-process table
+            // evicts its oldest settled entry; an in-flight row is never deleted. An owner
+            // therefore holds at most 2 * MAX_OPERATIONS rows: settling converts a row
+            // without adding one, and only an accepted create adds one.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+                .bind(OP_CREATE_LOCK_CLASS)
+                .bind(&owner_s)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             let inserted = sqlx::query(
                 "WITH ins AS ( \
                    INSERT INTO operations (id, owner, created_at) \
@@ -183,10 +202,11 @@ impl SharedState for PgSharedState {
             .bind(&owner_s)
             .bind(now)
             .bind(MAX_OPERATIONS as i64)
-            .fetch_all(&pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?
             .len();
+            tx.commit().await.map_err(to_io)?;
             Ok(inserted == 1)
         });
         match r {
@@ -313,7 +333,7 @@ impl SharedState for PgSharedState {
         let owner_s = owner.to_string();
         let r: io::Result<Vec<(String, OperationView)>> = self.backend.block(async move {
             // Oldest-first (`created_at`, then id). `op_create` keeps an owner at most
-            // MAX_OPERATIONS settled plus MAX_OPERATIONS in-flight rows, so the list is
+            // 2 * MAX_OPERATIONS rows (at most MAX_OPERATIONS in flight), so the list is
             // complete. The LIMIT is only a backstop one row past that ceiling: hitting
             // it is an error, never a silently short list.
             let cap = 2 * MAX_OPERATIONS;
@@ -676,6 +696,12 @@ mod tests {
         let evicted: Vec<&String> = ids.iter().filter(|id| !listed_ids.contains(&id.as_str())).collect();
         assert_eq!(evicted.len(), ids.len() - listed.len());
         assert!(!evicted.is_empty(), "{} operations created but none evicted", ids.len());
+        // Exactly the newest MAX_OPERATIONS settled rows survive: the evicted ones are the
+        // OLDEST settled ids, and no more were dropped than the bound requires.
+        assert_eq!(settled, MAX_OPERATIONS, "eviction keeps the newest {MAX_OPERATIONS} settled, no fewer");
+        let oldest_settled: Vec<&String> =
+            ids[IN_FLIGHT_OLDEST..IN_FLIGHT_OLDEST + evicted.len()].iter().collect();
+        assert_eq!(evicted, oldest_settled, "the oldest settled operations are evicted first");
         for id in evicted {
             assert!(s.op_get(id, &owner).is_none(), "evicted {id} must answer None (404)");
         }
@@ -688,5 +714,84 @@ mod tests {
         assert_eq!(theirs.len(), 2, "another owner's operations are not evicted");
         assert!(s.op_get(&other_done, &other).is_some_and(|v| v.done));
         assert!(s.op_get(&other_live, &other).is_some_and(|v| !v.done));
+    }
+
+    /// Insert `n` rows for `owner` straight into the table (ids `<prefix><i>`, `created_at`
+    /// `base + i`), so a test can stand an owner at a bound without running each create.
+    fn seed_ops(backend: &Arc<PgBackend>, owner: &str, prefix: &str, n: usize, done: bool, base: i64) {
+        let pool = backend.pool();
+        let (owner, prefix) = (owner.to_string(), prefix.to_string());
+        backend
+            .block(async move {
+                sqlx::query(
+                    "INSERT INTO operations (id, owner, done, created_at) \
+                     SELECT $1 || i, $2, $3, $4 + i FROM generate_series(1::bigint, $5) AS i",
+                )
+                .bind(&prefix)
+                .bind(&owner)
+                .bind(done)
+                .bind(base)
+                .bind(n as i64)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+                Ok(())
+            })
+            .expect("seed operations");
+    }
+
+    /// #1097: the listing's LIMIT is a backstop one row past the most an owner can hold
+    /// (`2 * MAX_OPERATIONS`): that many list in full, and one more is an `Err`, never a
+    /// silently short list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_past_the_backstop_is_err() {
+        let Some(url) = op_url("pg_op_list_past_the_backstop_is_err") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let tag = random_op_suffix();
+        let owner = format!("oplist-cap-{tag}");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        let max = MAX_OPERATIONS as i64;
+        seed_ops(&backend, &owner, &format!("cap-{tag}-s-"), MAX_OPERATIONS, true, base);
+        seed_ops(&backend, &owner, &format!("cap-{tag}-f-"), MAX_OPERATIONS, false, base + max);
+        let full = s.op_list(&owner).expect("2 * MAX_OPERATIONS operations list in full");
+        assert_eq!(full.len(), 2 * MAX_OPERATIONS);
+        seed_ops(&backend, &owner, &format!("cap-{tag}-x-"), 1, true, base + 2 * max);
+        assert!(s.op_list(&owner).is_err(), "a list past the backstop must be Err, not cut short");
+    }
+
+    /// #1097: creators racing at an owner's in-flight bound cannot overshoot it, so the owner
+    /// never holds more than `2 * MAX_OPERATIONS` operations and its listing stays complete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_racing_creators_cannot_overshoot() {
+        let Some(url) = op_url("pg_op_create_racing_creators_cannot_overshoot") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        const RACERS: usize = 8;
+        let max = MAX_OPERATIONS as i64;
+        for round in 0..5 {
+            let tag = random_op_suffix();
+            let owner = format!("oplist-race-{tag}");
+            let base = crate::store::now_unix() as i64 - 100_000;
+            // MAX_OPERATIONS settled and one short of MAX_OPERATIONS in flight.
+            seed_ops(&backend, &owner, &format!("race-{tag}-s-"), MAX_OPERATIONS, true, base);
+            seed_ops(&backend, &owner, &format!("race-{tag}-f-"), MAX_OPERATIONS - 1, false, base + max);
+            let barrier = std::sync::Barrier::new(RACERS);
+            let created = std::thread::scope(|sc| {
+                let racers: Vec<_> = (0..RACERS)
+                    .map(|_| {
+                        sc.spawn(|| {
+                            barrier.wait();
+                            matches!(s.op_create(&owner), OpCreate::Created(_))
+                        })
+                    })
+                    .collect();
+                racers.into_iter().map(|h| h.join().expect("racer")).filter(|c| *c).count()
+            });
+            assert_eq!(created, 1, "round {round}: {created} racing creates admitted past the in-flight bound");
+            let listed = s.op_list(&owner).expect("an owner at the bound lists in full");
+            assert_eq!(listed.len(), 2 * MAX_OPERATIONS, "round {round}");
+            assert_eq!(listed.iter().filter(|(_, v)| !v.done).count(), MAX_OPERATIONS, "round {round}");
+        }
     }
 }

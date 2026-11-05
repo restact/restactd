@@ -470,10 +470,11 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 
 /// List the caller's asynchronous operations (ADR-0049): owner-scoped (the
 /// `/operations/{id}` rule — other tenants' work is invisible, not 403),
-/// oldest-first. No pagination: each owner retains at most `MAX_OPERATIONS`
-/// settled plus `MAX_OPERATIONS` in-flight operations, so a response without a
-/// page token is the complete list (the ADR records why AIP-158 is deliberately
-/// omitted). A store failure answers `503` `unavailable`, never an empty list.
+/// oldest-first. No pagination: the store bounds each owner's operations
+/// (`MAX_OPERATIONS` in flight, the oldest settled ones evicted), so a response
+/// without a page token is the complete list (the ADR records why AIP-158 is
+/// deliberately omitted). A store failure answers `503` `unavailable`, never an
+/// empty list.
 pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: HeaderMap) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
