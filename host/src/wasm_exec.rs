@@ -943,9 +943,9 @@ struct HostState {
     /// property), not a defect. What actually closes the CROSS-TREE spend is
     /// the budget plane (shared per connector, across every tree).
     llm_calls: Arc<AtomicU32>,
-    /// The wall-clock instant the whole composition tree must be done by, fixed by `run_tree` from the
-    /// root's wall and shared by every frame, so a child never gets a fresh deadline.
-    tree_deadline: std::time::Instant,
+    /// The wall-clock deadline of the whole composition tree, shared by every frame so a child never
+    /// gets a fresh one; it starts when the root frame is armed.
+    tree_deadline: Arc<TreeDeadline>,
     /// restact#266: the host's own `delegation-bound` refusal of THIS invocation tree,
     /// if any -- the detail the host wrote when it refused a stamped authority switch
     /// (D6 c) that a guest then saw. Minted once per tree (`run_tree`), cloned into
@@ -2126,7 +2126,7 @@ impl HostState {
             input,
             &self.pool,
             &self.llm_calls,
-            self.tree_deadline,
+            &self.tree_deadline,
             &self.delegation_refusal,
             &self.call_stack,
             &self.principal,
@@ -3786,7 +3786,7 @@ fn invoke_core(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
-    tree_deadline: std::time::Instant,
+    tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
@@ -3811,7 +3811,7 @@ fn invoke_core_resolved(
     // D3 (ADR-0095): the tree-shared `llm.complete` call counter, threaded
     // exactly like `pool` (see `HostState::llm_calls`'s doc comment).
     llm_calls: &Arc<AtomicU32>,
-    tree_deadline: std::time::Instant,
+    tree_deadline: &Arc<TreeDeadline>,
     // restact#266: the tree-shared host refusal record (`HostState::delegation_refusal`).
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
@@ -3985,7 +3985,7 @@ fn invoke_core_resolved(
     }
 
     // A worker past its wasm deadline, or a tree past its own, starts no further frame.
-    if worker_deadline_passed() || std::time::Instant::now() >= tree_deadline {
+    if worker_deadline_passed() || tree_deadline.passed() {
         return Err(InvokeError::Timeout);
     }
 
@@ -3994,7 +3994,6 @@ fn invoke_core_resolved(
     if pool.load(Ordering::Acquire) == 0 {
         return Err(InvokeError::BudgetExhausted);
     }
-    // Wall time is one deadline for the whole tree (fuel is one pool), so a frame never outlives its root.
     let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
@@ -4044,7 +4043,7 @@ fn invoke_core_resolved(
                 ctx: ctx.clone(),
                 pool: pool.clone(),
                 llm_calls: llm_calls.clone(),
-                tree_deadline,
+                tree_deadline: tree_deadline.clone(),
                 delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
@@ -4073,13 +4072,15 @@ fn invoke_core_resolved(
             let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
-                if worker_deadline_passed() || std::time::Instant::now() >= tree_deadline {
+                let tree_at = tree_deadline.get();
+                if worker_deadline_passed() || std::time::Instant::now() >= tree_at {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store);
                 }
-                let left_ms = tree_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
+                let left_ms = tree_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
                 let tree_ticks = left_ms.div_ceil(ctx.tick_ms.max(1)).max(1);
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
@@ -4107,6 +4108,29 @@ fn invoke_core_resolved(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
+/// frame is armed (so its compile and snapshot load don't spend it) and shared by every frame.
+struct TreeDeadline {
+    wall: std::time::Duration,
+    at: std::sync::OnceLock<std::time::Instant>,
+}
+
+impl TreeDeadline {
+    fn new(wall: std::time::Duration) -> Self {
+        Self { wall, at: std::sync::OnceLock::new() }
+    }
+
+    /// The deadline, starting the clock on first use (the root, before any child can run).
+    fn get(&self) -> std::time::Instant {
+        *self.at.get_or_init(|| std::time::Instant::now() + self.wall)
+    }
+
+    /// Has a started clock run out? Never starts it.
+    fn passed(&self) -> bool {
+        self.at.get().is_some_and(|at| std::time::Instant::now() >= *at)
+    }
 }
 
 /// The instant by which a process-isolation worker must have stopped running wasm, set once
@@ -4251,7 +4275,7 @@ fn invoke_native(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
-    tree_deadline: std::time::Instant,
+    tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
@@ -4276,11 +4300,11 @@ fn invoke_native(
             )));
         }
     }
-    // A drained shared pool means an ancestor wasm frame already spent the request's
-    // compute budget; a native frame burns none but shouldn't keep working a dead tree.
-    if std::time::Instant::now() >= tree_deadline {
+    if std::time::Instant::now() >= tree_deadline.get() {
         return Err(InvokeError::Timeout);
     }
+    // A drained shared pool means an ancestor wasm frame already spent the request's
+    // compute budget; a native frame burns none but shouldn't keep working a dead tree.
     if pool.load(Ordering::Acquire) == 0 {
         return Err(InvokeError::BudgetExhausted);
     }
@@ -4300,7 +4324,7 @@ fn invoke_native(
         ctx: ctx.clone(),
         pool: pool.clone(),
         llm_calls: llm_calls.clone(),
-        tree_deadline,
+        tree_deadline: tree_deadline.clone(),
         delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
@@ -4741,8 +4765,7 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let tree_deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms);
+    let tree_deadline = Arc::new(TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms)));
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
@@ -4760,7 +4783,7 @@ fn run_tree(
         kind: None,
     };
     let result = invoke_core_resolved(
-        ctx, route, input, &pool, &llm_calls, tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
+        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
     )
     .map_err(rewrite_not_deployed);
     // restact#266: the only place a guest-returned `delegation-bound` is judged.
@@ -5091,7 +5114,7 @@ mod llm_call_site_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            tree_deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
@@ -5283,7 +5306,7 @@ mod script_blob_read_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            tree_deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),

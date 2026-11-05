@@ -20,7 +20,7 @@ const SDK_CLOCK: &str = "examples/clock-probe-sdk/target/wasm32-wasip2/release/c
 /// The verb's wall limit in these cells.
 const WALL_MS: u64 = 1_500;
 /// What "ends within the wall limit" means here: the limit plus a generous margin.
-const MARGIN: Duration = Duration::from_secs(5);
+pub(crate) const MARGIN: Duration = Duration::from_secs(5);
 /// How long a cell waits for its helper thread before declaring the invocation hung.
 const HANG_GUARD: Duration = Duration::from_secs(20);
 
