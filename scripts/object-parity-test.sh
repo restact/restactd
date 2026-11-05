@@ -13,8 +13,9 @@
 #   (3) (in-process only: the request context does not cross to the worker) a `ui+json` verb that reads an inherited value names the holder that supplied it
 #       (and only that one) in `Restact-Read-Set`;
 #   (6) an object whose stored `$owner` is not a string, or whose own `$policy` is unparseable (a store edit made
-#       with the host stopped), fails closed with 503 / `unavailable` on the JSON PUT (control), the binary PUT,
-#       and a verb's bound `set` and `remove`, never a landed write or a `not-found`. No secrets mount is
+#       with the host stopped), or an object with no `$owner` and an unparseable own `$policy`, fails closed
+#       with 503 / `unavailable` on the JSON PUT (control), the binary PUT, and a verb's bound `set` and
+#       `remove`, never a landed write or a `not-found`. No secrets mount is
 #       configured here; that path is covered by the host's unit tests.
 set -u
 
@@ -25,7 +26,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
+PASS=0; FAIL=0; HOST=; DATA=; BLOB=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 UIJSON=application/vnd.restact.ui%2Bjson
 
@@ -37,7 +38,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; }
 trap cleanup EXIT
 
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
@@ -285,13 +286,13 @@ typed_matrix() {
 # write `$owner`, so the bad shapes only arise from a store edit or a restored snapshot.
 BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } else { obj.set("x","1"); } return "ok"; } catch(e){ return "err:" + (e.code || e.message); } }'
 
-# corrupt_store <owner7-path> <badpolicy-path>: set $owner to the number 7 on the first, an unparseable
-# $policy string on the second. A failed edit fails the suite loudly. FsStore keeps one file per object,
+# corrupt_store <owner7-path> <badpolicy-path> <ownerless-path>: set $owner to the number 7 on the first, an
+# unparseable $policy string on the second, and drop $owner and set an unparseable $policy on the third. A failed edit fails the suite loudly. FsStore keeps one file per object,
 # named by the sha256 of its path.
 corrupt_store() {
   python3 -I - "$DATA/state" "$1" "$2" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
 import hashlib, json, sys
-state, o7, bp = sys.argv[1:4]
+state, o7, bp, ol = sys.argv[1:5]
 def edit(path, key, val):
     f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
     d = json.load(open(f))
@@ -300,6 +301,12 @@ def edit(path, key, val):
     json.dump(d, open(f, "w"))
 edit(o7, "$owner", 7)
 edit(bp, "$policy", '{"read":["public"],"deny":[]}')
+edit(ol, "$policy", '{"read":["public"],"deny":[]}')
+f = "%s/%s.json" % (state, hashlib.sha256(ol.encode()).hexdigest())
+d = json.load(open(f))
+assert "$owner" in d, f
+del d["$owner"]
+json.dump(d, open(f, "w"))
 PY
 }
 
@@ -311,28 +318,31 @@ corrupt_matrix() {
   say "[$p] (6) an unresolvable own policy fails closed on the blob PUT and the bound set / remove"
   deploy "$A" 'cr/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
   deploy "$A" 'cp/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy "$A" 'co/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
   # cr/1: a non-string $owner. cp/1: an unparseable own $policy. Both are public-write at birth.
   code "[$p] alice seeds cr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cr/1"
   code "[$p] alice seeds cp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cp/1"
+  # co/1 loses its $owner in the edit below: an existing ownerless object with an unparseable own $policy.
+  code "[$p] alice seeds co/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/co/1"
   body  "[$p] vacuity: before the edit bob's bound set lands on cr/1" 'ok' "${BH[@]}" -X POST --data set "$B/v1/cr/1:op"
-  local blob; blob="$(mktemp "${TMPDIR:-/tmp}/restact-object-parity-blob.XXXXXX")"; printf 'PNG' >"$blob"
+  [ -n "$BLOB" ] || { BLOB="$(mktemp "${TMPDIR:-/tmp}/restact-object-parity-blob.XXXXXX")"; printf 'PNG' >"$BLOB"; }
 
   # Keep the same data directory across the restart.
   local flags=(); case "$p" in isolation/*) flags+=(RESTACT_ISOLATION=process);; esac
   case "$p" in */atomic-invocation) flags+=(RESTACT_CONSISTENCY=atomic-invocation);; *) flags+=(RESTACT_CONSISTENCY=conditional);; esac
   stop_host
-  corrupt_store cr/1 cp/1 || return
+  corrupt_store cr/1 cp/1 co/1 || return
   restart_host "${flags[@]}" || return
 
-  for o in cr/1 cp/1; do
+  for o in cr/1 cp/1 co/1; do
+    code "[$p] control: the GET on $o is 503" 503 "${BH[@]}" "$B/v1/$o"
     code "[$p] control: the JSON PUT on $o is 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/v1/$o"
-    code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$blob" "$B/v1/$o"
-    body "[$p] a bound set on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
-    body "[$p] a bound set on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
-    body "[$p] a bound remove on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
-    body "[$p] a bound remove on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
+    code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$BLOB" "$B/v1/$o"
+    body "[$p] a bound set on $o answers unavailable (stranger)" 'err:unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (owner)" 'err:unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (stranger)" 'err:unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (owner)" 'err:unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
   done
-  rm -f "$blob"
 }
 
 # restart_host <env...>: start a host on the existing data directory (start_host would wipe it).
