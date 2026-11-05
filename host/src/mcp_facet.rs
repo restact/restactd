@@ -1026,6 +1026,88 @@ mod tests {
         assert_eq!(body["result"]["structuredContent"]["ok"], true);
     }
 
+    /// A native verb whose handler returns exactly `body` (odd spacing kept on purpose, so a
+    /// re-serialisation is visible), as the facet's `invoke_verb` and the HTTP plane both see it.
+    fn state_with_raw_body(route: &str, body: &'static str) -> Arc<AppState> {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let handler: NativeHandler = Arc::new(move |_ctx| Ok(body.as_bytes().to_vec()));
+        exec.register_native_verb(
+            route,
+            NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+            handler,
+        );
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    /// The verb's own HTTP body, via the data plane, for the byte-for-byte comparison.
+    async fn http_body(state: &Arc<AppState>, route: &str) -> String {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{route}"))
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A non-object JSON success is text, never `structuredContent` (it must be a JSON object in
+    /// every revision the facet accepts), and the text is the HTTP body unchanged.
+    async fn assert_non_object_result_is_text(route: &'static str, body: &'static str) {
+        let state = state_with_raw_body(route, body);
+        let http = http_body(&state, route).await;
+        assert_eq!(http, body, "the HTTP plane must carry the handler's bytes");
+        let (status, resp) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "invoke_verb", json!({"route": route})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let sc = &resp["result"]["structuredContent"];
+        assert!(
+            sc.is_null() || sc.is_object(),
+            "structuredContent must be absent or a JSON object, got {sc}: {resp}"
+        );
+        let content = resp["result"]["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 1, "one text block: {resp}");
+        assert_eq!(content[0]["type"], "text", "{resp}");
+        assert_eq!(content[0]["text"], http.as_str(), "text is the HTTP body byte for byte: {resp}");
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_array_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:arr", "[1, 2,  {\"a\" : 3}]").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_string_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:str", "\"hello\"").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_number_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:num", "42").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_object_result_is_structured_exactly() {
+        let state = state_with_raw_body("demo:obj", "{\"a\": [1, 2], \"b\": null}");
+        let (status, resp) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "invoke_verb", json!({"route": "demo:obj"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert_eq!(resp["result"]["structuredContent"], json!({"a": [1, 2], "b": null}), "{resp}");
+    }
+
     #[tokio::test]
     async fn invoke_verb_unknown_route_is_a_tool_error_not_a_protocol_error() {
         let state = with_mcp_enabled(fresh_state());
@@ -1379,6 +1461,24 @@ mod tests {
         // Every method on /mcp, unlike the data plane (a safe GET is checked here too).
         let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("origin", "http://evil.example")]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "GET /mcp with a foreign Origin: {b}");
+    }
+
+    /// With the facet off `/mcp` is an ordinary path: a cross-origin GET is an absent route
+    /// (404), not a guard refusal; an unsafe method keeps the every-route 403.
+    #[tokio::test]
+    async fn cross_origin_get_mcp_with_facet_off_is_404() {
+        let state = fresh_state();
+        let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "GET /mcp, facet off, foreign Origin: {b}");
+        let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("sec-fetch-site", "cross-site")]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "GET /mcp, facet off, cross-site: {b}");
+    }
+
+    #[tokio::test]
+    async fn cross_origin_post_mcp_with_facet_off_is_403() {
+        let state = fresh_state();
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "POST /mcp, facet off, foreign Origin: {b}");
     }
 
     #[tokio::test]
