@@ -92,14 +92,20 @@ struct CountingStore {
     writes: Mutex<HashMap<String, usize>>,
     /// Runs once, just before the first `get_blob` of the named sha (a read racing an overwrite).
     on_get_blob: Mutex<Option<GetHook>>,
+    /// Blobs this wrapper reports absent though the store holds them: bytes lost out of band, under a
+    /// reference the store committed (Rule C keeps the store itself from ever writing one).
+    hidden: Mutex<std::collections::HashSet<String>>,
 }
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None) })
+        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()) })
     }
     fn before_get_blob(&self, sha: &str, f: impl FnOnce() + Send + 'static) {
         *self.on_get_blob.lock().unwrap() = Some((sha.to_string(), Box::new(f)));
+    }
+    fn hide_blob(&self, sha: &str) {
+        self.hidden.lock().unwrap().insert(sha.to_string());
     }
     fn blob_puts(&self) -> usize {
         self.puts.lock().unwrap().len()
@@ -130,6 +136,9 @@ impl Store for CountingStore {
         };
         if let Some((_, f)) = hook {
             f();
+        }
+        if self.hidden.lock().unwrap().contains(a) {
+            return Ok(None);
         }
         self.inner.get_blob(a)
     }
@@ -1268,11 +1277,12 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
         );
 
         // A dangling reference that no overwrite explains: the attributes do not change, so it is a 500.
+        // The bytes are lost out of band (hidden by the wrapper), not by a store write: Rule C (U6) refuses
+        // a commit that names absent bytes, so the store itself can never plant one.
         let dangling = fx.p("e6-dangling");
-        assert_eq!(fx.put_bin(&fx.alice, &dangling, "text/plain", format!("real-{t}").as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
-        let mut a = fx.attrs(&dangling);
-        a.insert("$blob".into(), json!(sha256(format!("never-stored-{t}").as_bytes())));
-        fx.st.store.put_attrs(&dangling, &a).expect("plant the dangling reference");
+        let real = format!("real-{t}");
+        assert_eq!(fx.put_bin(&fx.alice, &dangling, "text/plain", real.as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
+        fx.store.hide_blob(&sha256(real.as_bytes()));
         let r = fx.get("alice", &dangling).await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a genuinely dangling reference is still a 500");
     }
