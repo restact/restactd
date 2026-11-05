@@ -201,6 +201,15 @@ for ISO in "" "process"; do
   disc=$(curl -s "http://$B/.well-known/restact")
   hasnt "$LABEL: the mount alone advertises no mediated-egress" "$disc" '"mediated-egress"'
   has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
+  # #1088 R3: with the egress feature off the demo route is one the server does not serve, so it
+  # answers the core's 404 `not-found`. The retired `mediated-egress-unavailable` is gone.
+  # The first assertion is the positive control: the route is mounted (RESTACT_DEMO_NATIVE=1) and
+  # reached the handler, so the 404 below is the handler's answer and not a missing route.
+  off_body=$(curl -s -X POST "http://$B/demo/egress?connector=x&target=%2F")
+  off_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress?connector=x&target=%2F")
+  chk   "$LABEL: /demo/egress with egress off is 404" "$off_code" "404"
+  has   "$LABEL: ... named not-found" "$off_body" "not-found"
+  hasnt "$LABEL: ... never mediated-egress-unavailable" "$off_body" "mediated-egress-unavailable"
   stop_host
 
   # M6 (fix round 2): the egress feature configured but WITHOUT
@@ -311,6 +320,28 @@ JSON
   has "$LABEL: a principal who cannot read the connector is denied" "$resp" "egress-denied"
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings")
   has "$LABEL: an anonymous caller is denied" "$resp" "egress-denied"
+
+  # #1088 R3: the refusals that folded into registered codes, read off the wire.
+  # A method outside the six the surface admits is `invalid-input` (422).
+  resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=TRACE" \
+    -H "Authorization: Bearer $ALICE")
+  has   "$LABEL: a method outside the six is invalid-input" "$resp" '"restact_code":"invalid-input"'
+  has   "$LABEL: ... with status 422" "$resp" "HTTP:422"
+  hasnt "$LABEL: ... never egress-method-refused" "$resp" "egress-method-refused"
+  # A typed connector reached through the untyped surface is a kind mismatch (422).
+  typed=$(cat <<JSON
+{"\$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
+ "kind":"llm",
+ "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}"}
+JSON
+)
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/typed" \
+    -H "$JA" -H "Authorization: Bearer $ALICE" -d "$typed")
+  chk   "$LABEL: the typed connector is created (control for the cell below)" "$code" "201"
+  resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Ftyped&target=%2Fv1%2Fthings" \
+    -H "Authorization: Bearer $ALICE")
+  has   "$LABEL: a typed connector on the untyped surface is connector-kind-mismatch" "$resp" '"restact_code":"connector-kind-mismatch"'
+  hasnt "$LABEL: ... never connector-typed-not-http" "$resp" "connector-typed-not-http"
   stop_host
 done
 

@@ -1991,6 +1991,46 @@ mod tests {
         );
     }
 
+    // ---- #1088: the host's own faults and the feature-off answer ---------------
+
+    /// A stored llm verb that runs after egress was switched off gets the core's answer for a
+    /// feature the server does not have: 501 `unsupported-feature`. The 404 and its own code are gone.
+    #[test]
+    fn complete_without_egress_is_501_unsupported_feature() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("no egress configured must refuse, never dispatch");
+        assert_eq!(err.code, "unsupported-feature", "{err}");
+        assert_eq!(err.status(), 501, "{err}");
+    }
+
+    /// The budget plane's own faults. A store fault is `unavailable` (503), anything else the plane
+    /// was not expected to do is `internal` (500). Neither is the unregistered code that fell to 422.
+    #[test]
+    fn a_budget_plane_fault_is_internal_or_unavailable_never_a_422() {
+        let internal = |e: InvokeError| budget_err(e);
+        for e in [
+            InvokeError::Refused { code: "some-unexpected-code".into(), detail: "x".into() },
+            InvokeError::Internal("damaged".into()),
+            InvokeError::Timeout,
+        ] {
+            let got = internal(e);
+            assert_eq!((got.code, got.status()), ("internal", 500), "{got}");
+        }
+        let got = budget_err(InvokeError::Unavailable("store".into()));
+        assert_eq!((got.code, got.status()), ("unavailable", 503), "a store fault: {got}");
+    }
+
+    /// Contention on the ledger is a capacity refusal with the same caller fallback as every other:
+    /// retry later. It is `unavailable`, and it keeps its detail.
+    #[test]
+    fn ledger_contention_reaches_the_verb_as_unavailable() {
+        let got = budget_err(InvokeError::Refused { code: "unavailable".into(), detail: "ledger busy".into() });
+        assert_eq!((got.code, got.status()), ("unavailable", 503), "{got}");
+        assert!(got.detail.contains("ledger busy"), "the detail says which capacity: {got}");
+    }
+
     // ---- (2) each D3 cap, at boundary and boundary+1 -----------------------
 
     #[test]

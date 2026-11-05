@@ -199,6 +199,9 @@ mod error_codes_r1_tests;
 /// restact_code consolidation (#1088): payload-too-large.
 #[cfg(test)]
 mod error_codes_r2_tests;
+/// restact_code consolidation (#1088): egress and llm renames.
+#[cfg(test)]
+mod error_codes_r3_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;

@@ -2512,6 +2512,20 @@ mod tests {
         assert_eq!(refused_code(&err), EGRESS_BUSY);
     }
 
+    /// #1088: contention on the ledger is a capacity refusal with the same fallback as every other
+    /// (retry later), so it answers the registered `unavailable`, not a code of its own. Spelled as
+    /// a literal so the test does not move with the constant it replaces.
+    #[test]
+    fn reserve_refuses_unavailable_once_the_wall_budget_is_exhausted() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let err = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
+            .expect_err("a zero wall budget can never win a compare-and-swap");
+        assert_eq!(refused_code(&err), "unavailable");
+        assert_ne!(refused_code(&err), "egress-busy", "the retired name must not come back");
+    }
+
     /// The probabilistic half: under REAL sustained contention from many
     /// writers, `reserve` retries on every `412` rather than surfacing it
     /// directly — proven by these threads producing a positive `conflicts`

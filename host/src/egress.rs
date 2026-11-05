@@ -4589,6 +4589,82 @@ mod tests {
         }
     }
 
+    // ---- #1088 R3: the codes folded into registered ones -------------------
+
+    /// A method outside the six the surface admits is an invalid input, not a code of its own.
+    #[test]
+    fn a_method_outside_the_six_is_invalid_input() {
+        let st = good_state();
+        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
+            let r = MediatedRequest::new(CONN, m, "/v1/things");
+            let e = refused(&st, &alice(), &r, "invalid-input");
+            assert_eq!(e.status(), 422, "{e}");
+        }
+    }
+
+    /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
+    /// the same fix (use the right kind of connector) as the llm path's.
+    #[test]
+    fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
+        for kind in ["llm", "Http", "smtp"] {
+            let st = state_with_connector(&[("kind", kind)]);
+            let e = refused(&st, &alice(), &req(), "connector-kind-mismatch");
+            assert_eq!(e.status(), 422, "{kind}: {e}");
+        }
+    }
+
+    /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
+    /// `unavailable`, retry later. The detail says which capacity it was.
+    #[test]
+    fn in_flight_exhaustion_is_unavailable_503() {
+        let st = good_state();
+        let mut cfg = cfg();
+        cfg.inflight = tokio::sync::Semaphore::new(1);
+        let held = cfg.try_acquire_slot().expect("the only slot");
+        let e = refused_with(&st, &cfg, &alice(), &req(), "unavailable");
+        assert_eq!(e.status(), 503, "{e}");
+        assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
+        drop(held);
+    }
+
+    /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
+    /// a 503 would invite a retry that cannot help. The code keeps its name.
+    #[test]
+    fn a_non_utf8_secret_is_422_not_a_retryable_503() {
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
+        let e = refused(&st, &alice(), &req(), "secret-not-utf8");
+        assert_eq!(e.status(), 422, "{e}");
+        assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
+        assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
+    }
+
+    /// The registered replacements carry the statuses the table gives them, and the retired names
+    /// are not reserved any more: nothing a verb or an embedder returns under one of them is
+    /// anything but the plain 422 of an unreserved code.
+    #[test]
+    fn the_folded_codes_are_gone_from_the_status_table() {
+        assert_eq!(EgressError::new("unavailable", "x").status(), 503);
+        assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
+        assert_eq!(EgressError::new("connector-kind-mismatch", "x").status(), 422);
+        assert_eq!(EgressError::new("unsupported-feature", "x").status(), 501);
+        assert_eq!(EgressError::new("not-found", "x").status(), 404);
+        assert_eq!(EgressError::new("internal", "x").status(), 500);
+        for retired in [
+            "egress-busy",
+            "egress-method-refused",
+            "connector-typed-not-http",
+            "egress-unavailable-in-worker",
+            "mediated-egress-unavailable",
+        ] {
+            assert_eq!(
+                EgressError::new(retired, "x").status(),
+                422,
+                "`{retired}` is retired and must not keep a status of its own"
+            );
+        }
+    }
+
     #[test]
     fn every_early_refusal_gate_is_audited_and_metered() {
         // I6 (fix round 2): `validate`'s refusals, the quota refusal, and the
