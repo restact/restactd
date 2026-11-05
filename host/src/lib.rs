@@ -232,6 +232,9 @@ mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+mod nul_937_tests;
 /// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
 /// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
 #[cfg(test)]
@@ -248,6 +251,10 @@ mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+mod core_rules_1092_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -3683,7 +3690,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }

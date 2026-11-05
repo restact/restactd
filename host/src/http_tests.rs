@@ -14889,13 +14889,73 @@ async fn anonymous_respond_async_is_ignored_when_auth_is_configured() {
     // …and nothing was created: the store holds no operation owned by anyone.
     // (The HTTP list is itself gated, so inspect the store through the seam.)
     assert!(
-        st.shared.op_list("anonymous").is_empty(),
+        st.shared.op_list("anonymous").unwrap().is_empty(),
         "respond-async created an anonymous-owned operation"
     );
     assert!(
-        st.shared.op_list("alice").is_empty(),
+        st.shared.op_list("alice").unwrap().is_empty(),
         "respond-async created an operation for alice"
     );
+}
+
+/// A `SharedState` over the in-process one whose `op_list` fails, as the PostgreSQL
+/// impl does on a store error (#1097). Everything else delegates.
+struct ListFailsShared(crate::shared_state::InProcessSharedState);
+
+impl crate::shared_state::SharedState for ListFailsShared {
+    fn idem_claim(&self, ck: &str) -> crate::shared_state::IdemOutcome {
+        self.0.idem_claim(ck)
+    }
+    fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        self.0.idem_commit(ck, result)
+    }
+    fn idem_release(&self, ck: &str) {
+        self.0.idem_release(ck)
+    }
+    fn op_create(&self, owner: &str) -> crate::shared_state::OpCreate {
+        self.0.op_create(owner)
+    }
+    fn op_get(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {
+        self.0.op_get(id, owner)
+    }
+    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+        self.0.op_settle(id, outcome)
+    }
+    fn op_cancel(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {
+        self.0.op_cancel(id, owner)
+    }
+    fn op_list(&self, _owner: &str) -> std::io::Result<Vec<(String, crate::shared_state::OperationView)>> {
+        Err(std::io::Error::other("operations store down"))
+    }
+    fn reset(&self) {
+        self.0.reset()
+    }
+}
+
+/// #1097: a store error while listing is `503 unavailable`, never `200` with an
+/// empty list (which the spec reads as "the caller has no operations"). The
+/// anonymous-under-auth shortcut (empty list, store not consulted) is unchanged.
+#[tokio::test]
+async fn list_operations_store_error_is_503_unavailable_not_an_empty_list() {
+    let mut st = auth_state();
+    Arc::get_mut(&mut st).expect("sole owner").shared =
+        Arc::new(ListFailsShared(crate::shared_state::InProcessSharedState::new()));
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    let (s, body) = op_request(&st, "GET", "/operations", Some(&alice)).await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failing operation store must not read as an empty list: {body}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+    assert_eq!(v["restact_code"], "unavailable", "{body}");
+    assert!(v.get("operations").is_none(), "no list is served on a store error: {body}");
+
+    // Anonymous under configured auth owns nothing and never reaches the store.
+    let (s, body) = op_request(&st, "GET", "/operations", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.replace(' ', ""), r#"{"operations":[]}"#, "{body}");
 }
 
 #[tokio::test]
