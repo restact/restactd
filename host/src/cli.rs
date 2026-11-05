@@ -16,6 +16,7 @@ mod restore;
 mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
+#[doc(hidden)]
 pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"));
 
 /// restactd serves the REST:ACT API.
@@ -290,6 +291,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
+#[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
         Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
