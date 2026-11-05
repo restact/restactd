@@ -38,9 +38,9 @@ is the definition of passing the core. The profile differs from a full run in th
   when the token is missing, so it fails instead of skipping.
 - Every other token still gates its checks as before.
 - A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
-- `CORE/LIM-02` expects `429 cpu-budget` and is still a MUST check. The core now makes a compute
-  limit in a deterministic unit a SHOULD (wall-clock and memory limits stay MUST), so a server
-  without one fails this check until it moves to SHOULD.
+- `CORE/LIM-02` expects `429 cpu-budget` and is a SHOULD check: the core requires wall-clock and
+  memory limits and recommends a compute limit in a deterministic unit, so a server without one
+  gets a warning, not a failure.
 
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
 or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without

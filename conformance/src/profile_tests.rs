@@ -694,8 +694,8 @@ fn the_query_input_checks_are_core() {
 }
 
 /// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
-/// compute budget, `429 cpu-budget`; whether a wall-clock bound may satisfy it is a maintainer's
-/// ruling, so it is not pinned here.)
+/// compute budget, `429 cpu-budget`, at SHOULD: the core requires the wall-clock and memory limits
+/// and recommends a compute limit in a deterministic unit.)
 #[test]
 fn the_limit_checks_are_core_limits() {
     for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {

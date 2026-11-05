@@ -82,8 +82,8 @@ the advertised feature set.
 ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
 profile or flag exits 2 before any request. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it. `CORE/LIM-02`
-expects `429 cpu-budget` and is still a MUST check, though the core now makes a compute limit a
-SHOULD (wall-clock and memory limits stay MUST): a server without one fails it until it moves to SHOULD.
+expects `429 cpu-budget` and is a SHOULD check: the core requires wall-clock and memory limits and
+recommends a compute limit, so a server without one gets a warning, not a failure.
 
 ## Coverage (what it asserts)
 

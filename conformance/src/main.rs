@@ -1195,7 +1195,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"grow 100"))?;
         status(&r, 507).and_then(|_| contains(&r.body, "memory-limit"))
     });
-    r.run("CORE/LIM-02", Must, |c| {
+    // The core makes a compute limit in a deterministic unit a SHOULD (wall-clock and memory limits
+    // stay MUST), so a server without one warns here rather than failing.
+    r.run("CORE/LIM-02", Should, |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"loop"))?;
         status(&r, 429).and_then(|_| contains(&r.body, "cpu-budget"))
     });
