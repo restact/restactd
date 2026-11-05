@@ -2591,7 +2591,7 @@ impl HostState {
             return Err(ie(
                 "unavailable",
                 "binary writes are refused under process isolation while RESTACT_QUOTA_STORAGE_BYTES is set \
-                 (the storage quota is not yet metered in the worker; restact#227)"
+                 (the storage quota is not yet metered in the worker)"
                     .into(),
             ));
         }
