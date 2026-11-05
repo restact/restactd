@@ -341,6 +341,101 @@ else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
 fi
 
+# ---- accessor read-boundary advisory ----------------------------------------------------
+# A get/list accessor's execute policy is not a read boundary; the deploy `201` and the policy
+# `204` carry a Restact-Warning header when the accessor admits fewer callers than the object
+# read it fronts. The status is asserted on every cell, so a vanished route cannot pass as quiet.
+WARN_HDR=restact-warning
+WARN_INSTANCE_GET='accessor-read-boundary;verb=get;target=instance'
+WARN_OBJECT_GET='accessor-read-boundary;verb=get;target=object'
+# call_warn <args...> -> "STATUS=<code>" then the advisory header values, one per line.
+call_warn() {
+  curl -gs -o /dev/null -D - -w 'STATUS=%{http_code}\n' "$@" | tr -d '\r' \
+    | awk -v h="$WARN_HDR" 'BEGIN{IGNORECASE=1} /^STATUS=/ {print; next} { i=index($0,":"); if (i>0 && tolower(substr($0,1,i-1))==h) { v=substr($0,i+1); sub(/^ +/,"",v); print "W=" v } }'
+}
+# warns <desc> <want-status> <want-warning> <curl args...>
+warns() {
+  local d="$1" st="$2" want="$3"; shift 3; local out; out="$(call_warn "$@")"
+  case "$out" in *"STATUS=$st"*) ;; *) bad "$d — wanted HTTP $st, got: $out"; return;; esac
+  [ "$(printf '%s\n' "$out" | grep -c '^W=')" = 1 ] || { bad "$d — wanted exactly one $WARN_HDR, got: $out"; return; }
+  case "$out" in *"W=$want"*) ok "$d";; *) bad "$d — wanted $WARN_HDR: $want, got: $out";; esac
+}
+# nowarn <desc> <want-status> <curl args...>
+nowarn() {
+  local d="$1" st="$2"; shift 2; local out; out="$(call_warn "$@")"
+  case "$out" in *"STATUS=$st"*) ;; *) bad "$d — wanted HTTP $st, got: $out"; return;; esac
+  case "$out" in *"W="*) bad "$d — unexpected $WARN_HDR: $out";; *) ok "$d (HTTP $st, no $WARN_HDR)";; esac
+}
+
+# suite_advisory <label>: HS256, binding implicit so bob can own an object alice deploys on.
+suite_advisory() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local MOD="$B/v1/modules"
+
+  say "[$m] Accessor read-boundary advisory (Restact-Warning)"
+  warns  "[$m] born-private get over a default read warns"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:get&kind=function&$WALL"
+  nowarn "[$m] exec=public get is quiet"                    201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advp/{id}:get&kind=function&exec=public&$WALL"
+  warns  "[$m] list accessor names its verb"                201 'accessor-read-boundary;verb=list;target=instance' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advl/{id}:list&kind=function&$WALL"
+  nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
+  body   "[$m] the 201 body gains no member"                '"sha256"' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb/{id}:get&kind=function&$WALL"
+  nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
+
+  # A concrete route fronting a default (public) object.
+  code   "[$m] alice PUT advc/c1"                           201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/advc/c1"
+  warns  "[$m] concrete get over a default object warns"    201 "$WARN_OBJECT_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
+  code   "[$m] alice PUT advc/c2 read=[owner]"              201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/advc/c2"
+  nowarn "[$m] owner-only get over an owner-only read"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c2:get&kind=function&$WALL"
+
+  # The policy write is where an author narrows execute after exec=public.
+  nowarn "[$m] deploy adv2 public"                          201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv2/{id}:get&kind=function&exec=public&$WALL"
+  warns  "[$m] narrowing execute warns on the 204"          204 "$WARN_INSTANCE_GET" "${A[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/v1/adv2/{id}:get/policy"
+  nowarn "[$m] widening execute is quiet"                   204 "${A[@]}" -X PUT -H "$JA" -d '{"execute":"public"}' "$B/v1/adv2/{id}:get/policy"
+
+  # A caller who does not manage the object learns nothing; absent and refused look alike.
+  code   "[$m] bob PUT bobx/1 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/bobx/1"
+  code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/bobx/2"
+  warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
+  nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
+  nowarn "[$m] an absent object gets no advisory"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=nobodyx/1:get&kind=function&$WALL"
+}
+
+# suite_advisory_inherit <label>: the baseline of a pattern route is its marked anchor's read.
+suite_advisory_inherit() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local MOD="$B/v1/modules"
+  say "[$m] Accessor read-boundary advisory, prefix-policy inheritance"
+  code   "[$m] alice PUT anchor adx"                        201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","role:staff"],"write":["owner"],"delete":["owner"]}}' "$B/v1/adx"
+  warns  "[$m] role:staff read is uncovered by owner exec"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adx/{id}:get&kind=function&$WALL"
+  code   "[$m] alice PUT anchor ady (owner only)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ady"
+  nowarn "[$m] owner-only anchor, owner-only accessor"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=ady/{id}:get&kind=function&$WALL"
+  nowarn "[$m] wildcard before the last segment is silent"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adz/{w}/pages/{p}:get&kind=function&$WALL"
+}
+
+if command -v openssl >/dev/null 2>&1; then
+  say "Accessor advisory, in-process (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_advisory "in-process+advisory"
+  say "Accessor advisory, process isolation (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_advisory "process+advisory"
+  say "Accessor advisory, inheritance on (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_advisory_inherit "inherit+advisory"
+  say "Accessor advisory, RESTACT_ACCESSOR_DISPATCH=off (HS256)"
+  if start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ACCESSOR_DISPATCH=off; then
+    AOFF=(-H "Authorization: Bearer $(mint alice)")
+    nowarn "[dispatch-off] born-private get deploys quiet"  201 "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/v1/modules?verb=adoff/{id}:get&kind=function&$WALL"
+    nowarn "[dispatch-off] policy write is quiet"           204 "${AOFF[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/v1/adoff/{id}:get/policy"
+  fi
+else
+  echo "skip: advisory legs need openssl to mint JWTs"
+fi
+say "Accessor advisory, open host (no auth)"
+if start_host; then
+  nowarn "[open] a born-owner accessor is not a boundary"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=adopen/{id}:get&kind=function&$WALL"
+  warns  "[open] a matcher no anonymous caller meets warns"  204 "$WARN_INSTANCE_GET" -X PUT -H "$JA" -d '{"execute":"role:x"}' "$B/v1/adopen/{id}:get/policy"
+fi
+
 say "Preconditions on accessor/verb routes, in-process (restact#576, #659)"
 start_host && suite_precond "in-process"
 say "Preconditions on accessor/verb routes, process isolation (restact#576, #659)"

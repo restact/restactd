@@ -5454,7 +5454,43 @@ mod cors_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("null")
         );
+    }
 
+    /// A browser client reads the accessor advisory off a deploy or policy write, so it
+    /// is listed in `Access-Control-Expose-Headers` beside the headers already exposed.
+    #[test]
+    fn expose_headers_list_the_accessor_advisory() {
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+            None,
+            auth::TrustedHeaders::default(),
+        )
+        .expect("CORS on");
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Control: the layer is exposing headers at all.
+        assert!(exposed.contains("etag") && exposed.contains("restact-read-set"), "{exposed}");
+        assert!(exposed.contains("restact-warning"), "restact-warning must be exposed: {exposed}");
     }
 }
 
