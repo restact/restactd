@@ -1258,6 +1258,21 @@ pub struct BlobPin {
     pub tree: String,
 }
 
+impl BlobPin {
+    /// A pin for one call that releases it before returning (the blob funnel). The scope is unique per
+    /// process and call, so a release by one never drops another's pin.
+    pub fn call_local() -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = format!(
+            "call-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        Self { scope: id.clone(), tree: id }
+    }
+}
+
 /// What a release or reclaim freed, for the reclaim metric.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Reclaimed {
@@ -1306,7 +1321,7 @@ impl std::fmt::Display for BlobGoneFault {
 
 impl std::error::Error for BlobGoneFault {}
 
-fn blob_gone_error(sha256: &str) -> io::Error {
+pub(crate) fn blob_gone_error(sha256: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, BlobGoneFault(format!("blob {sha256} is not stored")))
 }
 
@@ -1426,9 +1441,8 @@ pub trait Store: Send + Sync {
     /// The boot pass, run once after the bootstrap and before the listener binds: delete every stored
     /// blob that no row references and no deployment, history entry or runner marks as code. Only the
     /// filesystem store has stray blobs to find; the others free nothing here.
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
-        Ok(Reclaimed::default())
-    }
+    /// No trait default: every store and wrapper decides.
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
     /// Record (or replace) a verb deployment, keyed by route.
@@ -2261,6 +2275,10 @@ impl Store for MemStore {
     }
     fn recount_blob_refs(&self) -> io::Result<()> {
         Ok(())
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
+        // Nothing survives a restart, and every write reclaims as it drops the last reference.
+        Ok(Reclaimed::default())
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         Ok(self.blobs.lock_safe().get(sha256).cloned())

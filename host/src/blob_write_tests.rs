@@ -129,6 +129,7 @@ impl Store for CountingStore {
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
         let hook = {
             let mut g = self.on_get_blob.lock().unwrap();

@@ -2145,7 +2145,8 @@ impl ExecCtx {
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
         let actor = crate::delegation::request_actor();
-        self.coordinator.with_locks(&[path], &mut || {
+        let pin = crate::store::BlobPin::call_local();
+        let written = self.coordinator.with_locks(&[path], &mut || {
             let mut attrs = self
                 .store
                 .get_attrs(path)
@@ -2159,7 +2160,7 @@ impl ExecCtx {
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store
-                .put_blob(&sha, &bytes)
+                .put_data_blob(&sha, &bytes, &pin)
                 .map_err(|e| store_fault(path, "write", &e))?;
             insert_blob_ref(&mut attrs, &sha, &ct, bytes.len());
             if let Some(owner) = owner {
@@ -2171,7 +2172,15 @@ impl ExecCtx {
             self.store
                 .put_attrs(path, &attrs)
                 .map_err(|e| store_fault(path, "write", &e))
-        })?;
+        });
+        // The call-local pin ends with the call, committed or refused: a refused write reclaims its bytes.
+        if let Err(e) = self.store.release_blob_pins(&pin.scope, Some(&pin.tree)) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "blob pin release failed for {path}: {e}"
+            );
+        }
+        written?;
         Ok(created)
     }
 

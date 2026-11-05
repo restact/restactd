@@ -556,6 +556,29 @@ fn spawn_prune_loop(backend: &PgBackend) {
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
     prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
+    // A pin outlives its holder only if the node died. An expired pin goes, and the blob it kept is
+    // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
+    // left dangling.
+    match sqlx::query_scalar::<_, String>("DELETE FROM blob_pins WHERE pinned_at < $1 RETURNING sha256")
+        .bind(cutoff)
+        .fetch_all(&mut *conn)
+        .await
+    {
+        Ok(shas) => {
+            if let Err(e) = store::reclaim_unheld_blobs(conn, shas).await {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "{} reclaim_failed err={e}",
+                    crate::telemetry::facade::LOG_PG_PRUNE
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
+            "{} delete_failed sql=\"expire blob pins\" err={e}",
+            crate::telemetry::facade::LOG_PG_PRUNE
+        ),
+    }
 }
 
 /// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
