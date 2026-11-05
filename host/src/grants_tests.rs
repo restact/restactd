@@ -762,7 +762,7 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
 
         let obj = uniq("ws");
         let put = send(crate::grants::test_router(&st), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
         let m = send(crate::grants::test_router(&st), "POST", "/v1/tokens/sub", Some(&at), Some(json!({"prefix": obj}))).await;
         assert_eq!(m.status, StatusCode::OK, "{}", m.text);
         let sub = m.json["token"].as_str().expect("sub-token").to_string();
@@ -903,7 +903,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         let at = token(&alice);
         let obj = uniq("ws");
         let put = send(crate::build_router(st.clone(), Vec::new()), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
 
         let control = send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{obj}"), Some(&at), None).await;
         assert_eq!(control.status, StatusCode::OK, "[{n}] control: the ordinary bearer is served: {}", control.text);
@@ -1051,7 +1051,7 @@ async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /v1/{p}: {}", r.text);
         }
         let ok = send(crate::build_router(st.clone(), Vec::new()), "PUT", "/v1/tokens/grantsx", Some(&at), Some(json!({"name": "x"}))).await;
-        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] a neighbouring name is not reserved: {}", ok.text);
+        assert_eq!(ok.status, StatusCode::CREATED, "[{n}] a neighbouring name is not reserved: {}", ok.text);
     }
 }
 

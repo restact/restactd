@@ -2,8 +2,9 @@
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
-The specification (draft, concepts, presentation verbs, registries) is the separate repo
-stackumi/restact (named restact-specs until 2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
+The specification (the core draft, four extension drafts (Objects, Events, Delegation, Connectors), the
+Presentation draft, concepts, registries) is the separate repo stackumi/restact (named restact-specs until
+2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
 agent files write it as `restact-specs/<file>`.
 
@@ -135,6 +136,9 @@ tabulated in [`docs/configuration.md`](docs/configuration.md); read it by headin
 `RESTACT_MCP_*` variables are in [`cli/docs/mcp/README.md`](cli/docs/mcp/README.md). The postures
 below are the ones a session can break by not knowing them:
 
+- **Delegated-aud posture.** A verified token whose `aud` names `restact-delegated` is never an ordinary
+  bearer. HS256 refuses it `401` unless delegation is live and the host recognises it; an OIDC token naming it
+  is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
@@ -158,8 +162,10 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
-- **`RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned.** It is safe only when restact is reachable
-  solely through the proxy that sets it.
+- **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
+  configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
+  restactd is reachable solely through a proxy that removes the client's copy of every one of those
+  headers, including ones it never sets itself.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
   `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
   `RESTACT_BIND` without that variable refuses to start, and so does one with no authentication
@@ -203,6 +209,9 @@ features and runs against any compliant server.
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
 - **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
   make a non-obvious design decision, add/extend an ADR.
+- **Comments say why, briefly.** A line or two, an ADR link when one holds the reasoning; no history words, no
+  stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.
+  Full rules: `docs/project/contributing.md#comments`.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
 - **Optional features are discovery-gated** and advertised in `service.features`; a verb may require a

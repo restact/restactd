@@ -103,7 +103,7 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -116,9 +116,20 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true, false)
     }
 
+    /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
+    /// host takes when the pool cannot be reserved at startup (restact#1041).
+    #[cfg(test)]
+    pub fn new_on_demand(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build(
         store: Arc<dyn VerbStore>,
         coordinator: Arc<dyn Coordinator>,
@@ -127,6 +138,7 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -147,6 +159,10 @@ impl WasmtimeExecutor {
         // The host's linker/bindgen are fully synchronous; an async-lifted
         // component must be refused at validation, not fail strangely later.
         config.wasm_component_model_async(false);
+        // Components cannot spawn threads, and a shared memory's growth is not seen
+        // by the per-store limiter, so the threads proposal (shared memories,
+        // atomics) is pinned off.
+        config.wasm_threads(false);
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
         // native code. `compile_cache` below seals and verifies every entry.
@@ -162,8 +178,8 @@ impl WasmtimeExecutor {
         pool.total_core_instances(1000);
         pool.total_memories(256);
         pool.total_tables(256);
-        // MOD-D2: bound elements PER table (the ResourceLimiter caps dynamic growth
-        // at the same value; this pre-reserves the pool slot to match).
+        // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
+        // caps dynamic growth at MAX_TABLE_ELEMENTS.
         pool.table_elements(MAX_TABLE_ELEMENTS);
         #[cfg(test)]
         if single_slot {
@@ -181,6 +197,10 @@ impl WasmtimeExecutor {
         // that the pool can't reserve falls back to on-demand below.
         pool.max_memory_size(max_verb_memory_bytes());
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        #[cfg(test)]
+        if on_demand {
+            config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+        }
         let engine = match Engine::new(&config) {
             Ok(e) => e,
             #[cfg(test)]
@@ -501,6 +521,14 @@ impl WasmtimeExecutor {
         // was read and checked when that entry was indexed, and only the record's other fields
         // (policy, limits, properties) can differ.
         let (object_path, verb) = split_route(&rec.route);
+        // #1092: a hook-named FUNCTION can only come from before the deploy-time kind rule. Load it
+        // (discovery publishes it as an ordinary verb) but say it should be redeployed.
+        if is_hook_name(verb) && rec.kind == "function" && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn")) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: '{route_esc}' is a lifecycle hook name deployed as a function; it must be redeployed as an action"
+            );
+        }
         let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
         let indexed = if same_code {
             let ok = self.index_record_checked(rec, true).is_ok();

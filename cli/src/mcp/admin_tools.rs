@@ -176,6 +176,28 @@ pub(crate) fn check_deploy_args(
     Ok(())
 }
 
+/// The call-time refusal for `get_blob`'s `overwrite: true`: replacing an existing file is
+/// a local write, so it needs `RESTACT_MCP_ALLOW_DATA_WRITES` like `put_blob`. Naming it
+/// without the switch is `invalid_params`, whatever `tools/list` showed; `false` or absent is fine.
+pub(crate) fn check_get_blob_args(
+    arguments: Option<&JsonObject>,
+    gates: &Gates,
+) -> Result<(), McpError> {
+    // Anything but an absent, null or `false` overwrite counts as asking for it, so the gate
+    // never depends on how strictly the arguments are typed later.
+    let asked = !matches!(
+        arguments.and_then(|a| a.get("overwrite")),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    );
+    if asked && !gates.allow_data_writes {
+        return Err(McpError::invalid_params(
+            "get_blob argument 'overwrite' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// Which gated tools the catalog lists. `any_host` answers "does at least one host
 /// advertise this feature token" (the registration tools need the host's own feature as
 /// well as the flag).
@@ -427,18 +449,24 @@ pub(crate) fn tools_for(
                 host_names,
             ));
         }
+        let mut get_props = vec![
+            ("path", string("The object's path.")),
+            ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
+            (
+                "inline",
+                boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
+            ),
+        ];
+        let description = if gates.allow_data_writes {
+            get_props.insert(2, ("overwrite", boolean("Replace an existing regular file (the replacement is written with mode 0600).")));
+            "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
+        } else {
+            "Downloads an object's binary value to a new file under RESTACT_MCP_FILE_ROOT (never replaces an existing file, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file."
+        };
         out.push(write_tool(
             GET_BLOB,
-            "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
-            props(&[
-                ("path", string("The object's path.")),
-                ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
-                ("overwrite", boolean("Replace an existing file.")),
-                (
-                    "inline",
-                    boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
-                ),
-            ]),
+            description,
+            props(&get_props),
             &["path", "file"],
             multi_host,
             host_names,
@@ -565,4 +593,78 @@ fn write_tool(
         host_names,
         ToolAnnotations::new().open_world(false),
     )
+}
+
+#[cfg(test)]
+mod get_blob_overwrite_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args(v: serde_json::Value) -> JsonObject {
+        v.as_object().unwrap().clone()
+    }
+
+    fn gates(allow_data_writes: bool) -> Gates {
+        Gates {
+            allow_data_writes,
+            file_root: true,
+            ..Gates::default()
+        }
+    }
+
+    /// get_blob stays callable with data writes off: it needs only the file root.
+    #[test]
+    fn get_blob_is_not_refused_with_data_writes_off_when_the_root_is_set() {
+        assert_eq!(refusal(GET_BLOB, &gates(false)), None);
+        assert_eq!(refusal(GET_BLOB, &gates(true)), None);
+        // put_blob stays refused, naming the switch (unchanged).
+        assert!(refusal(PUT_BLOB, &gates(false))
+            .unwrap()
+            .contains("RESTACT_MCP_ALLOW_DATA_WRITES"));
+    }
+
+    #[test]
+    fn overwrite_true_is_invalid_params_naming_the_switch_with_data_writes_off() {
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
+        let err = check_get_blob_args(Some(&a), &gates(false))
+            .expect_err("overwrite:true must be refused with data writes off");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("overwrite"), "{}", err.message);
+    }
+
+    #[test]
+    fn non_boolean_overwrite_is_refused_with_data_writes_off() {
+        for v in [json!("true"), json!(1)] {
+            let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": v}));
+            let err = check_get_blob_args(Some(&a), &gates(false))
+                .expect_err("a present non-false overwrite must be refused");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "{}", err.message);
+        }
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": null}));
+        assert!(check_get_blob_args(Some(&a), &gates(false)).is_ok());
+    }
+
+    #[test]
+    fn overwrite_false_or_absent_is_accepted_with_data_writes_off() {
+        for a in [
+            Some(args(json!({"path": "a/b", "file": "x.bin", "overwrite": false}))),
+            Some(args(json!({"path": "a/b", "file": "x.bin"}))),
+            Some(args(json!({"path": "a/b", "file": "x.bin", "inline": true}))),
+            None,
+        ] {
+            assert!(check_get_blob_args(a.as_ref(), &gates(false)).is_ok(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn overwrite_true_is_accepted_with_data_writes_on() {
+        let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
+        assert!(check_get_blob_args(Some(&a), &gates(true)).is_ok());
+    }
 }

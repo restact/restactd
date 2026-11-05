@@ -20,7 +20,7 @@ kept REST access and verb-mediated access on different rails:
 2. **No value inheritance.** `registry.resolve_property` inherits a property's *declaration*
    (scope/`final`/ACL) down the path hierarchy ([ADR-0020](0020-declared-data-properties.md)), but
    values never inherited, and the `default` field of a declaration was never read back.
-3. **Accessor verbs were specified but unbuilt.** The draft (§Active Properties,
+3. **Accessor verbs were specified but unbuilt.** The Objects draft (§Active Properties,
    [ADR-0012](0012-active-properties-accessor-verbs.md)) and the `x-restact` schema reserve
    `get`/`list`/`create`/`update`/`set`/`delete` with a `role`/name/kind contract, and make bare-path
    dispatch to a defined `:get` "OPTIONAL, server-selected". The host never dispatched to them.

@@ -165,7 +165,7 @@ C3="$(count_or_zero)"; sleep 1.3; C4="$(count_or_zero)"
 
 # ADR-0110: a subscription binds an EXISTING, readable topic object, so the
 # topic is created first and the firing is its next write (an onChange).
-code "PUT widget/7 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
+code "PUT widget/7 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
 C4="$(count_or_zero)"
 SUBREG="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/7","target":"npc:tick"}' "$B/v1/subscriptions")"
 SUBID="$(printf '%s' "$SUBREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -189,6 +189,27 @@ say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR
 start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 nbody "events off: discovery omits verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
 nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
+# #1092: Restact-Read-Set(-Coarse) rides the same switch as `targeted-invalidation`, so with eventing off a
+# ui+json view that reads an object carries neither header (the control below proves it carries one with eventing on).
+RSV='function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }'
+rs_headers() {
+  curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z'
+}
+rs_setup() {
+  code "[$1] seed rs1092/data" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  code "[$1] deploy rs1092:view (ui+json)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RSV" \
+    "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+}
+rs_setup "events off"
+H="$(rs_headers)"
+case "$H" in *"application/vnd.restact.ui+json"*) ok "events off: the ui+json view ran" ;; *) bad "events off: the view did not answer ui+json: $H" ;; esac
+nbody "events off: discovery omits targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$H" in *"restact-read-set"*) bad "events off: a Restact-Read-Set header was emitted without targeted-invalidation (#1092)" ;; *) ok "events off: no Restact-Read-Set(-Coarse) header" ;; esac
+start_host || exit 1
+rs_setup "events on"
+body "events on: discovery advertises targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$(rs_headers)" in *"restact-read-set: rs1092/data"*) ok "events on (control): the exact Restact-Read-Set is emitted" ;; *) bad "events on (control): no Restact-Read-Set for rs1092/data" ;; esac
+start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"
@@ -226,13 +247,13 @@ if command -v openssl >/dev/null 2>&1; then
   bcount0() { local c; c="$(bcount)"; echo "${c:-0}"; }
   code "deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
     --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
-  code "alice PUT secret/1 (read: owner only)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT secret/1 (read: owner only)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"s":"v","$policy":{"read":["owner"]}}' "$B/v1/secret/1"
   code "bob registering on alice's unreadable object -> 404" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/1","target":"bnpc:tick"}' "$B/v1/subscriptions"
   code "bob registering on an absent topic -> 404 (identical refusal)" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/never","target":"bnpc:tick"}' "$B/v1/subscriptions"
-  code "alice PUT shared/1 (read: owner + bob)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT shared/1 (read: owner + bob)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
   GREG="$(curl -gs -X POST -H "$JA" -H "$BH" -d '{"topic":"shared/1","target":"bnpc:tick"}' "$B/v1/subscriptions")"
   case "$GREG" in *'"owner":"bob"'*) ok "bob registered on the topic he can read";; *) bad "bob's readable registration failed: $GREG";; esac
@@ -262,8 +283,8 @@ deploy_targets "isolation"
 # topics are created here, seconds before anything subscribes, so the tap has
 # long finished with their creating events and none can arrive late as a
 # delivery to a subscription registered afterwards.
-code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
-code "PUT widget/10 (creates the fence topic object)" 204 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
+code "PUT widget/9 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
+code "PUT widget/10 (creates the fence topic object)" 201 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
 IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
 ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
@@ -401,7 +422,7 @@ publisher_check() {
   local PING='function invoke(i){ publish("pubint/t", "ping", "{}"); return "x"; }'
   deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; }
   deploy_js pubr1:rec "$REC"; deploy_js pubr2:rec "$REC"; deploy_js pubint:onchg "$OC"; deploy_js pubint:ping "$PING"
-  code "[$p] create the topic object" 204 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
   local s1 s2
   s1="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr1:rec","event":"ping"}' "$B/v1/subscriptions")"
   s2="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr2:rec","event":"onChange"}' "$B/v1/subscriptions")"

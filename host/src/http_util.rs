@@ -401,9 +401,12 @@ pub(crate) fn media_base(ct: &str) -> String {
 }
 
 /// The strict Content-Security-Policy on every served verb output and stored blob: no script,
-/// no framing, no navigation, inline style and remote images only.
-pub(crate) const STRICT_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'";
+/// no plugins, no frames loaded, no form submission, inline style and remote images only.
+/// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
+/// the host's own origin may frame the response (the built-in site's docs page frames
+/// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
 /// `multipart/x-mixed-replace` stream whose parts can be any of them)?
@@ -461,6 +464,25 @@ pub(crate) fn is_single_media_type(ct: &str) -> bool {
 mod tests {
     use super::*;
     use crate::wasm_exec::VerbKind;
+
+    #[test]
+    fn strict_csp_is_pinned_exactly_with_frame_ancestors_self() {
+        assert_eq!(
+            STRICT_CSP,
+            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        );
+    }
+
+    #[test]
+    fn strict_csp_has_exactly_one_frame_ancestors_directive_and_it_is_self() {
+        // frame-ancestors never falls back to default-src, so it must be explicit (#1034).
+        let fa: Vec<&str> = STRICT_CSP
+            .split(';')
+            .map(str::trim)
+            .filter(|d| d.split_whitespace().next() == Some("frame-ancestors"))
+            .collect();
+        assert_eq!(fa, vec!["frame-ancestors 'self'"], "policy: {STRICT_CSP}");
+    }
 
     #[test]
     fn script_capable_classifier_pins_every_listed_type() {

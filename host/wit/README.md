@@ -1,9 +1,10 @@
 # WIT contracts
 
-[`world.wit`](world.wit) defines `rest-act:plugin@0.1.0` — the contract every ACT verb
-implements. It is the single source of truth shared by the host (which generates host-side
-bindings) and the guest SDK (which generates guest-side bindings). The package is `0.1.0` and
-freezes at outside adoption (see [Versioning](#versioning)).
+`rest-act:plugin@0.1.0` is the contract every ACT verb implements and the one source of truth
+for host and guest bindings. [`world.wit`](world.wit) holds the `plugin` and `plugin-compose`
+worlds; [`types.wit`](types.wit), [`host.wit`](host.wit) and [`compose.wit`](compose.wit) hold the
+interfaces they import. The package is `0.1.0` and is frozen (see
+[Versioning](#versioning)).
 
 ## The worlds
 
@@ -25,8 +26,8 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 The `object` interface and the `plugin-object` and `plugin-object-compose` worlds are defined
 additively in [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
 [`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
-[`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
-(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) keeps its contract,
+[`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — the
+`host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds keep their contract,
 so already-compiled components keep linking. These are same-package
 additions rather than a version bump or a sibling package.
 
@@ -62,7 +63,7 @@ additions rather than a version bump or a sibling package.
   worlds — the last of which is the world the reference host binds.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
-runtime call-graph/budget/attenuation enforcement of the draft's §Composition).
+runtime call-graph/budget/attenuation enforcement of the core draft's §Composition).
 
 Deny-by-default: there is no `wasi:filesystem` or `wasi:sockets` in any world. New capabilities
 are added as separate interfaces behind feature tokens (gated unless they grant no
@@ -77,7 +78,7 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is `0.1.0` and is **not frozen until outside adoption** (the first public release, or earlier if the maintainer declares it). Until then a change to any file here needs the maintainer's approval, and a breaking change lands as one change set with every component built against the package. After adoption additions stay in `0.1.0` behind feature tokens, a breaking change needs a new package version, and `world.wit` is not edited. `plugin` is the minimal world; composition is opt-in through `plugin-compose`. The
+The package is `0.1.0` and is **frozen**. `world.wit` is not edited, comments and whitespace included; `make check-wit-contract` compares its three copies byte for byte against `scripts/wit-freeze.lock`. An addition stays in `0.1.0` as a new function on an interface outside `world.wit`, a new interface, or a new file, behind its own discovery feature token, and lands as one change set with every component built against the package. A breaking change needs a new package version. Any change to a file here needs a maintainer's approval. `plugin` is the minimal world; composition is opt-in through `plugin-compose`. The
 reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
 `host`, `compose`, `object`, the ambient `identity`, `event`, and `llm`) and can
 instantiate verbs built against any world, since Wasmtime wires only the imports a component

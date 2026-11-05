@@ -505,72 +505,72 @@ fn install_sweep_hook(f: &Fx) {
 async fn a_schedule_deleted_mid_sweep_is_not_restored_to_the_live_table() {
     let Some(runner) = have_runner() else { return };
     for leg in legs() {
-      for mode in MODES {
-        eprintln!("backend: {}", leg.name);
-        let f = fx(&leg, &runner);
-        let t0 = base_time();
-        let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
-        assert!(!f.st.regs.live.read().unwrap().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
-        assert!(f.st.regs.live.read().unwrap().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
-        let (s, _) = raw(&f.st, "GET", &format!("/v1/schedules/{victim}"), &f.tok, None, "").await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "[{}] GET of the deleted schedule", leg.name);
+        for mode in MODES {
+            eprintln!("backend: {} mode: {mode:?}", leg.name);
+            let f = fx(&leg, &runner);
+            let t0 = base_time();
+            let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
+            assert!(!f.st.regs.live.read().unwrap().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
+            assert!(f.st.regs.live.read().unwrap().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
+            let (s, _) = raw(&f.st, "GET", &format!("/v1/schedules/{victim}"), &f.tok, None, "").await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "[{}] GET of the deleted schedule", leg.name);
+        }
     }
-      }
 }
 
 #[tokio::test]
 async fn a_schedule_deleted_mid_sweep_leaves_no_row_in_the_store() {
     let Some(runner) = have_runner() else { return };
     for leg in legs() {
-      for mode in MODES {
-        eprintln!("backend: {}", leg.name);
-        let f = fx(&leg, &runner);
-        let t0 = base_time();
-        let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
-        let ids = f.stored_ids();
-        assert!(!ids.contains(&victim), "[{}] the deleted schedule's row was written back to the store: {ids:?}", leg.name);
-        assert!(ids.contains(&survivor), "[{}] control: the other schedule's row stays: {ids:?}", leg.name);
+        for mode in MODES {
+            eprintln!("backend: {} mode: {mode:?}", leg.name);
+            let f = fx(&leg, &runner);
+            let t0 = base_time();
+            let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
+            let ids = f.stored_ids();
+            assert!(!ids.contains(&victim), "[{}] the deleted schedule's row was written back to the store: {ids:?}", leg.name);
+            assert!(ids.contains(&survivor), "[{}] control: the other schedule's row stays: {ids:?}", leg.name);
+        }
     }
-      }
 }
 
 #[tokio::test]
 async fn a_schedule_deleted_mid_sweep_never_fires_again() {
     let Some(runner) = have_runner() else { return };
     for leg in legs() {
-      for mode in MODES {
-        eprintln!("backend: {}", leg.name);
-        let f = fx(&leg, &runner);
-        let t0 = base_time();
-        let ((_, s_root), (_, v_root), _fired) = race(&f, t0, mode).await;
-        assert_eq!(f.count(&s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
-        assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
-        for k in [20, 30, 40] {
-            let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
-            f.st.regs.firings_idle().await;
-            assert_eq!(n, 1, "[{}] sweep at +{k}s: only the surviving schedule fires", leg.name);
+        for mode in MODES {
+            eprintln!("backend: {} mode: {mode:?}", leg.name);
+            let f = fx(&leg, &runner);
+            let t0 = base_time();
+            let ((_, s_root), (_, v_root), _fired) = race(&f, t0, mode).await;
+            assert_eq!(f.count(&s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
+            assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
+            for k in [20, 30, 40] {
+                let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
+                f.st.regs.firings_idle().await;
+                assert_eq!(n, 1, "[{}] sweep at +{k}s: only the surviving schedule fires", leg.name);
+            }
+            assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
         }
-        assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
     }
-      }
 }
 
 #[tokio::test]
 async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
     let Some(runner) = have_runner() else { return };
     for leg in legs() {
-      for mode in MODES {
-        eprintln!("backend: {}", leg.name);
-        let f = fx(&leg, &runner);
-        let t0 = base_time();
-        let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
-        // A restart rebuilds the registry from the store, exactly as `RegState::from_env` does.
-        let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
-        let live = reloaded.live.read().unwrap();
-        assert!(!live.contains_key(&victim), "[{}] a restarted host loaded the schedule that was deleted with 204", leg.name);
-        assert!(live.contains_key(&survivor), "[{}] control: the other schedule survives a restart", leg.name);
+        for mode in MODES {
+            eprintln!("backend: {} mode: {mode:?}", leg.name);
+            let f = fx(&leg, &runner);
+            let t0 = base_time();
+            let ((survivor, _), (victim, _), _) = race(&f, t0, mode).await;
+            // A restart rebuilds the registry from the store, exactly as `RegState::from_env` does.
+            let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
+            let live = reloaded.live.read().unwrap();
+            assert!(!live.contains_key(&victim), "[{}] a restarted host loaded the schedule that was deleted with 204", leg.name);
+            assert!(live.contains_key(&survivor), "[{}] control: the other schedule survives a restart", leg.name);
+        }
     }
-      }
 }
 
 /// Two schedules due together. The first is claimed, queued and fired; before the second is

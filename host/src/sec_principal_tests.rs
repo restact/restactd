@@ -142,7 +142,7 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
         let dt = ops_delegated_write_token(&st).await;
         let obj = uniq("ws");
         let w = jsn(&st, "PUT", &format!("/v1/{obj}"), &dt, r#"{"k":"v"}"#).await;
-        assert_eq!(w.status, StatusCode::NO_CONTENT, "[{n}] control: the write grant writes data: {}", w.text);
+        assert_eq!(w.status, StatusCode::CREATED, "[{n}] control: the write grant writes data: {}", w.text);
 
         for (verb, kind) in [(":get", "function"), ("%7Bid%7D:get", "function"), (":onCreate", "action"), ("%7Bid%7D/x:onCreate", "action")] {
             let r = js(&st, "POST", &format!("/v1/modules?verb={verb}&lang=text/javascript&kind={kind}&exec=public"), &dt, SRC_EVIL).await;
@@ -292,10 +292,18 @@ impl OidcKey {
     }
 
     pub(crate) fn token(&self, sub: &str) -> String {
+        self.token_with(sub, json!({}))
+    }
+
+    /// As [`OidcKey::token`], with `extra` claims merged over the defaults (e.g. a different `aud`).
+    pub(crate) fn token_with(&self, sub: &str, extra: Value) -> String {
         let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         h.kid = Some("sp-ec-1".into());
         let now = crate::store::now_unix();
-        let claims = json!({"sub": sub, "iss": "https://issuer.test/", "aud": "restact-test", "exp": now + 600, "nbf": now - 60, "iat": now});
+        let mut claims = json!({"sub": sub, "iss": "https://issuer.test/", "aud": "restact-test", "exp": now + 600, "nbf": now - 60, "iat": now});
+        for (k, v) in extra.as_object().expect("extra claims object") {
+            claims[k] = v.clone();
+        }
         jsonwebtoken::encode(&h, &claims, &self.enc).expect("sign")
     }
 }
@@ -381,7 +389,7 @@ pub(crate) async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, h
         assert_eq!(g.status, StatusCode::OK, "{what}: GET /v1/tokens/grants: {}", g.text);
     }
     let p = stock(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
-    assert_eq!(p.status, StatusCode::NO_CONTENT, "{what}: PUT: {}", p.text);
+    assert_eq!(p.status, StatusCode::CREATED, "{what}: PUT: {}", p.text);
     let f = stock(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::OK, "{what}: provenance: {}", f.text);
     assert_eq!(f.json["created"]["subject"], json!(subject), "{what}: {}", f.text);
@@ -623,7 +631,7 @@ async fn sp276_the_client_prefix_reservation_is_unchanged() {
         assert_probe_refused(&st, Some(&token("client:abc123")), &[], &format!("[{n}] client: still refused")).await;
         let off = build(b.store.clone(), Cfg { off: true, ..Cfg::default() });
         let p = stock(&off, "PUT", &format!("/v1/{}", uniq("probe")), Some(&token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
-        assert_eq!(p.status, StatusCode::NO_CONTENT, "[{n}] client: stays ordinary when delegation is off: {}", p.text);
+        assert_eq!(p.status, StatusCode::CREATED, "[{n}] client: stays ordinary when delegation is off: {}", p.text);
     }
 }
 
@@ -742,7 +750,7 @@ async fn sp275_a_fresh_slot_is_still_born_owned() {
         let st = secrets_state(b.store.clone());
         let fresh = format!("ws/{}/secrets/fresh", uniq("w"));
         let r = call(&st, "PUT", &format!("/v1/{fresh}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
     }
 }
