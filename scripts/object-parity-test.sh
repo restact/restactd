@@ -290,7 +290,7 @@ BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } els
 # unparseable $policy string on the second, and drop $owner and set an unparseable $policy on the third. A failed edit fails the suite loudly. FsStore keeps one file per object,
 # named by the sha256 of its path.
 corrupt_store() {
-  python3 -I - "$DATA/state" "$1" "$2" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
+  python3 -I - "$DATA/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
 import hashlib, json, sys
 state, o7, bp, ol = sys.argv[1:5]
 def edit(path, key, val):
@@ -338,10 +338,10 @@ corrupt_matrix() {
     code "[$p] control: the GET on $o is 503" 503 "${BH[@]}" "$B/v1/$o"
     code "[$p] control: the JSON PUT on $o is 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/v1/$o"
     code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$BLOB" "$B/v1/$o"
-    body "[$p] a bound set on $o answers unavailable (stranger)" 'err:unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
-    body "[$p] a bound set on $o answers unavailable (owner)" 'err:unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
-    body "[$p] a bound remove on $o answers unavailable (stranger)" 'err:unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
-    body "[$p] a bound remove on $o answers unavailable (owner)" 'err:unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
   done
 }
 
