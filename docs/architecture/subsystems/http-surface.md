@@ -14,6 +14,7 @@ sources:
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
   - path: host/src/http_util.rs
+  - path: host/src/principal_inflight.rs
   - path: host/src/site.rs
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md
@@ -31,6 +32,7 @@ contains `%00` with `400 invalid-input`, on every method and route, embedder rou
 before authentication. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
+- `principal_inflight.rs` — the per-principal cap on concurrent wasm invocations: a non-waiting slot taken before the global permit at each site that can run guest code and held until the wasm finishes; over the cap the request is refused with `429` `quota`.
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
