@@ -38,6 +38,11 @@ A deployed JS/Python verb that throws/raises at invoke returns `script-error`
 with the exception message in `detail` (source location included). That text is
 caller-visible by design — treat it as the debugging channel.
 
+A verb may raise only `invalid-input`, `forbidden`, `not-found` and `conflict` (plus codes of its own).
+Any other host-reserved code it returns (`unauthorized`, `quota`, `cpu-budget`, `timeout`, `egress-*`)
+answers `422` `invalid-input` naming the attempted code, with no `WWW-Authenticate` or `Retry-After`;
+only a refusal the host itself raised in the same request keeps its status and headers.
+
 ## Decoding quickly
 
 On a server error, `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.

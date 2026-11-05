@@ -105,7 +105,9 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         // A worker process already mapped the failure; honor it verbatim.
         Remote { status, code, detail } => {
-            (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
+            // An error status only: a worker reply naming a 1xx, 2xx, 3xx or out-of-range status is a host fault.
+            let status = if (400..=599).contains(&status) { StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR) } else { StatusCode::INTERNAL_SERVER_ERROR };
+            (status, code, detail)
         }
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
         // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
@@ -128,6 +130,43 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
 /// take their status from the ONE table below instead of a second copy.
 pub(crate) fn restact_status_for(code: &str) -> StatusCode {
     restact_status(code)
+}
+
+/// The codes the host reserves: each has a status, a header or a meaning only the host may attest.
+/// Adding an arm to `restact_status` means adding the code here (a unit test walks the table).
+pub(crate) const HOST_CODES: &[&str] = &[
+    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
+    "not-declared", "forbidden", "forbidden-side-effect", "delegation-bound", "verb-unlinkable",
+    "unauthorized", "object-too-large", "unsupported-feature", "unsupported-consistency", "conflict",
+    "property-final", "ancestor-claim", "precondition-failed", "not-found", "verb-not-deployed",
+    "unavailable", "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
+    "egress-blocked-address", "secret-not-declared", "secret-not-bound", "secret-not-mount",
+    "secret-denied", "secret-too-short", "placeholder-in-caller-data", "egress-connector-invalid",
+    "connector-birth-ungoverned", "connector-typed-not-http", "egress-method-refused",
+    "splice-slot-conflict", "splice-body-not-json", "egress-busy", "egress-bounds-exceeded",
+    "egress-redirect-refused", "egress-upstream-error", "secret-unresolvable", "secret-not-utf8",
+    "egress-unavailable-in-worker", "mediated-egress-unavailable",
+    "typed-call-unavailable-under-isolation", "budget-unconfigured", "llm-provider-unsupported",
+    "connector-kind-mismatch", "llm-model-not-allowed", "llm-request-too-large", "llm-calls-exceeded",
+    "llm-upstream-error", "budget-ungoverned", "budget-exhausted", "script-runtime", "script-frame",
+    "trap", "store-error", "internal", "method-not-allowed", "invalid-input",
+    // Registered or host-raised codes with no arm in `restact_status` (they take the 422 fallback or
+    // a status set where they are raised): every code the host emits for its own conditions is reserved.
+    "application-error", "cancelled", "invalid-call-graph", "invalid-component", "invalid-filter",
+    "invalid-source", "object-binding", "payload-too-large", "unsupported-language", "host-error",
+    "module-too-large",
+];
+
+/// Whether `code` is a host-reserved code (see [`HOST_CODES`]).
+pub(crate) fn is_host_code(code: &str) -> bool {
+    HOST_CODES.contains(&code)
+}
+
+/// The table's guest-raisable column: whether a verb may return `code` as its own error. Default
+/// false; a host code a verb raises without the host having minted it in this request tree answers
+/// `invalid-input` (ADR-0144).
+pub(crate) fn guest_raisable(code: &str) -> bool {
+    matches!(code, "invalid-input" | "forbidden" | "not-found" | "conflict")
 }
 
 /// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
@@ -452,6 +491,26 @@ mod tests {
                 "guest_raisable({code:?}) must be {}",
                 GUEST_RAISABLE.contains(code)
             );
+        }
+    }
+
+    #[test]
+    fn every_table_arm_and_tested_code_is_a_host_code() {
+        for c in RESERVED_CODES {
+            assert!(is_host_code(c), "{c:?} is missing from HOST_CODES");
+        }
+        let src = include_str!("http_util.rs");
+        let start = src.find("fn restact_status(code: &str)").expect("restact_status");
+        let end = src[start..].find("_ => StatusCode::UNPROCESSABLE_ENTITY").expect("fallback arm") + start;
+        for line in src[start..end].lines().filter(|l| !l.trim_start().starts_with("//")) {
+            for (i, tok) in line.split("//").next().unwrap_or("").split('"').enumerate() {
+                if i % 2 == 1 {
+                    assert!(is_host_code(tok), "{tok:?} has a status arm but is not in HOST_CODES");
+                }
+            }
+        }
+        for c in ["application-error", "cancelled", "invalid-call-graph", "invalid-component", "invalid-filter", "invalid-source", "object-binding", "payload-too-large", "unsupported-language", "host-error", "module-too-large"] {
+            assert!(is_host_code(c) && !guest_raisable(c), "{c}");
         }
     }
 

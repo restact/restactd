@@ -169,7 +169,20 @@ fn cpu_budget() -> InvocationError {
 
 /// Raise a (catchable) JS exception tagging a host-capability error with its code.
 fn throw(ctx: &Ctx, code: &str, message: &str) -> rquickjs::Error {
-    Exception::throw_message(ctx, &format!("{HOST_ERR_TAG}{code}\u{1}{message}"))
+    let tagged = format!("{HOST_ERR_TAG}{code}\u{1}{message}");
+    if RUNNER_CODES.contains(&code) {
+        MINTED.with(|m| m.borrow_mut().insert(tagged.clone()));
+    }
+    Exception::throw_message(ctx, &tagged)
+}
+
+/// Codes the host trusts only from a runner that raised them itself.
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
+
+thread_local! {
+    /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
+    /// is not mistaken for the host (restact#1125).
+    static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// A binary value (ADR-0126) crossing into JS: `None` is `undefined`; a content type that
@@ -444,6 +457,9 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     };
     let rest = msg.strip_prefix(HOST_ERR_TAG)?;
     let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+    if RUNNER_CODES.contains(&code) && !MINTED.with(|m| m.borrow().contains(msg.as_str())) {
+        return None;
+    }
     Some((code.to_string(), message.to_string()))
 }
 
