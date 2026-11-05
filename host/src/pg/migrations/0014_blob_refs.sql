@@ -82,8 +82,8 @@ BEGIN
     IF ho IS NOT NULL THEN
         SELECT refs, code INTO r FROM blob_refs WHERE sha256 = ho;
         IF NOT FOUND OR r.refs = 0 THEN
-            -- The count was already zero: it has drifted, so the blob is kept until a recount.
-            RAISE WARNING 'restact: the reference count of blob % was already zero; it is kept until a recount', ho;
+            -- The count was already zero: it has drifted, so the blob is kept and not reclaimed here.
+            RAISE WARNING 'restact: the reference count of blob % was already zero; the blob is kept and this trigger does not reclaim it (check blob_refs and object_attrs for it)', ho;
         ELSE
             UPDATE blob_refs SET refs = refs - 1 WHERE sha256 = ho RETURNING refs, code INTO r;
             -- The pin check is a separate, later statement: it sees a pin committed while we waited.

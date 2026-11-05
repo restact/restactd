@@ -98,11 +98,13 @@ struct CountingStore {
     /// Set: the next row write first drops every pin of this process on the store, as an expired pin or a
     /// racing reclaim would, so the unreferenced bytes are gone when the commit names them (Rule C).
     reclaim_before_commit: std::sync::atomic::AtomicBool,
+    /// `release_blob_pins` calls that reached this wrapper.
+    releases: std::sync::atomic::AtomicUsize,
 }
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default() })
+        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default(), releases: Default::default() })
     }
     fn reclaim_before_next_commit(&self) {
         self.reclaim_before_commit.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -117,6 +119,9 @@ impl CountingStore {
     }
     fn hide_blob(&self, sha: &str) {
         self.hidden.lock().unwrap().insert(sha.to_string());
+    }
+    fn pin_releases(&self) -> usize {
+        self.releases.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn blob_puts(&self) -> usize {
         self.puts.lock().unwrap().len()
@@ -138,7 +143,10 @@ impl Store for CountingStore {
         self.puts.lock().unwrap().push(a.to_string());
         self.inner.put_data_blob(a, b, pin)
     }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        self.releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.release_blob_pins(scope, tree)
+    }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
@@ -1302,7 +1310,7 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
     }
 }
 
-/// #722 §6: a read that loses its race on every attempt gives up after three re-resolves and answers 503,
+/// ADR-0151 D4: a read that loses its race on every attempt gives up after three re-resolves and answers 503,
 /// not a 500 and not a fourth try.
 #[tokio::test]
 async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
@@ -1371,6 +1379,42 @@ async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
             }
             assert!(fx.blob_ref(&home).is_none(), "[{n}] no dangling reference");
             assert!(!fx.blob_present(&sha256(text.as_bytes())), "[{n}] and no blob is left behind");
+        }
+    }
+}
+
+/// A tree that wrote no bytes takes no pin, so its end makes no `release_blob_pins` call (a store round
+/// trip on PostgreSQL); a tree that did write bytes releases once.
+#[tokio::test]
+async fn gc_a_tree_that_pinned_nothing_does_not_release() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let fx = Fx::new(&wasm, b.store.clone(), Opts::default()).await;
+        let home = fx.p("rel-home");
+        fx.seed(&home, json!({"a":"1"}), OPEN).await;
+        let before = fx.store.pin_releases();
+        fx.run("bob", "run", &home, &format!("setat {home} k 1\nget {home}"));
+        assert_eq!(fx.store.pin_releases(), before, "[{}] a JSON-only invocation makes no release call", b.name);
+        fx.run("bob", "run", &home, "setbytes text/plain rel-bytes");
+        assert_eq!(fx.store.pin_releases(), before + 1, "[{}] an invocation that wrote bytes releases its tree once", b.name);
+    }
+}
+
+/// A read-back of a staged `set-bytes` whose blob was reclaimed (its pin expired) is retryable: 503, not
+/// the damaged-value 500.
+#[tokio::test]
+async fn gc_a_staged_read_of_a_reclaimed_blob_answers_503() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let fx = Fx::new(&wasm, b.store.clone(), Opts::default()).await;
+        let home = fx.p("staged-503");
+        fx.seed(&home, json!({"a":"1"}), OPEN).await;
+        let text = format!("staged-{}", uniq("s503"));
+        fx.store.hide_blob(&sha256(text.as_bytes()));
+        match fx.try_run("bob", "run", &home, &format!("setbytes text/plain {text}\nbytes")) {
+            Err(InvokeError::Unavailable(_)) => {}
+            Ok(lines) if lines.iter().any(|l| code(l) == "unavailable") => {}
+            other => panic!("[{}] a staged read of a reclaimed blob must be unavailable (503), got {other:?}", b.name),
         }
     }
 }

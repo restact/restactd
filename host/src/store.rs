@@ -1299,7 +1299,9 @@ pub fn process_blob_scope() -> &'static str {
 /// A worker adopts the scope its parent chose. It must run before the worker's first frame; a scope
 /// already in use is kept.
 pub(crate) fn set_worker_blob_scope(scope: &str) {
-    let _ = BLOB_SCOPE.set(scope.to_string());
+    if BLOB_SCOPE.set(scope.to_string()).is_err() {
+        debug_assert_eq!(BLOB_SCOPE.get().map(String::as_str), Some(scope), "a worker's blob scope was already set to another value");
+    }
 }
 
 impl BlobPin {
@@ -1469,15 +1471,14 @@ pub trait Store: Send + Sync {
     /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
     /// pin keeps a reclaim from deleting them before the row that names them commits.
     /// No trait default: every store and wrapper decides.
-    #[cfg_attr(not(test), allow(dead_code))] // the executor calls these once the data writers move to pins
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
     /// unreferenced. Idempotent. Returns what was freed.
-    #[cfg_attr(not(test), allow(dead_code))] // the executor calls these once the data writers move to pins
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
-    /// Rebuild the blob reference counts and code flags from the rows and the deployments (Fs boot, PG
-    /// repair; Mem has nothing to repair).
-    #[cfg_attr(not(test), allow(dead_code))] // the executor calls these once the data writers move to pins
+    /// Rebuild the blob reference counts and code flags from the rows and the deployments: the repair
+    /// path (Mem has nothing to repair). It never deletes bytes.
+    // A repair and test method: boot rebuilds the counts through its own walk and nothing in production calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn recount_blob_refs(&self) -> io::Result<()>;
     /// The boot pass, run once after the bootstrap and before the listener binds: delete every stored
     /// blob that no row references and no deployment, history entry or runner marks as code. Only the
@@ -2610,7 +2611,7 @@ impl Store for MemStore {
         // ADR-0048 records the asymmetry). Blobs are hex-encoded: the dump is a
         // diagnostic artifact, not a hot path. It is not reference-closed: each map is read under its own
         // lock, so a write or a reclaim between them can leave a row naming a blob the dump lacks. It has
-        // no restore, so nothing depends on it being closed (#722 §7.1).
+        // no restore, so nothing depends on it being closed (ADR-0151 D7).
         fs::create_dir_all(dest)?;
         let blobs: BTreeMap<String, String> = self
             .blobs
@@ -3374,7 +3375,7 @@ impl FsStore {
             return Ok(());
         }
         // A live checkpoint is copying `state/`, which may still name this blob: keep the bytes and the
-        // meta (refs 0, no pins) for the pass that runs when the hold ends (#722 §7.1).
+        // meta (refs 0, no pins) for the pass that runs when the hold ends (ADR-0151 D7).
         if self.reclaim_hold_path().exists() {
             return self.write_meta(sha256, meta);
         }
@@ -4385,7 +4386,7 @@ impl Store for FsStore {
     }
 }
 
-/// A live checkpoint's reclaim hold (#722 §7.1). Dropping it removes the hold file and reclaims what the
+/// A live checkpoint's reclaim hold (ADR-0151 D7). Dropping it removes the hold file and reclaims what the
 /// hold deferred, so a failed copy clears it too.
 struct ReclaimHold<'a> {
     store: &'a FsStore,

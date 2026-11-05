@@ -2237,7 +2237,7 @@ impl ExecCtx {
         observe_read(path);
         let load = || self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)));
         let mut attrs = load()?;
-        // #722 §6: a miss is a dangling reference only when the attributes still name the same blob.
+        // ADR-0151 D4: a miss is a dangling reference only when the attributes still name the same blob.
         // Otherwise an overwrite and a reclaim ran between the attribute read and the blob read, so the
         // read starts over on the fresh attributes, gate included. A bounded retry, then 503.
         for _ in 0..BLOB_READ_ATTEMPTS {
@@ -2280,11 +2280,21 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         cap: usize,
     ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
-        // Caller-held attrs (an invocation's own staged view) are pinned by its tree, so a miss here is
-        // never a reclaim race and is not re-resolved.
+        // Caller-held attrs are an invocation's own staged view, and this tree pins the blob it staged, so
+        // a miss is not a reclaim race and is not re-resolved. It can only be a pin that expired
+        // (PostgreSQL retention) and a reclaim after it: retryable, so 503 rather than the damaged-value 500.
         match self.object_get_blob_step(path, principal, attrs, cap)? {
             BlobStep::Done(v) => Ok(v),
-            BlobStep::Missing(sha) => Err(BlobReadError::Fault(blob_integrity_fault(path, &sha, None))),
+            BlobStep::Missing(sha) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "staged blob {sha} of '{}' was reclaimed before it was read back; its pin expired",
+                    crate::egress::escape_field(path)
+                );
+                Err(BlobReadError::Fault(InvokeError::Unavailable(
+                    "the binary value was reclaimed before it could be read back; retry".to_string(),
+                )))
+            }
         }
     }
 
@@ -2438,7 +2448,7 @@ impl ExecCtx {
                     Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
                     // A miss with changed attributes is an overwrite and a reclaim that ran after the
                     // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
-                    // (#722 §6). Unchanged attributes are a ref the store cannot serve: a fault, never
+                    // (ADR-0151 D4). Unchanged attributes are a ref the store cannot serve: a fault, never
                     // "absent" (restact#999).
                     Ok(None) => {
                         let fresh = match self.store.get_attrs(path) {
@@ -4141,7 +4151,7 @@ enum BlobStep {
     Missing(String),
 }
 
-/// How often a binary read starts over on fresh attributes after a miss before it answers 503 (#722 §6).
+/// How often a binary read starts over on fresh attributes after a miss before it answers 503 (ADR-0151 D4).
 const BLOB_READ_ATTEMPTS: usize = 3;
 
 /// restact#999: a `$blob` reference the store cannot honour: its bytes are missing (`cause` is

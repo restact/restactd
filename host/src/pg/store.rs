@@ -570,7 +570,8 @@ impl Store for PgStore {
         self.backend.block(async move {
             // Writers wait, so the recount sees one state. Counts are rebuilt from the rows; the code
             // marks are only ever added to (a code blob stored by an older node has no deployment to
-            // derive its mark from).
+            // derive its mark from). Rows are locked in sha order, as a concurrent release locks them.
+            // Nothing in production calls this; it is the repair path an operator or a test runs.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("LOCK TABLE object_attrs, deployments IN SHARE ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
@@ -586,8 +587,10 @@ impl Store for PgStore {
             .await
             .map_err(to_io)?;
             sqlx::query(
-                "UPDATE blob_refs SET refs = 0 WHERE refs <> 0 AND sha256 NOT IN \
-                 (SELECT attrs->>'$blob' FROM object_attrs WHERE jsonb_typeof(attrs->'$blob') = 'string')",
+                "WITH t AS (SELECT sha256 FROM blob_refs WHERE refs <> 0 AND sha256 NOT IN \
+                 (SELECT attrs->>'$blob' FROM object_attrs WHERE jsonb_typeof(attrs->'$blob') = 'string') \
+                 ORDER BY sha256 FOR UPDATE) \
+                 UPDATE blob_refs b SET refs = 0 FROM t WHERE b.sha256 = t.sha256",
             )
             .execute(&mut *tx)
             .await
