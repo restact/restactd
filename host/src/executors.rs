@@ -77,17 +77,18 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
-    /// Whether the registration found is a NATIVE default (ADR-0052) rather than
-    /// a previously uploaded verb. Informational — the write-ACL gate applies
-    /// identically either way (stock natives ship anonymous-owned, so they are
-    /// unshadowable on an auth host unless the embedder opens `write`).
-    pub is_native: bool,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
-pub trait Executor: Send + Sync {
+///
+/// Crate-private: it is not part of the embedding surface.
+///
+/// ```compile_fail,E0603
+/// use restactd::Executor;
+/// ```
+pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
     /// the import allow-list, persist (content-addressed), and index it.
     fn deploy(
@@ -423,16 +424,9 @@ pub trait Executor: Send + Sync {
         self.object_put_blob(object_path, principal, content_type, bytes, pre)
     }
 
-    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
-    /// against `principal`. `None` if absent, not binary, or read-denied.
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)>;
-
-    /// `object_get_blob` that reports a store fault (`Unavailable`, 503) or a dangling or corrupt
-    /// `$blob` reference (`Internal`, 500) as `Err` (restact#999).
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated against `principal`.
+    /// `Ok(None)` if absent, not binary, or read-denied; a store fault (`Unavailable`, 503) or a dangling or
+    /// corrupt `$blob` reference (`Internal`, 500) is `Err` (restact#999).
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -443,7 +437,7 @@ pub trait Executor: Send + Sync {
     /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
     /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
     /// to answer from its own in-process `inner` rather than a worker round-trip,
-    /// exactly like `object_get_blob` above.
+    /// exactly like `object_get_blob_checked`.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
     /// restact#205: did a denial of `object_path` come from the object store failing
@@ -482,8 +476,7 @@ pub trait Executor: Send + Sync {
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
-    /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,
-    /// a flat 2× on every non-binary read). Required, with no default: the two methods a default
+    /// instead of a blob read then an object read, each re-reading it. Required, with no default: the two methods a default
     /// could compose return `Option` and cannot carry a store fault, so a default would answer an
     /// error as "absent" (restact#999). The ACL semantics are those of the two methods it replaces
     /// (object-level `$policy` for a blob, per-property ACL for JSON).
@@ -566,6 +559,12 @@ pub trait Executor: Send + Sync {
     /// 429 can carry an honest `Retry-After` and detail (ADR-0057).
     fn quota_exceeded(&self, tenant: &str) -> Option<QuotaHit>;
 
+    /// RESTACT_QUOTA_VERBS: `Err` when a write at `route` would CREATE a stored deployment record for
+    /// `owner` while `owner` already owns the cap many (or the count cannot be read). `Ok` with no
+    /// cap, or when the route already has a stored record. Soft: read, not reserved. Required of
+    /// every executor so a new wrapper cannot silently skip the cap.
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal>;
+
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
 
@@ -643,7 +642,7 @@ pub trait Executor: Send + Sync {
 /// to [`Executor::readers_can_read`], which reads the live store on
 /// every call (no cache) and answers `false` for an absent object or a store
 /// error, for exactly the principal passed.
-pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
+pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {

@@ -154,7 +154,20 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// Wrap a host-capability error as a monty exception carrying the tagged code,
 /// to be raised into the script via `ExtFunctionResult::Error`.
 fn host_exc(code: &str, message: &str) -> MontyException {
-    MontyException::new(ExcType::RuntimeError, Some(format!("{HOST_ERR_TAG}{code}\u{1}{message}")))
+    let tagged = format!("{HOST_ERR_TAG}{code}\u{1}{message}");
+    if RUNNER_CODES.contains(&code) {
+        MINTED.with(|m| m.borrow_mut().insert(tagged.clone()));
+    }
+    MontyException::new(ExcType::RuntimeError, Some(tagged))
+}
+
+/// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
+
+thread_local! {
+    /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
+    /// itself is not mistaken for the host (ADR-0147).
+    static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
@@ -164,7 +177,10 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
         if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
             let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
-            return InvocationError { code: code.to_string(), message: message.to_string() };
+            if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
+                return InvocationError { code: code.to_string(), message: message.to_string() };
+            }
+            return err("invalid-input", format!("the verb raised '{code}', a code only the host may raise: {message}"));
         }
     }
     err("script-error", e.to_string())
