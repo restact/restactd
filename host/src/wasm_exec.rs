@@ -4452,6 +4452,15 @@ impl WasmtimeExecutor {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
     }
 
+    /// Test seam (#227): the per-tenant storage-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`), with a
+    /// fresh tally, without touching process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_test(None, None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
+    }
+
     /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
     #[cfg(test)]
     pub(crate) fn set_egress_quota_caps(

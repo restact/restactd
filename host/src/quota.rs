@@ -569,6 +569,12 @@ impl Quotas {
         (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
     }
 
+    /// Test seam (#227): set the per-tenant storage-bytes cap without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_storage_cap(&mut self, max: Option<u64>) {
+        self.max_storage = max;
+    }
+
     /// Test seam: set the three egress caps without process-global env.
     #[cfg(test)]
     pub(crate) fn set_egress_caps(
