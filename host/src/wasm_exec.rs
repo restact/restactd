@@ -843,19 +843,52 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
-/// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
-/// the bus and fire the object's guest `onDelete` hook under registrant authority.
-/// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
-/// removed — so a hook bound to the deleted path was itself cascade-removed and
-/// won't fire, while an ancestor/`{id}` hook still resolves and runs.
+/// The prefix of the refusal [`publish_delete_boundary`] returns; the audit tells an event-log refusal apart by it.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
+/// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
+/// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
+/// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
+/// transport cannot record it (PostgreSQL reports seq 0), the delete is refused as a store fault and
+/// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
+/// which is the safe direction. A no-op when events are disabled.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin)
-/// is the object's own attrs the instant before removal, captured under
-/// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
-/// It is carried ONLY in-memory on the published [`crate::events::Event`]
-/// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection
-/// read-gate can evaluate the PRE-DELETE effective policy — never serialized, never
-/// part of the client-visible `{event, object, subject}` payload below.
+/// The boundary is published before the delete completes, so a delete that FAILS after it (the store
+/// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
+/// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
+/// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
+///
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
+/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
+/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+fn publish_delete_boundary(
+    ctx: &ExecCtx,
+    object_path: &str,
+    subject: Option<&str>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+) -> std::result::Result<(), InvokeError> {
+    if !ctx.events_enabled {
+        return Ok(());
+    }
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
+    let stamped = crate::events::with_host_publisher(payload);
+    ctx.event_bus
+        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .map(|_| ())
+        .map_err(|()| {
+            InvokeError::Unavailable(format!(
+                "{EVENT_LOG_REFUSAL} the deletion, so the object was not deleted"
+            ))
+        })
+}
+
+/// React to a successful object DELETE (ADR-0035/0039): fire the object's guest `onDelete` hook under
+/// registrant authority (the bus event was already published by [`publish_delete_boundary`], before the
+/// store delete). Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are removed, so a
+/// hook bound to the deleted path was itself cascade-removed and won't fire, while an ancestor/`{id}` hook
+/// still resolves and runs.
 fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
@@ -865,15 +898,6 @@ fn on_object_delete(
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    if ctx.events_enabled {
-        let stamped = crate::events::with_host_publisher(payload.clone());
-        ctx.event_bus.publish_delete(
-            object_path,
-            "onDelete",
-            &stamped.to_string(),
-            pre_delete_attrs.clone(),
-        );
-    }
     fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
 }
 
