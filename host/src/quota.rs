@@ -106,7 +106,7 @@ pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
 
 /// Why `Executor::verb_creation_gate` refused a creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VerbCapRefusal {
+pub enum VerbCapRefusal {
     /// The owner already owns the cap many records.
     AtCap,
     /// The count could not be read; the creation is refused with the store-error response.
