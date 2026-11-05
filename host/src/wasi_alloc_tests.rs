@@ -203,7 +203,7 @@ fn component_defined_resources_are_capped_per_store() {
 }
 
 /// `wasi:io/poll.poll` over a list of `n` copies of one pollable (a `subscribe-duration(0)`): the host
-/// lifts the whole guest-sized list (restact#1068 review item I-1).
+/// lifts the whole guest-sized list.
 fn poll_list_wasm(n: u32) -> Vec<u8> {
     component(
         r#"(import "wasi:io/poll@0.2.0" (instance $poll
@@ -232,10 +232,10 @@ fn poll_list_wasm(n: u32) -> Vec<u8> {
 }
 
 #[test]
-fn poll_list_is_served_at_the_handle_cap_and_refused_above() {
+fn poll_list_of_own_pollables_is_refused_above_the_cap() {
     let exec = in_process();
-    // Each borrow in the list counts against the store's handle cap while the call lifts it, so the
-    // list is bounded by that cap (measured on 41342baa: 9,998 served, 9,999 and up refused, 3,000,000 too).
+    // A top-level guest lends its own handles, and those are charged against the store's handle cap, so
+    // this cell does not prove the `poll` shadow; `poll_list_of_one_borrow_is_refused_above_the_cap` does.
     let n = served_len(invoke(&exec, &poll_list_wasm(9_000)), "poll over 9000 pollables");
     assert_eq!(n, 9_000, "every pollable is ready, so the ready list has one entry per element");
     assert_refused(invoke(&exec, &poll_list_wasm(HANDLE_CAP + 1)), "poll over cap+1 pollables");
@@ -282,4 +282,97 @@ fn output_stream_write_is_served_at_the_permit_and_refused_above() {
         Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write beyond the permit must be refused, not accepted"),
         other => panic!("write of permit+1: unexpected {other:?}"),
     }
+}
+
+/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. A borrow slot is
+/// not charged against the store's handle cap (wasmtime `resource_lend` leaves the counter alone for a
+/// borrow), so the stock lift is bounded only by hostcall fuel; the host's `poll` shadow is the guard.
+/// The outer component makes a pollable and lends it to the inner one, which builds the list.
+fn nested_poll_wasm(k: u32) -> Vec<u8> {
+    component(
+        &format!(
+            r#"(import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type $p (sub resource)))
+    (export "poll" (func (param "in" (list (borrow $p))) (result (list u32))))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))
+  (component $inner
+    (import "wasi:io/poll@0.2.0" (instance $ip
+      (export "pollable" (type $ipp (sub resource)))
+      (export "poll" (func (param "in" (list (borrow $ipp))) (result (list u32))))))
+    (alias export $ip "pollable" (type $ipol))
+    (core module $ilibc (memory (export "memory") 256)
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+    (core instance $ilibc (instantiate $ilibc))
+    (core func $ipoll (canon lower (func $ip "poll") (memory (core memory $ilibc "memory")) (realloc (core func $ilibc "realloc"))))
+    (core func $idrop (canon resource.drop $ipol))
+    (core module $im
+      (import "h" "poll" (func $poll (param i32 i32 i32)))
+      (import "h" "drop" (func $drop (param i32)))
+      (import "libc" "memory" (memory 256))
+      (func (export "run") (param $b i32) (result i32) (local $n i32)
+        (loop $l
+          i32.const 131072 local.get $n i32.const 4 i32.mul i32.add local.get $b i32.store
+          local.get $n i32.const 1 i32.add local.tee $n i32.const {k} i32.lt_u br_if $l)
+        i32.const 131072 i32.const {k} i32.const 64 call $poll
+        local.get $b call $drop
+        i32.const 68 i32.load))
+    (core instance $ii (instantiate $im
+      (with "h" (instance (export "poll" (func $ipoll)) (export "drop" (func $idrop))))
+      (with "libc" (instance $ilibc))))
+    (func $irun (param "p" (borrow $ipol)) (result u32) (canon lift (core func $ii "run")))
+    (export "run" (func $irun)))
+  (instance $inner (instantiate $inner (with "wasi:io/poll@0.2.0" (instance $poll))))"#
+        ),
+        r#"(core func $sub (canon lower (func $clk "subscribe-duration")))
+  (core func $run (canon lower (func $inner "run")))"#,
+        r#"(import "h" "sub" (func $sub (param i64) (result i32)))
+    (import "h" "run" (func $run (param i32) (result i32)))"#,
+        "i64.const 0 call $sub call $run local.set $h",
+        r#"(with "h" (instance (export "sub" (func $sub)) (export "run" (func $run))))"#,
+    )
+}
+
+#[test]
+fn poll_list_of_one_borrow_is_refused_above_the_cap() {
+    let exec = in_process();
+    let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 copies of one borrow");
+    assert_eq!(n, 9_000, "every copy is the one ready pollable, so the ready list has one entry per element");
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll over cap+1 copies of one borrow");
+    assert_refused(invoke(&exec, &nested_poll_wasm(1_000_000)), "nested poll over 1,000,000 copies of one borrow");
+}
+
+/// The output-stream write bound equals the permit the sink advertises: `check-write` on stdout returns
+/// exactly 65,536, which is what keeps `write` and its permit in step.
+#[test]
+fn stdout_check_write_permit_is_the_write_bound() {
+    let wasm = component(
+        r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.check-write" (func (param "self" (borrow $os)) (result (result u64 (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#,
+        r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $cw (canon lower (func $s "[method]output-stream.check-write") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+        r#"(import "h" "get" (func $get (result i32)))
+    (import "h" "cw" (func $cw (param i32 i32)))"#,
+        // result<u64, stream-error> at 64: tag at 64, the u64 at 72.
+        "call $get i32.const 64 call $cw i32.const 72 i32.load local.set $h",
+        r#"(with "h" (instance (export "get" (func $get)) (export "cw" (func $cw))))"#,
+    );
+    let exec = in_process();
+    let permit = served_len(invoke(&exec, &wasm), "check-write on stdout");
+    assert_eq!(permit, 65_536, "the sink's permit must equal the write bound");
 }
