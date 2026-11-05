@@ -117,8 +117,7 @@ other owner's firings and stall the subscription loop, so the event tap lags. Th
   subscription the read gate at match time, the min gap, `claim_subscription_fire` and the min-gap
   record), so the cluster-wide single-fire guarantee is unchanged. They then hand the firing to a
   pool and return without awaiting it.
-- The pool is keyed by the registrant's principal label, the key the per-principal invocation cap
-  uses. All of one owner's schedules and subscriptions share one lane. On a host with no
+- The pool is keyed by the registrant's principal label. All of one owner's schedules and subscriptions share one lane. On a host with no
   authentication every registration is `anonymous`, so they all share one lane, which is the
   serial behaviour of the original rule.
 - An owner has at most one firing in flight, run in FIFO order, so one subscription's deliveries
@@ -133,7 +132,7 @@ other owner's firings and stall the subscription loop, so the event tap lags. Th
 - A firing that is queued but has not started is lost on a crash or restart, as a firing in
   progress is today.
 - A firing re-checks that its registration still exists when it runs, so one deleted while queued
-  does not run. Firings stay outside the per-principal in-flight cap.
+  does not run.
 
 [ADR-0014]: 0014-events-triggers-scheduling.md
 [ADR-0039]: 0039-lifecycle-hooks-and-events.md

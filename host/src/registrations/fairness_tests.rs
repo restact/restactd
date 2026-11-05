@@ -349,7 +349,8 @@ async fn a_firing_queued_for_a_deleted_registration_does_not_run() {
     let st2 = st.clone();
     let vid = victim.clone();
     wait_until("the victim's delivery was claimed and queued behind the held firing", 3, move || st2.regs.sub_last_fired.lock().unwrap().contains_key(&vid)).await;
-    assert_eq!(fx.probe.inflight.load(Ordering::SeqCst), 1, "the blocker is not the one holding alice's slot");
+    let held = fx.probe.clone();
+    wait_until("the blocker holds alice's slot", 3, move || held.inflight.load(Ordering::SeqCst) == 1).await;
     // DELETE as the handler does it: store row and live entry.
     st.regs.live.write().unwrap().remove(&victim);
     st.regs.store.delete_registration(&victim).expect("delete");

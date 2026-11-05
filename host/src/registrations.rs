@@ -854,8 +854,7 @@ type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
 /// [`TOTAL_QUEUE_CAP`] in all; room is reserved BEFORE the claim, so a full queue skips a firing
 /// without spending its claim. A schedule with a firing queued or in flight is not claimed again
 /// (it stays due, and fires once when the earlier firing ends), which keeps the "at most one
-/// catch-up, never a burst" rule. Queued firings are never refused by the per-principal
-/// invocation cap (a refusal there would be a silently skipped firing); they wait instead.
+/// catch-up, never a burst" rule.
 struct FiringPool {
     inner: Mutex<PoolInner>,
 }
