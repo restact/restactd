@@ -319,6 +319,11 @@ fn a_worker_process_never_sweeps() {
     let pt = data.path().join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Likewise the lock-stripe seed: a worker only loads what the server creates.
+    std::fs::create_dir_all(data.path().join("locks")).unwrap();
+    let ss = data.path().join("locks/stripe.key");
+    std::fs::write(&ss, key).unwrap();
+    std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},

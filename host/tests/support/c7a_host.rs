@@ -121,6 +121,20 @@ pub const STRIPPED_ENV: &[&str] = &[
     "RESTACT_WORKER",
 ];
 
+/// A worker only LOADS the lock-stripe seed the server creates at boot; stand in for that boot.
+pub fn seed_stripe_key(data: &std::path::Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = data.join("locks");
+    std::fs::create_dir_all(&dir).expect("locks dir");
+    let path = dir.join("stripe.key");
+    if path.exists() {
+        return;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).expect("stripe.key");
+    f.write_all(&[0x5a; 32]).expect("write stripe.key");
+}
+
 pub fn base_command(data: &std::path::Path, port: u16) -> Command {
     let bin = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = Command::new(bin);

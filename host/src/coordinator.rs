@@ -170,7 +170,10 @@ impl LockStripes {
         // `new` is infallible (it has many callers), and a fixed fallback would reintroduce
         // a predictable mapping, so a failing OS random source stops startup loudly.
         if getrandom::fill(&mut seed[..]).is_err() {
-            eprintln!("restactd: the OS random source failed; cannot seed the lock stripes");
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "fatal: the OS random source failed; cannot seed the lock stripes"
+            );
             std::process::exit(1);
         }
         Self::with_seed(&seed)
@@ -719,6 +722,17 @@ mod tests {
         assert!(FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).is_err());
         assert!(FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 31], "the bad seed file was rewritten");
+    }
+
+    #[test]
+    fn a_worker_refuses_a_seed_file_looser_than_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let path = FileLockCoordinator::stripe_seed_path(dir.path());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let e = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).err().unwrap();
+        assert!(e.to_string().contains("looser than 0600"), "{e}");
     }
 
     #[test]
