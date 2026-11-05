@@ -41,7 +41,7 @@ curl -i -X POST -H 'Content-Type: application/json' \
 HTTP/1.1 201 Created
 location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 
-{"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","lastFiredAt":1792341560,"owner":"anonymous","target":"heartbeat:tick"}
+{"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","nextFireAt":1792341570,"owner":"anonymous","target":"heartbeat:tick"}
 ```
 
 Wait half a minute and read the counter:
@@ -54,7 +54,9 @@ curl http://localhost:8080/v1/heartbeat
 {"count":"3"}
 ```
 
-`lastFiredAt` on the schedule record advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+
+Each firing's input carries `firedAt` and `dueAt`, the time it was due. A body with a member the host does not know is refused `400`.
 
 A schedule record also says how its last run went and when the next is due:
 
@@ -85,7 +87,7 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
+{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
 ```
 
 Change the widget and read the counter again:
@@ -121,7 +123,7 @@ Both kinds of firing run as the person who registered them. They carry that pers
 
 ## Restarts
 
-Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its recorded `lastFiredAt`. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
+Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its last recorded firing. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
 
 To check it, register the 10-second schedule above, stop the host for about 35 seconds, and start it again over the same data directory. The counter goes up by one after the restart, not by three.
 

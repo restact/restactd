@@ -2688,6 +2688,118 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.skip("REG/SUBSCRIPTION-FIRES", "§Server-initiated invocation", why);
     }
 
+    // Strict registration bodies, immutable registrations and firing outcomes
+    // (draft §Registration resources, §Firing outcomes). Each check is gated
+    // on the token whose contract it exercises, so it skips on a server without it. All of them
+    // author their target inline, so a server with no source tier skips (as above).
+    let has_sub_reg = r.features.contains("verb-subscriptions");
+    if has_js_for_regs {
+        r.run("REG/SCHEDULE-STRICT", "§Registration resources", Level::Optional("schedules"), |c| {
+            let js = br#"function invoke(i){ return "tick"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            for bad in [
+                &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
+                br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":null}"#,
+                br#"[1]"#,
+            ] {
+                let r = c.send("POST", "/v1/schedules", &hj, Some(bad))?;
+                status(&r, 400)?;
+                contains(&r.body, "invalid-input")?;
+            }
+            let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
+            status(&reg, 201)?;
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            if v.get("lastFiredAt").is_some() {
+                return Err("a schedule that has not fired must not carry lastFiredAt".into());
+            }
+            for m in ["PUT", "PATCH"] {
+                let r = c.send(m, &format!("/v1/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
+                status(&r, 405)?;
+                contains(&r.body, "method-not-allowed")?;
+                if r.allow.as_deref().map(|a| a.replace(' ', "")) != Some("GET,DELETE".into()) {
+                    return Err(format!("{m} on an item must answer Allow: GET, DELETE, got {:?}", r.allow));
+                }
+            }
+            status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
+            // The same item rule holds for a subscription (a host topic, which needs no backing object;
+            // a host that refuses the registration to this caller has nothing to check here).
+            if has_sub_reg {
+                let sub = c.send("POST", "/v1/subscriptions", &hj, Some(br#"{"target":"confstrict:run","topic":"@host/confstrict"}"#))?;
+                if sub.status == 201 {
+                    let v: serde_json::Value = serde_json::from_str(&sub.body).map_err(|e| format!("JSON: {e}"))?;
+                    let sid = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                    for m in ["PUT", "PATCH"] {
+                        let r = c.send(m, &format!("/v1/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
+                        status(&r, 405)?;
+                        contains(&r.body, "method-not-allowed")?;
+                        if r.allow.as_deref().map(|a| a.replace(' ', "")) != Some("GET,DELETE".into()) {
+                            return Err(format!("{m} on a subscription item must answer Allow: GET, DELETE, got {:?}", r.allow));
+                        }
+                    }
+                    status(&c.send("DELETE", &format!("/v1/subscriptions/{sid}"), &[], None)?, 204)?;
+                }
+            }
+            Ok(())
+        });
+        r.run("REG/OUTCOMES", "§Firing outcomes", Level::Optional("registration-outcomes"), |c| {
+            // A target that fails: the registration records `lastOutcome: error` with a closed code.
+            let js = br#"function invoke(i){ throw new Error("conf-secret-text"); }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confoutc:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            // The shortest interval the server accepts: a firing is observed within a check, or the
+            // check is unavailable (a server whose floor is longer than a check can wait).
+            let mut reg = None;
+            for secs in [1u32, 10] {
+                let body = format!(r#"{{"target":"confoutc:run","intervalSeconds":{secs}}}"#);
+                let r = c.send("POST", "/v1/schedules", &hj, Some(body.as_bytes()))?;
+                if r.status == 201 {
+                    reg = Some(r);
+                    break;
+                }
+                status(&r, 400)?;
+            }
+            let Some(reg) = reg else {
+                return Err(format!("{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"));
+            };
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
+                return Err("nothing is recorded before the first firing".into());
+            }
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            let mut got = None;
+            for _ in 0..600 {
+                let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
+                if item.status == 200 {
+                    let v: serde_json::Value = serde_json::from_str(&item.body).map_err(|e| format!("JSON: {e}"))?;
+                    if v.get("lastOutcome").is_some() {
+                        got = Some((v, item.body));
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let (v, raw) = got.ok_or("no lastOutcome within 60s of a firing")?;
+            if v["lastOutcome"] != "error" || !v["lastError"]["code"].is_string() || !v["lastError"]["at"].is_u64() {
+                return Err(format!("a failed firing records lastOutcome error and lastError {{code, at}}: {raw}"));
+            }
+            if raw.contains("conf-secret-text") {
+                return Err("the target's error text must never be returned".into());
+            }
+            let _ = c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?;
+            Ok(())
+        });
+    } else {
+        let why = "needs a JS source tier to author the target";
+        r.skip("REG/SCHEDULE-STRICT", "§Registration resources", why);
+        r.skip("REG/OUTCOMES", "§Firing outcomes", why);
+    }
+
     // ADR-0110 / draft §Verb subscriptions: a server that advertises
     // `verb-subscriptions` MUST implement the read gate and MUST advertise
     // `verb-subscriptions-read-gate` alongside it.

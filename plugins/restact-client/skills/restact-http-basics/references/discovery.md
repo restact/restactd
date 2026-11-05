@@ -83,6 +83,7 @@ owner-only, `403` for others).
 | `identity-actor` | verbs may read the delegation actor via `identity.actor()` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
+| `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
 | `query-input` | function input via `?input=` |

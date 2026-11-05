@@ -94,6 +94,7 @@
         "verb-not-deployed",
         "runs-as-owner",
         "schedules",
+        "registration-outcomes",
         "verb-subscriptions",
         "verb-subscriptions-read-gate",
         "query-input",

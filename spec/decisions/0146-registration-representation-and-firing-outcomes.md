@@ -22,10 +22,13 @@ The record now says how the last firing went.
 - `lastError`: `{code, at}` of the last `error` or `skipped` firing. An `ok` leaves it in place.
 - `consecutiveFailures`: failed firings in a row. `ok` resets it, `skipped` leaves it unchanged. Present once
   `lastOutcome` is.
-- `nextFireAt` (schedules only): `lastFiredAt + intervalSeconds`, computed on read and never stored. A schedule that
-  has not fired counts from its creation.
+- `nextFireAt` (schedules only): one interval after the last firing (after creation, before the first). Computed on read and never stored.
 
-A create body that names any of them is ignored; there is no update route.
+A create body that names any of them is `400 invalid-input` (see D8); there is no update route.
+
+An interval schedule is stored with `last_fired = createdAt` and has no separate fired flag, so `lastFiredAt` is
+rendered only when `last_fired > createdAt`. A firing in the creation second would stay hidden; the interval floor
+(default 10 s) makes that reachable only with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=0`.
 
 **D2. What each outcome means.** `error`: the target ran and failed, or the firing task itself failed
 (`internal`). `skipped`: the server refused the firing for quota (`quota`) or delegation (`delegation-bound`): the
@@ -56,9 +59,19 @@ On a store shared by several nodes the row decides: a node sends every outcome, 
 and an `ok` over a stored `ok` is the only one skipped. The residual is that a late result from an older firing can
 land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that reason.
 
-**D7. The feature token.** None is advertised yet. The token `registration-outcomes` lands with the
-strict-bodies/runAt change, pending the spec PR. Until then a host that records nothing is indistinguishable from one
-that has not recorded a firing yet, so a client treats every member as optional.
+**D7. Feature token `registration-outcomes`.** A host that records nothing is indistinguishable from one that has not
+recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. It is
+advertised only alongside `schedules` or `verb-subscriptions`.
+
+**D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
+`POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
+`id`, `createdAt`, `lastFiredAt`, `lastOutcome`, ...) or a member of the wrong type is `400 invalid-input`, and nothing
+is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with `Allow: GET, DELETE`. The per-owner count cap
+is `429` with the registered code `quota`.
+
+**D9. `dueAt` and `lastFiredAt`.** A schedule firing's input carries `dueAt`: the instant it was due (the previous
+firing plus the interval), beside `firedAt`. A schedule's `lastFiredAt` is absent until its first firing,
+and a subscription never carries it. A new interval schedule's `nextFireAt` is its creation plus the interval.
 
 ## Consequences
 

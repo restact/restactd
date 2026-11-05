@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 49 tokens, and 50 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 50 tokens, and 51 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -92,6 +92,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
 | `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `registration-outcomes` | A schedule or subscription record carries `lastOutcome`, `lastError`, `consecutiveFailures` and, for a schedule, `nextFireAt`. | **default**, alongside `schedules` or `verb-subscriptions` | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets
 

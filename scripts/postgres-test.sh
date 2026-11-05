@@ -564,7 +564,7 @@ rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
 say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
-TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); obj.set("due", String(i)); return String(n); }'
 hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
 setup_ok "Phase G setup: deploy sch:tick" || exit 2
@@ -586,6 +586,12 @@ n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
 { [ "$n" -ge 4 ] && [ "$n" -le 12 ]; } \
   && ok "schedule fired ~once/interval cluster-wide over 8s (count=$n; per-node doubling ~16 would fail)" \
   || bad "schedule fire count=$n (want 4..12 single-fire; per-node double-firing ~16 would exceed)"
+# The firing input's dueAt comes from the row the claim replaced, whichever node won it: it is never
+# after firedAt and within a few intervals of it (a node working from a stale copy would be far behind).
+dchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
+  | python3 -c "import sys,json;d=json.loads(json.load(sys.stdin).get('due','{}'));print('ok' if 0 <= d['firedAt']-d['dueAt'] <= 5 else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
+[ "$dchk" = "ok" ] && ok "the firing input carries dueAt within an interval of firedAt on either node" \
+  || bad "firing input dueAt: $dchk"
 # Registration read plane (review E): the schedule is listable on A and fetchable by id on
 # B (list_schedules / schedule_item), and a DELETE on A removes it cluster-wide
 # (delete_registration + the registration NOTIFY reconcile).

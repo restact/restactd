@@ -177,6 +177,73 @@ C5="$(count_or_zero)"
 code "delete the subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SUBID"
 
 # ---------------------------------------------------------------------------
+# Strict registration bodies, 405 on an item write, and the `dueAt` firing input
+# (tokens registration-outcomes). One function, run on both executor backends.
+RECORD='function invoke(i){ obj.set("last", String(i)); var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return "ok"; }'
+jget() { python3 -c "import sys,json
+try: v=json.load(sys.stdin)
+except Exception: print(''); sys.exit(0)
+for k in sys.argv[1].split('.'):
+    v = v.get(k) if isinstance(v, dict) else None
+print('' if v is None else v)" "$1"; }
+
+strict_cells() {
+  local p="$1" reg id c last due fired created
+  code "[$p] deploy rec:run (records its input)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$RECORD" "$B/v1/modules?verb=rec:run&kind=action&lang=text/javascript&$WALL"
+  body "[$p] discovery advertises registration-outcomes" '"registration-outcomes"' "$B/.well-known/restact"
+
+  # Strict bodies: refused 400, and nothing is created.
+  code "[$p] unknown member on a schedule -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","intervalSeconds":3600,"bogus":1}' "$B/v1/schedules"
+  code "[$p] a server-written member (createdAt) in the body -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","intervalSeconds":3600,"createdAt":1}' "$B/v1/schedules"
+  code "[$p] string intervalSeconds -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","intervalSeconds":"3600"}' "$B/v1/schedules"
+  code "[$p] unknown member on a subscription -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","topic":"@host/strict","bogus":1}' "$B/v1/subscriptions"
+  code "[$p] null event on a subscription -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","topic":"@host/strict","event":null}' "$B/v1/subscriptions"
+  code "[$p] numeric event on a subscription -> 400" 400 -X POST -H "$JA" \
+    -d '{"target":"rec:run","topic":"@host/strict","event":5}' "$B/v1/subscriptions"
+  nbody "[$p] the refused creates left nothing behind" '"id"' "$B/v1/schedules"
+
+  # Every other method on an item: 405, Allow: GET, DELETE, a problem body.
+  reg="$(curl -gs -X POST -H "$JA" -d '{"target":"rec:run","intervalSeconds":3600}' "$B/v1/schedules")"
+  id="$(printf '%s' "$reg" | jget id)"
+  [ -n "$id" ] && ok "[$p] interval schedule registered ($id)" || bad "[$p] registration failed: $reg"
+  nbody "[$p] a schedule that has not fired has no lastFiredAt" '"lastFiredAt"' "$B/v1/schedules/$id"
+  for m in PUT PATCH POST; do
+    code "[$p] $m on an item -> 405" 405 -X "$m" -H "$JA" -d '{"target":"rec:run","intervalSeconds":5}' "$B/v1/schedules/$id"
+    c="$(curl -gs -i -X "$m" -H "$JA" -d '{}' "$B/v1/schedules/$id")"
+    case "$c" in *[Aa]llow:\ GET,\ DELETE*) ok "[$p] $m: Allow: GET, DELETE";; *) bad "[$p] $m: no 'Allow: GET, DELETE' in: $c";; esac
+    case "$c" in *'"restact_code":"method-not-allowed"'*) ok "[$p] $m: method-not-allowed problem body";; *) bad "[$p] $m: no method-not-allowed body: $c";; esac
+  done
+  code "[$p] delete the interval schedule" 204 -X DELETE "$B/v1/schedules/$id"
+
+  # The firing input carries dueAt (the time it was due) beside firedAt; lastFiredAt appears once it has fired.
+  reg="$(curl -gs -X POST -H "$JA" -d '{"target":"rec:run","intervalSeconds":1}' "$B/v1/schedules")"
+  id="$(printf '%s' "$reg" | jget id)"; created="$(printf '%s' "$reg" | jget createdAt)"
+  [ -n "$id" ] && ok "[$p] 1 s schedule registered ($id)" || bad "[$p] registration failed: $reg"
+  [ "$(printf '%s' "$reg" | jget nextFireAt)" = "$((created+1))" ] && ok "[$p] a new schedule's nextFireAt is creation plus the interval" || bad "[$p] nextFireAt: $reg"
+  c=""; for _ in $(seq 1 100); do c="$(curl -gs "$B/v1/rec" | jget n)"; [ -n "$c" ] && [ "$c" -ge 1 ] && break; sleep 0.2; done
+  [ -n "$c" ] && [ "$c" -ge 1 ] && ok "[$p] the schedule fired" || bad "[$p] the schedule did not fire (n=$c)"
+  last="$(curl -gs "$B/v1/rec" | jget last)"
+  due="$(printf '%s' "$last" | jget dueAt)"; fired="$(printf '%s' "$last" | jget firedAt)"
+  [ -n "$due" ] && [ -n "$fired" ] && [ "$due" -le "$fired" ] && [ "$((fired-due))" -le 3 ] \
+    && ok "[$p] the firing input carries dueAt ($due) not after firedAt ($fired)" || bad "[$p] firing input dueAt='$due' firedAt='$fired'; input: $last"
+  [ -n "$(curl -gs "$B/v1/schedules/$id" | jget lastFiredAt)" ] && ok "[$p] lastFiredAt appears once it has fired" || bad "[$p] no lastFiredAt after a firing"
+  curl -gs -o /dev/null -X DELETE "$B/v1/schedules/$id"
+}
+
+say "Strict bodies and dueAt (in-process backend)"
+start_host || exit 1
+strict_cells "inproc"
+say "Strict bodies and dueAt (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+strict_cells "isolation"
+
+# ---------------------------------------------------------------------------
 say "Kill switch: RESTACT_DISABLE_SCHEDULES"
 start_host RESTACT_DISABLE_SCHEDULES=1 || exit 1
 deploy_targets "killswitch"
