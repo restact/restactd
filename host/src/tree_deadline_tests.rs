@@ -103,7 +103,9 @@ fn is_timeout(r: &Result<Vec<u8>, InvokeError>) -> bool {
 }
 
 /// Deploy `frames` (leaf first) on both backends, invoke the first, and return (backend, result, elapsed).
-fn run_tree(what: &'static str, frames: Vec<Frame>) -> Vec<(&'static str, Result<Vec<u8>, InvokeError>, Duration)> {
+type Outcome = (&'static str, Result<Vec<u8>, InvokeError>, Duration);
+
+fn run_tree(what: &'static str, frames: Vec<Frame>) -> Vec<Outcome> {
     let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
         return Vec::new();
