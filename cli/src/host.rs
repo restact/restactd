@@ -252,6 +252,8 @@ pub enum Invocation {
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
+        /// The `Restact-Warning` members this client knows.
+        warnings: Vec<crate::warning::AccessorReadBoundary>,
     },
     Problem(Problem),
 }
@@ -807,6 +809,13 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let warnings = crate::warning::parse_restact_warnings(
+            response
+                .headers()
+                .get_all("restact-warning")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
@@ -829,6 +838,7 @@ impl HostClient {
                 body,
                 is_json,
                 etag,
+                warnings,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(

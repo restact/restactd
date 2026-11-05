@@ -292,17 +292,28 @@ pub(crate) async fn call(
                 Err(result) => return Ok(result),
             };
             match call.verb_put(&route, "policy", &args.policy).await {
-                Ok(Invocation::Ok { .. }) => {
+                Ok(Invocation::Ok { warnings, .. }) => {
                     let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
                     set.sort_unstable();
-                    Ok(success(
-                        format!(
-                            "Updated the policy of '{route}' (set: {}; any action not named \
-                             keeps its current value).",
-                            set.join(", ")
-                        ),
-                        json!({"route": route, "set": set}),
-                    ))
+                    let text = format!(
+                        "Updated the policy of '{route}' (set: {}; any action not named \
+                         keeps its current value).",
+                        set.join(", ")
+                    );
+                    let mut structured = json!({"route": route, "set": set});
+                    if !warnings.is_empty() {
+                        structured["warnings"] = json!(warnings
+                            .iter()
+                            .map(|_| restact::warning::AccessorReadBoundary::CODE)
+                            .collect::<Vec<_>>());
+                    }
+                    let mut result = success(text, structured);
+                    result.content.extend(
+                        warnings
+                            .iter()
+                            .map(|w| ContentBlock::text(format!("Warning: {}", w.text()))),
+                    );
+                    Ok(result)
                 }
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),

@@ -389,12 +389,19 @@ pub async fn deploy_impl(
     };
 
     match invocation {
-        Invocation::Ok { body, .. } => {
+        Invocation::Ok { body, warnings: host_warnings, .. } => {
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
             }
-            let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
+            let result = deploy_success_result(
+                &route,
+                &tool_name,
+                body,
+                created,
+                &warnings,
+                &host_warnings,
+            );
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -818,6 +825,7 @@ fn deploy_success_result(
     host_body: Value,
     created: bool,
     warnings: &[String],
+    host_warnings: &[restact::warning::AccessorReadBoundary],
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
@@ -833,14 +841,20 @@ fn deploy_success_result(
     );
     let mut content = vec![ContentBlock::text(text)];
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
+    content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
     let mut result = CallToolResult::success(content);
     // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
-    if !warnings.is_empty() {
-        structured["warnings"] = json!(warnings);
+    if !warnings.is_empty() || !host_warnings.is_empty() {
+        let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
+        structured["warnings"] = json!(warnings
+            .iter()
+            .map(String::as_str)
+            .chain(codes)
+            .collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
