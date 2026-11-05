@@ -347,7 +347,8 @@ async fn vq_an_upload_over_a_native_exact_route_counts_as_a_creation() {
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let reg = |exec: &WasmtimeExecutor| {
         let handler: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
-        let mut pol = Policy::default_for("anonymous");
+        // The record keeps the native route's policy, so its owner (alice here) is the one charged.
+        let mut pol = Policy::default_for("alice");
         pol.write = vec![Subject::Public];
         exec.register_native_verb("nat:go", NativeVerbSpec::new(VerbKind::Action, pol), handler);
     };
