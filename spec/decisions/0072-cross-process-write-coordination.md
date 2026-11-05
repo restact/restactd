@@ -171,6 +171,26 @@ Every object write on a filesystem-backed host under process isolation (data pla
 Multiple hosts over one filesystem data dir: D-4 removes torn writes and D-1 spans processes on one
 machine, but cross-host coordination is the PostgreSQL backend's.
 
+## Amendment (2026-11-04, restactd#956): the stripe hash is keyed
+
+Proposed; it takes effect when a maintainer accepts it.
+
+D-1's shared `stripe_index` was an unkeyed hash, so every host mapped a storage key to the same
+stripe. A caller who can create objects could choose keys that land on one stripe and slow every
+write that shares it. That is contention, not deadlock: the sorted, deduped acquisition order is
+unchanged.
+
+- `stripe_index` is HMAC-SHA256 of the storage key under a 32-byte seed, truncated to the stripe
+  count. The stripe count, the lock files and the acquisition order are unchanged.
+- Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/locks/stripe.key` (mode 0600).
+  The server creates it at boot when absent and otherwise loads it; a worker only loads it and
+  refuses to start when it is absent or invalid (wrong size, or a mode looser than 0600). Every process on the directory, and every
+  restart, therefore maps a key to the same stripe, which D-1 requires.
+- Without process isolation, and on PostgreSQL, the stripes never leave the process, so the host
+  draws a random seed per process and writes no file.
+- Deleting `stripe.key` while no server holds the directory is safe: the next boot creates a new
+  seed, and no lock outlives the processes that hold it.
+
 ## References
 
 ADR-0019, ADR-0031, ADR-0046, ADR-0047, ADR-0050, ADR-0061; draft §Consistency.
