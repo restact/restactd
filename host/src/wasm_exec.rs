@@ -3560,6 +3560,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // error never appears on an in-process sub-invocation, but the match
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
+        InvokeError::BadRequest(m) => ie("invalid-input", m),
         InvokeError::Trap(m) => ie("trap", m),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in

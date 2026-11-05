@@ -103,12 +103,9 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
-        // A worker's reply: the status is the table's for its code, never the wire's own number. The one
-        // exception is the data plane's 400 `invalid-input` for a body the secrets mount cannot take.
-        Remote { status, code, detail } => {
-            let status = if status == 400 && code == "invalid-input" { StatusCode::BAD_REQUEST } else { restact_status(&code) };
-            (status, code, detail)
-        }
+        BadRequest(m) => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
+        // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
+        Remote { code, detail, .. } => (restact_status(&code), code, detail),
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
         // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
         // never a fallback to storing the value. `unavailable` is minted under
@@ -132,11 +129,8 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
     restact_status(code)
 }
 
-/// The one table of codes the host reserves: `(code, status, guest-raisable)`. A code the host emits
-/// for its own conditions belongs here, registered or not; a verb may return only the rows marked
-/// raisable, and any other row it returns is judged by the tree record (`wasm_exec::gate_guest_codes`,
-/// ADR-0147). A unit test fails on a code the host mints that has no row. The status is the one a
-/// code takes when it is mapped without a status of its own; a row with no dedicated status is 422.
+/// The one table of host-reserved codes: `(code, status, guest-raisable)`; a row with no dedicated
+/// status is 422. A verb may return only the raisable rows (ADR-0147).
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("timeout", 408, false),
     ("cpu-budget", 429, false),
@@ -673,13 +667,22 @@ mod tests {
             invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden", "no"));
 
-        // A worker-mapped remote failure is honored verbatim.
+        // A worker-mapped remote failure takes the status of its code, not the wire's.
         let (s, c, d) = invoke_error_parts(InvokeError::Remote {
             status: 409,
             code: "conflict".into(),
             detail: "clash".into(),
         });
         assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::CONFLICT, "conflict", "clash"));
+
+        // The wire's status number never decides: a 400 `invalid-input` is the table's 422, and an
+        // unregistered code is 422 whatever number it travels with.
+        for (st, code) in [(400u16, "invalid-input"), (400, "out-of-stock")] {
+            let (s, ..) = invoke_error_parts(InvokeError::Remote { status: st, code: code.into(), detail: "d".into() });
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{st} {code}");
+        }
+        let (s, c, _) = invoke_error_parts(InvokeError::BadRequest("d".into()));
+        assert_eq!((s, c.as_str()), (StatusCode::BAD_REQUEST, "invalid-input"));
     }
 
     #[test]

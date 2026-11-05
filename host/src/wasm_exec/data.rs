@@ -923,12 +923,8 @@ filled: delete and recreate the slot as the anchor owner"
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidInput {
-                    // `Remote` carries an explicit status; `Refused` would map `invalid-input` to 422.
-                    return InvokeError::Remote {
-                        status: 400,
-                        code: "invalid-input".into(),
-                        detail: "the secrets backend refuses this slot path".into(),
-                    };
+                    // `BadRequest` is the data plane's 400; `Refused` would map `invalid-input` to 422.
+                    return InvokeError::BadRequest("the secrets backend refuses this slot path".into());
                 }
                 InvokeError::Unavailable(format!(
                     "secrets backend unreachable for '{object_path}': {e}"
@@ -1994,11 +1990,7 @@ impl ExecCtx {
         }
         // ADR-0087 R1: a binary value is never stored on a secrets-mount path, by any caller.
         if self.is_secret_mount_path(path) {
-            return Err(InvokeError::Remote {
-                status: 400,
-                code: "invalid-input".into(),
-                detail: "a binary (non-JSON) PUT is refused on a secrets mount path".into(),
-            });
+            return Err(InvokeError::BadRequest("a binary (non-JSON) PUT is refused on a secrets mount path".into()));
         }
         // ADR-0126 D3: the runners read a content type that starts with the host-error tag
         // as a refusal, so stored data must never be able to carry a control character.

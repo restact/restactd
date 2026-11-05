@@ -248,6 +248,12 @@ mod tests {
         );
         assert!(has_line(JS, &codes), "js-runner RUNNER_CODES drifted from the host's");
         assert!(has_line(PY, &codes), "py-runner RUNNER_CODES drifted from the host's");
+        // The sentence a forged host code is answered with is spelled once in each of the three places
+        // that write it (`gate_guest_codes` and both runners); the shape is pinned here.
+        let forged = "format!(\"the verb raised '{code}', a code only the host may raise: {message}\"";
+        for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))] {
+            assert!(src.contains(forged), "{who} must word a forged host code as the other two do");
+        }
         assert!(
             JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
             "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
