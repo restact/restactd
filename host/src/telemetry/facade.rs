@@ -1544,6 +1544,9 @@ pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// verb-authored `requested_model` (D4 never-list: a guest-chosen
 /// model-name string).
 pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
+/// The snapshot-load store fault on the `@shared/{def_path}` key rides this target
+/// too: the key is deployer-chosen, so it is host text (any concrete-path fault
+/// rides [`TARGET_GUEST_WASM`] instead).
 /// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s best-effort STORE-LAYER
 /// persist/reload diagnostics (the buffered-write merge closure's
 /// reload/`put_attrs` failures, and the atomic-invocation commit's final
@@ -1577,6 +1580,9 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// reaches this target, matching F-2/`secrets.rs::read_map`'s S-1 shape —
 /// `Category::Syntax`/`Category::Eof` never quoted input and are unchanged.
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
+/// The shared store-fault, policy-anchor-walk and blob-integrity records
+/// (`wasm_exec/data.rs`) also ride this target, since they name a concrete
+/// object path; `restact.guest=off` silences them along with the rest.
 /// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
 /// every `wasm_exec.rs` diagnostic whose message can carry a byte the
 /// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed

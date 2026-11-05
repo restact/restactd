@@ -291,6 +291,18 @@ pub(crate) fn run(exec: &WasmtimeExecutor, object: &str) -> std::result::Result<
         .map(|b| String::from_utf8(b).unwrap())
 }
 
+/// Run `f` under an unfiltered capture and return `(target, message)` of every event.
+fn captured_events(f: impl FnOnce()) -> Vec<(String, String)> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), f);
+    layer
+        .events()
+        .into_iter()
+        .map(|e| (e.target, e.fields.get("message").cloned().unwrap_or_default()))
+        .collect()
+}
+
 #[test]
 fn bound_snapshot_instance_store_fault_fails_the_invocation_503_and_the_verb_never_runs() {
     let (store, exec, ran) = snapshot_exec();
@@ -330,6 +342,31 @@ fn bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never
 
 /// A fault on an object the invocation does not touch changes nothing (the fail-closed rule is
 /// scoped to the records actually read).
+/// Log hygiene: the bound instance path is caller-chosen (`restact.guest.wasm`, never exported);
+/// only the deployed `@shared/{def}` key rides `restact.wasm`.
+#[test]
+fn snapshot_store_fault_targets_follow_who_chose_the_key() {
+    use crate::telemetry::facade::{TARGET_GUEST_WASM, TARGET_WASM};
+    let (store, exec, _ran) = snapshot_exec();
+    seed(&exec, "inv/o\n1", "alice", &[("title", "hi")]);
+    store.fail_get_attrs("inv/o\n1");
+    let ev = captured_events(|| {
+        assert!(run(&exec, "inv/o\n1").is_err());
+    });
+    assert_eq!(ev.len(), 1, "one record per fault: {ev:?}");
+    assert_eq!(ev[0].0, TARGET_GUEST_WASM, "{ev:?}");
+    assert!(ev[0].1.contains("inv/o\\x0a1"), "path escaped: {ev:?}");
+    store.heal();
+
+    store.fail_get_attrs("@shared/inv/{id}");
+    let ev = captured_events(|| {
+        assert!(run(&exec, "inv/o1").is_err());
+    });
+    assert_eq!(ev.len(), 1, "one record per fault: {ev:?}");
+    assert_eq!(ev[0].0, TARGET_WASM, "{ev:?}");
+    assert!(ev[0].1.contains("@shared/inv/{id}"), "{ev:?}");
+}
+
 #[test]
 fn bound_snapshot_is_unaffected_by_a_fault_on_an_unrelated_object() {
     let (store, exec, _ran) = snapshot_exec();

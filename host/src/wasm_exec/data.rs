@@ -4083,7 +4083,7 @@ pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T,
     (out, cause)
 }
 
-/// restact#205: an object-store I/O failure on a non-guest path. The client gets a
+/// restact#205: an object-store I/O failure on a path the caller or guest may have chosen. The client gets a
 /// fixed `503` message (a store error can name internal hosts); the error goes to the
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
@@ -9051,6 +9051,23 @@ mod tests {
             let want = if atomic { TARGET_GUEST_WASM } else { TARGET_WASM };
             assert_eq!(ev[0].0, want, "atomic={atomic} shared: {ev:?}");
         }
+    }
+
+    /// A def-key record held by `capture_store_fault` keeps `restact.wasm` when re-emitted.
+    #[test]
+    fn captured_def_key_fault_keeps_its_target_on_re_emit() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+            let (_out, cause): (Result<(), ()>, _) = capture_store_fault(|| {
+                let _ = super::store_fault_def_key("@shared/d/{id}", "read", &io_err("boom"));
+                Ok(())
+            });
+            assert!(cause.is_none(), "an Ok result owns no cause");
+        });
+        let ev = layer.events();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].target, crate::telemetry::facade::TARGET_WASM);
     }
 
     fn io_err(msg: &str) -> std::io::Error {
