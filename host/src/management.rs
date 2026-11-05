@@ -115,7 +115,7 @@ fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Respons
         return Some(problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            format!("calls lists more than {MAX_DECLARED_CALLS} entries (got {count})"),
+            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
             &p.verb,
         ));
     }

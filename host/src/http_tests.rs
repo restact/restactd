@@ -1201,7 +1201,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     assert_eq!(delete(&st, &format!("/v1/{route}/code")).await, StatusCode::NO_CONTENT);
 }
 
-/// #917: a deployed verb is absent from discovery and from `GET :verb/meta` after a refusal.
+/// #917: the verb is absent from discovery and from `GET :verb/meta` after a refusal.
 async fn assert_verb_not_deployed(st: &Arc<AppState>, route: &str) {
     let (_, disc) = get(st, "/.well-known/restact").await;
     assert!(!disc.contains(route), "a refused deploy must not reach discovery: {route}");
@@ -1218,6 +1218,8 @@ async fn calls_entry_bound_is_max_route_bytes() {
     let at = "é".repeat(16); // 32 bytes, 16 chars
     let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
     assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
     let over = format!("{}a", "é".repeat(16)); // 33 bytes
     assert_eq!(over.len(), 33);
@@ -1243,16 +1245,20 @@ async fn calls_count_bound_is_256_before_dedup() {
     let n = |k: usize| (0..k).map(|i| format!("c{i}:v")).collect::<Vec<_>>().join(",");
     let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", n(256)), Some("application/wasm"), &component).await;
     assert_eq!(s, StatusCode::CREATED, "256 entries: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
     let (s, body) = upload(&st, &format!("verb=bad:v&kind=action&calls={}", n(257)), Some("application/wasm"), &component).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "257 entries: {body}");
     assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
     assert_verb_not_deployed(&st, "bad:v").await;
 
     // Counted as supplied: 257 copies of one name is still 257 entries.
     let dup = vec!["same:v"; 257].join(",");
     let (s, body) = upload(&st, &format!("verb=dup:v&kind=action&calls={dup}"), Some("application/wasm"), &component).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "257 duplicates: {body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
     assert_verb_not_deployed(&st, "dup:v").await;
 
     // Empty entries (after trim) do not count.
@@ -1274,6 +1280,8 @@ async fn produces_bound_is_256_bytes() {
     assert_eq!(at.len(), 256);
     let (s, body) = upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
     assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
 
     let over = pad(257);
     let (s, body) = upload(&st, &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
