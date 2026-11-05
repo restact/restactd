@@ -1596,14 +1596,17 @@ truncate_all
 TOP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 [ -f "$TOP" ] || TOP=
 TTAG="t$$x$(date +%s)"
+T_START=$(pg_sql "SELECT extract(epoch from now())::bigint")
 t_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 t_count() { pg_sql "SELECT count(*) FROM blobs WHERE sha256='$1'"; }
 t_blob() { # <desc> <present|absent> <sha>
   local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
   [ "$n" = "$want" ] && ok "T: $1" || bad "T: $1 (blobs rows for $3: '$n', want $want)"
 }
-t_closed() { # I1: no committed object names a blob that has no row
-  local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
+# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
+# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+t_closed() { # I1: no object this phase wrote names a blob that has no row
+  local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
   [ "$n" = 0 ] && ok "T: I1 $1: every stored reference has its blob row" || bad "T: I1 $1: $n reference(s) name an absent blob ($n)"
 }
 t_put() { # <node> <path> <bytes> -> status
@@ -1698,8 +1701,8 @@ if [ -n "$TOP" ]; then
 fi
 # The end of the section: nothing dangles and no pin outlives its invocation.
 t_closed "at the end of the section"
-n=$(pg_sql "SELECT count(*) FROM blob_pins")
-[ "$n" = 0 ] && ok "T: no pin outlives its invocation" || bad "T: blob_pins holds '$n' (want 0)"
+n=$(pg_sql "SELECT count(*) FROM blob_pins WHERE pinned_at >= $T_START")
+[ "$n" = 0 ] && ok "T: no pin made in this phase outlives its invocation" || bad "T: blob_pins holds '$n' pin(s) from this phase (want 0)"
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"
