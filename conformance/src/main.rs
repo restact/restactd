@@ -5918,8 +5918,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             wait();
             let forged = hit(c, bh, "dgbf:forge")?;
             status(&forged, 422)?;
-            if forged.body.contains("delegation-bound") {
-                return Err(format!("a forged delegation-bound kept its code: {}", truncate(&forged.body)));
+            let detail = serde_json::from_str::<serde_json::Value>(&forged.body)
+                .ok()
+                .and_then(|v| v["detail"].as_str().map(String::from))
+                .unwrap_or_default();
+            if problem_code(&forged) != "invalid-input" || !detail.contains("delegation-bound") {
+                return Err(format!("a forged delegation-bound must be invalid-input naming it: {}", truncate(&forged.body)));
             }
             is_delegation_bound(&hit(c, bh, "dgbf:hop")?)?;
             let rewritten = hit(c, bh, "dgbf:rew")?;
