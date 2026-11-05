@@ -871,6 +871,35 @@ pub(crate) mod tests {
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
     }
 
+    /// #1110: every connection carries `default_transaction_isolation=read committed` in its startup
+    /// options next to `statement_timeout`, and the pin survives `RESTACT_PG_STATEMENT_TIMEOUT_MS=0`
+    /// (which drops only the timeout). Kills: an options set that leaves the isolation to the server.
+    #[test]
+    fn connect_options_pin_read_committed_beside_statement_timeout() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        let saved = std::env::var_os("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        let both = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", "0");
+        let pin_only = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        match saved {
+            Some(v) => std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", v),
+            None => std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS"),
+        }
+        // Release the env lock before asserting, so a red assertion cannot poison it for the other tests.
+        drop(_restore);
+        drop(_g);
+        let both = both.expect("startup options are set");
+        assert!(both.contains("statement_timeout=30000"), "{both}");
+        // sqlx backslash-escapes the space in the value.
+        let pin = r"default_transaction_isolation=read\ committed";
+        assert!(both.contains(pin), "{both}");
+        let pin_only = pin_only.expect("the pin is set even with no statement timeout");
+        assert!(pin_only.contains(pin) && !pin_only.contains("statement_timeout"), "{pin_only}");
+    }
+
     /// restact#416: `RESTACT_PG_ALLOW_PLAINTEXT` is parsed, not merely present.
     /// `1`/`true`/`on`/`yes` (trimmed, case-insensitive) allow; `0`/`false`/`off`/`no`
     /// refuse like unset; any other value refuses with an error naming the variable.

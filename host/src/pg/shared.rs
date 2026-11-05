@@ -583,6 +583,28 @@ mod tests {
         PgBackend::connect(url).expect("connect postgres")
     }
 
+    /// Like [`op_backend`] for the #1110/#1111 tests, but it never overwrites a foreign value of the opt-out:
+    /// `the_connect_audit_test_restores_the_plaintext_optout` parks a sentinel there between its own lock
+    /// holds, and a concurrent write turns that test red. Writes `1` only when the variable is unset, and
+    /// waits out a sentinel (bounded) instead of clobbering it.
+    fn lock_test_backend(url: &str) -> Arc<PgBackend> {
+        for _ in 0..500 {
+            {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                match std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").as_deref() {
+                    Ok("1") => return PgBackend::connect(url).expect("connect postgres"),
+                    Err(_) => {
+                        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+                        return PgBackend::connect(url).expect("connect postgres");
+                    }
+                    Ok(_) => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("RESTACT_PG_ALLOW_PLAINTEXT held a foreign value for 10s");
+    }
+
     fn op_url(what: &str) -> Option<String> {
         let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
         if url.is_none() {
@@ -793,5 +815,171 @@ mod tests {
             assert_eq!(listed.len(), 2 * MAX_OPERATIONS, "round {round}");
             assert_eq!(listed.iter().filter(|(_, v)| !v.done).count(), MAX_OPERATIONS, "round {round}");
         }
+    }
+
+    // ---- #1110 / #1111: the isolation pin, and eviction and prune never waiting on each other ----------
+
+    /// Create a scratch database (optionally with `ALTER DATABASE .. SET <alter>`), hand `body` its URL, and
+    /// drop it afterwards. The shared database and the role are never altered, since other tests use them.
+    async fn with_scratch<F, Fut>(what: &str, alter: Option<&str>, body: F)
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use sqlx::Connection as _;
+        let Some(url) = op_url(what) else { return };
+        let (base, query) =
+            url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+        let slash = base.rfind('/').expect("database url has a database name");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!("pglk{}x{nanos}", std::process::id());
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+        let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await
+            .expect("create scratch database");
+        if let Some(a) = alter {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER DATABASE {name} SET {a}")))
+                .execute(&mut admin)
+                .await
+                .expect("alter scratch database");
+        }
+        body(scratch_url).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+            .execute(&mut admin)
+            .await;
+    }
+
+    async fn count_ids(c: &mut sqlx::PgConnection, ids: &[String]) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM operations WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_one(c)
+            .await
+            .expect("count rows")
+    }
+
+    /// #1110: the host pins READ COMMITTED on every connection it opens, whatever the database's
+    /// `default_transaction_isolation` says. The advisory-lock bounds (`op_create`'s cap and eviction, the
+    /// grants paths) depend on a transaction that waited on a lock seeing what committed while it waited.
+    /// Kills: a connect path that leaves the server default, so a REPEATABLE READ database takes its snapshot
+    /// before the lock wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_connections_pin_read_committed_on_a_repeatable_read_database() {
+        with_scratch(
+            "pg_connections_pin_read_committed_on_a_repeatable_read_database",
+            Some("default_transaction_isolation = 'repeatable read'"),
+            |url| async move {
+                let backend = lock_test_backend(&url);
+                let pool = backend.pool();
+                let level: String = backend
+                    .block(async move {
+                        let mut tx = pool.begin().await.map_err(to_io)?;
+                        let l: String = sqlx::query_scalar("SHOW transaction_isolation")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(to_io)?;
+                        tx.rollback().await.map_err(to_io)?;
+                        Ok(l)
+                    })
+                    .expect("read the isolation level");
+                assert_eq!(level, "read committed", "the host's connections must not inherit the database default");
+            },
+        )
+        .await;
+    }
+
+    /// #1111: an eviction whose targets include rows another transaction holds (the retention prune
+    /// mid-flight) does not wait for it, and the create succeeds.
+    /// Kills: an eviction that blocks on the prune's row locks (a 503 to a caller who did nothing wrong).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_eviction_does_not_wait_on_locked_rows() {
+        use sqlx::Connection as _;
+        let Some(url) = op_url("pg_op_create_eviction_does_not_wait_on_locked_rows") else { return };
+        let backend = lock_test_backend(&url);
+        let s = Arc::new(PgSharedState::new(backend.clone()));
+        let tag = random_op_suffix();
+        let owner = format!("evict-lock-{tag}");
+        let prefix = format!("evl-{tag}-");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        const EXTRA: usize = 5;
+        // MAX_OPERATIONS + EXTRA settled rows: the EXTRA oldest (ids `<prefix>1..=EXTRA`) are the targets.
+        seed_ops(&backend, &owner, &prefix, MAX_OPERATIONS + EXTRA, true, base);
+        let id = |i: usize| format!("{prefix}{i}");
+        let locked: Vec<String> = vec![id(1), id(2)];
+        let unlocked: Vec<String> = (3..=EXTRA).map(id).collect();
+
+        // The prune, mid-flight: another connection holds the two oldest rows.
+        let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+        let mut held = other.begin().await.expect("begin");
+        let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
+            .bind(&locked)
+            .fetch_all(&mut *held)
+            .await
+            .expect("lock the rows");
+        assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
+
+        let mut creator = {
+            let (s, owner) = (s.clone(), owner.clone());
+            tokio::task::spawn_blocking(move || s.op_create(&owner))
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut creator).await;
+        // Release the held transaction before any assertion, so a failure cannot hang the suite.
+        held.rollback().await.expect("release the held rows");
+        let timed_out = waited.is_err();
+        let created = match waited {
+            Ok(r) => r.expect("creator thread"),
+            Err(_) => creator.await.expect("creator thread"),
+        };
+        assert!(!timed_out, "op_create waited more than 2s on rows another transaction holds");
+        assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
+        let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+        assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
+    }
+
+    /// #1111: the retention prune does not wait on rows another transaction holds (an eviction
+    /// mid-flight), and still deletes the old settled rows it can take.
+    /// Kills: a prune that blocks on an eviction's row locks (or deadlocks with it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_does_not_wait_on_locked_rows() {
+        use sqlx::Connection as _;
+        with_scratch("pg_prune_does_not_wait_on_locked_rows", None, |url| async move {
+            let backend = lock_test_backend(&url);
+            let tag = random_op_suffix();
+            let owner = format!("prune-lock-{tag}");
+            let old = format!("pol-{tag}-");
+            let now = crate::store::now_unix() as i64;
+            // Six old settled rows (the prune's), one old in-flight row, one recent settled row.
+            seed_ops(&backend, &owner, &old, 6, true, 100);
+            seed_ops(&backend, &owner, &format!("pof-{tag}-"), 1, false, 100);
+            seed_ops(&backend, &owner, &format!("por-{tag}-"), 1, true, now);
+            let id = |i: usize| format!("{old}{i}");
+            let locked: Vec<String> = vec![id(1), id(2)];
+            let free: Vec<String> = (3..=6).map(id).collect();
+            let keep = vec![format!("pof-{tag}-1"), format!("por-{tag}-1")];
+
+            let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+            let mut held = other.begin().await.expect("begin");
+            let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
+                .bind(&locked)
+                .fetch_all(&mut *held)
+                .await
+                .expect("lock the rows");
+            assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
+
+            let mut pc = sqlx::PgConnection::connect(&url).await.expect("prune connection");
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000).await });
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
+            held.rollback().await.expect("release the held rows");
+            let timed_out = waited.is_err();
+            if timed_out {
+                prune.await.expect("prune task");
+            }
+            assert!(!timed_out, "prune_tick waited more than 2s on rows another transaction holds");
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            assert_eq!(count_ids(&mut c, &free).await, 0, "the old settled rows that were free are deleted");
+            assert_eq!(count_ids(&mut c, &keep).await, 2, "an in-flight row and a recent row survive");
+        })
+        .await;
     }
 }
