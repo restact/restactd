@@ -1,9 +1,10 @@
 # WIT contracts
 
-[`world.wit`](world.wit) defines `rest-act:plugin@0.1.0` — the contract every ACT verb
-implements. It is the single source of truth shared by the host (which generates host-side
-bindings) and the guest SDK (which generates guest-side bindings). The package is `0.1.0` and
-freezes at outside adoption (see [Versioning](#versioning)).
+`rest-act:plugin@0.1.0` is the contract every ACT verb implements and the one source of truth
+for host and guest bindings. [`world.wit`](world.wit) holds the `plugin` and `plugin-compose`
+worlds; [`types.wit`](types.wit), [`host.wit`](host.wit) and [`compose.wit`](compose.wit) hold the
+interfaces they import. The package is `0.1.0` and freezes at outside adoption (see
+[Versioning](#versioning)).
 
 ## The worlds
 
@@ -25,8 +26,8 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 The `object` interface and the `plugin-object` and `plugin-object-compose` worlds are defined
 additively in [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
 [`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
-[`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
-(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) keeps its contract,
+[`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — the
+`host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds keep their contract,
 so already-compiled components keep linking. These are same-package
 additions rather than a version bump or a sibling package.
 
