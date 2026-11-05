@@ -5685,7 +5685,7 @@ mod script_blob_read_tests {
 }
 
 #[cfg(test)]
-mod store_read_fault_tests;
+pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

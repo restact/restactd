@@ -46,6 +46,8 @@ pub(crate) struct FaultStore {
     park: Mutex<Option<Arc<Park>>>,
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     fail: Mutex<HashSet<String>>,
+    /// `(path, n, seen)`: the `n`th (1-based) `get_attrs(path)` errors, every other read succeeds.
+    fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
@@ -62,11 +64,16 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
         self.fail.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm a ONE-SHOT fault: the `n`th (1-based, counted from now) `get_attrs(path)` returns `Err`;
+    /// the reads before and after it succeed (a flapping connection, not a dead one).
+    pub(crate) fn fail_get_attrs_nth(&self, path: &str, n: usize) {
+        *self.fail_nth.lock().unwrap() = Some((path.to_string(), n, 0));
     }
     /// Arm (restact#999): `get_blob(sha)` now returns `Err` (a transient read error on the bytes).
     pub(crate) fn fail_get_blob(&self, sha: &str) {
@@ -112,6 +119,7 @@ impl FaultStore {
     /// Disarm every path, `query` and `put_deployment`.
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
+        *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_put_attrs.lock().unwrap().clear();
@@ -157,6 +165,19 @@ impl Store for FaultStore {
         if self.fail.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected transient get_attrs failure"));
+        }
+        {
+            let mut g = self.fail_nth.lock().unwrap();
+            if let Some((path, n, seen)) = g.as_mut() {
+                if path == p {
+                    *seen += 1;
+                    if *seen == *n {
+                        drop(g.take());
+                        self.injected.fetch_add(1, Ordering::SeqCst);
+                        return Err(io::Error::other("injected one-shot get_attrs failure"));
+                    }
+                }
+            }
         }
         self.inner.get_attrs(p)
     }

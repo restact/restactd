@@ -31,12 +31,17 @@ use crate::store::{MemStore, Store};
 use rest_act::plugin::object::{Host as _, ObjectShape};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn principal(s: &str) -> Principal {
+pub(crate) fn principal(s: &str) -> Principal {
     Principal { subject: Some(s.into()), ..Default::default() }
 }
 
 fn setup() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
-    let store = FaultStore::new(Arc::new(MemStore::new()));
+    setup_on(Arc::new(MemStore::new()))
+}
+
+/// As [`setup`], over any backing store (the PostgreSQL leg in `pg::store` reuses the fixtures).
+pub(crate) fn setup_on(inner: Arc<dyn Store>) -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+    let store = FaultStore::new(inner);
     let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("build executor"));
     (store, exec)
 }
@@ -54,7 +59,7 @@ fn status_of(e: wasmtime::Error) -> u16 {
     crate::http_util::invoke_error_parts(classify_trap_inner(false, e)).0.as_u16()
 }
 
-fn invoke_status(e: InvokeError) -> u16 {
+pub(crate) fn invoke_status(e: InvokeError) -> u16 {
     crate::http_util::invoke_error_parts(e).0.as_u16()
 }
 
@@ -235,7 +240,16 @@ fn shape_at_child_record_store_fault_fails_the_invocation_503_not_a_short_childr
 /// invocation loads the two-key snapshot. `ran` counts handler entries: a snapshot fault must stop
 /// the invocation BEFORE the handler runs.
 fn snapshot_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>, Arc<AtomicUsize>) {
-    let (store, exec) = setup();
+    snapshot_exec_on(Arc::new(MemStore::new()), "inv")
+}
+
+/// The bound-snapshot fixture over any store, under the route family `<family>/{id}:run`
+/// (`<family>/o1` is alice's object, `@shared/<family>/{id}` holds `cnt = 5`).
+pub(crate) fn snapshot_exec_on(
+    inner: Arc<dyn Store>,
+    family: &str,
+) -> (Arc<FaultStore>, Arc<WasmtimeExecutor>, Arc<AtomicUsize>) {
+    let (store, exec) = setup_on(inner);
     let ran = Arc::new(AtomicUsize::new(0));
     let ran2 = ran.clone();
     let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
@@ -266,13 +280,13 @@ fn snapshot_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>, Arc<AtomicUsize>)
         let c = ctx.get("cnt").unwrap_or_else(|| "<none>".into());
         Ok(format!("{t}|{c}").into_bytes())
     });
-    exec.register_native_verb("inv/{id}:run", spec, handler);
-    seed(&exec, "inv/o1", "alice", &[("title", "hello")]);
-    store.put_attrs("@shared/inv/{id}", &attrs(&[("cnt", "5")])).unwrap();
+    exec.register_native_verb(&format!("{family}/{{id}}:run"), spec, handler);
+    seed(&exec, &format!("{family}/o1"), "alice", &[("title", "hello")]);
+    store.put_attrs(&format!("@shared/{family}/{{id}}"), &attrs(&[("cnt", "5")])).unwrap();
     (store, exec, ran)
 }
 
-fn run(exec: &WasmtimeExecutor, object: &str) -> std::result::Result<String, InvokeError> {
+pub(crate) fn run(exec: &WasmtimeExecutor, object: &str) -> std::result::Result<String, InvokeError> {
     exec.invoke(&format!("{object}:run"), Some(VerbKind::Action), &principal("alice"), Vec::new())
         .map(|b| String::from_utf8(b).unwrap())
 }
@@ -401,6 +415,35 @@ mod deploy_gate {
                 assert!(store.injected() > 0, "{binding:?} {who} enforce={enforce}: the fault never fired");
                 assert_503(d, &format!("{binding:?} {who} enforce={enforce}"));
             }
+        }
+    }
+
+    /// A FLAPPING fault, not a dead one: the existence read (`object_owner`) succeeds, the
+    /// readability probe (`object_directly_readable`) errors once, and the follow-up governance
+    /// check re-reads cleanly. The denial then looks like an ordinary "cannot read" and the
+    /// stranger is answered as for an absent object (`Hidden`: 409 strict, 404 auto-create) instead of
+    /// 503. The fix consults `object_governance_fault`, which RE-READS the record, so a fault that has
+    /// already passed is invisible to it. The readability probe must report the error itself
+    /// (read once, return unreadable / faulted / readable).
+    ///
+    /// `#[ignore]`d: red against the current fix (see restact#1082), kept runnable with
+    /// `cargo test -p restactd --lib one_shot_fault -- --ignored`. Drop the attribute with the fix.
+    #[test]
+    #[ignore = "restact#1082 follow-up: object_directly_readable swallows a one-shot read error"]
+    fn one_shot_fault_in_the_readability_probe_is_503_not_hidden() {
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            let (store, exec) = gate_exec();
+            // Control: the stranger is refused as a non-owner when nothing faults.
+            let bob = principal("bob");
+            match object_binding_gate(binding, &exec, &bob, "gate/one:v", true) {
+                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
+                other => panic!("{binding:?} control: {other:?}"),
+            }
+            // Reads of gate/one in the gate, in order: 1 owner, 2 readability, 3 governance re-read.
+            store.fail_get_attrs_nth("gate/one", 2);
+            let d = object_binding_gate(binding, &exec, &bob, "gate/one:v", true);
+            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the readability read");
+            assert_503(d, &format!("{binding:?} one-shot"));
         }
     }
 
