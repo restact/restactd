@@ -46,7 +46,7 @@ change (a new host call, a discovery field, a route rule) goes in `cli/`; the to
 
 `restact mcp` exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The spec (draft, concepts, registries) is [stackumi/restact](https://github.com/stackumi/restact/); in this repo:
 
-- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) — **the normative protocol** (written as an Internet-Draft, not yet submitted to the IETF): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
+- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) — **the normative core protocol** (written as an Internet-Draft, not yet submitted to the IETF): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. The core draft has four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, all in the same repository. When bridge behavior and a draft disagree, the draft wins.
 - Spec: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) — the conceptual model and rationale; start here for the "why".
 - Spec: [`registries/`](https://github.com/stackumi/restact/tree/main/registries/) — IANA-style registries (verb property names, capability interfaces, source languages).
 - `spec/decisions/` — ADRs recording the hard-to-reverse choices.

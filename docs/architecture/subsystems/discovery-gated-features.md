@@ -6,6 +6,7 @@ sources:
   - path: host/src/openapi_doc.rs
   - path: host/src/verb_schema.rs
   - path: conformance/src/main.rs
+  - path: conformance/src/checkdocs.rs
   - path: conformance/src/client.rs
   - path: cli/src/discovery.rs
   - path: openapi/x-restact-extension.schema.json
@@ -23,7 +24,7 @@ under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a f
 unsupported one is a `501`.
 
 **Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the protocol draft ([source](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md));
+normative definition is the core protocol draft ([source](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
 the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
 new `$defs`, checked by `openapi/scripts/validate.py`).
@@ -34,3 +35,8 @@ advertised features (an unadvertised optional feature is skipped, not failed;
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
 never reveals more than discovery shows the same caller. Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
 it treat unadvertised features as absent too.
+
+Every check id maps to the specification document and section that define it
+(`conformance/src/checkdocs.rs`), and the report label comes from that table. `--profile core`
+runs only the core document's checks and requires the core tokens, which is how a second
+implementation shows it passes the core.
