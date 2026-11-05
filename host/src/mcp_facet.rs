@@ -251,7 +251,8 @@ async fn response_to_tool_result(
 }
 
 /// Whether the negotiated revision admits a non-object JSON value as `structuredContent`
-/// (SEP-2106, `2026-07-28` onward). An unknown version is treated as an older one.
+/// (SEP-2106, `2026-07-28` onward). An absent version counts as older; dated versions compare
+/// lexically, as rmcp's own revision checks do.
 fn admits_any_structured(version: Option<&ProtocolVersion>) -> bool {
     version.is_some_and(|v| *v >= ProtocolVersion::V_2026_07_28)
 }
@@ -1180,7 +1181,7 @@ mod tests {
             let (status, resp) = mcp_call_2026(&state, route).await;
             assert_eq!(status, StatusCode::OK, "{resp}");
             assert_eq!(resp["result"]["isError"], false, "{resp}");
-            assert_eq!(resp["result"]["structuredContent"], want, "{resp}");
+            assert_eq!(resp["result"].get("structuredContent"), Some(&want), "{resp}");
             assert_eq!(resp["result"]["content"][0]["text"], body, "{resp}");
         }
     }
