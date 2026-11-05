@@ -106,7 +106,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   name behind a proxy — ADR-0117) ·
   `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
   no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
-  `POST`/`PUT`/`PATCH`/`DELETE` and `/mcp`, and a cross-site form or `text/plain` POST is refused
+  `POST`/`PUT`/`PATCH`/`DELETE` and, while the facet is mounted, `/mcp`; a cross-site form or `text/plain` POST is refused
   even under `*`).
 - **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
   *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
