@@ -9617,7 +9617,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 9] = [
+    let probes: [(&str, &str); 13] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
@@ -9665,6 +9665,35 @@ async fn wasm_proposal_surface_is_pinned() {
         (
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
+        ),
+        // These four are off only because wasmtime's defaults leave them off (ADR-0082), not
+        // because lifecycle.rs pins them. A shared global is the shared-everything-threads
+        // surface; it must not be accepted by a future default flip or dependency bump.
+        (
+            "shared-everything-threads",
+            "(core module (global (shared i32) (i32.const 0)))",
+        ),
+        // Component-model threading: a canonical thread builtin.
+        (
+            "cm-threading",
+            r#"(core type $ft (func (param i32)))
+               (core module $t (table (export "t") 1 funcref))
+               (core instance $ti (instantiate $t))
+               (alias core export $ti "t" (core table $tbl))
+               (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
+        ),
+        // Component-model async-stackful: an async lift with no callback (a stackful export).
+        (
+            "cm-async-stackful",
+            r#"(core module $s (func (export "f")))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
+        ),
+        // Stack switching: a continuation type.
+        (
+            "stack-switching",
+            "(core module (type $ft (func)) (type $ct (cont $ft)))",
         ),
     ];
     // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
