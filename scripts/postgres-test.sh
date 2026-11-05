@@ -156,9 +156,12 @@ say "Database: $RESTACT_DATABASE_URL"
 # Per-process psql (only used to TRUNCATE between phases when we own the container).
 truncate_all() {
   [ -n "$PG_CONTAINER" ] || return 0
+  # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
+  # foreign key between them and `blobs` cannot refuse the truncate.
   docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
-     TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors; \
+     DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
+     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
      UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
 }
 
@@ -1584,6 +1587,119 @@ c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
 [ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
 rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
+
+# ============================================================================
+# Phase T (restactd#722): a blob nothing references is deleted, on every path that drops the last
+# reference, observed in the shared `blobs` table. Cross-node: written on A, dropped on B.
+say "Phase T: orphaned blobs are reclaimed on PostgreSQL (restactd#722)"
+truncate_all
+TOP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+[ -f "$TOP" ] || TOP=
+TTAG="t$$x$(date +%s)"
+t_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+t_count() { pg_sql "SELECT count(*) FROM blobs WHERE sha256='$1'"; }
+t_blob() { # <desc> <present|absent> <sha>
+  local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
+  [ "$n" = "$want" ] && ok "T: $1" || bad "T: $1 (blobs rows for $3: '$n', want $want)"
+}
+t_closed() { # I1: no committed object names a blob that has no row
+  local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
+  [ "$n" = 0 ] && ok "T: I1 $1: every stored reference has its blob row" || bad "T: I1 $1: $n reference(s) name an absent blob ($n)"
+}
+t_put() { # <node> <path> <bytes> -> status
+  printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @- "$1/v1/$2"
+}
+start_two || exit 2
+# T1: written on A, overwritten through B.
+ta="t1-a-$TTAG"; tb="t1-b-$TTAG"
+c=$(t_put "$A" "gct/t1" "$ta"); [ "$c" = 201 ] && ok "T1: PUT A on node A" || bad "T1: PUT A: HTTP $c"
+t_blob "T1: A is stored" present "$(t_sha "$ta")"
+c=$(t_put "$B" "gct/t1" "$tb"); case "$c" in 2??) ok "T1: PUT B on node B";; *) bad "T1: PUT B: HTTP $c";; esac
+t_blob "T1: A is reclaimed by the overwrite through the other node" absent "$(t_sha "$ta")"
+t_blob "T1: B is present" present "$(t_sha "$tb")"
+got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1")
+[ "$got" = "$tb" ] && ok "T1: node A serves B" || bad "T1: node A serves '$got'"
+t_closed "after T1"
+# T2: a delete through the other node.
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1"); [ "$c" = 204 ] && ok "T2: DELETE on node A" || bad "T2: DELETE: HTTP $c"
+t_blob "T2: B is reclaimed by the delete" absent "$(t_sha "$tb")"
+# T3: dedup across two paths, one written on each node.
+tc="t3-$TTAG"
+t_put "$A" "gct/t3a" "$tc" >/dev/null; t_put "$B" "gct/t3b" "$tc" >/dev/null
+code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/gct/t3a" >/dev/null
+t_blob "T3: the shared blob stays while one path holds it" present "$(t_sha "$tc")"
+got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b"); [ "$got" = "$tc" ] && ok "T3: the other path still serves it" || bad "T3: other path serves '$got'"
+code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b" >/dev/null
+t_blob "T3: the blob goes with the last reference" absent "$(t_sha "$tc")"
+t_closed "after T3"
+tprobe() { # <node> <verb> <body> -> response body
+  curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary "$3" "$1/v1/$2"
+}
+if [ -n "$TOP" ]; then
+  for o in t4 t5 t6; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/$o" >/dev/null
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/$o:probe&kind=action&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "T: deploy gct/$o:probe" || bad "T: deploy gct/$o:probe: HTTP $c"
+  done
+  # T4: two set-bytes in one invocation keep the last.
+  one="t4-one-$TTAG"; two="t4-two-$TTAG"
+  r=$(tprobe "$A" "gct/t4:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")
+  [ "$r" = $'ok\nok' ] && ok "T4: the invocation succeeds" || bad "T4: invocation answered '$r'"
+  t_blob "T4: the first write is reclaimed" absent "$(t_sha "$one")"
+  t_blob "T4: the last write is present" present "$(t_sha "$two")"
+  # T5: a trapped write is never committed, so it is reclaimed.
+  trapped="t5-$TTAG"
+  r=$(tprobe "$B" "gct/t5:probe" "setbytes-trap text/plain $trapped")
+  case "$r" in *probe-trap*) ok "T5: the invocation ends in the probe's trap";; *) bad "T5: answered '$r'";; esac
+  t_blob "T5: the trapped write is reclaimed" absent "$(t_sha "$trapped")"
+  # T6: a data value byte-identical to a deployed component shares its blob; deleting the value keeps it.
+  csha=$(sha256sum "$TOP" | cut -d' ' -f1)
+  t_blob "T6: control: the component's blob is stored" present "$csha"
+  c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/octet-stream' --data-binary @"$TOP" "$A/v1/gct/t6v")
+  [ "$c" = 201 ] && ok "T6: PUT the component's bytes as a value" || bad "T6: PUT: HTTP $c"
+  code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/gct/t6v" >/dev/null
+  t_blob "T6: the component's blob remains" present "$csha"
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
+  [ "$c" = 200 ] && ok "T6: the verb still invokes" || bad "T6: invoke: HTTP $c"
+  t_closed "after T4-T6"
+else
+  echo "  (skip) obj-probe not built: T4-T6 and the isolation leg's verb cells"
+fi
+stop_hosts
+
+# T7: the isolation leg. Workers write through their own PostgreSQL store; a worker killed at the
+# deadline reports nothing, and the parent still reclaims what it wrote.
+[ -n "$PHASE_C_DATA" ] || PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-t.XXXXXX")"
+if [ -n "$TOP" ]; then
+  start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" RESTACT_WORKER_TIMEOUT_MS=6000 || exit 2
+  for o in t7 t7s; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/$o" >/dev/null
+  done
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/t7:probe&kind=action&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "T7: deploy gct/t7:probe" || bad "T7: deploy: HTTP $c"
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/t7s:probe&kind=action&exec=public&wall_ms=120000&fuel=100000000000000")
+  [ "$c" = 201 ] && ok "T7: deploy gct/t7s:probe" || bad "T7: deploy: HTTP $c"
+  one="t7-one-$TTAG"; two="t7-two-$TTAG"
+  r=$(tprobe "$A" "gct/t7:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")
+  [ "$r" = $'ok\nok' ] && ok "T7: the isolated invocation succeeds" || bad "T7: answered '$r'"
+  t_blob "T7: the worker's superseded write is reclaimed" absent "$(t_sha "$one")"
+  t_blob "T7: the committed write is present" present "$(t_sha "$two")"
+  spin="t7-spin-$TTAG"; ssha=$(t_sha "$spin"); seen="${TMPDIR:-/tmp}/restact-pg-t7.seen.$$"; rm -f "$seen"
+  ( for _ in $(seq 1 600); do [ "$(t_count "$ssha")" = 1 ] && { : > "$seen"; break; }; sleep 0.05; done ) &
+  tw=$!
+  c=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary "setbytes-spin text/plain $spin" "$A/v1/gct/t7s:probe")
+  [ "$c" = 408 ] && ok "T7: the spinning worker is killed at the deadline (408)" || bad "T7: spin answered HTTP $c (want 408)"
+  kill "$tw" 2>/dev/null; wait "$tw" 2>/dev/null
+  [ -f "$seen" ] && ok "T7: the worker wrote its blob before the kill" || bad "T7: the worker never wrote before the kill (vacuous)"
+  rm -f "$seen"
+  t_blob "T7: the killed worker's blob is reclaimed" absent "$ssha"
+  t_closed "after T7"
+  stop_hosts
+fi
+# The end of the section: nothing dangles and no pin outlives its invocation.
+t_closed "at the end of the section"
+n=$(pg_sql "SELECT count(*) FROM blob_pins")
+[ "$n" = 0 ] && ok "T: no pin outlives its invocation" || bad "T: blob_pins holds '$n' (want 0)"
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"

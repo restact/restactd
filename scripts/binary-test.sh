@@ -488,6 +488,161 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 fault_matrix "in-process"
 fault_matrix "process-isolation" RESTACT_ISOLATION=process
 
+# restact#722: a blob nothing references is deleted, and a blob something references never is. Observed on
+# the filesystem store: `$DATA/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process
+# under atomic-invocation, and process isolation (whose workers write through their own store handle).
+sha_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+blob_file() { printf '%s/blobs/%s.wasm' "$DATA" "$1"; }
+blob_is() {  # blob_is <desc> <present|absent> <sha>
+  if [ -f "$(blob_file "$3")" ]; then [ "$2" = present ] && ok "$1" || bad "$1 — the blob file $3 exists"
+  else [ "$2" = absent ] && ok "$1" || bad "$1 — the blob file $3 is missing"; fi
+}
+# G10, never live: every `$blob` a stored object names has its file. <min> guards against a vacuous pass.
+assert_closed() {  # assert_closed <desc> <min refs seen>
+  local d="$1" min="$2" s refs missing=""
+  refs="$(cat "$DATA"/state/*.json 2>/dev/null | grep -o '"\$blob" *: *"[0-9a-f]\{64\}"' | grep -o '[0-9a-f]\{64\}' | sort -u)"
+  for s in $refs; do [ -f "$(blob_file "$s")" ] || missing="$missing $s"; done
+  if [ "$(printf '%s\n' "$refs" | grep -c .)" -lt "$min" ]; then bad "$d: G10 saw fewer than $min stored references"
+  elif [ -n "$missing" ]; then bad "$d: G10 a stored reference has no blob file:$missing"
+  else ok "$d: G10 every stored reference has its blob file"; fi
+}
+mint_wizard() { local exp h p sig; exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"root\",\"exp\":$exp,\"roles\":[\"wizard\"]}" | b64url)
+  sig=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+gc_matrix() {  # gc_matrix <label> [extra env...]
+  local label="$1"; shift
+  local P="[$label]" t="$label-$$" atomic=0 iso=0
+  printf '%s ' "$@" | grep -q 'RESTACT_CONSISTENCY=atomic-invocation' && atomic=1
+  printf '%s ' "$@" | grep -q 'RESTACT_ISOLATION=process' && iso=1
+  say "Orphaned blobs are reclaimed (#722) — $label"
+  start_host "$@" || return
+  # G1: an overwrite deletes the old bytes.
+  a="g1-a-$t"; b="g1-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
+  code "$P G1 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g1"
+  blob_is "$P G1 A is stored" present "$sa"
+  code "$P G1 PUT B over it" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g1"
+  blob_is "$P G1 A's file is gone" absent "$sa"
+  blob_is "$P G1 B's file is present" present "$sb"
+  body "$P G1 GET serves B" "$b" "$B/v1/gc/g1"
+  assert_closed "$P after G1" 1
+  # G2: a delete deletes the bytes.
+  code "$P G2 DELETE" 204 -X DELETE "$B/v1/gc/g1"
+  blob_is "$P G2 B's file is gone" absent "$sb"
+  assert_closed "$P after G2" 0
+  # G3: dedup. Two paths hold the same bytes; the file goes with the last reference.
+  a="g3-$t"; sa="$(sha_of "$a")"
+  code "$P G3 PUT at the first path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g3a"
+  code "$P G3 PUT the same bytes at the second path" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g3b"
+  code "$P G3 DELETE the first" 204 -X DELETE "$B/v1/gc/g3a"
+  blob_is "$P G3 the file stays for the other path" present "$sa"
+  body "$P G3 the other path still serves it" "$a" "$B/v1/gc/g3b"
+  assert_closed "$P after G3's first delete" 1
+  code "$P G3 DELETE the second" 204 -X DELETE "$B/v1/gc/g3b"
+  blob_is "$P G3 the file is gone with the last reference" absent "$sa"
+  assert_closed "$P after G3" 0
+  if [ -n "$OP" ]; then
+    local V="$B/v1/modules?exec=public&kind=action&$WALL" one="g4-one-$t" two="g4-two-$t"
+    # G4: two set-bytes in one invocation keep the last.
+    code "$P deploy gc/g4:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g4:probe"
+    code "$P G4 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g4"
+    body "$P G4 the invocation succeeds" 'ok' -X POST --data-binary $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two" "$B/v1/gc/g4:probe"
+    blob_is "$P G4 the first write's file is gone" absent "$(sha_of "$one")"
+    blob_is "$P G4 the last write's file is present" present "$(sha_of "$two")"
+    body "$P G4 the object serves the last write" "$two" "$B/v1/gc/g4"
+    assert_closed "$P after G4" 1
+    # G5: a write whose invocation traps. Bound: never committed, so reclaimed. Foreign (-at): discarded
+    # and reclaimed under atomic-invocation, committed (so kept) under conditional.
+    local bound="g5-bound-$t" foreign="g5-foreign-$t"
+    code "$P deploy gc/g5:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g5:probe"
+    code "$P G5 create the bound object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g5"
+    code "$P G5 create the foreign object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g5f"
+    body "$P G5 setbytes-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytes-trap text/plain $bound" "$B/v1/gc/g5:probe"
+    blob_is "$P G5 the trapped bound write is gone" absent "$(sha_of "$bound")"
+    body "$P G5 setbytesat-trap ends in the probe's trap" 'probe-trap' -X POST --data-binary "setbytesat-trap gc/g5f text/plain $foreign" "$B/v1/gc/g5:probe"
+    if [ "$atomic" = 1 ]; then
+      blob_is "$P G5 atomic-invocation: the discarded foreign write is gone" absent "$(sha_of "$foreign")"
+    else
+      blob_is "$P G5 conditional: the committed foreign write is kept" present "$(sha_of "$foreign")"
+      body "$P G5 conditional: and served" "$foreign" "$B/v1/gc/g5f"
+    fi
+    assert_closed "$P after G5" 0
+    # G6: a data value byte-identical to a deployed component shares its blob; deleting the value must
+    # not delete the component.
+    local csha; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
+    code "$P deploy gc/g6:probe" 201 -X POST --data-binary @"$OP" "$V&verb=gc/g6:probe"
+    blob_is "$P G6 control: the component's blob is stored" present "$csha"
+    code "$P G6 PUT the component's own bytes as a value" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$OP" "$B/v1/gc/g6"
+    code "$P G6 DELETE the value" 204 -X DELETE "$B/v1/gc/g6"
+    blob_is "$P G6 the component's file remains" present "$csha"
+    code "$P G6 the verb still invokes" 200 -X POST --data-binary 'bytes' "$B/v1/gc/g6:probe"
+    assert_closed "$P after G6" 0
+    # G9 (isolation only): a worker killed at the deadline after a set-bytes reports nothing, and the
+    # parent still reclaims what it wrote. The watcher proves the worker wrote before the kill.
+    if [ "$iso" = 1 ]; then
+      local spin="g9-spin-$t" ssha seen="$TMP/g9.seen"; ssha="$(sha_of "$spin")"; rm -f "$seen"
+      stop_host; KEEP_DATA=1 start_host RESTACT_WORKER_TIMEOUT_MS=6000 "$@" || return
+      code "$P deploy gc/g9:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?exec=public&kind=action&wall_ms=120000&fuel=100000000000000&verb=gc/g9:probe"
+      code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g9"
+      ( for _ in $(seq 1 1000); do [ -f "$(blob_file "$ssha")" ] && { : > "$seen"; break; }; sleep 0.02; done ) &
+      local wp=$!
+      code "$P G9 the spinning worker is killed at the deadline" 408 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
+      kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+      [ -f "$seen" ] && ok "$P G9 the worker wrote its blob before the kill" || bad "$P G9 the worker never wrote before the kill (vacuous)"
+      blob_is "$P G9 the killed worker's blob is gone" absent "$ssha"
+      assert_closed "$P after G9" 0
+    fi
+  else
+    say "skip: G4-G6 and G9 need obj-probe (cargo-component)"
+  fi
+  stop_host; rm -rf "$DATA"; DATA=
+
+  # G7: a restart. An overwrite after it still reclaims, and a file nothing references (planted while the
+  # host is down) is swept at boot.
+  start_host "$@" || return
+  a="g7-a-$t"; b="g7-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
+  code "$P G7 PUT A" 201 -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g7"
+  stop_host
+  local orphan="g7-orphan-$t" osha; osha="$(sha_of "$orphan")"
+  printf '%s' "$orphan" > "$(blob_file "$osha")"
+  KEEP_DATA=1 start_host "$@" || return
+  blob_is "$P G7 the planted orphan is swept at boot" absent "$osha"
+  blob_is "$P G7 the referenced blob survives the boot" present "$sa"
+  body "$P G7 and is served" "$a" "$B/v1/gc/g7"
+  code "$P G7 overwrite after the restart" 204 -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g7"
+  blob_is "$P G7 A is reclaimed after the restart" absent "$sa"
+  blob_is "$P G7 B is present" present "$sb"
+  assert_closed "$P after G7" 1
+  stop_host; rm -rf "$DATA"; DATA=
+
+  # G8: checkpoint, overwrite, offline restore, boot. The restored value reads back and its blob exists.
+  if command -v openssl >/dev/null 2>&1; then
+    local W=(-H "Authorization: Bearer $(mint_wizard)") snap
+    start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_CHECKPOINT=role:wizard "$@" || return
+    a="g8-a-$t"; b="g8-b-$t"; sa="$(sha_of "$a")"; sb="$(sha_of "$b")"
+    code "$P G8 PUT A" 201 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$a" "$B/v1/gc/g8"
+    snap="$(curl -gs "${W[@]}" -X POST "$B/admin/checkpoint" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"
+    [ -n "$snap" ] && [ -d "$DATA/snapshots/$snap" ] && ok "$P G8 checkpoint taken ($snap)" || bad "$P G8 no checkpoint snapshot"
+    code "$P G8 overwrite with B" 204 "${W[@]}" -X PUT -H 'Content-Type: image/png' --data-binary "$b" "$B/v1/gc/g8"
+    blob_is "$P G8 A is reclaimed by the overwrite" absent "$sa"
+    local snapdir="$DATA/snapshots/$snap"
+    stop_host
+    if env RESTACT_DATA_DIR="$DATA" ./target/debug/restactd restore --from "$snapdir" >"$TMP/restore.out" 2>&1; then ok "$P G8 offline restore"; else bad "$P G8 restore failed: $(head -c 300 "$TMP/restore.out")"; fi
+    KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_CHECKPOINT=role:wizard "$@" || return
+    body "$P G8 the restored value reads back" "$a" "${W[@]}" "$B/v1/gc/g8"
+    blob_is "$P G8 the restored value's blob exists" present "$sa"
+    blob_is "$P G8 the overwritten-then-restored-away blob is swept at boot" absent "$sb"
+    assert_closed "$P after G8" 1
+    stop_host; rm -rf "$DATA"; DATA=
+  else
+    say "skip: G8 needs openssl"
+  fi
+}
+gc_matrix "in-process"
+gc_matrix "in-process atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
+gc_matrix "process-isolation" RESTACT_ISOLATION=process
+
 # Per-tenant STORAGE quota (ADR-0053, RESTACT_QUOTA_STORAGE_BYTES): a blob is metered
 # against a dedicated storage dimension (not fuel), checked BEFORE the write → over-cap
 # PUT is 429. Cap = 1500 bytes; each PUT below is ~1000 bytes.

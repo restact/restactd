@@ -2543,6 +2543,75 @@ mod tests {
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
     }
 
+    /// #722 E5: a worker killed at the deadline after a set-bytes reports nothing, yet the bytes it
+    /// wrote through are reclaimed, because the parent releases the worker's pins after reaping it.
+    /// A watcher confirms the worker really wrote before it was killed, so the absence afterwards
+    /// is a reclaim and not a kill that came too early.
+    #[test]
+    fn a_killed_workers_unreferenced_blob_is_reclaimed() {
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    return;
+                }
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
+        pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("$policy".into(), serde_json::json!({"read":["public"],"write":["public"],"delete":["public"]}));
+        store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
+
+        let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
+        let sha = crate::store::sha256_hex(text.as_bytes());
+        let file = dir.path().join("blobs").join(format!("{sha}.wasm"));
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (file, seen, stop) = (file.clone(), seen.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if file.exists() {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        // Long enough for the worker to start and write, short enough to keep the test quick; the
+        // probe then spins until the parent's deadline kills it.
+        pe.set_worker_timeout_ms(6_000);
+        let err = pe
+            .invoke("pw/e5:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
+            .expect_err("the spinning worker is killed at the deadline");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
+        assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
+        assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
+        assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
+    }
+
     #[test]
     fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
         // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
