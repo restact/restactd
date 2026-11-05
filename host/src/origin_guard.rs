@@ -379,7 +379,7 @@ fn preflight_proven(req: &Request) -> bool {
         )
 }
 
-/// D3: refuse a browser cross-origin unsafe request (and any cross-origin `/mcp` request).
+/// D3: refuse a browser cross-origin unsafe request (and any cross-origin `/mcp` request while the facet is mounted, ADR-0093 D5).
 pub(crate) async fn cross_origin_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if !in_cross_origin_scope(&req, state.mcp_enabled) || is_same_origin(&req, &state.cors_origins) {
         return next.run(req).await;

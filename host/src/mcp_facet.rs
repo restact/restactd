@@ -215,32 +215,45 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// response, `list_objects_op`'s, `data_plane_op`'s, and an `authenticate_request`
 /// failure alike), so they can never drift from each other.
 ///
-/// Structured content is a JSON object only. A successful JSON object body is both
-/// `structuredContent` and one text block holding the body exactly as the HTTP response carried
-/// it; every other success body (a non-object JSON value, or not JSON) is that same original text
-/// alone, never re-serialized. A failure whose body is a JSON object is a structured tool error
-/// (the Problem Details object); any other failure body is a text error.
-async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResult {
+/// Structured content follows the negotiated revision (MCP parity rule): `2026-07-28` admits any
+/// JSON value there, `2025-06-18` and `2025-11-25` only an object. A successful body that parses
+/// as strict JSON (no repeated keys) and that the revision admits is `structuredContent` plus one
+/// text block holding the body as the HTTP response carried it (a UTF-8 body unchanged; invalid
+/// UTF-8 bytes become U+FFFD); every other success body is that text alone, never re-serialized.
+/// A failure whose body is a JSON object is a structured tool error (the Problem Details object);
+/// any other failure body is a text error.
+async fn response_to_tool_result(
+    resp: axum::response::Response,
+    version: Option<&ProtocolVersion>,
+) -> CallToolResult {
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
-    let value: Option<Value> = serde_json::from_slice(&bytes).ok();
-    match (status.is_success(), value) {
-        (true, Some(v)) if v.is_object() => {
-            let mut result = CallToolResult::structured(v);
-            result.content = vec![ContentBlock::text(String::from_utf8_lossy(&bytes).into_owned())];
-            result
-        }
-        (true, _) => CallToolResult::success(vec![ContentBlock::text(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        )]),
-        (false, Some(v)) if v.is_object() => CallToolResult::structured_error(v),
-        (false, _) => CallToolResult::error(vec![ContentBlock::text(format!(
+    if status.is_success() {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        return match crate::strict_json::from_slice(&bytes) {
+            Ok(v) if v.is_object() || admits_any_structured(version) => {
+                let mut result = CallToolResult::structured(v);
+                result.content = vec![ContentBlock::text(text)];
+                result
+            }
+            _ => CallToolResult::success(vec![ContentBlock::text(text)]),
+        };
+    }
+    match serde_json::from_slice::<Value>(&bytes).ok() {
+        Some(v) if v.is_object() => CallToolResult::structured_error(v),
+        _ => CallToolResult::error(vec![ContentBlock::text(format!(
             "HTTP {status}: {}",
             String::from_utf8_lossy(&bytes)
         ))]),
     }
+}
+
+/// Whether the negotiated revision admits a non-object JSON value as `structuredContent`
+/// (SEP-2106, `2026-07-28` onward). An unknown version is treated as an older one.
+fn admits_any_structured(version: Option<&ProtocolVersion>) -> bool {
+    version.is_some_and(|v| *v >= ProtocolVersion::V_2026_07_28)
 }
 
 /// `{"type":"object","properties":{...},"required":[...],"additionalProperties":false}` —
@@ -452,6 +465,7 @@ impl RestactMcpServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let headers = extract_headers(&context.extensions);
+        let version = context.protocol_version();
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
@@ -463,14 +477,14 @@ impl RestactMcpServer {
         .await
         {
             Ok(p) => p,
-            Err(resp) => return Ok(response_to_tool_result(resp).await),
+            Err(resp) => return Ok(response_to_tool_result(resp, version.as_ref()).await),
         };
 
         // ADR-0109 D7: the remote MCP facet is refused under delegation, for
         // every tool, whatever the grant (the consumer's agents use the
         // `restact mcp` bridge over HTTP instead).
         if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
-            return Ok(response_to_tool_result(resp).await);
+            return Ok(response_to_tool_result(resp, version.as_ref()).await);
         }
 
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
@@ -497,10 +511,10 @@ impl RestactMcpServer {
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
-            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg).await,
+            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg, version.as_ref()).await,
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal).await),
+            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref()).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref()).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -514,6 +528,7 @@ impl RestactMcpServer {
         principal: Principal,
         headers: axum::http::HeaderMap,
         deleg: Option<crate::delegation::Delegation>,
+        version: Option<&ProtocolVersion>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -581,7 +596,7 @@ impl RestactMcpServer {
         } else {
             invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
         };
-        Ok(response_to_tool_result(resp).await)
+        Ok(response_to_tool_result(resp, version).await)
     }
 
     fn list_verbs(&self, principal: &Principal) -> CallToolResult {
@@ -597,7 +612,7 @@ impl RestactMcpServer {
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
-    async fn list_objects(&self, args: JsonObject, principal: &Principal) -> CallToolResult {
+    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>) -> CallToolResult {
         let prefix = args
             .get("prefix")
             .and_then(Value::as_str)
@@ -626,7 +641,7 @@ impl RestactMcpServer {
             None,
             (!head.is_empty()).then_some(head),
         );
-        let result = response_to_tool_result(resp).await;
+        let result = response_to_tool_result(resp, version).await;
         if tail.is_empty() {
             result
         } else {
@@ -634,7 +649,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -654,7 +669,7 @@ impl RestactMcpServer {
             false,
             crate::ancestry_guard::CreateOrigin::REQUEST,
         );
-        response_to_tool_result(resp).await
+        response_to_tool_result(resp, version).await
     }
 }
 
@@ -1064,8 +1079,36 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    /// A non-object JSON success is text, never `structuredContent` (it must be a JSON object in
-    /// every revision the facet accepts), and the text is the HTTP body unchanged.
+    /// A `2026-07-28` `tools/call`: the version rides the header and the per-request `_meta`.
+    async fn mcp_call_2026(state: &Arc<AppState>, route: &str) -> (StatusCode, Value) {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "invoke_verb", "arguments": {"route": route},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "invoke_verb")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        send(state, req).await
+    }
+
+    /// On the revisions that type `structuredContent` as an object (2025-06-18, 2025-11-25) a
+    /// non-object JSON success, or a body with repeated keys, is text only: the field is absent
+    /// and the text is the HTTP body unchanged.
     async fn assert_non_object_result_is_text(route: &'static str, body: &'static str) {
         let state = state_with_raw_body(route, body);
         let http = http_body(&state, route).await;
@@ -1078,11 +1121,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(resp["result"]["isError"], false, "{resp}");
-        let sc = &resp["result"]["structuredContent"];
-        assert!(
-            sc.is_null() || sc.is_object(),
-            "structuredContent must be absent or a JSON object, got {sc}: {resp}"
-        );
+        assert!(resp["result"].get("structuredContent").is_none(), "structuredContent must be absent: {resp}");
         let content = resp["result"]["content"].as_array().expect("content array");
         assert_eq!(content.len(), 1, "one text block: {resp}");
         assert_eq!(content[0]["type"], "text", "{resp}");
@@ -1105,6 +1144,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invoke_verb_null_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:nul", "null").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_repeated_key_object_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:dup", "{\"a\":1,\"a\":2}").await;
+    }
+
+    #[tokio::test]
     async fn invoke_verb_object_result_is_structured_exactly() {
         let state = state_with_raw_body("demo:obj", "{\"a\": [1, 2], \"b\": null}");
         let (status, resp) = mcp_call(
@@ -1116,6 +1165,44 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(resp["result"]["isError"], false, "{resp}");
         assert_eq!(resp["result"]["structuredContent"], json!({"a": [1, 2], "b": null}), "{resp}");
+        assert_eq!(resp["result"]["content"][0]["text"], "{\"a\": [1, 2], \"b\": null}", "{resp}");
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_2026_07_28_non_object_results_are_structured() {
+        for (route, body, want) in [
+            ("demo:arr", "[1,  2]", json!([1, 2])),
+            ("demo:str", "\"hi\"", json!("hi")),
+            ("demo:num", "42", json!(42)),
+            ("demo:nul", "null", Value::Null),
+        ] {
+            let state = state_with_raw_body(route, body);
+            let (status, resp) = mcp_call_2026(&state, route).await;
+            assert_eq!(status, StatusCode::OK, "{resp}");
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            assert_eq!(resp["result"]["structuredContent"], want, "{resp}");
+            assert_eq!(resp["result"]["content"][0]["text"], body, "{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_2026_07_28_repeated_key_object_is_text_only() {
+        let state = state_with_raw_body("demo:dup", "{\"a\":1,\"a\":2}");
+        let (_, resp) = mcp_call_2026(&state, "demo:dup").await;
+        assert!(resp["result"].get("structuredContent").is_none(), "{resp}");
+        assert_eq!(resp["result"]["content"][0]["text"], "{\"a\":1,\"a\":2}", "{resp}");
+    }
+
+    #[tokio::test]
+    async fn non_object_failure_body_is_a_text_error_on_an_older_revision() {
+        let resp = axum::response::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("[1]"))
+            .unwrap();
+        let r = serde_json::to_value(super::response_to_tool_result(resp, Some(&rmcp::model::ProtocolVersion::V_2025_11_25)).await).unwrap();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.get("structuredContent").is_none(), "{r}");
+        assert_eq!(r["content"][0]["text"], "HTTP 500 Internal Server Error: [1]", "{r}");
     }
 
     #[tokio::test]
