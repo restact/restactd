@@ -624,7 +624,7 @@ fn bad_if_match(route: &str) -> Response {
     )
 }
 
-/// restactd#1137: the `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
+/// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
 /// object read it fronts. The value is one of four fixed strings; the header is advisory only.
 fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
     if let Some(a) = advisory {
@@ -1480,7 +1480,12 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    // After the verb-key and anchor locks are released: the advisory reads several objects.
+    if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch {
+        let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
+        insert_accessor_advisory(&mut resp, adv);
+    }
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,
@@ -2040,12 +2045,7 @@ fn property_op_locked(
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
-                    let mut resp = no_content_with_etag(&json_facet_etag(&policy_json(&stored)));
-                    if state.accessor_dispatch {
-                        let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
-                        insert_accessor_advisory(&mut resp, adv);
-                    }
-                    resp
+                    no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)

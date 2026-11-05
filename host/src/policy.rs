@@ -654,6 +654,58 @@ impl ObjectPolicy {
     }
 }
 
+/// One normalized principal class for the accessor read-boundary comparison: what a matcher
+/// admits, independent of any concrete caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReadAtom {
+    Everyone,
+    Anon,
+    Sub(String),
+    Role(String),
+    Group(String),
+    Scope(String),
+    Claim(String, String),
+}
+
+/// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
+/// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
+/// against `attrs` to a named subject, or nothing.
+pub(crate) fn read_atoms(
+    subjects: &[Subject],
+    owner: &str,
+    attrs: Option<&crate::store::Attrs>,
+) -> Vec<ReadAtom> {
+    subjects
+        .iter()
+        .filter_map(|s| match s {
+            Subject::Public => Some(ReadAtom::Everyone),
+            Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
+            Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
+            Subject::Sub(v) => Some(ReadAtom::Sub(v.clone())),
+            Subject::Role(v) => Some(ReadAtom::Role(v.clone())),
+            Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
+            Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
+            Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
+            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
+                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
+                _ => None,
+            },
+            Subject::Readers(_) | Subject::Never => None,
+        })
+        .collect()
+}
+
+/// Whether the object-read side `r` admits a principal the execute side `e` does not. With
+/// `anonymous_only` (no authentication configured) the only principal is anonymous.
+pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> bool {
+    let e_all = e.contains(&ReadAtom::Everyone);
+    if anonymous_only {
+        let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
+        return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
+    }
+    !e_all && r.iter().any(|a| !e.contains(a))
+}
+
 #[cfg(test)]
 mod tests {
     /// The one predicate behind both the ordering gate and the row filter's scope clause.
@@ -1059,69 +1111,7 @@ mod tests {
     }
 }
 
-/// One normalized principal class for the accessor read-boundary comparison: what a matcher
-/// admits, independent of any concrete caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReadAtom {
-    Everyone,
-    Anon,
-    Sub(String),
-    Role(String),
-    Group(String),
-    Scope(String),
-    Claim(String, String),
-}
-
-/// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
-/// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
-/// against `attrs` to a named subject, or nothing.
-pub(crate) fn read_atoms(
-    subjects: &[Subject],
-    owner: &str,
-    attrs: Option<&crate::store::Attrs>,
-) -> Vec<ReadAtom> {
-    subjects
-        .iter()
-        .filter_map(|s| match s {
-            Subject::Public => Some(ReadAtom::Everyone),
-            Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
-            Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
-            Subject::Sub(v) => Some(ReadAtom::Sub(v.clone())),
-            Subject::Role(v) => Some(ReadAtom::Role(v.clone())),
-            Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
-            Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
-            Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
-            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
-                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
-                _ => None,
-            },
-            Subject::Readers(_) | Subject::Never => None,
-        })
-        .collect()
-}
-
-/// Whether the object-read side `r` admits a principal the execute side `e` does not. With
-/// `anonymous_only` (no authentication configured) the only principal is anonymous.
-pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> bool {
-    let e_all = e.contains(&ReadAtom::Everyone);
-    if anonymous_only {
-        let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
-        return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
-    }
-    !e_all && r.iter().any(|a| !e.contains(a))
-}
-
-/// Truth table for the accessor read-boundary comparison.
-///
-/// Contract the implementation must match (pure, no store access):
-///   `ReadAtom` -- derives `Debug, Clone, PartialEq, Eq`; variants `Everyone`, `Anon`,
-///   `Sub(String)`, `Role(String)`, `Group(String)`, `Scope(String)`, `Claim(String, String)`.
-///   `read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&Attrs>) -> Vec<ReadAtom>`
-///   normalizes a matcher list: `readers:` and `never` are dropped, `owner` is `Anon` when the
-///   owner is "anonymous" else `Sub(owner)`, `prop:n` is `Sub(attrs[n])` for a string other than
-///   "anonymous" and dropped otherwise.
-///   `read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> bool` is true when the
-///   object-read side `r` admits a principal the execute side `e` does not.
+/// Truth table for the accessor read-boundary comparison (`read_atoms`, `read_gap`).
 #[cfg(test)]
 mod read_gap_tests {
     use super::*;

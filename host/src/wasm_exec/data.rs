@@ -342,7 +342,7 @@ impl WasmtimeExecutor {
         self.ctx.object_own_policy_raw(object_path)
     }
 
-    /// The read-boundary advisory for a `get`/`list` accessor route (restactd#1137): the object read
+    /// The read-boundary advisory for a `get`/`list` accessor route: the object read
     /// it fronts (the object, or the baseline an instance gets) against the verb's `execute`. Every
     /// object consulted must be one `caller` manages, and an absent, refused or unreadable one looks
     /// the same, so the outcome reveals nothing the caller could not already read via `?meta=policy`.
@@ -359,6 +359,15 @@ impl WasmtimeExecutor {
             return None;
         }
         let verb = if name == "get" { AccessorVerb::Get } else { AccessorVerb::List };
+        // The warning discloses the verb's `execute`, so it goes only to a caller who may read the
+        // verb's policy (`GET .../policy`: read or manage), not to one who merely holds `write`.
+        let pol = self.verb_policy(route)?;
+        let resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
+        if !(pol.allows(crate::policy::Action::Read, caller, resolver)
+            || pol.allows(crate::policy::Action::Manage, caller, resolver))
+        {
+            return None;
+        }
         let segs: Vec<&str> = obj.split('/').filter(|s| !s.is_empty()).collect();
         let is_wild = |s: &str| s.starts_with('{') && s.ends_with('}');
         let wild = segs.iter().filter(|s| is_wild(s)).count();
@@ -392,7 +401,6 @@ impl WasmtimeExecutor {
             }
         };
 
-        let pol = self.verb_policy(route)?;
         let mut readers = 0usize;
         let mut e: Vec<ReadAtom> = Vec::new();
         for sub in &pol.execute {

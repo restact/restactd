@@ -511,7 +511,7 @@ pub(crate) trait Executor: Send + Sync {
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
-    /// The read-boundary advisory for a `get`/`list` accessor route (restactd#1137): `Some` when its
+    /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
     /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
     /// any fault or refused gate is `None`. `anonymous_only` is true on a host with no authentication.
@@ -672,7 +672,7 @@ pub enum AccessorTarget {
     Instance,
 }
 
-/// An accessor whose `execute` is narrower than the object read it fronts (restactd#1137).
+/// An accessor whose `execute` is narrower than the object read it fronts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessorAdvisory {
     pub verb: AccessorVerb,
