@@ -420,6 +420,62 @@ mod tests {
     use super::*;
     use crate::wasm_exec::VerbKind;
 
+    /// Every code `restact_status` names (read from its arms) plus the codes `invoke_error_response`
+    /// mints itself. Adding a reserved code means adding it here AND giving it a guest-raisable value.
+    const RESERVED_CODES: &[&str] = &[
+        "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
+        "not-declared", "forbidden", "forbidden-side-effect", "delegation-bound", "verb-unlinkable",
+        "unauthorized", "object-too-large", "unsupported-feature", "unsupported-consistency", "conflict",
+        "property-final", "ancestor-claim", "precondition-failed", "not-found", "verb-not-deployed",
+        "unavailable", "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
+        "egress-blocked-address", "secret-not-declared", "secret-not-bound", "secret-not-mount",
+        "secret-denied", "secret-too-short", "placeholder-in-caller-data", "egress-connector-invalid",
+        "connector-birth-ungoverned", "connector-typed-not-http", "egress-method-refused",
+        "splice-slot-conflict", "splice-body-not-json", "egress-busy", "egress-bounds-exceeded",
+        "egress-redirect-refused", "egress-upstream-error", "secret-unresolvable", "secret-not-utf8",
+        "egress-unavailable-in-worker", "mediated-egress-unavailable",
+        "typed-call-unavailable-under-isolation", "budget-unconfigured", "llm-provider-unsupported",
+        "connector-kind-mismatch", "llm-model-not-allowed", "llm-request-too-large", "llm-calls-exceeded",
+        "llm-upstream-error", "budget-ungoverned", "budget-exhausted", "script-runtime", "script-frame",
+        "trap", "store-error", "internal", "method-not-allowed", "invalid-input",
+    ];
+
+    /// The only reserved codes a verb may raise itself.
+    const GUEST_RAISABLE: &[&str] = &["invalid-input", "forbidden", "not-found", "conflict"];
+
+    #[test]
+    fn only_the_four_guest_raisable_codes_are_raisable_by_a_verb() {
+        for code in RESERVED_CODES {
+            assert_eq!(
+                guest_raisable(code),
+                GUEST_RAISABLE.contains(code),
+                "guest_raisable({code:?}) must be {}",
+                GUEST_RAISABLE.contains(code)
+            );
+        }
+    }
+
+    #[test]
+    fn every_code_in_the_status_table_has_a_guest_raisable_value() {
+        // Walks the arms of `restact_status` so a code added there without a column value fails here.
+        let src = include_str!("http_util.rs");
+        let start = src.find("fn restact_status(code: &str)").expect("restact_status");
+        let end = src[start..].find("_ => StatusCode::UNPROCESSABLE_ENTITY").expect("fallback arm") + start;
+        let mut seen = Vec::new();
+        for line in src[start..end].lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let code_part = line.split("//").next().unwrap_or("");
+            for (i, tok) in code_part.split('"').enumerate() {
+                if i % 2 == 1 {
+                    seen.push(tok.to_string());
+                }
+            }
+        }
+        assert!(seen.len() > 40, "the walk found only {} codes", seen.len());
+        for code in &seen {
+            assert!(RESERVED_CODES.contains(&code.as_str()), "{code:?} is in the status table but not in RESERVED_CODES: give it a guest_raisable value");
+        }
+    }
+
     #[test]
     fn strict_csp_is_pinned_exactly_with_frame_ancestors_self() {
         assert_eq!(
