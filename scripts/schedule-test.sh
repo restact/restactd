@@ -546,7 +546,7 @@ outcome_check() {
   code "[$p] delete the failing schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
 
   # The subscription twin: a write to the topic object delivers onChange to the throwing target.
-  code "[$p] create the topic object" 204 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/outctopic/1"
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/outctopic/1"
   SUB="$(curl -gs -X POST -H "$JA" -d '{"topic":"outctopic/1","target":"outc:boom","event":"onChange"}' "$B/v1/subscriptions")"
   SIDV="$(jfield "$SUB" "v['id']")"
   [ -n "$SIDV" ] || { bad "[$p] subscription registration failed: $SUB"; return; }

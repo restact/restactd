@@ -752,7 +752,7 @@ async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
 /// The in-process root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
 #[test]
 fn the_in_process_root_quota_gate_marks_its_refusal_pre_run() {
-    let mut fx = Fx::over(Arc::new(MemStore::new()), Some(0));
+    let fx = Fx::over(Arc::new(MemStore::new()), Some(0));
     fx.wasm_target("outc/gate:act", true);
     let err = crate::executors::Executor::invoke(
         &*fx.exec,
