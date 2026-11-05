@@ -12,7 +12,7 @@ Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a replay never cros
 
 ## Context
 
-§"Delivering events to clients (SSE)" ({{event-sse}}) says, in full, on the subject of replay:
+Events draft §"Delivering events to clients (SSE)" ({{event-sse}}) says, in full, on the subject of replay:
 
 > Each of the topic's OWN events carries a monotonic id; a client MAY request **replay** of the
 > topic's own retained events it missed by sending `Last-Event-ID` (or an equivalent query

@@ -923,12 +923,8 @@ filled: delete and recreate the slot as the anchor owner"
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidInput {
-                    // `Remote` carries an explicit status; `Refused` would map `invalid-input` to 422.
-                    return InvokeError::Remote {
-                        status: 400,
-                        code: "invalid-input".into(),
-                        detail: "the secrets backend refuses this slot path".into(),
-                    };
+                    // `BadRequest` is the data plane's 400; `Refused` would map `invalid-input` to 422.
+                    return InvokeError::BadRequest("the secrets backend refuses this slot path".into());
                 }
                 InvokeError::Unavailable(format!(
                     "secrets backend unreachable for '{object_path}': {e}"
@@ -1971,22 +1967,17 @@ impl ExecCtx {
         Ok(was_created)
     }
 
-    /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
-    /// the bytes go to the content-addressed blob store (dedup'd), and the object's
-    /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
-    /// object size cap and whole-map rewrite apply only to the tiny reference, not the
-    /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
-    /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
-    /// whether the object was newly created.
-    pub(crate) fn object_put_blob(
+    /// The stateless refusals every binary write meets before any store access, shared by the
+    /// data-plane PUT, the embedding API and the verbs' `set-bytes` / `set-bytes-at` (#227): an
+    /// unaddressable path, a secrets-mount path, a control character in the type, a type that is
+    /// not one media type, and a value over `RESTACT_MAX_BLOB_BYTES`. Returns the type to store
+    /// (the empty type is `application/octet-stream`).
+    pub(crate) fn check_blob_input(
         &self,
         path: &str,
-        principal: &Principal,
         content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-        origin: CreateOrigin,
-    ) -> std::result::Result<bool, InvokeError> {
+        len: usize,
+    ) -> std::result::Result<String, InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -1994,11 +1985,7 @@ impl ExecCtx {
         }
         // ADR-0087 R1: a binary value is never stored on a secrets-mount path, by any caller.
         if self.is_secret_mount_path(path) {
-            return Err(InvokeError::Remote {
-                status: 400,
-                code: "invalid-input".into(),
-                detail: "a binary (non-JSON) PUT is refused on a secrets mount path".into(),
-            });
+            return Err(InvokeError::BadRequest("a binary (non-JSON) PUT is refused on a secrets mount path".into()));
         }
         // ADR-0126 D3: the runners read a content type that starts with the host-error tag
         // as a refusal, so stored data must never be able to carry a control character.
@@ -2018,19 +2005,136 @@ impl ExecCtx {
             });
         }
         let cap = max_blob_bytes();
-        if bytes.len() > cap {
-            return Err(InvokeError::TooLarge(format!(
-                "blob is {} bytes; limit is {cap}",
-                bytes.len()
-            )));
+        if len > cap {
+            return Err(InvokeError::TooLarge(format!("blob is {len} bytes; limit is {cap}")));
         }
-        let caller = principal.label().to_string();
-        let sha = crate::store::sha256_hex(&bytes);
-        let ct = if content_type.is_empty() {
+        Ok(if content_type.is_empty() {
             "application/octet-stream".to_string()
         } else {
             content_type.to_string()
-        };
+        })
+    }
+
+    /// The content-type rule of a VERB's binary write (#227): [`Self::check_blob_input`]'s, and
+    /// no JSON-family type. The data plane can never store one (a JSON `Content-Type` routes to
+    /// the property merge), so a verb-written `application/json` blob would be an object a client
+    /// could no longer overwrite by PUT.
+    pub(crate) fn check_verb_blob_type(content_type: &str) -> std::result::Result<(), InvokeError> {
+        if crate::http_util::is_json_media_type(content_type) {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "a JSON content type is a property write, not a binary value".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The object-level decision of a binary write, made against `current` (the object as
+    /// stored, or the invocation's snapshot of it): the governed-creation gate, the effective
+    /// write policy with first-writer-owns (a caller who may not read the object is answered as
+    /// at a free path), the request's preconditions, and the connector birth rule. The ancestor
+    /// and object-count admission is the caller's, as it is cached per buffer. One core for the
+    /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
+    /// the invocation holds in a buffer; `pending` is the creations it has staged that the
+    /// owner's count has not seen.
+    pub(crate) fn blob_write_gate(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        pre: Option<&crate::Preconditions>,
+        buffered: bool,
+        pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        let caller = principal.label();
+        // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
+        // ADR-0085): a first write under a marked anchor needs the anchor's
+        // `write` policy. A binary write can never carry `$policy` (it has no
+        // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
+        // branch is structurally unavailable here. No-op when governed-tree-
+        // admitted / gate off / already owned.
+        self.check_creation_gate(path, current, principal, false)?;
+        // Object-level write gate on the EFFECTIVE policy (own, inherited, or
+        // default) for an already-owned object; an unowned object's first
+        // writer owns it (the creation gate above governs the tree case).
+        // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
+        if current.str_of("$owner").is_some() {
+            let policy_span = crate::telemetry::facade::policy_span();
+            let _policy_entered = policy_span.enter();
+            let effective = self.effective_object_policy(path, current);
+            if buffered {
+                effective.require_resolved()?;
+            }
+            let allowed = effective.allows_write(principal);
+            // A caller who may not READ the object is answered as at a free
+            // path; a reader who may not write gets the 403.
+            let unreadable = !allowed && !effective.allows_read(principal);
+            drop(effective);
+            if allowed {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(
+                    &policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
+                if unreadable {
+                    // As the same binary PUT is at a path with nothing stored.
+                    let http_pre = |empty: &crate::store::Attrs| match pre {
+                        Some(p) => self.check_http_preconditions(path, principal, empty, p),
+                        None => Ok(()),
+                    };
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending));
+                }
+                return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
+            }
+        }
+        // `If-Match` / `If-None-Match` against the blob ETag, after the two
+        // authorization gates above (RFC 9110 13.2.1).
+        if let Some(pre) = pre {
+            self.check_http_preconditions(path, principal, current, pre)?;
+        }
+        // ADR-0094 amendment item 6, the binary half: a blob write carries no
+        // `$policy` at all, so an object born under the declared connector
+        // prefix this way can never be born governed and is refused. After
+        // the two gates above, for the same reasons as the JSON path.
+        self.connector_birth_check(path, current.is_empty())
+    }
+
+    /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
+    /// the bytes go to the content-addressed blob store (dedup'd), and the object's
+    /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
+    /// object size cap and whole-map rewrite apply only to the tiny reference, not the
+    /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
+    /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
+    /// whether the object was newly created.
+    pub(crate) fn object_put_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0)
+    }
+
+    /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
+    /// count has not seen (a verb frame's `set-bytes-at`, #227).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn object_put_blob_pending(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+        pending: u64,
+    ) -> std::result::Result<bool, InvokeError> {
+        let ct = self.check_blob_input(path, content_type, bytes.len())?;
+        let caller = principal.label().to_string();
+        let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
         let actor = crate::delegation::request_actor();
         self.coordinator.with_locks(&[path], &mut || {
@@ -2040,89 +2144,16 @@ impl ExecCtx {
                 .map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
-            // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
-            // ADR-0085): a first write under a marked anchor needs the anchor's
-            // `write` policy. A binary PUT can never carry `$policy` (it has no
-            // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
-            // branch is structurally unavailable here — an ungoverned-path blob
-            // create refuses under the gate, exactly like any other ungoverned
-            // create with no `$policy` in its write. No-op when governed-tree-
-            // admitted / gate off / already owned.
-            self.check_creation_gate(path, &attrs, principal, false)?;
-            // Object-level write gate on the EFFECTIVE policy (own, inherited, or
-            // default) for an already-owned object; an unowned object's first
-            // writer owns it (the creation gate above governs the tree case).
-            // ADR-0100 D4: `restact.policy` — the BLOB
-            // PUT's object-level write decision, mirroring
-            // `check_object_write`'s span for the JSON path (previously only
-            // the JSON write gate and the delete gate minted one; the binary
-            // path minted none).
-            let mut unreadable = false;
-            let blob_write_allowed = if owner_existing.is_some() {
-                let policy_span = crate::telemetry::facade::policy_span();
-                let _policy_entered = policy_span.enter();
-                let effective = self.effective_object_policy(path, &attrs);
-                let allowed = effective.allows_write(principal);
-                // A caller who may not READ the object is answered as at a free
-                // path; a reader who may not write gets the 403.
-                unreadable = !allowed && !effective.allows_read(principal);
-                drop(effective);
-                if allowed {
-                    crate::telemetry::facade::record_policy_allow(&policy_span);
-                } else {
-                    crate::telemetry::facade::record_policy_deny(
-                        &policy_span,
-                        crate::telemetry::facade::PolicyDenyReason::Policy,
-                    );
-                }
-                allowed
-            } else {
-                true
-            };
-            if !blob_write_allowed {
-                if unreadable {
-                    // As the same binary PUT is at a path with nothing stored.
-                    let http_pre = |empty: &crate::store::Attrs| match &pre {
-                        Some(p) => self.check_http_preconditions(path, principal, empty, p),
-                        None => Ok(()),
-                    };
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), false, 0));
-                }
-                return Err(InvokeError::Forbidden(format!(
-                    "'{caller}' may not write '{path}'"
-                )));
-            }
-            // `If-Match` / `If-None-Match` against the blob ETag, after the two
-            // authorization gates above (RFC 9110 13.2.1).
-            if let Some(pre) = &pre {
-                self.check_http_preconditions(path, principal, &attrs, pre)?;
-            }
-            // ADR-0094 amendment item 6, the binary half: a blob PUT carries no
-            // `$policy` at all, so an object born under the declared connector
-            // prefix this way can never be born governed and is refused. After
-            // the two gates above, for the same reasons as the JSON path.
-            if let Some(e) = crate::egress::connector_birth_refusal(
-                self.egress_connector_prefix.as_deref(),
-                path,
-                created,
-                None,
-            ) {
-                return Err(InvokeError::Refused {
-                    code: e.code.to_string(),
-                    detail: e.detail,
-                });
-            }
+            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending)?;
             // The ancestor-creation guard, before the blob lands.
-            self.admit_creation(path, principal, created, origin, "blob write")?;
+            self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store
                 .put_blob(&sha, &bytes)
                 .map_err(|e| store_fault(path, "write", &e))?;
-            attrs.insert("$blob".to_string(), serde_json::Value::from(sha.clone()));
-            attrs.insert("$blob-type".to_string(), serde_json::Value::from(ct.clone()));
-            attrs.insert("$blob-size".to_string(), serde_json::Value::from(bytes.len().to_string()));
+            insert_blob_ref(&mut attrs, &sha, &ct, bytes.len());
             if let Some(owner) = owner {
                 attrs.entry("$owner".to_string()).or_insert(owner.into());
             }
@@ -2188,15 +2219,44 @@ impl ExecCtx {
         // blob here?" depends on `path` even when today's answer is no.
         observe_read(path);
         let attrs = self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)))?;
+        self.object_get_blob_capped_in(path, principal, &attrs, cap)
+    }
+
+    /// [`Self::object_get_blob_capped_in`] for a read of `path` through an invocation's buffered
+    /// view of it (read-your-writes, #227); the read is recorded as the store read is.
+    pub(crate) fn object_get_blob_overlay(
+        &self,
+        path: &str,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+        cap: usize,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
+        if !is_addressable_object_path(path) {
+            return Ok(None);
+        }
+        observe_read(path);
+        self.object_get_blob_capped_in(path, principal, attrs, cap)
+    }
+
+    /// [`Self::object_get_blob_capped`] over `attrs` the caller already holds: the stored attrs,
+    /// or an invocation's buffered view of them (read-your-writes, #227). Everything after the
+    /// load is the same gate and the same cap.
+    pub(crate) fn object_get_blob_capped_in(
+        &self,
+        path: &str,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+        cap: usize,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
         if attrs.is_empty() {
             return Ok(None);
         }
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
-        if !self.object_read_allowed(path, &attrs, principal) {
+        if !self.object_read_allowed(path, attrs, principal) {
             // A denial caused by an unresolvable governing policy is a store fault, as on the
             // data plane (`object_get_repr`, restact#205); a resolved denial is no value.
-            if matches!(self.effective_object_policy(path, &attrs).source, PolicySource::Unresolvable) {
+            if matches!(self.effective_object_policy(path, attrs).source, PolicySource::Unresolvable) {
                 return Err(BlobReadError::Fault(InvokeError::Unavailable(
                     "the governing policy could not be resolved".to_string(),
                 )));
@@ -3981,6 +4041,12 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
         e.to_string(),
     ));
+    store_fault_answer(op, e)
+}
+
+/// The caller-facing half of [`store_fault`]: the fixed `503` message, with no log record. A commit
+/// that logs its own record (restact#947) uses this.
+pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     let what = if op == "read" { "read" } else { "written" };
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
@@ -4246,8 +4312,22 @@ pub(crate) fn check_object_write(
     Ok(())
 }
 
-/// The per-object size caps, applied to the candidate post-merge map (shared by
-/// `write_object_props` and the atomic-invocation buffered/commit paths).
+/// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
+/// that writes them, and the host derives them from the bytes (#227).
+pub(crate) const BLOB_REF_KEYS: [&str; 3] = ["$blob", "$blob-type", "$blob-size"];
+
+/// Is `name` one of the binary reference's members?
+pub(crate) fn is_blob_ref_key(name: &str) -> bool {
+    BLOB_REF_KEYS.contains(&name)
+}
+
+/// Set the binary reference of `attrs` to `sha` / `ct` / `len`, leaving every other member alone.
+pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &str, len: usize) {
+    attrs.insert("$blob".to_string(), serde_json::Value::from(sha.to_string()));
+    attrs.insert("$blob-type".to_string(), serde_json::Value::from(ct.to_string()));
+    attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
+}
+
 /// The per-blob size ceiling for binary object values (ADR-0053),
 /// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
 /// live in the content-addressed blob store, so this is independent of the per-object
@@ -4260,7 +4340,9 @@ fn max_blob_bytes() -> usize {
         .unwrap_or(8 * 1024 * 1024)
 }
 
-/// The object-size caps (keys and bytes) over the attribute map about to be stored.
+/// The object-size caps (keys and bytes) over the attribute map about to be stored: the
+/// candidate post-merge map, shared by `write_object_props` and the atomic-invocation
+/// buffered/commit paths.
 /// The host-owned provenance record (ADR-0109 D10) is excluded from BOTH counts: it is
 /// stamped after this check at every write site, so counting it here would let one write
 /// store an object whose NEXT write is refused (the stored map would already exceed the

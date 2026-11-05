@@ -31,8 +31,8 @@ mutation, and fixes only the three event *names* (`onCreate`, `onChange`, `onDel
 shape is specified**. The `{event, object, subject}` payload is real host behavior that no client
 may rely on until it is normative. The fix is not a new event vocabulary: it is making the
 already-targeted lifecycle events reachable from the one subscription a page holds, plus telling
-the client what each view read. The normative wire contract now lives in the draft (§"The read set
-of an invocation" and §Delivering events to clients); this record keeps the decisions and the why.
+the client what each view read. The normative wire contract now lives in the Events draft (§"The read set
+of an invocation" and §Delivering events to clients (SSE)); this record keeps the decisions and the why.
 
 ## Decision
 
@@ -189,5 +189,15 @@ does not consume them.
   [ADR-0059](0059-ui-catalog-v0.3-subscribe.md) — `page.subscribe` and the anchor-topic pattern;
   [ADR-0044](0044-runs-as-owner.md); [ADR-0062](0062-prefix-inherited-object-policy.md);
   [ADR-0071](0071-verb-object-query.md); ADR-0110 (Residual 1).
-- `spec/draft-byrd-restact-protocol-00.md` §Publishing events, §Delivering events to clients and
+- Events draft §Publishing events, §Delivering events to clients (SSE) and
   §"The read set of an invocation".
+
+## Amendment (2026-11-05, stackumi/restact#64): where the read-set requirement lives
+
+The spec split moved the read-set requirements to the events draft, whose "The read set of an
+invocation" defines `Restact-Read-Set` and `Restact-Read-Set-Coarse` for a server that advertises
+`targeted-invalidation`. The core draft's "Extension specifications" section keeps the two names
+reserved and says a server MUST NOT emit either unless it advertises that token, which binds even a
+server that implements the feature without advertising it. The reference host emitted the headers with
+eventing off, when it withholds the token; restactd#1100 gates the emission on the same predicate as
+the advertisement.
