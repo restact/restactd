@@ -9617,7 +9617,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 13] = [
+    let probes: [(&str, &str); 15] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
@@ -9666,9 +9666,10 @@ async fn wasm_proposal_surface_is_pinned() {
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
         ),
-        // These four are off only because wasmtime's defaults leave them off (ADR-0082), not
-        // because lifecycle.rs pins them. A shared global is the shared-everything-threads
-        // surface; it must not be accepted by a future default flip or dependency bump.
+        // Three of these four are off only because wasmtime's defaults leave them off, not
+        // because lifecycle.rs pins them (ADR-0082); cm-async-stackful is the exception, see
+        // below. A shared global is the shared-everything-threads surface; it must not be
+        // accepted by a future default flip or dependency bump.
         (
             "shared-everything-threads",
             "(core module (global (shared i32) (i32.const 0)))",
@@ -9682,7 +9683,24 @@ async fn wasm_proposal_surface_is_pinned() {
                (alias core export $ti "t" (core table $tbl))
                (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
         ),
-        // Component-model async-stackful: an async lift with no callback (a stackful export).
+        // Component-model threading, a builtin with no prerequisites.
+        (
+            "cm-threading-index",
+            "(core func (canon thread.index))",
+        ),
+        // The component-model-async pin: an async lift with a callback, which only that
+        // feature gates.
+        (
+            "cm-async",
+            r#"(core module $s (func (export "f") (result i32) i32.const 0)
+                              (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "cbk") (type $at) (canon lift (core func $si "f") async (callback (core func $si "cb"))))"#,
+        ),
+        // Async-stackful: an async lift with no callback. The component-model-async pin
+        // refuses it first, since an `async` function type needs that feature, and no fixture
+        // can reach the stackful gate without it. It guards the case where both flip.
         (
             "cm-async-stackful",
             r#"(core module $s (func (export "f")))
