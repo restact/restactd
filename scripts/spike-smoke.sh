@@ -282,6 +282,16 @@ check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' 
 # `?input=` carries it; a present body still wins (a non-browser GET-with-body).
 check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
 check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+# Hook names (#1092): `on` + an ASCII uppercase letter names a hook, and a verb under such a name is
+# accepted only as an ACTION (`onCreate`/`onChange`/`onDelete` are the defined hooks; `onFoo` is a hook
+# name this server defines no behaviour for). `on`, `online`, `onboardUser` are ordinary names.
+check_code "hook name onFoo as a function -> 400"      400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_body "onFoo function refusal says action"        "action" -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_code "hook name onCreate as a function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onCreate&kind=function&$WALL"
+check_code "hook name onFoo as an action -> 201"       201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk1092:onFoo&kind=action&$WALL"
+check_code "online as a function -> 201"               201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:online&kind=function&$WALL"
+check_code "onboardUser as a function -> 201"          201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onboardUser&kind=function&$WALL"
+check_code "on as a function -> 201"                   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:on&kind=function&$WALL"
 # Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
 check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function&$WALL"
 check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/v1/docs/42:wc"
@@ -341,6 +351,10 @@ LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
 check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}:v&$WALL"
 check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}x:v&$WALL"
 check_code "DELETE :code on the 1024-byte verb -> 204 (a stored verb is removable; DELETE is not length-checked)" 204 -X DELETE "$B/v1/${LONG_OBJ}:v/code"
+CALLS257=$(for i in $(seq 1 257); do printf 'c%s:v,' "$i"; done)
+check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:calls&$WALL&calls=${CALLS257%,}"
+PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
+check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:prod&$WALL&produces=$PROD257"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
@@ -445,6 +459,20 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  # Hook names on the JS source path (#1092): an `on[A-Z]...` name is a hook name, an action only.
+  check_code "js onFoo as a function -> 400" 400 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:onFoo&kind=function&lang=text/javascript&$WALL"
+  check_code "js onFoo as an action -> 201"  201 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:onFoo&kind=action&lang=text/javascript&$WALL"
+  check_code "js online as a function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:online&kind=function&lang=text/javascript&$WALL"
+  # Restact-Read-Set only where `targeted-invalidation` is advertised (#1092). The ui+json view reads a
+  # seeded object, so the header is real here; the same assertion holds on a host that withdraws the token.
+  check_code "seed rs1092/data"        201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  check_code "deploy rs1092:view (ui+json, reads rs1092/data)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }' "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+  RS_HDRS="$(curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$RS_HDRS" in *"content-type: application/vnd.restact.ui+json"*) ok "rs1092:view answers ui+json (the probe ran)" ;; *) bad "rs1092:view did not answer ui+json: $RS_HDRS" ;; esac
+  if curl -gs "$B/.well-known/restact" | grep -q '"targeted-invalidation"'; then RS_ADV=1; else RS_ADV=0; fi
+  case "$RS_HDRS" in *"restact-read-set"*) RS_HAS=1 ;; *) RS_HAS=0 ;; esac
+  if [ "$RS_ADV" = "$RS_HAS" ]; then ok "Restact-Read-Set emitted iff targeted-invalidation is advertised (advertised=$RS_ADV)"; else bad "Restact-Read-Set emitted=$RS_HAS but targeted-invalidation advertised=$RS_ADV (#1092)"; fi
+  [ "$RS_ADV" = 1 ] && case "$RS_HDRS" in *"restact-read-set: rs1092/data"*) ok "the exact read-set names the object read" ;; *) bad "advertised, but no exact Restact-Read-Set for rs1092/data: $RS_HDRS" ;; esac
   # Typed property values (ADR-0136, #816). Also the D8 redeploy cell: a JS verb deployed on THIS host
   # runs on the current runner. obj.set(k, 5) stores a typed number (it threw before), obj.get returns the number.
   check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
