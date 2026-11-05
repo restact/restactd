@@ -1302,6 +1302,46 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
     }
 }
 
+/// #722 §6: a read that loses its race on every attempt gives up after three re-resolves and answers 503,
+/// not a 500 and not a fourth try.
+#[tokio::test]
+async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
+    let Some(wasm) = have_probe() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(&wasm, b.store.clone(), Opts::default()).await;
+        let path = fx.p("e6-bound");
+        let t = uniq("e6b");
+        let vals: Vec<String> = (0..5).map(|i| format!("v{i}-{t}")).collect();
+        assert_eq!(fx.put_bin(&fx.alice, &path, "text/plain", vals[0].as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
+        // Each blob read first overwrites the object with the next value, which reclaims the one being read,
+        // and arms the same overwrite for the value it just wrote.
+        fn arm(store: Arc<CountingStore>, base: Arc<dyn Store>, path: String, vals: Vec<String>, i: usize, reads: Arc<std::sync::atomic::AtomicUsize>) {
+            if i + 1 >= vals.len() {
+                return;
+            }
+            let (s2, b2, p2, v2, r2) = (store.clone(), base.clone(), path.clone(), vals.clone(), reads.clone());
+            store.before_get_blob(&sha256(vals[i].as_bytes()), move || {
+                r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = v2[i + 1].clone();
+                let pin = crate::store::BlobPin { scope: "e6b".into(), tree: uniq("e6bt") };
+                b2.put_data_blob(&sha256(next.as_bytes()), next.as_bytes(), &pin).expect("put the next blob");
+                let mut a = b2.get_attrs(&p2).expect("attrs");
+                a.insert("$blob".into(), json!(sha256(next.as_bytes())));
+                a.insert("$blob-size".into(), json!(next.len()));
+                b2.put_attrs(&p2, &a).expect("commit the overwrite");
+                b2.release_blob_pins(&pin.scope, Some(&pin.tree)).expect("release the writer's pin");
+                arm(s2, b2, p2, v2, i + 1, r2);
+            });
+        }
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        arm(fx.store.clone(), b.store.clone(), path.clone(), vals.clone(), 0, reads.clone());
+        let r = fx.get("alice", &path).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] three lost races answer 503: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "[{n}] exactly three attempts");
+    }
+}
+
 /// #722 OQ-2: a binary PUT whose bytes were reclaimed before its row committed answers 503, writes no
 /// reference and leaves no blob. The same for `set-bytes` at its commit, at both consistency levels.
 #[tokio::test]

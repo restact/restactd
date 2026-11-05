@@ -2235,8 +2235,23 @@ impl ExecCtx {
         // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
         // blob here?" depends on `path` even when today's answer is no.
         observe_read(path);
-        let attrs = self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)))?;
-        self.object_get_blob_capped_in(path, principal, &attrs, cap)
+        let load = || self.store.get_attrs(path).map_err(|e| BlobReadError::Fault(store_fault(path, "read", &e)));
+        let mut attrs = load()?;
+        // #722 §6: a miss is a dangling reference only when the attributes still name the same blob.
+        // Otherwise an overwrite and a reclaim ran between the attribute read and the blob read, so the
+        // read starts over on the fresh attributes, gate included. A bounded retry, then 503.
+        for _ in 0..BLOB_READ_ATTEMPTS {
+            let sha = match self.object_get_blob_step(path, principal, &attrs, cap)? {
+                BlobStep::Done(v) => return Ok(v),
+                BlobStep::Missing(sha) => sha,
+            };
+            let fresh = load()?;
+            if fresh.str_of("$blob") == Some(sha.as_str()) {
+                return Err(BlobReadError::Fault(blob_integrity_fault(path, &sha, None)));
+            }
+            attrs = fresh;
+        }
+        Err(BlobReadError::Fault(InvokeError::Unavailable("the object changed while it was being read; retry".to_string())))
     }
 
     /// [`Self::object_get_blob_capped_in`] for a read of `path` through an invocation's buffered
@@ -2265,8 +2280,25 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         cap: usize,
     ) -> std::result::Result<Option<(String, Vec<u8>)>, BlobReadError> {
+        // Caller-held attrs (an invocation's own staged view) are pinned by its tree, so a miss here is
+        // never a reclaim race and is not re-resolved.
+        match self.object_get_blob_step(path, principal, attrs, cap)? {
+            BlobStep::Done(v) => Ok(v),
+            BlobStep::Missing(sha) => Err(BlobReadError::Fault(blob_integrity_fault(path, &sha, None))),
+        }
+    }
+
+    /// One read over `attrs`: the gate, the cap, then the blob. `Missing` is the store holding no bytes
+    /// for the `$blob` named, left to the caller to classify (race or damage).
+    fn object_get_blob_step(
+        &self,
+        path: &str,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+        cap: usize,
+    ) -> std::result::Result<BlobStep, BlobReadError> {
         if attrs.is_empty() {
-            return Ok(None);
+            return Ok(BlobStep::Done(None));
         }
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
@@ -2278,13 +2310,13 @@ impl ExecCtx {
                     "the governing policy could not be resolved".to_string(),
                 )));
             }
-            return Ok(None);
+            return Ok(BlobStep::Done(None));
         }
         // A secrets-mount slot never serves binary content, whatever it stored before the mount.
         if self.is_secret_mount_path(path) {
-            return Ok(None);
+            return Ok(BlobStep::Done(None));
         }
-        let Some(sha) = attrs.str_of("$blob") else { return Ok(None) };
+        let Some(sha) = attrs.str_of("$blob") else { return Ok(BlobStep::Done(None)) };
         let ct = attrs
             .str_of("$blob-type")
             .map(String::from)
@@ -2296,7 +2328,7 @@ impl ExecCtx {
         }
         let bytes = match self.store.get_blob(sha) {
             Ok(Some(b)) => b,
-            Ok(None) => return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, None))),
+            Ok(None) => return Ok(BlobStep::Missing(sha.to_string())),
             Err(e) if crate::store::is_blob_integrity_fault(&e) => {
                 return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))))
             }
@@ -2305,7 +2337,7 @@ impl ExecCtx {
         if bytes.len() > cap {
             return Err(BlobReadError::OverCap);
         }
-        Ok(Some((ct, bytes)))
+        Ok(BlobStep::Done(Some((ct, bytes))))
     }
 
     /// ADR-0109 D10: the provenance record of an object, or `None` when it is absent or
@@ -2352,7 +2384,7 @@ impl ExecCtx {
         // below mints its `restact.policy` span, keeping `restact.policy` a
         // direct child of `restact.auth` (D4's tree), not nested under
         // `restact.store.op`.
-        let attrs = {
+        let mut attrs = {
             let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
             let _entered = span.enter();
             let op_start = std::time::Instant::now();
@@ -2371,60 +2403,77 @@ impl ExecCtx {
                 }
             }
         };
-        if attrs.is_empty() {
-            return ObjectRepr::Absent;
-        }
-        // restact#205: a denial caused by an unresolvable governing policy (store
-        // fault on an ancestor, malformed record) is a server fault, not "absent".
-        // Evaluated only on the denial path, so the happy path walks once.
-        let denied = |attrs: &crate::store::Attrs| {
-            if matches!(
-                self.effective_object_policy(path, attrs).source,
-                PolicySource::Unresolvable
-            ) {
-                ObjectRepr::Fault
-            } else {
-                ObjectRepr::Absent
-            }
-        };
-        // A mount slot answers as one with no blob: the JSON branch below.
-        if attrs.contains_key("$blob") && !self.is_secret_mount_path(path) {
-            // Binary: the object-level read gate, exactly as `object_get_blob`
-            // (own `$policy.read`, else a governing anchor's, else default).
-            if !self.object_read_allowed(path, &attrs, principal) {
-                return denied(&attrs);
-            }
-            let Some(sha) = attrs.str_of("$blob") else {
+        for _ in 0..BLOB_READ_ATTEMPTS {
+            if attrs.is_empty() {
                 return ObjectRepr::Absent;
-            };
-            let content_type = attrs
-                .str_of("$blob-type")
-                .map(String::from)
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            match self.store.get_blob(sha) {
-                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
-                // Past the read gate the object exists and the caller may read it, so a ref the
-                // store cannot serve is a fault, never "absent" (restact#999).
-                Ok(None) => {
-                    let _ = blob_integrity_fault(path, sha, None);
-                    ObjectRepr::Integrity
-                }
-                Err(e) if crate::store::is_blob_integrity_fault(&e) => {
-                    let _ = blob_integrity_fault(path, sha, Some(&e));
-                    ObjectRepr::Integrity
-                }
-                Err(e) => {
-                    let _ = store_fault(path, "read", &e);
+            }
+            // restact#205: a denial caused by an unresolvable governing policy (store
+            // fault on an ancestor, malformed record) is a server fault, not "absent".
+            // Evaluated only on the denial path, so the happy path walks once.
+            let denied = |attrs: &crate::store::Attrs| {
+                if matches!(
+                    self.effective_object_policy(path, attrs).source,
+                    PolicySource::Unresolvable
+                ) {
                     ObjectRepr::Fault
+                } else {
+                    ObjectRepr::Absent
                 }
-            }
-        } else {
-            // JSON: the per-property ACL filter on the attrs we already loaded.
-            match self.read_object_from_attrs(path, &attrs, principal) {
-                Some(readable) => ObjectRepr::Json(readable),
-                None => denied(&attrs),
-            }
+            };
+            // A mount slot answers as one with no blob: the JSON branch below.
+            return if attrs.contains_key("$blob") && !self.is_secret_mount_path(path) {
+                // Binary: the object-level read gate, exactly as `object_get_blob`
+                // (own `$policy.read`, else a governing anchor's, else default).
+                if !self.object_read_allowed(path, &attrs, principal) {
+                    return denied(&attrs);
+                }
+                let Some(sha) = attrs.str_of("$blob") else {
+                    return ObjectRepr::Absent;
+                };
+                let content_type = attrs
+                    .str_of("$blob-type")
+                    .map(String::from)
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                match self.store.get_blob(sha) {
+                    Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
+                    // A miss with changed attributes is an overwrite and a reclaim that ran after the
+                    // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
+                    // (#722 §6). Unchanged attributes are a ref the store cannot serve: a fault, never
+                    // "absent" (restact#999).
+                    Ok(None) => {
+                        let fresh = match self.store.get_attrs(path) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                let _ = store_fault(path, "read", &e);
+                                return ObjectRepr::Fault;
+                            }
+                        };
+                        if fresh.str_of("$blob") == Some(sha) {
+                            let _ = blob_integrity_fault(path, sha, None);
+                            return ObjectRepr::Integrity;
+                        }
+                        attrs = fresh;
+                        continue;
+                    }
+                    Err(e) if crate::store::is_blob_integrity_fault(&e) => {
+                        let _ = blob_integrity_fault(path, sha, Some(&e));
+                        ObjectRepr::Integrity
+                    }
+                    Err(e) => {
+                        let _ = store_fault(path, "read", &e);
+                        ObjectRepr::Fault
+                    }
+                }
+            } else {
+                // JSON: the per-property ACL filter on the attrs we already loaded.
+                match self.read_object_from_attrs(path, &attrs, principal) {
+                    Some(readable) => ObjectRepr::Json(readable),
+                    None => denied(&attrs),
+                }
+            };
         }
+        let _ = store_fault(path, "read", &std::io::Error::other("the object changed while it was being read"));
+        ObjectRepr::Fault
     }
 
     /// The shape of `object_path` for the `object.shape`/`shape-at` capability
@@ -4085,6 +4134,15 @@ pub(crate) enum BlobReadError {
     OverCap,
     Fault(InvokeError),
 }
+
+/// One pass of a binary read: the result, or the blob the attributes name that the store does not hold.
+enum BlobStep {
+    Done(Option<(String, Vec<u8>)>),
+    Missing(String),
+}
+
+/// How often a binary read starts over on fresh attributes after a miss before it answers 503 (#722 §6).
+const BLOB_READ_ATTEMPTS: usize = 3;
 
 /// restact#999: a `$blob` reference the store cannot honour: its bytes are missing (`cause` is
 /// `None`) or fail content-address verification. The caller gets a fixed `500` message; the log
