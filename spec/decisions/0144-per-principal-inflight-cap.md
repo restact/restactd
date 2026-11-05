@@ -42,10 +42,10 @@ make every other caller wait or get 503.
    source validation, module upload.
 6. **Exempt.** Compose children and process-isolation workers run inside the root invocation and
    take no slot. Schedule and subscription firings are exempt too: the firing loops bound their own
-   concurrency, so registrations hold at most a fixed number of global permits (two today, one per
-   loop; a firing pool raises it to its pool size), and a refusal would silently skip a firing
-   rather than tell a caller to retry. Whoever changes how many firings run at once updates that
-   number here. Any other site that runs guest code concurrently must take a slot keyed by its
+   concurrency, so registrations hold at most a fixed number of global permits (four today,
+   `FIRING_SLOTS` in the shared firing pool, never more than half of `RESTACT_MAX_WASM_INFLIGHT`),
+   and a refusal would silently skip a firing rather than tell a caller to retry. Whoever changes
+   how many firings run at once updates that number here. Any other site that runs guest code concurrently must take a slot keyed by its
    billed principal.
 7. **Scope.** The cap is per node. Both stores and both executor backends behave the same, since the
    gate sits above the executor.
