@@ -178,6 +178,14 @@ impl SharedState for PgSharedState {
             // evicts its oldest settled entry; an in-flight row is never deleted. An owner
             // therefore holds at most 2 * MAX_OPERATIONS rows: settling converts a row
             // without adding one, and only an accepted create adds one.
+            //
+            // The eviction picks its targets with SKIP LOCKED so it never waits on, or
+            // deadlocks with, the leader's retention prune, which deletes overlapping settled
+            // rows. A skipped row is one the prune holds and deletes when it commits; if the
+            // prune rolls back it stays until the next create evicts it. In that window an
+            // owner can hold more than 2 * MAX_OPERATIONS rows, and `op_list` answers an error
+            // (see its backstop) rather than a short list. The OFFSET counts skipped rows, so
+            // the newest MAX_OPERATIONS settled rows are still the ones kept.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
                 .bind(OP_CREATE_LOCK_CLASS)
@@ -194,7 +202,7 @@ impl SharedState for PgSharedState {
                  ev AS ( \
                    DELETE FROM operations WHERE owner = $2 AND done AND EXISTS (SELECT 1 FROM ins) \
                    AND id IN (SELECT id FROM operations WHERE owner = $2 AND done \
-                              ORDER BY created_at DESC, id DESC OFFSET $4) \
+                              ORDER BY created_at DESC, id DESC OFFSET $4 FOR UPDATE SKIP LOCKED) \
                    RETURNING 1) \
                  SELECT id FROM ins",
             )
@@ -335,7 +343,10 @@ impl SharedState for PgSharedState {
             // Oldest-first (`created_at`, then id). `op_create` keeps an owner at most
             // 2 * MAX_OPERATIONS rows (at most MAX_OPERATIONS in flight), so the list is
             // complete. The LIMIT is only a backstop one row past that ceiling: hitting
-            // it is an error, never a silently short list.
+            // it is an error, never a silently short list. The ceiling can be passed
+            // briefly: an eviction skips rows the retention prune holds (all older than the
+            // retention and settled), and they remain visible until the prune commits, or
+            // until the next create after a rolled-back prune. The list then errors until then.
             let cap = 2 * MAX_OPERATIONS;
             let rows: Vec<OpListRow> = sqlx::query_as(
                 "SELECT id, done, result, error FROM operations \
@@ -578,9 +589,7 @@ mod tests {
     /// The scratch connection the `op_list` tests drive directly: a `PgSharedState` over its
     /// own backend (migrated, no prune loop), so a test can also reach the pool.
     fn op_backend(url: &str) -> Arc<PgBackend> {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        PgBackend::connect(url).expect("connect postgres")
+        lock_test_backend(url)
     }
 
     /// Like [`op_backend`] for the #1110/#1111 tests, but it never overwrites a foreign value of the opt-out:

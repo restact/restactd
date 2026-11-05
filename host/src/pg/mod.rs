@@ -553,7 +553,15 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
-    prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
+    // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
+    // neither wait on nor deadlock with each other; a row the eviction holds is already going.
+    prune(
+        conn,
+        "DELETE FROM operations WHERE id IN \
+         (SELECT id FROM operations WHERE done AND created_at < $1 FOR UPDATE SKIP LOCKED)",
+        Some(cutoff),
+    )
+    .await;
 }
 
 /// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
@@ -694,7 +702,7 @@ fn plaintext_optout() -> io::Result<bool> {
 }
 
 /// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
-/// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
+/// SILENT plaintext downgrade — plus a server-side `statement_timeout` and a `READ COMMITTED` pin.
 ///
 /// TLS (review SEC-H1): cluster state (object data, the `$owner`/`$policy` ACL fields,
 /// idempotency results) crosses this link, so we never transmit it in plaintext by
@@ -708,6 +716,12 @@ fn plaintext_optout() -> io::Result<bool> {
 /// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
+///
+/// Every connection runs `READ COMMITTED`, whatever the database or role defaults to: a
+/// transaction that waited on an advisory lock must see the rows committed while it waited
+/// (the per-owner operation cap, the grants paths), and a snapshot taken at the first
+/// statement would hide them. The pin is a startup parameter, so it holds for every pool
+/// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
@@ -729,6 +743,7 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
              certificate; use sslmode=verify-full with a CA for MITM protection"
         );
     }
+    opts = opts.options([("default_transaction_isolation", "read committed".to_string())]);
     let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
     if stmt_ms > 0 {
         opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
