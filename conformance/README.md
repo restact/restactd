@@ -21,7 +21,7 @@ is `core §HTTP Method Semantics` (a GET on an action is `405`), `OPT/COMP-03` i
 `AUTHZ/DELEG-EXCHANGE` is `delegation §Delegated tokens`. The table that maps every id to its
 document and section is `CHECK_DOCS` in `conformance/src/checkdocs.rs`; the label is derived from it.
 The label, not the id prefix, names the defining document. `OPT/` marks a token-gated check and
-some of them are core rules (`OPT/EVENT-RESERVED-NAMES`, `OPT/QINPUT-01`). Extension checks without
+some of them are core rules (`OPT/EVENT-RESERVED-NAMES`, `OPT/HOOKNAME-01`). Extension checks without
 the prefix are `AUTHZ/DELEG-*`, `REG/*` and `DISCOVERY/SUBTOKEN-EMPTY`. Checks that moved to an
 extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN` and
 `OPT/OBJBIND-IMPLICIT-DELETE`.
@@ -38,8 +38,9 @@ is the definition of passing the core. The profile differs from a full run in th
   when the token is missing, so it fails instead of skipping.
 - Every other token still gates its checks as before.
 - A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
-- `CORE/LIM-02` expects `429 cpu-budget`, because the core draft currently requires a compute limit.
-  A pending ruling on accepting a wall-clock bound (stackumi/restact#45) may relax it.
+- `CORE/LIM-02` expects `429 cpu-budget` and is still a MUST check. The core now makes a compute
+  limit in a deterministic unit a SHOULD (wall-clock and memory limits stay MUST), so a server
+  without one fails this check until it moves to SHOULD.
 
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
 or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without

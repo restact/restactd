@@ -545,14 +545,16 @@ fn profile_core_fails_a_server_that_omits_a_core_token() {
     let fixtures = with_all_fixtures(dir.path());
     let env = as_env(&fixtures);
     let default = run_conformance(&srv.base, &env);
-    assert_eq!(default.tag("OPT/QINPUT-01"), "SKIP", "the default run gates on the token: {}", default.dump());
+    // The `?input=` checks are core rules, so they run whatever the server advertises.
+    assert_ne!(default.tag("CORE/QINPUT-01"), "SKIP", "the ?input= checks are not gated: {}", default.dump());
+    assert_eq!(default.tag("CORE-TOKEN/query-input"), "MISSING", "only the profile checks the advertised tokens: {}", default.dump());
     assert!(
         !default.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
         "the default run must not fail for a missing token: {}",
         default.dump()
     );
     let core = run_conformance_args(&srv.base, &env, &["--profile", "core"]);
-    assert_eq!(core.tag("OPT/QINPUT-01"), "FAIL", "a core-token check runs under the profile: {}", core.dump());
+    assert_eq!(core.tag("CORE-TOKEN/query-input"), "FAIL", "the profile fails a missing core token: {}", core.dump());
     assert!(
         core.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
         "the profile names the missing core token: {}",

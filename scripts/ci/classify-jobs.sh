@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# classify-jobs.sh — which gated CI jobs a pull request needs (restact#439).
+# classify-jobs.sh — which gated CI jobs and suite entries a pull request needs (restact#439).
 #
 # stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
 #         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
@@ -8,7 +8,8 @@
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
 # classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
-# jobs test `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
+# jobs (otel, postgres) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
+# `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
 # counts by path only.
 #
 # Trigger sets. Evidence from an rg sweep at origin/main bb52966 (2026-10-19):

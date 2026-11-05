@@ -142,7 +142,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
 
 /// Every check id the runner registered before RD2 (the `r.run`/`r.run_cond`/`r.skip`/`r.fail`
 /// sites and the `for id in [...]` skip arrays at the base of this branch), plus the checks main
-/// added after it: new ids, not renames.
+/// added after it, under the ids main gives them. Main made the two `?input=` checks core
+/// (`OPT/QINPUT-0n` became `CORE/QINPUT-0n`); that is main's rename, not one of RD2's three.
 const LEGACY_IDS: &[&str] = &[
     "ACL/PROP-MATCHER",
     "AUTHZ/ANCESTOR-CLAIM",
@@ -247,6 +248,8 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/METH-08",
     "CORE/OBJBIND-IMPLICIT-DELETE",
     "CORE/OBJBIND-TOKEN",
+    "CORE/QINPUT-01",
+    "CORE/QINPUT-02",
     "CORE/RES-01",
     "CORE/RES-02",
     "CORE/RES-03",
@@ -328,6 +331,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
+    "OPT/HOOKNAME-01",
     "OPT/JS-COMPOSE-DENY",
     "OPT/JS-OBJECT-DENY",
     "OPT/LIM-03",
@@ -361,8 +365,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PUTNULL-FINAL",
     "OPT/PY-COMPOSE-DENY",
     "OPT/PY-OBJECT-DENY",
-    "OPT/QINPUT-01",
-    "OPT/QINPUT-02",
+    "OPT/QINPUT-ACCESSOR-01",
     "OPT/TYPED-01",
     "OPT/TYPED-02",
     "OPT/TYPED-03",
@@ -680,10 +683,10 @@ fn a_core_token_gate_does_not_skip_under_the_profile() {
     assert!(!skips_for_token(Profile::Core, "event-subscriptions", &feats(&["event-subscriptions"])));
 }
 
-/// The `?input=` checks test a core token, so they belong to the core profile (Verb invocation).
+/// The `?input=` checks are core rules, so they belong to the core profile (Verb invocation).
 #[test]
 fn the_query_input_checks_are_core() {
-    for id in ["OPT/QINPUT-01", "OPT/QINPUT-02"] {
+    for id in ["CORE/QINPUT-01", "CORE/QINPUT-02"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Verb invocation (the bare verb)"), "{id}");
         assert!(Profile::Core.includes(id), "{id}");

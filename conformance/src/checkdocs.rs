@@ -217,6 +217,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/METH-05" Core "HTTP Method Semantics";
     "CORE/METH-06" Core "HTTP Method Semantics";
     "CORE/METH-08" Core "HTTP Method Semantics";
+    "CORE/QINPUT-01" Core "Verb invocation (the bare verb)";
+    "CORE/QINPUT-02" Core "Verb invocation (the bare verb)";
     "CORE/RES-01" Core "Verb Resolution and Inheritance";
     "CORE/RES-02" Core "Verb Resolution and Inheritance";
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
@@ -296,6 +298,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/HOOKNAME-01" Core "Addressing";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
@@ -334,8 +337,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PUTNULL-FINAL" Objects "Declared Data Properties";
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
-    "OPT/QINPUT-01" Core "Verb invocation (the bare verb)";
-    "OPT/QINPUT-02" Core "Verb invocation (the bare verb)";
+    "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
