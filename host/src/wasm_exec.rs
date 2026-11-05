@@ -3291,7 +3291,7 @@ impl rest_act::plugin::llm::Host for HostState {
         // which spawns a REAL worker with `RESTACT_WORKER` genuinely set —
         // verified by mutation: the same X3 mutation
         // (hardcode `false`) now fails that test with
-        // `mediated-egress-unavailable` instead of the expected
+        // `unsupported-feature` instead of the expected
         // `typed-call-unavailable-under-isolation`, because a real worker
         // process never configures the mediated-egress feature at all.
         // `egress::mediated_call`'s identical wrapper (`egress.rs:1241`)

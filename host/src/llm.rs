@@ -89,7 +89,7 @@ pub(crate) type LlmError = EgressError;
 // D8 — this module's own codes, beyond ADR-0094 D9's table (reused directly
 // where they apply: `egress::EGRESS_DENIED`, `EGRESS_CONNECTOR_INVALID`,
 // `EGRESS_CONNECTOR_UNGOVERNED`, `EGRESS_NOT_ALLOWED`,
-// `EGRESS_BLOCKED_ADDRESS`, `EGRESS_REDIRECT_REFUSED`, `EGRESS_BUSY`,
+// `EGRESS_BLOCKED_ADDRESS`, `EGRESS_REDIRECT_REFUSED`,
 // `QUOTA`, plus `forbidden-side-effect` and
 // `typed-call-unavailable-under-isolation`, both minted in `wasm_exec.rs`).
 // ---------------------------------------------------------------------------
@@ -223,7 +223,7 @@ pub(crate) fn complete(
         Some(cfg) => cfg.clone(),
         None => {
             return Err(EgressError::new(
-                EgressError::UNAVAILABLE,
+                "unsupported-feature",
                 "the llm typed connector requires the mediated-egress feature \
                  (RESTACT_EGRESS_ALLOW) to be configured on this host"
                     .to_string(),
@@ -262,7 +262,7 @@ pub(crate) fn complete(
             // the estimate, conservative, never zero (D6 point 3).
             Err(_) => budget::ReconcileOutcome::Failed,
         };
-        // Best-effort: a reconcile failure (egress-busy on its own CAS) must
+        // Best-effort: a reconcile failure (unavailable on its own CAS) must
         // never mask the call's own real result — an unreconciled
         // reservation is exactly what §8 step 4's fold exists to recover.
         let _ = budget::reconcile(
@@ -376,7 +376,6 @@ fn budget_err(e: InvokeError) -> LlmError {
                 budget::BUDGET_UNCONFIGURED => budget::BUDGET_UNCONFIGURED,
                 budget::BUDGET_UNGOVERNED => budget::BUDGET_UNGOVERNED,
                 budget::BUDGET_EXHAUSTED => budget::BUDGET_EXHAUSTED,
-                egress::EGRESS_BUSY => egress::EGRESS_BUSY,
                 "unavailable" => "unavailable",
                 _ => "internal",
             };
@@ -562,7 +561,7 @@ fn dispatch(
     // D6: the process-wide in-flight bound, held for the whole round-trip.
     let _slot = cfg.try_acquire_slot().ok_or_else(|| {
         EgressError::new(
-            egress::EGRESS_BUSY,
+            "unavailable",
             format!(
                 "all {} mediated-egress slots are in flight (RESTACT_EGRESS_MAX_INFLIGHT); rule \
                  in-flight",
@@ -1966,14 +1965,13 @@ mod tests {
     // covered by `discovery.rs`'s `llm_connector_token_advertised_iff_the_feature_exists`
     // and `deploy.rs`'s own D8 tests). So a JS verb CAN be granted `llm` and
     // reach this call site on a host that never configured
-    // `RESTACT_EGRESS_ALLOW` — this pins that the result is `complete`'s own
-    // pre-existing, already-named, already-mapped `mediated-egress-unavailable`
-    // (404) refusal (`EgressError::UNAVAILABLE`, ADR-0094's own taxonomy),
+    // `RESTACT_EGRESS_ALLOW` — this pins that the result is the core's
+    // 501 `unsupported-feature` refusal,
     // reached via the SAME `ctx.egress_config()` read the D8 predicate itself
     // is defined over (`egress::llm_connector_available`) — never a
     // script-error 500, and never a hang.
     #[test]
-    fn complete_refuses_mediated_egress_unavailable_on_a_token_less_host() {
+    fn complete_refuses_unsupported_feature_on_a_token_less_host() {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         // Deliberately no `set_egress_config` — the exact shape a JS verb
@@ -1982,13 +1980,13 @@ mod tests {
             .expect_err("no egress configured must refuse, never dispatch");
         assert_eq!(
             err.code,
-            EgressError::UNAVAILABLE,
-            "must be the named mediated-egress-unavailable code, not a generic/script-error \
+            "unsupported-feature",
+            "must be the named unsupported-feature code, not a generic/script-error \
              refusal: {err}"
         );
         assert_eq!(
             err.status(),
-            404,
+            501,
             "the caller sees a stable, non-500 problem+json status: {err}"
         );
     }

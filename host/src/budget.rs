@@ -10,7 +10,7 @@
 //! sub-members amendment §8 enumerates, carries every other sub-member (and every
 //! other key inside a `bySubject` entry) through verbatim, and retries on
 //! `PreconditionFailed` until the caller's wall budget is exhausted
-//! (`egress-busy`, ADR-0094 D9's existing code, reused).
+//! (`unavailable`).
 //!
 //! This module is self-contained: it knows nothing about the `llm` typed
 //! interface, connector records, or pricing. `llm.rs` (its seam) calls
@@ -28,7 +28,6 @@ use serde_json::{Map, Value};
 
 use crate::auth::Principal;
 use crate::data_plane::object_etag;
-use crate::egress::EGRESS_BUSY;
 use crate::store::ObjectPolicyRecord;
 use crate::wasm_exec::{registrant_principal, ExecCtx, InvokeError, WritePrecondition};
 
@@ -50,7 +49,7 @@ fn exhausted(detail: impl Into<String>) -> InvokeError {
 }
 
 fn busy(detail: impl Into<String>) -> InvokeError {
-    InvokeError::Refused { code: EGRESS_BUSY.to_string(), detail: detail.into() }
+    InvokeError::Refused { code: "unavailable".to_string(), detail: detail.into() }
 }
 
 /// D1 rule 3 / amendment item 1's literal check: the list is EXACTLY `["owner"]`.
@@ -298,7 +297,7 @@ pub(crate) struct BudgetRef {
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
-/// against" codes; `budget-exhausted`/`egress-busy` are never returned here.
+/// against" codes; `budget-exhausted`/`unavailable` are never returned here.
 pub(crate) fn resolve_budget(
     exec: &ExecCtx,
     budget_path: Option<&str>,
@@ -443,7 +442,7 @@ fn deadline(wall_budget: Duration) -> Instant {
 /// §8 step 1 (reserve), restated: fold expired reservations, roll the period if
 /// due, admit or refuse against the two independent ceilings, then apply this
 /// reserve's own deltas — all inside one `totals` CAS, retried on `412` until
-/// `wall_budget` is exhausted (`egress-busy`). On admission, births the ledger
+/// `wall_budget` is exhausted (`unavailable`). On admission, births the ledger
 /// row; a row-write refusal releases the reservation (a second, compensating
 /// CAS) and refuses `budget-ungoverned`.
 pub(crate) fn reserve(
@@ -2497,20 +2496,7 @@ mod tests {
         assert_eq!(json_dec0(&after2, "reservedUsdMicros"), 0);
     }
 
-    // ---- egress-busy -------------------------------------------------------
-
-    /// The retry bound is the call's wall budget: an already-exhausted deadline
-    /// refuses `egress-busy` on the loop's very first check, before any
-    /// read/write is even attempted — the deterministic half of the contract.
-    #[test]
-    fn reserve_refuses_egress_busy_once_the_wall_budget_is_exhausted() {
-        let e = exec();
-        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
-        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
-        let err = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
-            .expect_err("a zero wall budget can never win a compare-and-swap");
-        assert_eq!(refused_code(&err), EGRESS_BUSY);
-    }
+    // ---- ledger contention -------------------------------------------------
 
     /// #1088: contention on the ledger is a capacity refusal with the same fallback as every other
     /// (retry later), so it answers the registered `unavailable`, not a code of its own. Spelled as

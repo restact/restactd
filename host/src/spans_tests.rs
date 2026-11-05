@@ -1258,7 +1258,7 @@ fn egress_probe_app(st: Arc<AppState>, connector: &'static str) -> axum::Router 
             let req = crate::MediatedRequest::new(connector, "GET", "/v1/things")
                 .with_body(rc.body.clone());
             match rc.mediated_call(req) {
-                None => Ok(crate::RouteResponse::status(404, crate::EgressError::UNAVAILABLE)),
+                None => Ok(crate::RouteResponse::status(404, "not-found")),
                 Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
                 Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
             }

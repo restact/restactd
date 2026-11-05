@@ -698,11 +698,7 @@ pub(crate) enum EgressOutcome {
     EgressBoundsExceeded,
     EgressUpstreamError,
     PlaceholderInCallerData,
-    EgressBusy,
-    EgressMethodRefused,
-    ConnectorTypedNotHttp,
     ConnectorBirthUngoverned,
-    EgressUnavailableInWorker,
     /// Defensive catch-all — see the doc comment above.
     Other(&'static str),
 }
@@ -730,11 +726,7 @@ impl EgressOutcome {
             EgressOutcome::EgressBoundsExceeded => "egress-bounds-exceeded",
             EgressOutcome::EgressUpstreamError => "egress-upstream-error",
             EgressOutcome::PlaceholderInCallerData => "placeholder-in-caller-data",
-            EgressOutcome::EgressBusy => "egress-busy",
-            EgressOutcome::EgressMethodRefused => "egress-method-refused",
-            EgressOutcome::ConnectorTypedNotHttp => "connector-typed-not-http",
             EgressOutcome::ConnectorBirthUngoverned => "connector-birth-ungoverned",
-            EgressOutcome::EgressUnavailableInWorker => "egress-unavailable-in-worker",
             EgressOutcome::Other(code) => code,
         }
     }
@@ -760,11 +752,7 @@ impl EgressOutcome {
             "egress-bounds-exceeded" => EgressOutcome::EgressBoundsExceeded,
             "egress-upstream-error" => EgressOutcome::EgressUpstreamError,
             "placeholder-in-caller-data" => EgressOutcome::PlaceholderInCallerData,
-            "egress-busy" => EgressOutcome::EgressBusy,
-            "egress-method-refused" => EgressOutcome::EgressMethodRefused,
-            "connector-typed-not-http" => EgressOutcome::ConnectorTypedNotHttp,
             "connector-birth-ungoverned" => EgressOutcome::ConnectorBirthUngoverned,
-            "egress-unavailable-in-worker" => EgressOutcome::EgressUnavailableInWorker,
             other => EgressOutcome::Other(other),
         }
     }

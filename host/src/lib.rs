@@ -1228,7 +1228,7 @@ fn configure_host() -> HostBuilder {
             }
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                None => Ok(RouteResponse::status(404, "not-found")),
                 Some(Err(e)) => {
                     let body = serde_json::json!({
                         "restact_code": e.code,

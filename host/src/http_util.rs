@@ -176,21 +176,14 @@ fn restact_status(code: &str) -> StatusCode {
         | "placeholder-in-caller-data" => StatusCode::FORBIDDEN,       // 403
         "egress-connector-invalid"
         | "connector-birth-ungoverned"
-        | "connector-typed-not-http"
-        | "egress-method-refused"
         | "splice-slot-conflict"
         | "splice-body-not-json" => StatusCode::UNPROCESSABLE_ENTITY,  // 422
-        "egress-busy" => StatusCode::TOO_MANY_REQUESTS,                // 429
         "egress-bounds-exceeded" => StatusCode::PAYLOAD_TOO_LARGE,     // 413
         "egress-redirect-refused" | "egress-upstream-error" => StatusCode::BAD_GATEWAY, // 502
-        // The backend was unreachable / the key absent at send time (503), and
-        // the surface's own two "not here" answers: the feature does not exist
-        // on this host (404, the code an embedder's route answers `None` with),
-        // and the send seam (501).
-        "secret-unresolvable" | "secret-not-utf8" | "egress-unavailable-in-worker" => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
+        // The backend was unreachable / the key absent at send time (503).
+        "secret-unresolvable" => StatusCode::SERVICE_UNAVAILABLE,
+        // The stored value stays unusable until its owner rewrites it, so a retry cannot help.
+        "secret-not-utf8" => StatusCode::UNPROCESSABLE_ENTITY,         // 422
         // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
         // typed-connector interface (an isolation worker never resolves a
         // secret value; the linker-level seam). A standing gap, so 501.
