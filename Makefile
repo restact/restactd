@@ -486,6 +486,10 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 remove-test: build ## Removing an object property: a null PUT member and the verb tier remove/remove-at (Wasm, JS, Python) (authority, final, $policy, restart), both backends (ADR-0127)
 	./scripts/remove-test.sh
 
+.PHONY: attested-codes-test
+attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/408/429 keep theirs, both backends
+	./scripts/attested-codes-test.sh
+
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh

@@ -530,6 +530,9 @@ pub enum InvokeError {
     /// the host's own resolution; a verb that ran never passes it up (`invoke_core` answers it
     /// `not-found`).
     VerbNotDeployed,
+    /// A request the host refuses as malformed with the data plane's own `400 invalid-input` (a body
+    /// the secrets mount cannot take). Minted by the host in the parent only.
+    BadRequest(String),
     /// The guest returned a structured error.
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
@@ -600,6 +603,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),

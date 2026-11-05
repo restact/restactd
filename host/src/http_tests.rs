@@ -28815,7 +28815,7 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
     let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
     assert!(
-        matches!(&r, Err(crate::wasm_exec::InvokeError::Remote { status: 400, code, .. }) if code == "invalid-input"),
+        matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
         "{r:?}"
     );
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
