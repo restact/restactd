@@ -110,6 +110,9 @@ pub struct QuotaHit {
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
     /// help (lifetime caps, the storage dimension).
     pub retry_after_secs: Option<u64>,
+    /// Set only by the parent-side gate that refuses an invocation before its target starts. A
+    /// quota met while the target runs leaves it false, on every backend.
+    pub pre_run: bool,
 }
 
 impl QuotaHit {
@@ -465,7 +468,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1)), // round up; never advise 0
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// Record one invocation's compute against `principal`.
@@ -535,7 +538,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1))
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// ADR-0094 D6: record one mediated call's MEASURED facts against

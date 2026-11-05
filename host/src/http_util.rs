@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60) };
+        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
         // Every variant the host mints on its own lands in the vocabulary.
-        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None };
+        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
         for e in [
             InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
             InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,

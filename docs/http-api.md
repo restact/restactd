@@ -734,8 +734,8 @@ host writes. A caller cannot set them: `POST` ignores them and there is no `PATC
 | `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
 
 `error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
-refused the firing for quota (`quota`) or delegation (`delegation-bound`); a target that itself returns
-`quota` is an `error` and counts.
+refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota
+the target meets while running, or returns itself, is an `error` and counts.
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
 `forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
