@@ -83,7 +83,7 @@ pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
-use data::store_fault;
+use data::{store_fault, store_fault_def_key};
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -4280,7 +4280,7 @@ fn try_load_object_snapshot(
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.
     let pending_create = instance_attrs.is_empty();
     let shared_attrs = if needs_shared {
-        ctx.store.get_attrs(&shared_key).map_err(|e| store_fault(&shared_key, "read", &e))?
+        ctx.store.get_attrs(&shared_key).map_err(|e| store_fault_def_key(&shared_key, "read", &e))?
     } else {
         BTreeMap::new()
     };

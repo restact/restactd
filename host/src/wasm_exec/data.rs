@@ -3996,8 +3996,9 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
     }
 }
 
-/// One captured `store_fault`: the fully rendered (escaped) stderr record and the bare io cause.
-type FaultRecord = (String, String);
+/// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
+/// the log target it rides.
+type FaultRecord = (String, String, &'static str);
 
 thread_local! {
     /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
@@ -4005,7 +4006,15 @@ thread_local! {
 }
 
 /// Log a rendered record, or hand it to the enclosing capture when one is active.
-fn emit_fault_record(rec: FaultRecord) {
+fn emit_fault_record(rec: (String, String)) {
+    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, rec);
+}
+
+/// [`emit_fault_record`] on an explicit target. A record that can carry a caller- or guest-chosen
+/// path stays on `TARGET_GUEST_WASM` (never exported); only a key built from the deployed def path
+/// may ride `TARGET_WASM`.
+fn emit_fault_record_on(target: &'static str, rec: (String, String)) {
+    let rec = (rec.0, rec.1, target);
     let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
         Some(v) => {
             v.push(rec);
@@ -4013,8 +4022,13 @@ fn emit_fault_record(rec: FaultRecord) {
         }
         None => Some(rec),
     });
-    if let Some((line, _)) = rec {
-        tracing::warn!("{line}");
+    if let Some((line, _, target)) = rec {
+        // `tracing` wants a literal target, so route the two known ones.
+        if target == crate::telemetry::facade::TARGET_WASM {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
+        } else {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
+        }
     }
 }
 
@@ -4046,8 +4060,8 @@ impl Drop for CaptureGuard {
     fn drop(&mut self) {
         let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
         let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
-        for rec in leftover {
-            emit_fault_record(rec);
+        for (line, cause, target) in leftover {
+            emit_fault_record_on(target, (line, cause));
         }
     }
 }
@@ -4062,7 +4076,7 @@ pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T,
     let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
     let out = f();
     let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    let cause = if out.failed() { mine.pop().map(|(_, cause)| cause) } else { None };
+    let cause = if out.failed() { mine.pop().map(|(_, cause, _)| cause) } else { None };
     guard.taken = mine;
     guard.done = true;
     drop(guard);
@@ -4073,14 +4087,24 @@ pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T,
 /// fixed `503` message (a store error can name internal hosts); the error goes to the
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
+    store_fault_on(crate::telemetry::facade::TARGET_GUEST_WASM, path, op, e)
+}
+
+/// [`store_fault`] for a key built from a deployed def path (`@shared/{def_path}`), the class
+/// `TARGET_WASM` admits. Any other key must use [`store_fault`].
+pub(crate) fn store_fault_def_key(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
+    store_fault_on(crate::telemetry::facade::TARGET_WASM, path, op, e)
+}
+
+fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error) -> InvokeError {
     // The store's count check is the authoritative one: its typed refusal is the owner's cap, not a fault.
     if crate::store::object_quota_refusal(e).is_some() {
         return InvokeError::Quota(crate::quota::QuotaHit::objects());
     }
-    emit_fault_record((
-        format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
-        e.to_string(),
-    ));
+    emit_fault_record_on(
+        target,
+        (format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)), e.to_string()),
+    );
     store_fault_answer(op, e)
 }
 
