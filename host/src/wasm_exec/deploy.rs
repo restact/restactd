@@ -635,6 +635,7 @@ impl WasmtimeExecutor {
             wasi: super::clocks::verb_wasi_ctx(),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
+            tally: LimitTally::default(),
             oom: false,
             ctx: self.ctx.clone(),
             pool: Arc::new(AtomicU64::new(limits.fuel)),

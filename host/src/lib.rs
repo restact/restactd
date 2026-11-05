@@ -217,6 +217,9 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+mod put_create_tests;
 #[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
@@ -250,6 +253,11 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;

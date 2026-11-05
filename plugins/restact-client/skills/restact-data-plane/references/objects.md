@@ -4,7 +4,7 @@
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 200/204
+  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 201 created, 204 replaced
 curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 

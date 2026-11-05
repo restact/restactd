@@ -107,7 +107,7 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(refused, 401, "the builder-reserved prefix must be refused; stderr:\n{}", text(&err));
-    assert_eq!(served, 204, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
+    assert_eq!(served, 201, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
 }
 
 /// An empty builder prefix would reserve every subject; it stops the host at boot with

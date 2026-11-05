@@ -125,7 +125,7 @@ esac
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
+if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it

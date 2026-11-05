@@ -141,7 +141,7 @@ run_suite() {
   if [ "$RC" = 201 ]; then ok "seed demo:record (201; action, NOT in $FIXTURE)"; else bad "seed demo:record ($RC): $BODY"; fi
 
   req PUT "$BASE/v1/notes/hello" '{"text":"hi"}'
-  if [ "$RC" = 204 ]; then ok "seed notes/hello (204; a plain data object)"; else bad "seed notes/hello ($RC): $BODY"; fi
+  if [ "$RC" = 201 ]; then ok "seed notes/hello (201; a plain data object)"; else bad "seed notes/hello ($RC): $BODY"; fi
 
   ### Round 1 — enriched bridge (RESTACT_MCP_OPENAPI points at the fixture) ###################
 

@@ -229,13 +229,13 @@ async fn core_hooks(w: &W, n: &str) {
 
     // Control: alice's own PUT fires the chain; no actor.
     let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     expect(&recorded(w, &at, &ma).await, Some(&alice), None, &format!("[{n}] control: hook A, non-delegated write"));
     expect(&recorded(w, &at, &mb).await, Some(&alice), None, &format!("[{n}] control: hook B, non-delegated write"));
 
     // Delegated PUT: a hook still runs as its registrant (alice) but reports the actor.
     let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
     expect(&recorded(w, &at, &ma).await, Some(&alice), Some(&bob), &format!("[{n}] hook A, delegated write"));
     expect(&recorded(w, &at, &mb).await, Some(&alice), Some(&bob), &format!("[{n}] hook B (chain), delegated write"));
 }
