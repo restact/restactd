@@ -42,10 +42,6 @@ impl HostMonotonicClock for CoarseMonotonicClock {
 /// sees it; a larger request traps before anything is allocated.
 pub(crate) const MAX_RANDOM_BYTES_PER_CALL: u64 = 64 * 1024;
 
-/// The most live component handles (WASI resources and the like) one verb store may hold. A guest can
-/// create handles without dropping them; past this the creating call traps.
-pub(crate) const MAX_LIVE_HANDLES_PER_STORE: usize = 10_000;
-
 /// The `WasiCtx` every untrusted verb runs with: empty authority, coarse clocks, bounded random reads.
 pub(crate) fn verb_wasi_ctx() -> WasiCtx {
     WasiCtxBuilder::new()

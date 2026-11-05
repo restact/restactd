@@ -1823,6 +1823,20 @@ impl WasiView for HostState {
 /// for legitimate verbs (function/element tables rarely exceed thousands).
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+/// The most live component handles (WASI resources and the like) one verb store may hold. A guest can
+/// create handles without dropping them; past this the creating call traps. Applied in
+/// `instantiate_and_call` (the store's component-handle cap and the `ResourceTable` capacity).
+pub(crate) const MAX_LIVE_HANDLES_PER_STORE: usize = 10_000;
+
+/// The most bytes one `wasi:io/streams` `output-stream.write` may carry: the permit `check-write`
+/// advertises for the discarding sink a verb's stdio is bound to (wasmtime-wasi's
+/// `MAX_READ_SIZE_ALLOC`). The stock sink ignores the permit and copies whatever the guest lifted,
+/// so the shadow checks the length before the bytes are copied out of guest memory.
+pub(crate) const MAX_OUTPUT_STREAM_WRITE_BYTES: usize = 64 * 1024;
+
+/// The most bytes one `blocking-write-and-flush` may carry (the WASI-specified 4096).
+pub(crate) const MAX_BLOCKING_WRITE_BYTES: usize = 4096;
+
 /// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
 ///
 /// A component can hold many core instances, each with a memory and tables of its own, so comparing
@@ -3505,6 +3519,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
     clamp_monotonic_clock(&mut linker)?;
+    clamp_output_stream_writes(&mut linker)?;
+    clamp_poll(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3587,9 +3603,9 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
-    state.table.set_max_capacity(clocks::MAX_LIVE_HANDLES_PER_STORE);
+    state.table.set_max_capacity(MAX_LIVE_HANDLES_PER_STORE);
     let mut store = Store::new(engine, state);
-    store.set_max_component_handles(clocks::MAX_LIVE_HANDLES_PER_STORE);
+    store.set_max_component_handles(MAX_LIVE_HANDLES_PER_STORE);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
@@ -3679,6 +3695,92 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
             let want = std::time::Duration::from_nanos(when.saturating_sub(now));
             let ns = u64::try_from(st.wall.clamp(want).as_nanos()).unwrap_or(u64::MAX);
             Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Shadow `wasi:io/streams` `[method]output-stream.write` and `.blocking-write-and-flush` so the length
+/// of the guest's `list<u8>` is checked BEFORE the bytes are copied out of guest memory: the stock
+/// functions lift the whole list into a host `Vec` first and check the permit (or ignore it, for the
+/// discarding sink) after, so a guest could make the host copy up to the hostcall-fuel budget per
+/// call. A write over the permit traps, as WASI specifies an over-permit write is an error. Everything
+/// else delegates to wasmtime-wasi's own implementation. Same literal-version caveat as
+/// [`clamp_monotonic_clock`]; `wasi_alloc_tests` fails if a bump moves the interface.
+fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContext as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, OutputStream};
+    type WriteResult = wasmtime::Result<(std::result::Result<(), wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/streams@0.2.12")?;
+    inst.func_wrap(
+        "[method]output-stream.write",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            if list.len() > MAX_OUTPUT_STREAM_WRITE_BYTES {
+                return Err(wasmtime::format_err!(
+                    "output-stream.write of {} bytes exceeds limit {MAX_OUTPUT_STREAM_WRITE_BYTES}",
+                    list.len()
+                ));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.write(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            if list.len() > MAX_BLOCKING_WRITE_BYTES {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {MAX_BLOCKING_WRITE_BYTES}",
+                    list.len()
+                ));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_and_flush(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Shadow `wasi:io/poll.poll` so the guest's `list<borrow<pollable>>` is length-checked before it is
+/// lifted. The stock lift does `Vec::with_capacity(len)` from the guest-supplied length (12 bytes per
+/// element, outside every limiter) and only then fails at the per-store handle cap, and `poll` builds
+/// further per-element vectors. A list longer than [`MAX_LIVE_HANDLES_PER_STORE`] cannot hold distinct
+/// live pollables anyway (it would have to repeat one), so it traps; a shorter one is lifted and
+/// handed to wasmtime-wasi's own `poll`. Same literal-version caveat as [`clamp_monotonic_clock`].
+fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContextMut as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::poll::{Host as _, Pollable};
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/poll@0.2.12")?;
+    inst.func_wrap(
+        "poll",
+        |mut c: StoreContextMut<'_, HostState>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
+            if list.len() > MAX_LIVE_HANDLES_PER_STORE {
+                return Err(wasmtime::format_err!(
+                    "poll of {} pollables exceeds limit {MAX_LIVE_HANDLES_PER_STORE}",
+                    list.len()
+                ));
+            }
+            let mut v = Vec::with_capacity(list.len());
+            for p in list.iter(c.as_context_mut())? {
+                v.push(p?);
+            }
+            Ok((c.data_mut().table.poll(v)?,))
         },
     )?;
     linker.allow_shadowing(false);
