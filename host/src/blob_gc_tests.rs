@@ -273,16 +273,18 @@ pub(crate) mod sc {
 
         // A batch the owner cap refuses: pb would be alice's second object, past a cap of one.
         let capped = open(Some(1));
+        // A per-run owner: a shared PG database holds other tests' rows owned by literal names.
+        let owner = format!("alice-{tag}");
         let (ha, hb) = (blob(tag, "ha"), blob(tag, "hb"));
         let (pa, pb) = (p(tag, "pa"), p(tag, "pb"));
         capped.put_data_blob(&ha.sha, &ha.bytes, &pin(tag, "t2")).unwrap();
-        capped.put_attrs(&pa, &owned_row(&ha, "alice")).unwrap();
+        capped.put_attrs(&pa, &owned_row(&ha, &owner)).unwrap();
         release(&*capped, tag, Some("t2"));
         capped.put_data_blob(&hb.sha, &hb.bytes, &pin(tag, "t3")).unwrap();
         let mut stripped = plain();
-        stripped.insert("$owner".to_string(), "alice".into());
+        stripped.insert("$owner".to_string(), owner.clone().into());
         let e = capped
-            .put_attrs_batch(&[(pb.clone(), owned_row(&hb, "alice")), (pa.clone(), stripped)])
+            .put_attrs_batch(&[(pb.clone(), owned_row(&hb, &owner)), (pa.clone(), stripped)])
             .expect_err("the batch is over the owner cap");
         assert!(crate::store::object_quota_refusal(&e).is_some(), "the typed cap refusal: {e:?}");
         assert!(
