@@ -186,8 +186,8 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` and `event`: the existing
-        /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
-        /// world.wit keep their contract, so already-compiled components keep linking.
+        /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
+        /// keep their contract, so already-compiled components keep linking.
         /// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
         /// reach it.
         ///
@@ -235,8 +235,9 @@ pub mod rest_act {
             /// connector is never a grant band or a provider namespace. `model`, when
             /// present, must be in the connector's `models.allowed` if that member
             /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
-            /// past it. The draft's §Model Completion includes these bounds: at most 64
-            /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
+            /// past it. The Connectors draft's §Model Completion includes these bounds:
+            /// at most 64 messages and 64 KiB per request, and at most 4 calls per
+            /// invocation tree.
             #[derive(Clone)]
             pub struct CompletionRequest {
                 pub connector: _rt::String,
@@ -326,9 +327,9 @@ pub mod rest_act {
             /// attenuated down a composition tree like `compose`/`object`/`event`,
             /// and additionally refused for a `function` frame and under
             /// process isolation. Every refusal is a structured `invocation-error`
-            /// carrying a stable code from the draft's §Model Completion (e.g.
-            /// `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a verb
-            /// can degrade.
+            /// carrying a stable code from the Connectors draft's §Model Completion
+            /// (e.g. `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a
+            /// verb can degrade.
             pub fn complete(
                 req: &CompletionRequest,
             ) -> Result<Completion, InvocationError> {
@@ -615,7 +616,7 @@ pub mod rest_act {
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` and `identity`: the
         /// existing `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
-        /// worlds in world.wit keep their contract, so already-compiled components keep
+        /// worlds keep their contract, so already-compiled components keep
         /// linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
         /// `event` can reach it, exactly as for `compose`/`object`.
         /// Event-publish capability: emit a named event on a topic. GATED — the host
@@ -756,7 +757,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME package: the existing
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-        /// in world.wit keep their contract, so already-compiled components keep linking (their
+        /// keep their contract, so already-compiled components keep linking (their
         /// imports are untouched). Deny-by-default falls out for free: only a verb whose
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
@@ -2576,7 +2577,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object`: the existing `host`/`compose`/`types` interfaces and
-        /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
+        /// the `plugin`/`plugin-compose` worlds keep their contract, so
         /// already-compiled components keep linking.
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new
@@ -3036,7 +3037,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the draft §Composition.
+        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the core draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
@@ -3047,8 +3048,9 @@ pub mod rest_act {
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
             #[allow(unused_unsafe, clippy::all)]
             /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
-            /// Returns the callee's output payload, or a structured error (including
-            /// budget-exhausted / depth-exceeded / cycle-detected / not-declared).
+            /// Returns the callee's output payload, or an `invocation-error`: the
+            /// callee's own error, passed up, or one the host raises for the call itself
+            /// (a limit, a refused or undeclared edge, a missing route).
             pub fn invoke(verb: &str, input: &[u8]) -> Result<Payload, InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
