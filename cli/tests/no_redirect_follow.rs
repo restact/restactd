@@ -28,6 +28,8 @@ async fn redirecting_host(status: u16) -> MockHost {
     mock_router(move |req: &CapturedRequest| {
         if req.path.starts_with("/.well-known/restact") {
             (200, "content-type: application/json\r\n".into(), DISCOVERY.as_bytes().to_vec())
+        } else if req.path.starts_with("/openapi.") {
+            json_reply(404, &json!({"status": 404}))
         } else if req.path.starts_with(LANDING) {
             json_reply(200, &json!({"landed": true}))
         } else {
@@ -37,12 +39,11 @@ async fn redirecting_host(status: u16) -> MockHost {
     .await
 }
 
-/// The bearer-carrying requests other than discovery. The bridge's bearer-free OpenAPI probe
-/// (and a redirect it follows) is excluded: it carries no credential and may follow.
+/// Requests other than discovery and the bridge's OpenAPI probes (which this stub answers 404).
 fn non_discovery(host: &MockHost) -> Vec<CapturedRequest> {
     host.requests()
         .into_iter()
-        .filter(|r| !r.path.starts_with("/.well-known/") && r.header("authorization").is_some())
+        .filter(|r| !r.path.starts_with("/.well-known/") && !r.path.starts_with("/openapi."))
         .collect()
 }
 
@@ -234,5 +235,114 @@ fn the_data_tools_do_not_follow_a_redirect_either() {
             sent.iter().map(|r| (&r.method, &r.path)).collect::<Vec<_>>()
         );
         assert!(sent.iter().any(|r| r.method == "PUT"), "{status}: the PUT must have been sent");
+    }
+}
+
+fn call_verb_tool() -> Value {
+    json!({"name": "demo__greet", "arguments": {"name": "x"}})
+}
+
+#[test]
+fn a_verbs_own_tool_renders_302_as_success_and_does_not_follow() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for status in [302u16, 303] {
+        let host = rt.block_on(redirecting_host(status));
+        let r = bridge_calls(&host, vec![call_verb_tool()]).remove(0);
+        assert_eq!(r["result"]["isError"], json!(false), "{status}: {r}");
+        assert_eq!(r["result"]["structuredContent"]["status"], json!(status), "{r}");
+        assert_eq!(r["result"]["structuredContent"]["location"], json!(LANDING), "{r}");
+        assert_not_followed(&host, status, "verb tool");
+    }
+    for status in [301u16, 307, 308] {
+        let host = rt.block_on(redirecting_host(status));
+        let r = bridge_calls(&host, vec![call_verb_tool()]).remove(0);
+        assert_eq!(r["result"]["isError"], json!(true), "{status}: {r}");
+        assert_not_followed(&host, status, "verb tool");
+    }
+}
+
+/// Discovery answers with `status` and `Location`; `/moved/...` is the target.
+async fn redirecting_discovery_host(status: u16) -> MockHost {
+    mock_router(move |req: &CapturedRequest| {
+        if req.path.starts_with("/moved/") {
+            (200, "content-type: application/json\r\n".into(), DISCOVERY.as_bytes().to_vec())
+        } else {
+            (status, "location: /moved/.well-known/restact\r\n".into(), Vec::new())
+        }
+    })
+    .await
+}
+
+#[test]
+fn discovery_with_a_bearer_follows_no_redirect() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for status in [301u16, 302, 307, 308] {
+        let host = rt.block_on(redirecting_discovery_host(status));
+        let _ = bridge_calls(&host, vec![invoke_greet()]);
+        let moved: Vec<_> =
+            host.requests().into_iter().filter(|r| r.path.starts_with("/moved/")).collect();
+        assert!(
+            moved.iter().all(|r| r.header("authorization").is_none()),
+            "{status}: the bearer reached the redirect target: {moved:?}"
+        );
+        assert!(
+            host.requests().iter().any(|r| r.header("authorization").is_some()),
+            "{status}: the bearer request must have been sent"
+        );
+    }
+}
+
+#[test]
+fn an_advertised_openapi_document_that_redirects_is_not_followed_with_the_bearer() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut doc: Value = serde_json::from_str(DISCOVERY).unwrap();
+    doc["service"]["openapi"] = json!("/doc/openapi.json");
+    let body = doc.to_string();
+    let host = rt.block_on(mock_router(move |req: &CapturedRequest| {
+        if req.path.starts_with("/.well-known/restact") {
+            (200, "content-type: application/json\r\n".into(), body.as_bytes().to_vec())
+        } else if req.path.starts_with(LANDING) {
+            json_reply(200, &json!({"openapi": "3.1.0", "paths": {}}))
+        } else if req.path.starts_with("/doc/openapi.json") {
+            (302, format!("location: {LANDING}\r\n"), Vec::new())
+        } else {
+            json_reply(200, &json!({"ok": true}))
+        }
+    }));
+    let _ = bridge_calls(&host, vec![call_verb_tool()]);
+    let reqs = host.requests();
+    assert!(
+        reqs.iter().any(|r| r.path.starts_with("/doc/openapi.json") && r.header("authorization").is_some()),
+        "the caller's document fetch must carry the bearer: {reqs:?}"
+    );
+    assert!(
+        reqs.iter().all(|r| !(r.path.starts_with(LANDING) && r.header("authorization").is_some())),
+        "the bearer reached the redirect target: {reqs:?}"
+    );
+}
+
+#[test]
+fn the_get_object_hint_appears_only_for_a_path_get_object_accepts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let cases = [
+        ("/v1/landing/elsewhere", true),
+        ("/v1/../admin", false),
+        ("/v1/reports:latest", false),
+        ("/v1/a%2Fb?x=1", false),
+        ("https://other.example/v1/x", false),
+        ("/other/v1/x", false),
+    ];
+    for (location, hinted) in cases {
+        let host = rt.block_on(mock_router(move |req: &CapturedRequest| {
+            if req.path.starts_with("/.well-known/restact") {
+                (200, "content-type: application/json\r\n".into(), DISCOVERY.as_bytes().to_vec())
+            } else {
+                (302, format!("location: {location}\r\n"), Vec::new())
+            }
+        }));
+        let r = bridge_calls(&host, vec![invoke_greet()]).remove(0);
+        let text = r["result"]["content"].to_string();
+        assert_eq!(text.contains("get_object"), hinted, "{location}: {r}");
+        assert_eq!(r["result"]["isError"], json!(false), "{location}: {r}");
     }
 }

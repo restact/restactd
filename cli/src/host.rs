@@ -229,7 +229,7 @@ pub struct HostClient {
     bearer: Option<String>,
     /// Follows no redirect: every request that can carry the bearer or a body.
     client: reqwest::Client,
-    /// Follows [`redirect_decision`]: only the bearer-free discovery and route probe.
+    /// Follows [`redirect_decision`]: only a discovery request that carries no bearer.
     redirecting: reqwest::Client,
     timeout: Duration,
 }
@@ -346,10 +346,11 @@ impl HostClient {
     /// directly rather than reading `self.bearer`.
     async fn discover(&self, bearer: Option<&str>) -> anyhow::Result<DiscoveryDoc> {
         let url = format!("{}/.well-known/restact", self.base_url);
-        let mut request = self.redirecting.get(&url);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
+        // Only a request without the bearer may follow a redirect.
+        let request = match bearer {
+            Some(token) => self.client.get(&url).bearer_auth(token),
+            None => self.redirecting.get(&url),
+        };
         let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
@@ -357,7 +358,16 @@ impl HostClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        if status.is_redirection() {
+            let body = self.redirect_note(location.as_deref()).into_bytes();
+            return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
+        }
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
@@ -366,6 +376,29 @@ impl HostClient {
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
+    }
+
+    /// The text for a redirect that was not followed. An `https` target from an `http` base keeps
+    /// the "configure the https URL" advice, since an `http` client trusts no certificates.
+    fn redirect_note(&self, location: Option<&str>) -> String {
+        let Some(location) = location else {
+            return "the host sent a redirect without a Location; it was not followed".into();
+        };
+        let to_https = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .zip(reqwest::Url::parse(location).ok())
+            .filter(|(from, to)| from.scheme() == "http" && to.scheme() == "https");
+        match to_https {
+            Some((_, to)) => format!(
+                "the host redirects to {}; configure the https URL (an http target trusts no \
+                 certificates)",
+                to.origin().ascii_serialization()
+            ),
+            None => {
+                let l: String = location.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+                format!("the host redirected to Location: {l}; the redirect was not followed")
+            }
+        }
     }
 
     /// Invoke one verb, following the normative REST:ACT method mapping (draft
@@ -611,7 +644,7 @@ impl HostClient {
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
         let response = self
-            .redirecting
+            .client
             .request(reqwest::Method::OPTIONS, &url)
             .send()
             .await
@@ -665,12 +698,24 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
             bytes.extend_from_slice(&chunk);
             if status.is_success() && bytes.len() > max_bytes {
                 return Ok(CodeReply::TooLarge { etag });
             }
+        }
+        if status.is_redirection() {
+            return Ok(CodeReply::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(CodeReply::Problem(Problem::from_http(
@@ -1138,6 +1183,7 @@ impl HostCall<'_> {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
+        let location = header(reqwest::header::LOCATION);
         if status.is_success()
             && response
                 .content_length()
@@ -1156,6 +1202,13 @@ impl HostCall<'_> {
                 return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if status.is_redirection() {
+            return Ok(BlobFetch::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(BlobFetch::Problem(Problem::from_http(

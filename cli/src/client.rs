@@ -1,9 +1,9 @@
 //! The CLI's HTTP layer: one client that never follows a redirect, caps every body while it is
 //! being read, and maps every failure to a [`CliError`] with the documented exit code.
 //!
-//! This is separate from `restact::host::HostClient`, which follows up to five redirects and
-//! reads whole bodies; the MCP bridge keeps that behaviour. Redirects stay off here so a bearer
-//! can never reach a second origin (cli.md 3.3).
+//! This is separate from `restact::host::HostClient`, which reads whole bodies and follows
+//! redirects only on a discovery request that carries no bearer. Redirects stay off here so a
+//! bearer can never reach a second origin (cli.md 3.3).
 
 use restact::exit;
 use restact::output::{sanitize_line, sanitize_text};
