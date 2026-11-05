@@ -323,6 +323,22 @@ if grep -aq "^event: onCreate" "$SSEF" && grep -aq "^event: onChange" "$SSEF"; t
   ok "cross-node SSE on B: replayed onCreate + live onChange from A ($nev event line(s))"
 else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $nev line(s): $(grep -a '^event:' "$SSEF" | tr '\n' ' ')"; fi
 
+# 5b. restact#983: SSE replay does not cross an object's deletion on the shared event_log. Alice's private
+# object is written and deleted via A; mallory re-creates the path via B and subscribes on B (no cursor).
+MALLORY=$(mint mallory)
+PGPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$PGPOL}" "$A/v1/rooms983/r1" -o /dev/null
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v2\",\"\$policy\":$PGPOL}" "$A/v1/rooms983/r1" -o /dev/null
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms983/r1"); [ "$c" = 204 ] || bad "983: alice's delete returned HTTP $c"
+poll_eq 404 code_of -H "Authorization: Bearer $ALICE" "$B/v1/rooms983/r1" || bad "983: the delete is not visible on B (last HTTP '$POLL_GOT')"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$B/v1/rooms983/r1"); [ "$c" = 201 ] || bad "983: mallory's re-create returned HTTP $c"
+for cur in none 0; do
+  if [ "$cur" = none ]; then o983=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' "$B/v1/rooms983/r1" 2>/dev/null || true)
+  else o983=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms983/r1" 2>/dev/null || true); fi
+  case "$o983" in *"event: onCreate"*) ok "983 ($cur): mallory's replay on B shows her own onCreate";; *) bad "983 ($cur): no onCreate on mallory's stream (got: $o983)";; esac
+  case "$o983" in *alice*|*"event: onDelete"*|*"event: onChange"*) bad "983 ($cur): an earlier incarnation's event crossed the deletion (got: $o983)";; *) ok "983 ($cur): nothing of alice's incarnation (subject, onChange, onDelete) in mallory's replay";; esac
+done
+
 # 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
 # every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
 # before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel

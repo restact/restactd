@@ -27,7 +27,7 @@ The diagram colours are not set in the generator. It reads the `--c4-*` colour t
 ## From DSL to page
 
 1. `make c4-gen` scans the source and writes `docs/architecture/c4/workspace.dsl`. Commit the result.
-2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It reads only the repository, so it needs no Docker and no prebuilt data.
+2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It reads only the repository, so it needs no Docker and no prebuilt data. It is one of the static gates (`make ci-static`, `make ci` and CI's `static` job), so a change that moves an arrow must run `make c4-gen` and commit the result in the same pull request.
 3. Structurizr validates the file and exports each view to Mermaid with `export -format mermaid`, run from a Docker image pinned by digest. The exports land under `docs-site/build/c4/` and are not committed.
 4. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name. In the container view it also removes the restactd boundary box, because Mermaid cannot lay the external systems out cleanly around it.
 5. The Mermaid renders to SVG at build time.
