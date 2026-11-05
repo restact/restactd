@@ -469,6 +469,7 @@ async fn commit_fault(fault: Fault, atomic: bool, status_rule: bool) {
         let (verb, watch) = match fault {
             Fault::BoundPut | Fault::BoundReload => ("go", obj.clone()),
             Fault::SharedPut | Fault::SharedReload => ("shr", obj.clone()),
+            // Pins under `conditional`: a write-through `set-at` already answered 503 at the call.
             Fault::ForeignPut | Fault::ForeignReload => (if atomic { "fgn" } else { "fgw" }, foreign.clone()),
         };
         let shared_cnt = || fx.st.store.get_attrs(&shared_key).ok().and_then(|a| a.str_of("cnt").map(str::to_string));
@@ -481,6 +482,13 @@ async fn commit_fault(fault: Fault, atomic: bool, status_rule: bool) {
             Fault::ForeignPut | Fault::ForeignReload => {
                 assert!(after.body.contains("\"k\":\"by-bob\""), "{case}: control: the foreign write lands: {}", after.body);
             }
+        }
+        // Reset the shared scope to a sentinel the verb would not write, so a write that lands
+        // despite the fault changes it and the "unchanged" check below can fail.
+        if matches!(fault, Fault::SharedPut | Fault::SharedReload) {
+            let mut sentinel = std::collections::BTreeMap::new();
+            sentinel.insert("cnt".to_string(), "sentinel".into());
+            fx.st.store.put_attrs(&shared_key, &sentinel).unwrap();
         }
         let shared_before = shared_cnt();
         // The fault.
@@ -506,18 +514,12 @@ async fn commit_fault(fault: Fault, atomic: bool, status_rule: bool) {
 }
 
 macro_rules! fault_cells {
-    ($($name:ident, $atomic_name:ident, $atomic_status:ident => $fault:expr;)*) => {$(
+    ($($name:ident, $atomic_status:ident => $fault:expr;)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
             commit_fault($fault, false, true).await;
         }
-        /// Control: atomic consistency discards the whole write set, so nothing moves.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn $atomic_name() {
-            commit_fault($fault, true, false).await;
-        }
-        /// Atomic consistency swallows the commit failure today (`persist_atomic`'s Trap is
-        /// dropped by the caller match), so the call answers 200: it must answer 503 too.
+        /// Atomic consistency discards the whole write set (nothing moves) and answers 503 too.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $atomic_status() {
             commit_fault($fault, true, true).await;
@@ -526,12 +528,12 @@ macro_rules! fault_cells {
 }
 
 fault_cells! {
-    r947_bound_put_failure_at_commit_fails_the_call, r947_atomic_bound_put_failure_at_commit_leaves_no_trace, r947_atomic_bound_put_failure_at_commit_answers_unavailable => Fault::BoundPut;
-    r947_bound_reload_failure_at_commit_fails_the_call, r947_atomic_bound_reload_failure_at_commit_leaves_no_trace, r947_atomic_bound_reload_failure_at_commit_answers_unavailable => Fault::BoundReload;
-    r947_shared_put_failure_at_commit_fails_the_call, r947_atomic_shared_put_failure_at_commit_leaves_no_trace, r947_atomic_shared_put_failure_at_commit_answers_unavailable => Fault::SharedPut;
-    r947_shared_reload_failure_at_commit_fails_the_call, r947_atomic_shared_reload_failure_at_commit_leaves_no_trace, r947_atomic_shared_reload_failure_at_commit_answers_unavailable => Fault::SharedReload;
-    r947_foreign_put_failure_at_commit_fails_the_call, r947_atomic_foreign_put_failure_at_commit_leaves_no_trace, r947_atomic_foreign_put_failure_at_commit_answers_unavailable => Fault::ForeignPut;
-    r947_foreign_reload_failure_at_commit_fails_the_call, r947_atomic_foreign_reload_failure_at_commit_leaves_no_trace, r947_atomic_foreign_reload_failure_at_commit_answers_unavailable => Fault::ForeignReload;
+    r947_bound_put_failure_at_commit_fails_the_call, r947_atomic_bound_put_failure_at_commit_answers_unavailable => Fault::BoundPut;
+    r947_bound_reload_failure_at_commit_fails_the_call, r947_atomic_bound_reload_failure_at_commit_answers_unavailable => Fault::BoundReload;
+    r947_shared_put_failure_at_commit_fails_the_call, r947_atomic_shared_put_failure_at_commit_answers_unavailable => Fault::SharedPut;
+    r947_shared_reload_failure_at_commit_fails_the_call, r947_atomic_shared_reload_failure_at_commit_answers_unavailable => Fault::SharedReload;
+    r947_foreign_put_failure_at_commit_fails_the_call, r947_atomic_foreign_put_failure_at_commit_answers_unavailable => Fault::ForeignPut;
+    r947_foreign_reload_failure_at_commit_fails_the_call, r947_atomic_foreign_reload_failure_at_commit_answers_unavailable => Fault::ForeignReload;
 }
 
 /// A native verb's buffered `set-at` meets the same commit failure: `unavailable`, not success.
@@ -575,13 +577,19 @@ fn is_unavailable(e: &crate::wasm_exec::InvokeError) -> bool {
 
 #[test]
 fn r947_native_verb_put_failure_at_commit_answers_unavailable() {
-    match native_commit_fault(false) {
-        Err(e) if is_unavailable(&e) => {}
-        other => panic!("a store failure at commit must fail the native verb with `unavailable`, observed {other:?}"),
-    }
+    // Conditional: the `set-at` writes through inside the handler, so the handler's error reaches
+    // the caller as a guest error; its HTTP shape is what matters.
+    let ok = match native_commit_fault(false) {
+        Err(e) => {
+            let guest_unavailable = matches!(&e, crate::wasm_exec::InvokeError::Guest { code, .. } if code == "unavailable");
+            guest_unavailable && crate::http_util::invoke_error_parts(e).0 == StatusCode::SERVICE_UNAVAILABLE
+        }
+        Ok(_) => false,
+    };
+    assert!(ok, "a store failure at commit must fail the native verb with `unavailable` (503)");
 }
 
-/// Atomic consistency swallows the failure too (see above).
+/// Atomic consistency: the commit's own failure, typed `Unavailable`.
 #[test]
 fn r947_atomic_native_verb_put_failure_at_commit_answers_unavailable() {
     match native_commit_fault(true) {
@@ -600,4 +608,58 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
     assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
     let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail });
     assert_eq!((s2, c2.as_str(), d2.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "store down"));
+}
+
+// ---- restact#947: a write lock the coordinator cannot take (a PostgreSQL outage, a failed lock
+// file) is a store failure at commit too: the body never runs, and the call must not answer 200.
+
+struct LockFailCoordinator(crate::coordinator::InProcessCoordinator);
+
+impl crate::coordinator::Coordinator for LockFailCoordinator {
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        self.0.lock_for(key)
+    }
+    fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+        Err(crate::wasm_exec::InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+        self.0.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+        self.0.claim_subscription_fire(sub_id, ev_seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.0.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.0.notify_registration_change()
+    }
+}
+
+fn lock_failure_at_commit(atomic: bool) {
+    use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone())));
+    let mut exec = WasmtimeExecutor::with_backends(store.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor");
+    exec.set_atomic_invocation(atomic);
+    let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set("k", "v1")?;
+        Ok(b"ok".to_vec())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    spec.granted_data = true;
+    exec.register_native_verb("nat947l/{id}:go", spec, handler);
+    let r = exec.invoke("nat947l/a:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    assert!(matches!(r, Err(crate::wasm_exec::InvokeError::Unavailable(_))), "atomic={atomic}: a lock that cannot be taken must fail the call as `unavailable`, observed {r:?}");
+    assert!(store.get_attrs("nat947l/a").map(|a| a.is_empty()).unwrap_or(true), "atomic={atomic}: nothing was stored");
+}
+
+#[test]
+fn r947_lock_failure_at_commit_answers_unavailable() {
+    lock_failure_at_commit(false);
+}
+
+#[test]
+fn r947_atomic_lock_failure_at_commit_answers_unavailable() {
+    lock_failure_at_commit(true);
 }

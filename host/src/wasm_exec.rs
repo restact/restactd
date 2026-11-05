@@ -1108,10 +1108,12 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks), or when a
-/// buffered removal names a reserved (`$`/`@`) property (restact#784): the
-/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks), when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
+/// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
+/// A refusal discards the invocation's writes and the caller receives it. The policy drops at
+/// commit (`final`, `$policy`, the size caps) stay silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1123,14 +1125,13 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
-    // write-back erase every other key on the object (review M-int1). Bail and
-    // log instead; a `put_attrs` failure after a successful invocation is logged
-    // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
-    // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
-    // `error` or `restact.wasm=off`.
+    // write-back erase every other key on the object (review M-int1). Bail instead.
+    // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
+    // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
+    // as `Unavailable`, so the call never reports success for a write that did not happen.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
-        let _ = ctx.coordinator.with_locks(&[key], &mut || {
+        let locked = commit_locked(ctx, &[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1143,7 +1144,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
                     );
-                    failure = Some(commit_store_failure());
+                    failure = Some(commit_fault("read", &e));
                     return Ok(());
                 }
             };
@@ -1187,15 +1188,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             );
             if let Err(e) = put_result {
                 // ADR-0100 D10: see the reload arm above.
+                failure = Some(commit_fault("write", &e));
                 let key = crate::egress::escape_field(key);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: object-data persist failed for '{key}': {e}"
                 );
-                failure = Some(commit_store_failure());
             }
             Ok(())
         });
+        if let Err(e) = locked {
+            failure = Some(e);
+        }
         failure
     };
     // The instance write captures whether this was a create (no prior stored data)
@@ -1204,7 +1208,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // re-acquire it.
     let mut instance_change: Option<bool> = None;
     if !d.wrote_instance.is_empty() {
-        let _ = ctx.coordinator.with_locks(&[d.object_path.as_str()], &mut || {
+        let locked = commit_locked(ctx, &[d.object_path.as_str()], &mut || {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
@@ -1481,7 +1485,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         "warning: object-data persist failed for '{}': {e}",
                         object_path_esc
                     );
-                    claim = Some(commit_store_failure());
+                    claim = Some(commit_fault("write", &e));
                 } else {
                     instance_change = Some(created);
                 }
@@ -1494,11 +1498,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     object_path_esc
                 );
-                claim = Some(commit_store_failure());
+                claim = Some(commit_fault("read", &e));
             }
         }
         Ok(())
         });
+        if let Err(e) = locked {
+            claim = Some(e);
+        }
     }
     // A refused creation discards the whole invocation, shared scope included.
     if claim.is_none() && !d.wrote_shared.is_empty() {
@@ -1517,6 +1524,31 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
 /// call must not report success. The one place the status is chosen (`unavailable`, 503).
 fn commit_store_failure() -> InvokeError {
     InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
+}
+
+/// A commit-time store fault with its error in hand: the same fixed `503` message as the data
+/// plane's (`data::store_fault`), including the objects.json-damage wording. The commit logs its
+/// own record, so this adds none.
+fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
+    data::store_fault_answer(op, e)
+}
+
+/// `Coordinator::with_locks` for a commit. A lock the coordinator could not take (a PostgreSQL
+/// outage, a failed lock file) never runs `body`; that failure is a store failure at commit, not
+/// success, whatever error type the coordinator reports it as.
+fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::result::Result<(), InvokeError>) -> std::result::Result<(), InvokeError> {
+    let mut entered = false;
+    let r = ctx.coordinator.with_locks(keys, &mut || {
+        entered = true;
+        body()
+    });
+    match r {
+        Err(_) if !entered => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken");
+            Err(commit_store_failure())
+        }
+        other => other,
+    }
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -1545,10 +1577,11 @@ fn log_ancestry_discard(path: &str) {
 /// conditional path's narrower MOD-A3 final/`$policy` re-checks); **any
 /// commit-time refusal — or any reload failure — discards the ENTIRE set**
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
-/// per-key write is applied. A mid-apply I/O failure is logged: ADR-0013's
-/// levels are *observable* guarantees — durability/crash atomicity stay
-/// implementation-defined (no journal; recorded in ADR-0046). Lifecycle
-/// reactions fire per changed OBJECT after all locks are released.
+/// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
+/// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
+/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
+/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
+/// locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -1610,7 +1643,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
     let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
-    let committed = ctx.coordinator.with_locks(&keys, &mut || {
+    let committed = commit_locked(ctx, &keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
@@ -1628,7 +1661,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         key_esc
                     );
-                    return Err(commit_store_failure());
+                    return Err(commit_fault("read", &e));
                 }
             };
             let created = fresh.is_empty();
@@ -1821,7 +1854,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            return Err(commit_store_failure());
+            return Err(commit_fault("write", &e));
         }
         Ok(())
     });
@@ -4363,14 +4396,7 @@ fn invoke_native(
     if let Some(e) = store_fault {
         return Err(e);
     }
-    result.map_err(|g| {
-        // A store fault a buffered `set-at` raised inside the handler is the typed `Unavailable`.
-        if g.code == "unavailable" {
-            InvokeError::Unavailable(g.message)
-        } else {
-            guest_error(g.code, g.message)
-        }
-    })
+    result.map_err(|g| guest_error(g.code, g.message))
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,

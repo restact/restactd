@@ -28,7 +28,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
 | `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
-| `503` | `unavailable` | at capacity (e.g. SSE stream cap), a store failure while a verb's buffered writes commit, or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
+| `503` | `unavailable` | at capacity (e.g. SSE stream cap), a store failure while a verb's buffered writes commit (under `conditional` a retry can re-apply writes that already landed), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 

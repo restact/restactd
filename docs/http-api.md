@@ -72,6 +72,21 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
 is the exception and gets the synchronous result).
 
+### Store failures at commit
+
+A store failure while a verb's buffered writes commit (a reload, a write, or a write lock that cannot be
+taken) fails the call with `503` `unavailable`; the caller never sees success for a write that did not
+happen. No lifecycle hook, change event or provenance stamp follows the failed write.
+
+- `atomic-invocation`: a reload or lock failure stores nothing. The write set commits in one transaction
+  on PostgreSQL; on the filesystem store a batch that fails part-way can leave earlier keys written.
+- `conditional`: the bound object commits first (with its hook, event and stamp), then the verb's shared
+  scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
+  committed at its call. A retry can therefore re-apply writes that already landed.
+- Composed frames commit per frame in both modes.
+- Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
+  call answers as it would without them.
+
 ## Data plane (the noun)
 
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
@@ -182,12 +197,6 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
-- A store failure while a verb's buffered writes commit (reloading or writing the bound object, or the
-  verb's shared state) fails the call with `503` `unavailable`, never a success for a write that did not
-  happen. Under `atomic-invocation` nothing of the write set is stored. Under `conditional`, writes to other
-  objects that already committed (each `set-at`) stay, so a `503` can follow stored writes. No lifecycle
-  hook, change event or provenance stamp follows the failed write. Policy refusals at commit (a `final`
-  property, a `$policy` veto, a size cap) are not store failures and are unchanged.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
