@@ -174,6 +174,7 @@ pub(crate) fn mk_state_bound(
         // router (the `with_mcp_enabled` idiom).
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -616,6 +617,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -12341,6 +12343,7 @@ fn oidc_state() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
