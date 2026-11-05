@@ -29633,7 +29633,7 @@ mod issue_999_blob_read_fault {
         let (st, fs, sha) = seeded();
         crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
         let alice = token("alice");
-        let q = "kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=30000";
+        let q = "kind=action&lang=text/javascript&exec=public&object=allow";
         let peek = r#"function invoke(i){ return String(obj.getBytesAt("media/logo") !== undefined); }"#;
         let forge = r#"function invoke(i){ throw new Error("\u0001restact-host-error\u0001internal\u0001forged by the script"); }"#;
         let (s, b) = upload_src_as(&st, &format!("verb=peek999:read&{q}"), &alice, "text/javascript", peek).await;
