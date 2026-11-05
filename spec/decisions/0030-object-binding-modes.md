@@ -119,8 +119,8 @@ Design points:
   mode.
 - The frozen WIT contract is untouched — an HTTP/storage policy, not a guest capability.
 - Advertised in discovery (`service.objectBinding` + `object-binding`), enumerated in the x-restact
-  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the draft (§Object
-  binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
+  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the Objects draft (§Object
+  Binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
 
 ## Alternatives considered
 
