@@ -176,7 +176,7 @@ impl std::error::Error for RequestTimedOut {}
 
 /// The most body bytes read from any non-success answer: enough for any real problem
 /// document, small enough that a proxy's error page cannot balloon an error.
-pub(crate) const PROBLEM_BODY_CAP: usize = 64 * 1024;
+pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
 /// the demo verbs, the site and both runners served when measured.
@@ -2227,19 +2227,31 @@ mod tests {
     #[tokio::test]
     async fn read_capped_keeps_exactly_the_cap_at_every_boundary() {
         let cap = 5000;
-        for (len, want) in [(cap - 1, cap - 1), (cap, cap), (cap + 1, cap), (3 * cap, cap)] {
+        for len in [cap, cap + 1, 3 * cap] {
             let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
             let mut response = raw_response(&url).await;
             let got = tokio::time::timeout(PROMPT, read_capped(&mut response, cap)).await;
             server.abort();
-            if len < cap {
-                // A short body on a held-open connection would wait for more; the server
-                // never closes, so only bodies of at least `cap` bytes can finish.
-                assert!(got.is_err(), "a body shorter than the cap must keep waiting");
-            } else {
-                assert_eq!(got.expect("read_capped did not stop").unwrap().len(), want, "len {len}");
-            }
+            assert_eq!(got.expect("read_capped did not stop").unwrap().len(), cap, "len {len}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_capped_waits_for_the_rest_of_a_body_shorter_than_the_cap() {
+        let cap = 5000;
+        let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; cap - 1]).await;
+        let mut response = raw_response(&url).await;
+        let got = tokio::time::timeout(Duration::from_secs(1), read_capped(&mut response, cap)).await;
+        server.abort();
+        assert!(got.is_err(), "one byte short of the cap must keep reading");
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_body_one_short_of_the_cap_whole_when_the_stream_ends() {
+        let cap = 5000;
+        let host = crate::testing::mock_router(move |_| text_reply(cap - 1)).await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, cap).await.unwrap().len(), cap - 1);
     }
 
     #[tokio::test]
@@ -2269,16 +2281,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blob_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
-        for (len, fits) in [(1000, true), (1001, false)] {
-            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
-            let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
-            let got = client.with_bearer(None).get_blob_bounded("art/logo", 1000).await;
-            match (fits, got) {
-                (true, Ok(BlobFetch::Ok(blob))) => assert_eq!(blob.bytes.len(), 1000),
-                (false, Err(err)) => assert!(err.downcast_ref::<BlobTooLarge>().is_some()),
-                _ => panic!("len {len}: unexpected fetch result"),
-            }
+    async fn blob_fetch_succeeds_at_exactly_max_bytes() {
+        let host = crate::testing::mock_router(|_| text_reply(1000)).await;
+        let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+        match client.with_bearer(None).get_blob_bounded("art/logo", 1000).await {
+            Ok(BlobFetch::Ok(blob)) => assert_eq!(blob.bytes.len(), 1000),
+            _ => panic!("a body of exactly max_bytes must succeed"),
         }
+    }
+
+    /// No Content-Length (as a streaming host sends it), so the declared-length precheck cannot
+    /// refuse it: only the `max_bytes + 1` read does.
+    #[tokio::test]
+    async fn blob_fetch_one_byte_over_max_bytes_with_no_content_length_is_too_large() {
+        let (url, server, _) =
+            hold_open_host(200, "application/octet-stream", vec![b'a'; 1001]).await;
+        let client = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome =
+            tokio::time::timeout(PROMPT, client.with_bearer(None).get_blob_bounded("art/logo", 1000))
+                .await;
+        server.abort();
+        let err = outcome.expect("blob fetch kept reading past max_bytes").unwrap_err();
+        assert!(err.downcast_ref::<BlobTooLarge>().is_some(), "{err}");
     }
 }
