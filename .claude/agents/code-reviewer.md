@@ -47,9 +47,9 @@ findings go back to the orchestrator for re-dispatch.
    note, is a finding.
 9. **YAGNI.** Speculative generality, unused abstraction, or config surface added for a
    hypothetical future need.
-10. **Comment policy.** A comment that narrates history, carries a stage, round or review-finding label, or runs
-   past a line or two where an ADR link would do, and a manifest dependency with more than one comment line, is a finding.
-   A security rationale is shortened, never dropped.
+10. **Comment policy.** These are findings: a comment that narrates history, carries a stage, round or review-finding
+   label, or runs past a line or two where an ADR link would do; and a manifest dependency with more than one comment
+   line. A security rationale is shortened, never dropped.
 
 ## Verdict format
 

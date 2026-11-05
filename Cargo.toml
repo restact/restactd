@@ -36,7 +36,7 @@ panic = "deny"
 
 # An unoptimized Cranelift compiling the JS runner on a cold compile cache (ADR-0119) is slow
 # enough that cold hosts miss the harnesses' 30s boot bound, so only the compile path is
-# optimized. Pinned by host/tests/adr0119_compile_cache_static.rs.
+# optimized (`line-tables-only` trims debuginfo build time). Pinned by host/tests/adr0119_compile_cache_static.rs.
 [profile.dev.package.cranelift-codegen]
 opt-level = 3
 debug = "line-tables-only"

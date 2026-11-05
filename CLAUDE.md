@@ -201,13 +201,13 @@ features and runs against any compliant server.
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
   binds the superset world.
-- **Comments say why, briefly (restactd#839).** A line or two, an ADR link when one holds the reasoning; no history
-  words, no stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never
-  dropped. Rules: `CONTRIBUTING.md`.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
 - **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
   make a non-obvious design decision, add/extend an ADR.
+- **Comments say why, briefly.** A line or two, an ADR link when one holds the reasoning; no history words, no
+  stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.
+  Full rules: `docs/project/contributing.md#comments`.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
 - **Optional features are discovery-gated** and advertised in `service.features`; a verb may require a
