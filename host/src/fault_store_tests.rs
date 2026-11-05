@@ -50,6 +50,7 @@ pub(crate) struct FaultStore {
     fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    fail_list: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     snapshots_hooked: AtomicUsize,
@@ -64,7 +65,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -83,6 +84,10 @@ impl FaultStore {
     /// (a dangling reference: damaged data, or a blob collected early).
     pub(crate) fn hide_blob(&self, sha: &str) {
         self.hide_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `Store::list_objects` now returns `Err` (a failed key listing; counted by `injected()`).
+    pub(crate) fn fail_list_objects(&self) {
+        self.fail_list.store(true, Ordering::SeqCst);
     }
     /// Arm: `Store::query` now returns `Err`.
     pub(crate) fn fail_query(&self) {
@@ -121,6 +126,7 @@ impl FaultStore {
         self.fail.lock().unwrap().clear();
         *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
+        self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();
@@ -248,7 +254,13 @@ impl Store for FaultStore {
         self.inner.put_attrs_owner_move(p, a)
     }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        if self.fail_list.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected list_objects failure"));
+        }
+        self.inner.list_objects()
+    }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> {
         if self.force_probe_bound.load(Ordering::SeqCst) {
             return Ok(crate::store::Probe::BoundReached);

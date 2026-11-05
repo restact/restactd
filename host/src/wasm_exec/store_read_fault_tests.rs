@@ -443,6 +443,31 @@ mod deploy_gate {
         }
     }
 
+    /// The policy walk behind the readability probe runs on an ancestor's record. A fault on the
+    /// FIRST walk (the read decision) with a clean SECOND walk (the "was that a fault?" re-check)
+    /// must still be 503: the denial that came from the failed walk is not "cannot read".
+    #[test]
+    fn one_shot_fault_on_an_ancestor_during_the_policy_walk_is_503_not_hidden() {
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+            exec.set_policy_inheritance(true);
+            let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+            exec.object_put("tree", &principal("alice"), attrs(&[("$policy", anchor)]), None).expect("seed anchor");
+            exec.object_put("tree/one", &principal("alice"), attrs(&[("k", "v")]), None).expect("seed child");
+            let bob = principal("bob");
+            // Control: the anchor makes tree/one unreadable to bob, so he is answered as for an absent one.
+            match object_binding_gate(binding, &exec, &bob, "tree/one:v", true) {
+                GateDecision::Hidden(_) => {}
+                other => panic!("{binding:?} control: a non-owner who may not read is Hidden, got {other:?}"),
+            }
+            store.fail_get_attrs_nth("tree", 1);
+            let d = object_binding_gate(binding, &exec, &bob, "tree/one:v", true);
+            assert_eq!(store.injected(), 1, "{binding:?}: the one-shot fault must fire on the first anchor read");
+            assert_503(d, &format!("{binding:?} ancestor one-shot"));
+        }
+    }
+
     /// Over-trap guards (pass today and after the fix): absent, owned, non-owner and an unrelated
     /// fault keep their ordinary answers, and `implicit` makes no store read at all.
     #[test]
@@ -498,12 +523,118 @@ fn resolve_budget_store_fault_is_unavailable_not_unconfigured() {
 }
 
 // =====================================================================================
+// Review round 1 (#1082): shared-property bound get, listing fault, raw store text
+// =====================================================================================
+
+/// A bound `get` of a SHARED property that ANOTHER verb declared reads that verb's own
+/// `@shared/<def>` record. A read error there is a fault (503), not "no value".
+fn foreign_shared_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+    let (store, exec) = setup();
+    let public = || PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] };
+    let prop = |name: &str, scope| PropertyDef {
+        name: name.into(),
+        scope,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: false,
+        acl: public(),
+    };
+    // Verb A: bound to every `bg/{id}`, reads `cnt`, which it does not declare.
+    let mut a = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    a.granted_data = true;
+    a.data_properties = vec![prop("title", PropScope::Instance)];
+    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        let c = ctx.get("cnt").unwrap_or_else(|| "<none>".into());
+        Ok(format!("cnt={c}").into_bytes())
+    });
+    exec.register_native_verb("bg/{id}:run", a, handler);
+    // Verb B: a different definition (`bg/o1`) that declares the shared `cnt`.
+    let mut b = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    b.granted_data = true;
+    b.data_properties = vec![prop("cnt", PropScope::Shared)];
+    let noop: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
+    exec.register_native_verb("bg/o1:decl", b, noop);
+    seed(&exec, "bg/o1", "alice", &[("title", "hello")]);
+    store.put_attrs("@shared/bg/o1", &attrs(&[("cnt", "7")])).unwrap();
+    (store, exec)
+}
+
+#[test]
+fn bound_get_of_a_foreign_shared_property_store_fault_fails_the_invocation_503() {
+    let (store, exec) = foreign_shared_exec();
+    assert_eq!(run(&exec, "bg/o1").expect("control"), "cnt=7");
+    store.fail_get_attrs("@shared/bg/o1");
+    let before = store.injected();
+    match run(&exec, "bg/o1") {
+        Err(e) => assert_eq!(invoke_status(e), 503),
+        Ok(out) => panic!("a store error reading the declaring verb's shared record must fail the invocation, the verb saw {out:?}"),
+    }
+    assert!(store.injected() > before, "the injected @shared fault never fired");
+    store.heal();
+    assert_eq!(run(&exec, "bg/o1").expect("healed"), "cnt=7");
+}
+
+/// `shape-at` lists the object keys to find the children: a failed LISTING is a fault, not an
+/// empty children list.
+#[test]
+fn shape_at_listing_store_fault_fails_the_invocation_503_not_an_empty_children_list() {
+    let (store, exec) = setup();
+    seed(&exec, "ws", "alice", &[("title", "root")]);
+    seed(&exec, "ws/c1", "alice", &[("body", "child")]);
+    let mut st = frame(&exec, "alice");
+    let control = st.shape_at("ws".into()).out().expect("control");
+    assert!(control.children.iter().any(|c| c == "ws/c1"), "control: children {:?}", control.children);
+    store.fail_list_objects();
+    let before = store.injected();
+    match st.shape_at("ws".into()).out() {
+        Err(e) => assert_eq!(status_of(e), 503),
+        Ok(s) => panic!("a failed key listing must fail the invocation, got children {:?}", s.children),
+    }
+    assert!(store.injected() > before, "the injected list_objects fault never fired");
+    store.heal();
+    assert!(st.shape_at("ws".into()).out().expect("healed").children.iter().any(|c| c == "ws/c1"));
+}
+
+/// A foreign write loads the target's record first; a read error there is a 503 and the store's
+/// error text never reaches the caller. A PIN, green today: the `object load failed: {e}` 500 in
+/// `wasm_exec.rs` (set-at / set-at-if snapshot loads) is shadowed by an earlier checked read on this
+/// path, so no cell reaches it; it stays a latent raw-error leak if that earlier read ever moves.
+#[test]
+fn foreign_write_store_fault_is_503_and_never_quotes_the_store_error() {
+    let (store, exec) = setup();
+    seed(&exec, "fw/doc", "alice", &[("title", "hello")]);
+    let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        ctx.set_at("fw/doc", "title", "changed")?;
+        Ok(b"written".to_vec())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.granted_data = true;
+    exec.register_native_verb("fw:go", spec, handler);
+    let go = |exec: &WasmtimeExecutor| exec.invoke("fw:go", Some(VerbKind::Action), &principal("alice"), Vec::new());
+    assert_eq!(go(&exec).expect("control"), b"written");
+    store.fail_get_attrs("fw/doc");
+    let before = store.injected();
+    match go(&exec) {
+        Err(e) => {
+            let (status, code, detail) = crate::http_util::invoke_error_parts(e);
+            assert!(store.injected() > before, "the injected get_attrs fault never fired");
+            assert!(!detail.contains("injected") && !code.contains("injected"), "the store error text reached the caller: {detail}");
+            assert_eq!(status.as_u16(), 503, "code {code}: {detail}");
+        }
+        Ok(out) => panic!("a faulted foreign write target must fail the invocation, got {out:?}"),
+    }
+    store.heal();
+    assert_eq!(std::str::from_utf8(&go(&exec).expect("healed")).unwrap(), "written");
+}
+
+// =====================================================================================
 // Process isolation: a REAL read error on the FsStore, seen by a real worker
 // =====================================================================================
 
 /// The worker opens its own `FsStore` over the data directory, so the fault is a real one: a
 /// stored object's state file that no longer parses. A verb that reads that object through
-/// `obj.get-at`, `obj.shape-at` or its bound `obj.get` must answer 503 `unavailable` under
+/// `obj.get-at` or `obj.shape-at` must answer 503 `unavailable` under
 /// `RESTACT_ISOLATION=process` exactly as in-process (the worker must carry the trap back). The
 /// never-written object still reads as absent. Needs the QuickJS runner (skips otherwise; set
 /// `RESTACT_REQUIRE_JS=1` to fail instead).
