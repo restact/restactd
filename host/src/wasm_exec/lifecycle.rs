@@ -522,6 +522,14 @@ impl WasmtimeExecutor {
         // was read and checked when that entry was indexed, and only the record's other fields
         // (policy, limits, properties) can differ.
         let (object_path, verb) = split_route(&rec.route);
+        // #1092: a hook-named FUNCTION can only come from before the deploy-time kind rule. Load it
+        // (discovery publishes it as an ordinary verb) but say it should be redeployed.
+        if is_hook_name(verb) && rec.kind == "function" && self.ctx.registry.warn_first(format!("{warn_key}|hook-fn")) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: '{route_esc}' is a lifecycle hook name deployed as a function; it must be redeployed as an action"
+            );
+        }
         let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
         let indexed = if same_code {
             let ok = self.index_record_checked(rec, true).is_ok();

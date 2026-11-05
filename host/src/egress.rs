@@ -3561,6 +3561,12 @@ pub(crate) struct Prepared {
     pub(crate) principal: Principal,
 }
 
+/// The per-thread resolver pin, for the llm tests' listeners (restact#888). Re-exported rather
+/// than making `tests` itself `pub(crate)`: the ADR-0100 source scans strip only a
+/// `#[cfg(test)]` + `mod` block, so a `pub(crate) mod` would read as production code.
+#[cfg(test)]
+pub(crate) use tests::set_resolver_override;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3631,7 +3637,7 @@ mod tests {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
         RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
     }
-    fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
+    pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
     }
     fn clear_resolver_override() {
@@ -5096,21 +5102,19 @@ mod tests {
     /// A one-shot HTTP/1.1 listener on 127.0.0.1 that records what it received
     /// and answers `reply`. The ONLY sockets this suite opens, and only under
     /// the D5.5 acknowledgement — every other test refuses before connecting.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr`, `port` and `handle` read through `Deref`.
     struct Listener {
-        port: u16,
-        /// The address actually bound. `localhost` resolves to `::1` before
-        /// `127.0.0.1` on some hosts, and the production resolver pins the FIRST
-        /// verified address — so the listener binds exactly where the call will
-        /// go, rather than assuming a family.
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect; the accept loop stops on it.
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// A clone of the listening socket, held until `Drop` so the port stays bound
-        /// after the accept thread has served its last connection (restact#1033): the OS
-        /// cannot hand it to another test's listener, so `Drop`'s probe lands on this one.
-        _keep_bound: std::net::TcpListener,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
@@ -5157,34 +5161,18 @@ mod tests {
 
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
             use std::io::{Read, Write};
-            use std::net::ToSocketAddrs as _;
-            // Bind on the same address family the host's own resolver will pin.
-            let bind_to = bind_spec
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
-            let addr = listener.local_addr().expect("addr");
-            let port = addr.port();
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
+            let server = crate::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
-                    let Ok((mut sock, _)) = listener.accept() else {
+                    // `None` once `Drop` has begun: its wake-up connect is never served.
+                    let Some(mut sock) = incoming.next() else {
                         return;
                     };
-                    // `Drop`'s wake-up connect (and anything after the flag) is ignored.
-                    if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
-                        return;
-                    }
                     let mut buf = vec![0u8; 64 * 1024];
                     let n = sock.read(&mut buf).unwrap_or(0);
-                    if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    if incoming.stopped() {
                         return;
                     }
                     // A connection that sends nothing is not a request: it is not served.
@@ -5235,14 +5223,7 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
-            Self {
-                port,
-                addr,
-                seen,
-                handle: Some(handle),
-                stop,
-                _keep_bound: keep_bound,
-            }
+            Self { server, seen }
         }
 
         fn requests(&self) -> Vec<String> {
@@ -5250,19 +5231,6 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-        }
-    }
-
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks: set the
-            // stop flag, then connect to the address it actually bound (still ours:
-            // `_keep_bound` holds the port until this struct is gone).
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
         }
     }
 
@@ -5286,7 +5254,7 @@ mod tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        crate::test_support::assert_port_released(addr);
     }
 
     enum Reply {
@@ -6917,16 +6885,20 @@ mod tests {
     /// `cert_name`. The point is the NAME: the host verifies the certificate
     /// against the connector's DECLARED host, so a certificate for anything else
     /// must be rejected — the argument part 3 could only make in prose.
+    ///
+    /// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054).
     struct TlsListener {
-        port: u16,
-        addr: std::net::SocketAddr,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect (restact#1033).
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// Keeps the port bound until `Drop` (restact#1033).
-        _keep_bound: std::net::TcpListener,
+        server: crate::test_support::LoopbackServer,
         /// The serving thread's report on the one connection (restact#1045).
         saw: std::sync::mpsc::Receiver<TlsSaw>,
+    }
+
+    impl std::ops::Deref for TlsListener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     /// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
@@ -6963,24 +6935,13 @@ mod tests {
                 )
                 .expect("server config");
             let cfg = Arc::new(cfg);
-            // Bind where the call will go: `tls_call` dials `localhost` and the production
-            // resolver pins the FIRST address, which may be `::1` (same as `Listener::build`).
-            use std::net::ToSocketAddrs as _;
-            let bind_to = "localhost:0".to_socket_addrs().expect("resolve localhost").next().expect("an address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            let port = addr.port();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
             let (tx, saw) = std::sync::mpsc::channel();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            // Bound where the call will go: `tls_call` dials `localhost` and the production
+            // resolver pins its FIRST address, which may be `::1`.
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
                 // Parse the ClientHello first, so the SNI is recorded even if the client then
                 // abandons the handshake over the certificate.
                 let mut acceptor = rustls::server::Acceptor::default();
@@ -7028,24 +6989,7 @@ mod tests {
                 );
                 let _ = tls.flush();
             });
-            Self {
-                port,
-                addr,
-                handle: Some(handle),
-                stop,
-                _keep_bound: keep_bound,
-                saw,
-            }
-        }
-    }
-
-    impl Drop for TlsListener {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+            Self { server, saw }
         }
     }
 

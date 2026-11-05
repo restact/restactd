@@ -846,19 +846,52 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
-/// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
-/// the bus and fire the object's guest `onDelete` hook under registrant authority.
-/// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
-/// removed — so a hook bound to the deleted path was itself cascade-removed and
-/// won't fire, while an ancestor/`{id}` hook still resolves and runs.
+/// The prefix of the refusal [`publish_delete_boundary`] returns; the audit tells an event-log refusal apart by it.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
+/// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
+/// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
+/// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
+/// transport cannot record it (PostgreSQL reports seq 0), the delete is refused as a store fault and
+/// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
+/// which is the safe direction. A no-op when events are disabled.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin)
-/// is the object's own attrs the instant before removal, captured under
-/// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
-/// It is carried ONLY in-memory on the published [`crate::events::Event`]
-/// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection
-/// read-gate can evaluate the PRE-DELETE effective policy — never serialized, never
-/// part of the client-visible `{event, object, subject}` payload below.
+/// The boundary is published before the delete completes, so a delete that FAILS after it (the store
+/// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
+/// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
+/// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
+///
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
+/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
+/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+fn publish_delete_boundary(
+    ctx: &ExecCtx,
+    object_path: &str,
+    subject: Option<&str>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+) -> std::result::Result<(), InvokeError> {
+    if !ctx.events_enabled {
+        return Ok(());
+    }
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
+    let stamped = crate::events::with_host_publisher(payload);
+    ctx.event_bus
+        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .map(|_| ())
+        .map_err(|()| {
+            InvokeError::Unavailable(format!(
+                "{EVENT_LOG_REFUSAL} the deletion, so the object was not deleted"
+            ))
+        })
+}
+
+/// React to a successful object DELETE (ADR-0035/0039): fire the object's guest `onDelete` hook under
+/// registrant authority (the bus event was already published by [`publish_delete_boundary`], before the
+/// store delete). Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are removed, so a
+/// hook bound to the deleted path was itself cascade-removed and won't fire, while an ancestor/`{id}` hook
+/// still resolves and runs.
 fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
@@ -868,15 +901,6 @@ fn on_object_delete(
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    if ctx.events_enabled {
-        let stamped = crate::events::with_host_publisher(payload.clone());
-        ctx.event_bus.publish_delete(
-            object_path,
-            "onDelete",
-            &stamped.to_string(),
-            pre_delete_attrs.clone(),
-        );
-    }
     fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
 }
 
@@ -1087,10 +1111,12 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks), or when a
-/// buffered removal names a reserved (`$`/`@`) property (restact#784): the
-/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks), when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
+/// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
+/// A refusal discards the invocation's writes and the caller receives it. The policy drops at
+/// commit (`final`, `$policy`, the size caps) stay silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1102,13 +1128,13 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
-    // write-back erase every other key on the object (review M-int1). Bail and
-    // log instead; a `put_attrs` failure after a successful invocation is logged
-    // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
-    // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
-    // `error` or `restact.wasm=off`.
-    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| {
-        let _ = ctx.coordinator.with_locks(&[key], &mut || {
+    // write-back erase every other key on the object (review M-int1). Bail instead.
+    // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
+    // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
+    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
+        let mut failure: Option<InvokeError> = None;
+        let locked = commit_locked(ctx, &[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1121,6 +1147,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
                     );
+                    failure = Some(commit_fault("read", &e));
                     return Ok(());
                 }
             };
@@ -1164,6 +1191,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             );
             if let Err(e) = put_result {
                 // ADR-0100 D10: see the reload arm above.
+                failure = Some(commit_fault("write", &e));
                 let key = crate::egress::escape_field(key);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
@@ -1172,6 +1200,10 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             }
             Ok(())
         });
+        if let Err(e) = locked {
+            failure = Some(e);
+        }
+        failure
     };
     // The instance write captures whether this was a create (no prior stored data)
     // for the lifecycle reaction below. The lock is released (with_locks returns)
@@ -1179,7 +1211,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // re-acquire it.
     let mut instance_change: Option<bool> = None;
     if !d.wrote_instance.is_empty() {
-        let _ = ctx.coordinator.with_locks(&[d.object_path.as_str()], &mut || {
+        let locked = commit_locked(ctx, &[d.object_path.as_str()], &mut || {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
@@ -1456,6 +1488,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         "warning: object-data persist failed for '{}': {e}",
                         object_path_esc
                     );
+                    claim = Some(commit_fault("write", &e));
                 } else {
                     instance_change = Some(created);
                 }
@@ -1468,15 +1501,19 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     object_path_esc
                 );
+                claim = Some(commit_fault("read", &e));
             }
         }
         Ok(())
         });
+        if let Err(e) = locked {
+            claim = Some(e);
+        }
     }
     // A refused creation discards the whole invocation, shared scope included.
     if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
-        merge(&key, &d.wrote_shared, &d.shared_attrs);
+        claim = merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
     // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
     // publish + fire guest hooks. Done after the lock is released (see above).
@@ -1484,6 +1521,45 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
+/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+fn commit_store_failure() -> InvokeError {
+    InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
+}
+
+/// A commit-time store fault with its error in hand: the same fixed `503` message as the data
+/// plane's (`data::store_fault`), including the objects.json-damage wording. The commit logs its
+/// own record, so this adds none.
+fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
+    data::store_fault_answer(op, e)
+}
+
+fn lock_error_text(e: &InvokeError) -> String {
+    match e {
+        InvokeError::Trap(m) | InvokeError::Unavailable(m) => m.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `Coordinator::with_locks` for a commit. A lock the coordinator could not take (a PostgreSQL
+/// outage, a failed lock file) never runs `body`; that failure is a store failure at commit, not
+/// success, whatever error type the coordinator reports it as.
+fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::result::Result<(), InvokeError>) -> std::result::Result<(), InvokeError> {
+    let mut entered = false;
+    let r = ctx.coordinator.with_locks(keys, &mut || {
+        entered = true;
+        body()
+    });
+    match r {
+        Err(e) if !entered => {
+            // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(&e));
+            Err(commit_store_failure())
+        }
+        other => other,
+    }
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -1512,10 +1588,11 @@ fn log_ancestry_discard(path: &str) {
 /// conditional path's narrower MOD-A3 final/`$policy` re-checks); **any
 /// commit-time refusal — or any reload failure — discards the ENTIRE set**
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
-/// per-key write is applied. A mid-apply I/O failure is logged: ADR-0013's
-/// levels are *observable* guarantees — durability/crash atomicity stay
-/// implementation-defined (no journal; recorded in ADR-0046). Lifecycle
-/// reactions fire per changed OBJECT after all locks are released.
+/// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
+/// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
+/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
+/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
+/// locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -1577,7 +1654,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
     let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
-    let committed = ctx.coordinator.with_locks(&keys, &mut || {
+    let committed = commit_locked(ctx, &keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
@@ -1595,7 +1672,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         key_esc
                     );
-                    return Err(InvokeError::Trap("atomic-invocation reload failed".into()));
+                    return Err(commit_fault("read", &e));
                 }
             };
             let created = fresh.is_empty();
@@ -1788,7 +1865,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            return Err(InvokeError::Trap("atomic-invocation persist failed".into()));
+            return Err(commit_fault("write", &e));
         }
         Ok(())
     });
@@ -1808,6 +1885,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
+        Err(e @ InvokeError::Unavailable(_)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -4296,6 +4374,8 @@ fn invoke_native(
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
+    // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code.
+    let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
         // Persist buffered object-data writes only on success (same as the wasm path); the
@@ -4309,6 +4389,10 @@ fn invoke_native(
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) => ie("forbidden", m),
+                        InvokeError::Unavailable(m) => {
+                            store_fault = Some(InvokeError::Unavailable(m.clone()));
+                            ie("unavailable", m)
+                        }
                         other => ie("trap", other.to_string()),
                     });
                 }
@@ -4320,6 +4404,9 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
+    if let Some(e) = store_fault {
+        return Err(e);
+    }
     result.map_err(|g| guest_error(g.code, g.message))
 }
 
@@ -4911,44 +4998,35 @@ mod llm_call_site_tests {
     /// tests assert on connection COUNT, never request content (that's
     /// `llm.rs`'s own suite's job). Replies immediately so a mutated
     /// (guard-deleted) run doesn't hang waiting for a response.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct CountingListener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         count: Arc<AtomicUsize>,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect (restact#1033).
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
-        _keep_bound: std::net::TcpListener,
+    }
+
+    impl std::ops::Deref for CountingListener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl CountingListener {
         fn start() -> Self {
-            use std::net::ToSocketAddrs as _;
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                if stop_w.load(Ordering::SeqCst) {
-                    return;
-                }
                 count_w.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle), stop, _keep_bound: keep_bound }
+            Self { server, count }
         }
 
         fn port(&self) -> u16 {
@@ -4957,18 +5035,6 @@ mod llm_call_site_tests {
 
         fn connections(&self) -> usize {
             self.count.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for CountingListener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
-            // then connect (the port is still ours via `_keep_bound`).
-            self.stop.store(true, Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
         }
     }
 
@@ -4992,7 +5058,7 @@ mod llm_call_site_tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
