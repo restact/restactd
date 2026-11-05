@@ -808,6 +808,25 @@ check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1
 # Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
 python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json"
 check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+# Request content over a size cap is ONE refusal: 413 `payload-too-large` as a problem document, whether
+# the module cap (10 MiB, the host's own check) or the 12 MiB request-body ceiling (axum's) cut it.
+# The object cap above keeps its own code, `object-too-large`.
+check_body "oversized object keeps object-too-large" 'object-too-large' -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+CAPMOD="${TMPDIR:-/tmp}/restact-capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="${TMPDIR:-/tmp}/restact-capbody-$RESTACT_TEST_PORT.bin"
+head -c $((10 * 1024 * 1024 + 1)) /dev/zero > "$CAPMOD"
+head -c $((12 * 1024 * 1024 + 1)) /dev/zero > "$CAPBODY"
+head -c $((10 * 1024 * 1024)) /dev/zero > "$CAPMOD.at"
+check_code   "module over the module cap -> 413"            413 -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_nbody  "module-too-large is retired"                  'module-too-large' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_header "module over the cap is a problem document"    'application/problem+json' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_code   "upload over the body ceiling -> 413"          413 -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_code   "data-plane PUT over the body ceiling -> 413"  413 -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/v1/things/capbody"
+check_body   "data-plane PUT over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/v1/things/capbody"
+check_code   "control: a module at the cap is not refused for size" 400 -X POST --data-binary @"$CAPMOD.at" "$B/v1/modules?verb=cap:at&$WALL"
+rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
