@@ -170,7 +170,7 @@ fn aud_has(claims: &Value, want: &str) -> bool {
 async fn sub_token_of(st: &Arc<AppState>, owner_tok: &str) -> String {
     let obj = uniq("ws");
     let put = call(st, "PUT", &format!("/v1/{obj}"), Some(owner_tok), Some(json!({"name": "x"}))).await;
-    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+    assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     let m = call(st, "POST", "/v1/tokens/sub", Some(owner_tok), Some(json!({"prefix": obj}))).await;
     assert_eq!(m.status, StatusCode::OK, "{}", m.text);
     m.json["token"].as_str().expect("sub-token").to_string()
@@ -825,7 +825,7 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         let (alice, bob, carol, stranger) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("stranger"));
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
         let mint = |tok: String| {
             let (st, obj) = (st.clone(), obj.clone());
             async move { call(&st, "POST", "/v1/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
@@ -876,7 +876,7 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
         let bob = uniq("bob");
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
         let mint = || call(&st, "POST", "/v1/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
 
         let mut used_only = rec(&uniq("alice"), &bob);

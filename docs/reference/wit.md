@@ -114,9 +114,9 @@ A completion request names the connector path, an optional system prompt, a list
 
 ## Stability
 
-The package `rest-act:plugin@0.1.0` is frozen. `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) is not edited at all, so compiled components keep linking. An addition stays in 0.1.0 as a new function on an interface outside `world.wit`, a new interface or a new file, behind its own discovery feature token, needs a maintainer's approval, and lands together with every component built against the package. A breaking change needs a new package version.
+The package `rest-act:plugin@0.1.0` is frozen. `world.wit` (the `plugin` and `plugin-compose` worlds) is not edited at all, and no existing declaration in any file changes, so compiled components keep linking. An addition stays in 0.1.0 as a new function on an existing interface, a new interface or a new file, behind its own discovery feature token, needs a maintainer's approval, and lands together with every component built against the package. A breaking change needs a new package version.
 
-New capabilities arrive as additions in the same package `0.1.0`, each behind its own feature token: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface outside `world.wit`. Adding an import never breaks an existing component, because the host binds the superset world.
+New capabilities arrive as additions in the same package `0.1.0`, each behind its own feature token: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface (every interface is in its own file, none in `world.wit`). Adding an import never breaks an existing component, because the host binds the superset world.
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host checks linking at deploy: an upload that imports something the host does not provide is refused with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component` naming the export. Nothing is stored for a refused upload.
 

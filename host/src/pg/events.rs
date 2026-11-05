@@ -436,6 +436,19 @@ mod tests {
         format!("pgev{}x{n}/{tag}", std::process::id())
     }
 
+    /// restact#983: an append that PostgreSQL rejects (a NUL byte is invalid in `text`) is reported as seq 0 and
+    /// leaves nothing in the log, which `publish_delete_checked` turns into a refused delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_publish_returns_zero_and_records_nothing_when_the_append_fails() {
+        let Some(pg) = connect() else { return };
+        let t = &pg.event_transport;
+        let topic = unique_topic("failed-append");
+        assert_eq!(t.publish(&topic, "onDelete", "a\0b"), 0, "a rejected append reports 0");
+        let (rows, _missed) = t.replay(&topic, 0, 16, 1024 * 1024);
+        assert!(rows.is_empty(), "nothing was recorded: {rows:?}");
+        assert!(t.publish(&topic, "onChange", "{}") > 0, "the transport still works afterwards");
+    }
+
     /// restact#645: a subscribe reads at most the newest `max_events` rows within `max_bytes`, oldest first,
     /// and a resume whose cursor predates them is told how many rows it missed.
     #[tokio::test(flavor = "multi_thread")]
@@ -1541,18 +1554,23 @@ mod tests {
         with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
             let mut c = conn(&url).await;
             let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}")).collect();
-            let saved = std::env::var_os("RESTACT_PG_EVENT_LOG_CAP");
             {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
-            }
-            crate::pg::prune_tick(&mut c, i64::MAX).await;
-            {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                match saved {
-                    Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
-                    None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                // Set, run and restore under one hold of the lock, so no other pg test connects
+                // while the variable is set. The guard is synchronous, so the await is driven
+                // with `block_in_place` rather than held across.
+                struct Restore(Option<std::ffi::OsString>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        match self.0.take() {
+                            Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
+                            None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                        }
+                    }
                 }
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _restore = Restore(std::env::var_os("RESTACT_PG_EVENT_LOG_CAP"));
+                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(crate::pg::prune_tick(&mut c, i64::MAX)));
             }
             assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
             let l = ledger(&mut c).await;

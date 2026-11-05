@@ -207,7 +207,7 @@ fn denied_by_policy(r: &Resp, what: &str) {
 async fn mine(st: &Arc<AppState>, tok: &str) -> String {
     let obj = uniq("ws");
     let r = call(st, "PUT", &format!("/v1/{obj}"), Some(tok), Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}}))).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "setup: {}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "setup: {}", r.text);
     obj
 }
 
@@ -217,7 +217,7 @@ async fn readable_by(st: &Arc<AppState>, tok: &str, readers: &[&str]) -> String 
     let mut read = vec!["owner".to_string()];
     read.extend(readers.iter().map(|s| s.to_string()));
     let r = call(st, "PUT", &format!("/v1/{obj}"), Some(tok), Some(json!({"k": "v", "$policy": {"read": read, "write": ["owner"], "delete": ["owner"]}}))).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "setup: {}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "setup: {}", r.text);
     obj
 }
 
@@ -454,7 +454,7 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
         let obj = uniq("ws");
         // An ordinary bearer: a write is fine (it would be `delegation-bound` under the RO grant).
         let r = call(&st, "PUT", &format!("/v1/{obj}"), Some(&t), Some(json!({"k": "v"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         // D4: an `act` claim on any other credential is "not matchable", whatever
         // its shape. A STRING `act` would be flattened to `claim:act=` by the scalar
         // claim flattening; the `dept` claim on the same token proves the matcher
@@ -614,11 +614,11 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
         // Controls with the subject's own bearer: the same two writes, same outcomes.
         denied_by_policy(&call(&st, "PUT", &format!("/v1/{theirs}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await, &format!("[{n}] control"));
         let o2 = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{o2}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await.status, StatusCode::NO_CONTENT, "[{n}] control new");
+        assert_eq!(call(&st, "PUT", &format!("/v1/{o2}"), Some(&token(&alice)), Some(json!({"k": "x"}))).await.status, StatusCode::CREATED, "[{n}] control new");
         assert_eq!(call(&st, "DELETE", &format!("/v1/{o2}"), Some(&token(&alice)), None).await.status, StatusCode::NO_CONTENT, "[{n}] control delete");
         denied_by_policy(&call(&st, "PUT", &format!("/v1/{theirs}"), Some(&dt), Some(json!({"k": "x"}))).await, &format!("[{n}] dave's object"));
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&dt), Some(json!({"k": "x"}))).await.status, StatusCode::NO_CONTENT, "[{n}] new object");
+        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&dt), Some(json!({"k": "x"}))).await.status, StatusCode::CREATED, "[{n}] new object");
         assert_eq!(call(&st, "DELETE", &format!("/v1/{obj}"), Some(&dt), None).await.status, StatusCode::NO_CONTENT, "[{n}] delete own");
     }
 }
@@ -1067,12 +1067,12 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
         // Control first: the user's own bearer types the value; the backend is hit once.
         let own = format!("/v1/ws/{}/secrets/own-key", uniq("w"));
         let r = call(&st, "PUT", &own, Some(&token(&alice)), Some(json!({"value": "typed-by-the-user"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: {}", r.text);
         assert_eq!(sb.puts.load(Ordering::SeqCst), 1, "[{n}] control reached the backend");
         let before = sb.puts.load(Ordering::SeqCst);
         let meta_only = format!("/v1/ws/{}/secrets/meta-only", uniq("w"));
         let r = call(&st, "PUT", &meta_only, Some(&token(&alice)), Some(json!({}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: a metadata-only create is an ordinary write: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: a metadata-only create is an ordinary write: {}", r.text);
 
         let r = call(&st, "PUT", &slot, Some(&dt), Some(json!({"value": "sk_live_PLANTED"}))).await;
         bound(&r, &format!("[{n}] delegated value PUT"));
@@ -1080,7 +1080,7 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
         assert_eq!(sb.puts.load(Ordering::SeqCst), before, "[{n}] the backend never saw the value");
 
         let r = call(&st, "PUT", &slot, Some(&dt), Some(json!({}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] creating the reference (metadata, no value) is allowed: {}", r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] creating the reference (metadata, no value) is allowed: {}", r.text);
         assert_eq!(sb.puts.load(Ordering::SeqCst), before, "[{n}]");
 
     }
@@ -1164,7 +1164,7 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
         // Today's behaviour for an ordinary bearer + header: the header's identity wins.
         let hobj = uniq("ws");
         let put = send_h(&st, "PUT", &format!("/v1/{hobj}"), None, &[("x-auth-user", &hdr)], Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}}))).await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] setup via the header: {}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "[{n}] setup via the header: {}", put.text);
         let r = send_h(&st, "GET", &format!("/v1/{hobj}"), Some(&token(&alice)), &[("x-auth-user", &hdr)], None).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] ordinary bearer + header: the header principal reads its object: {}", r.text);
         let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;

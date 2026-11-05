@@ -63,7 +63,7 @@ the connection pools. Set the event log bounds to the same values on every node.
 | `RESTACT_PG_CONNECT_ATTEMPTS` | `5` | Bounded retry on a **transient** startup connect (a slow/restarting/failing-over DB), so a node doesn't crash-loop. A bad URL / disallowed TLS mode is still fatal immediately. |
 | `RESTACT_PG_CONNECT_TIMEOUT_SECS` | `180` | Overall connect budget across the retry schedule. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` | `300` | How often the leader node prunes idempotency keys and settled operations. The event log is not pruned here; it is bounded on insert, and subscription claim state is one row per subscription, so it needs no pruning. |
-| `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. |
+| `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` (64 MiB) | Most bytes the shared `event_log` holds, counted as `RESTACT_EVENT_RING_MAX_BYTES` counts. Every publish deletes the oldest events until the new one fits, so the log never exceeds the larger of this value and the newest event. A positive whole number of bytes no larger than `i64::MAX` and no smaller than the largest event a verb can publish; any other value refuses to start, naming the variable. Not `RESTACT_EVENT_TOTAL_MAX_BYTES`, which sizes each node's memory. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most `event_log` rows kept for SSE replay, a **global** window across all topics: a hard cap checked at every insert alongside the byte bound, whichever binds first (a high-volume topic can evict a quiet topic's backlog, which the quiet topic's next resume reports as a `gap`). It also caps the per-topic bookkeeping that tells a resume what was trimmed. A positive whole number no larger than `i64::MAX`; `0`, junk or a larger value refuses to start, naming the variable. |
 
@@ -139,8 +139,14 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 > [!WARNING]
 > **Trusted-header mode trusts the header at face value — only enable it when restact is
-> *exclusively* reachable through a trusted proxy that sets this header and strips any client-supplied
-> copy.** With it on, restact performs **no** signature check (OIDC/JWKS verification does that): if a client can reach
+> *exclusively* reachable through a trusted proxy that removes the client's copy of every header restact
+> trusts and then sets its own.** That is this header and any `RESTACT_TRUSTED_ROLES_HEADER`,
+> `RESTACT_TRUSTED_GROUPS_HEADER` or `RESTACT_TRUSTED_SCOPES_HEADER` you configure, including one the proxy
+> does not set itself. Appending a value is not enough: restact reads the first copy of a header and
+> splits a roles, groups or scopes value into a list, so the client's entries survive whether the proxy
+> adds a second copy or joins its value onto the client's. With `RESTACT_TRUSTED_ROLES_HEADER=X-Forwarded-Roles`,
+> a signed-in user who adds `X-Forwarded-Roles: admin` to a request gets the `admin` role. With the mode
+> on, restact performs **no** signature check (OIDC/JWKS verification does that): if a client can reach
 > restact directly, it can spoof any identity by sending the header. The proxy authenticates the user
 > (Cloudflare Access, oauth2-proxy, Authelia, Keycloak, Tailscale Serve, Traefik forward-auth, …) and
 > forwards the result; restact stays vendor-neutral. When both a trusted header and a bearer token are
@@ -180,8 +186,8 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Server **ceiling** an uploader-requested per-verb `?fuel=` is clamped to, so a malicious upload can't self-grant unbounded compute. High by default — the wall-clock ceiling is the real CPU-time bound. The JS runner's built-in loop bound sits above this default, so the ceiling stays authoritative; raise the variable far past its default and the runner's bound can fire first, with the same `cpu-budget`/`429` (or `500` if the script resumes after a builtin swallows the abort). |
-| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to; an overflowing `mem_mb` is rejected `400`. Also sizes the pooling allocator's per-slot memory reservation (virtual address space, not resident memory), so every grant the clamp approves is one the pool can back; a ceiling too large for the pool to reserve falls back to the on-demand allocator with a startup warning. |
-| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Server ceiling each uploader-requested per-verb `?wall_ms=` is clamped to — the real per-frame CPU-time bound. |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to (a verb's `mem_mb` bounds the total across all its linear memories); an overflowing `mem_mb` is rejected `400`. Also sizes the pooling allocator's per-slot memory reservation (virtual address space, not resident memory), so every grant the clamp approves is one the pool can back; a ceiling too large for the pool to reserve falls back to the on-demand allocator with a startup warning. |
+| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Server ceiling each uploader-requested per-verb `?wall_ms=` is clamped to — the real per-frame CPU-time bound. Time a verb spends sleeping or waiting on a WASI clock counts against this limit. |
 | `RESTACT_SOURCE_VALIDATE_WALL_MS` | `5000` | Operator-only wall window for the compile-only syntax check of an uploaded JS/Python source (never uploader-set). Valid range `100` to the effective `RESTACT_MAX_VERB_WALL_MS`; the unset default is clamped to that max. A bad value refuses boot. A check that hits the window is `503` `unavailable` with `Retry-After` and stores nothing, not `422`. The check's fuel is fixed at 5500 per byte of the 256 KiB source cap. Validation (upload, `PUT :verb/code`, `PUT :verb/policy` on a source verb, rollback) also holds a `RESTACT_MAX_WASM_INFLIGHT` permit. |
 
 ### Eventing, lifecycle & object features
@@ -198,7 +204,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_SCHEDULES` | `32` | Per-tenant cap on live schedule registrations. |
 | `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Per-tenant cap on live topic-subscription registrations. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of ONE subscription — the bound on a publish→fire→publish loop. |
-| `RESTACT_CONSISTENCY` | `conditional` | Advertised and enforced consistency level. `conditional` is per-key last-writer-wins. `atomic-invocation` buffers a verb invocation's WHOLE write set (bound instance, bound shared, and foreign `set-at` targets) and commits it together under sorted per-key locks at frame success; a trap or any commit-time refusal discards all of it. Any other value falls back to `conditional`. Reaches the isolation worker through the environment, so both backends commit identically. Crash atomicity (an `FsStore` journal) is not implemented. At `atomic-invocation` the host refuses `set-at-if` (`unsupported-consistency`, no compare, no write) and withdraws the `object-cas` discovery token, because a synchronous CAS commit cannot join a buffered frame. |
+| `RESTACT_CONSISTENCY` | `conditional` | Advertised and enforced consistency level. `conditional` is per-key last-writer-wins. `atomic-invocation` buffers a verb invocation's WHOLE write set (bound instance, bound shared, and foreign `set-at` targets) and commits it together under sorted per-key locks at frame success; a trap or any commit-time refusal discards all of it, and a store failure at commit (a reload or a lock) stores nothing and answers `503` `unavailable`; a batch write that fails part-way is one transaction only on PostgreSQL, and composed frames commit per frame (see Store failures at commit in `docs/http-api.md`). `conditional` answers the same `503` for a failed bound or shared write. Any other value falls back to `conditional`. Reaches the isolation worker through the environment, so both backends commit identically. Crash atomicity (an `FsStore` journal) is not implemented. At `atomic-invocation` the host refuses `set-at-if` (`unsupported-consistency`, no compare, no write) and withdraws the `object-cas` discovery token, because a synchronous CAS commit cannot join a buffered frame. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false`/`no` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation). `PUT` fires `onCreate` (new object) or `onChange` (existing), `DELETE` fires `onDelete`; hooks fire on a data-plane write and on an in-verb `object.set`/`set-at`. Reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, and run under **registrant authority**: as the hook's OWNER, charged to the owner's quota on either executor backend, including a hook cut off at its time limit or whose code is removed mid-run (an over-quota owner's hook does not run, and under process isolation an owner who reaches the cap partway through an invocation gets no further hook runs in it), with the owner's identity and `object` capabilities rather than the triggering caller's (the triggering subject rides in the payload as information only). Invocation goes through the normal path (limits, owner quota, execute policy), is synchronous and best-effort (a hook error is logged and the mutation kept), and a hook→write→hook chain is bounded at depth 4 (`MAX_HOOK_DEPTH`). Advertised as `service.lifecycleHooks` and the `lifecycle-hooks` feature. |
@@ -717,8 +723,9 @@ Before exposing a host beyond localhost:
 
 - [ ] `RESTACT_JWT_SECRET` set (auth on, so the host is no longer anonymous-only).
 - [ ] If using `RESTACT_TRUSTED_IDENTITY_HEADER`: restact is reachable *only* through the trusted
-      proxy, and that proxy **sets the header and strips any client-supplied copy** (otherwise identity
-      is spoofable). Prefer `RESTACT_OIDC_*` for a cryptographically-verified
+      proxy, and that proxy **removes the client's copy of every trusted header (identity, roles,
+      groups, scopes) before setting its own** (otherwise a client can forge any of them; appending
+      is not enough). Prefer `RESTACT_OIDC_*` for a cryptographically-verified
       forwarded token where you can — it needs no such reachability assumption.
 - [ ] If using `RESTACT_OIDC_*`: all three of `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE`
       are set (audience validation is mandatory), the JWKS URL is HTTPS, and `RESTACT_OIDC_AUDIENCE`
@@ -775,7 +782,8 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SEC
 # proxy forwards. Plug in whatever header your proxy emits — e.g.
 # X-Auth-Request-Email (oauth2-proxy), Cf-Access-Authenticated-User-Email
 # (Cloudflare Access), or Remote-User (Authelia). ONLY safe when restact is
-# reachable solely through that proxy, and the proxy strips client-supplied copies.
+# reachable solely through that proxy, and the proxy removes the client's copies of
+# both headers below before setting its own (appending is not enough).
 # The proxy forwards the public Host, so list it.
 RESTACT_BIND=127.0.0.1:8080 \
 RESTACT_ALLOWED_HOSTS=restact.example.com \
