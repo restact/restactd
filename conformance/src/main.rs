@@ -1606,16 +1606,60 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "function"))
     });
 
-    r.run("OPT/QINPUT-01", "§taxonomy", Optional("query-input"), |c| {
+    // `?input=` is a core rule (#1092): every server accepts a function's input from `?input=` and
+    // advertises `query-input`, so these two are `Must`, not feature-gated.
+    r.run("CORE/QINPUT-01", "§taxonomy", Must, |c| {
         // A function with an empty body reads its input from `?input=` — the
         // browser-reachable channel for GET function input (ADR-0021).
         let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta%20gamma", &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
-    r.run("OPT/QINPUT-02", "§taxonomy", Optional("query-input"), |c| {
+    r.run("CORE/QINPUT-02", "§taxonomy", Must, |c| {
         // A present body wins over `?input=` (the query is a fallback, not an override).
         let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
+    // The bare-path accessor GET is a function path too (#1092 item 4): `GET /v1/<obj>` dispatches
+    // to `<obj>:get`, and its input comes from the body, else `?input=`. Deployed here (the setup
+    // fixtures carry no accessor); skips where a server will not take the deploy.
+    r.run("OPT/QINPUT-ACCESSOR-01", "§taxonomy", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/v1/confqa", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send("POST", "/v1/modules?verb=confqa:get&kind=function", &[("content-type", "application/wasm")], Some(&wc))?;
+        if dep.status != 201 {
+            return Err(format!("{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}", dep.status, truncate(&dep.body)));
+        }
+        let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
+        status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
+        let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
+        status(&b, 200).and_then(|_| contains(&b.body, "4")).map_err(|e| format!("accessor GET: a body beats ?input=: {e}"))
+    });
+
+    // Hook names (#1092 item 3): `on` + an ASCII uppercase letter names a hook, and a server
+    // accepts a verb under it only as an ACTION. `onCreate`/`onChange`/`onDelete` are the defined
+    // hooks; any other `on[A-Z]...` name is still a hook name, so it is an action too. `on`,
+    // `online` and `onboardUser` are not hook names and deploy as either kind.
+    r.run("OPT/HOOKNAME-01", "§Addressing", Optional("code-management"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let ct = [("content-type", "application/wasm")];
+        stored(&c.send("PUT", "/v1/confhook", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
+        for hook in ["onFoo", "onCreate"] {
+            let r = deploy(hook, "function", &wc)?;
+            status(&r, 400).and_then(|_| contains(&r.body, "action")).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
+        }
+        for name in ["onFoo", "onCreate", "onChange", "onDelete"] {
+            let r = deploy(name, "action", &demo)?;
+            status(&r, 201).map_err(|e| format!("{name} as an action must be accepted: {e}"))?;
+        }
+        for name in ["on", "online", "onboardUser"] {
+            for (kind, wasm) in [("function", &wc), ("action", &demo)] {
+                let r = deploy(name, kind, wasm)?;
+                status(&r, 201).map_err(|e| format!("{name} is not a hook name; as a {kind} it must be accepted: {e}"))?;
+            }
+        }
+        Ok(())
     });
 
     r.run("OPT/COND-01", "§Consistency", Optional("conditional-requests"), |c| {

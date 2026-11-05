@@ -279,6 +279,17 @@ under lanes is moved to another lane or given a looser wall-clock margin, never 
 To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
 (`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
 
+### Dependabot image bumps
+
+Every container image is pinned by tag and digest, and Dependabot bumps the pins it can read: the
+`FROM` lines of the Dockerfiles, the compose files' `image:` lines, and
+[`.github/image-pins/Dockerfile`](../.github/image-pins/Dockerfile), a never-built list of the images
+pinned only in scripts, the Makefile and workflows. The same pins are copied into those places and
+into these docs, and `check-image-pins` (in the static job) requires every copy to match a tracked
+pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
+on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
+A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
+
 ## Conventions & constraints
 
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
