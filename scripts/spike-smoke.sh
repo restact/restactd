@@ -249,12 +249,17 @@ for _R in "schedules::$_SCHED_ID" "subscriptions::$_SUB_ID"; do
       check_code "#577 $_M $_P -> 405" 405 -X $_M --data-binary x "$B$_P"
       if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#577 $_M $_P 405 Allow matches OPTIONS ($_AO)"; else bad "#577 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
     done
-    # axum's own 405 (also what OPTIONS gets today) omits OPTIONS, so this keeps the equality above from passing vacuously.
+    _AF="$(_allow_of -X FOO "$B$_P")"
+    check_code "#577 FOO $_P -> 405" 405 -X FOO "$B$_P"
+    if [ "$_AF" = "$_AO" ]; then ok "#577 FOO $_P 405 Allow matches OPTIONS"; else bad "#577 FOO $_P 405 Allow '$_AF' != OPTIONS '$_AO'"; fi
+    # axum's own 405 Allow omits OPTIONS, so this check keeps the equality above from passing vacuously.
     case "$_AO" in *HEAD*OPTIONS*|*OPTIONS*HEAD*) ok "#577 $_P Allow lists HEAD and OPTIONS ($_AO)";; *) bad "#577 $_P Allow lacks HEAD/OPTIONS ('$_AO')";; esac
   done
   check_code "#577 HEAD /v1/$_KIND -> 200" 200 -I "$B/v1/$_KIND"
   check_code "#577 HEAD /v1/$_KIND/<owned id> -> 200" 200 -I "$B/v1/$_KIND/$_RID"
   check_code "#577 HEAD /v1/$_KIND/<missing id> -> 404" 404 -I "$B/v1/$_KIND/no-such-id-577"
+  check_code "#577 DELETE /v1/$_KIND/<owned id> -> 204" 204 -X DELETE "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<deleted id> -> 404" 404 -I "$B/v1/$_KIND/$_RID"
 done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.

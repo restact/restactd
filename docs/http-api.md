@@ -689,6 +689,8 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
+On the four registration paths (`/v1/schedules`, `/v1/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
+
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
 need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
 [Deploy a verb](#deploy-a-verb)).
@@ -739,7 +741,7 @@ These routes are brief here; the guides carry the worked examples.
 | Route | Purpose |
 |---|---|
 | `POST`/`GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped (with authentication configured an anonymous caller owns none: empty list, `404` on an item). See [Schedules and subscriptions](guides/schedules.md). |
-| `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). On all four registration paths `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405`; both carry `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items). |
+| `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |

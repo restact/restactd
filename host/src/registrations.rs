@@ -592,7 +592,7 @@ async fn list_registrations(
     axum::Json(serde_json::json!({ noun: items })).into_response()
 }
 
-/// GET/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
+/// GET/HEAD/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
 /// (and a missing id) gets 404 (absent-indistinguishable, no enumeration oracle).
 async fn registration_item(
     state: Arc<AppState>,
@@ -681,8 +681,15 @@ const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "POST", "OPTIONS"];
 const ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
 
 fn not_allowed(methods: &[&str]) -> Response {
-    let mut r = crate::http_util::options_response(methods);
-    *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    let mut r = problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method-not-allowed",
+        format!("this path supports {}", methods.join(", ")),
+        "registrations",
+    );
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
+        r.headers_mut().insert(header::ALLOW, hv);
+    }
     r
 }
 
