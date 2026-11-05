@@ -114,6 +114,7 @@ Boundaries:
   the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
+- **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
@@ -355,6 +356,14 @@ since it never has the grant `deny` would withhold.
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
 `201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+
+**`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
+
+```
+Restact-Warning: accessor-read-boundary;verb=get;target=object
+```
+
+`verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only `PUT` or a rollback keeps the policy and sends nothing. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
 
 **Born private (feature `verb-private-default`).** A new verb's policy admits only its
 owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but

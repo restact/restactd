@@ -1530,6 +1530,12 @@ POST are atomic (a verb another caller made in between is a 412, not a replaceme
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
+**Accessor read-boundary warning.** `deploy_verb` and `set_verb_policy` pass on a `Restact-Warning`
+header from the host. Each known `accessor-read-boundary` member becomes a model-visible text block
+beginning `Warning:`, and its code is appended to the structured `warnings` array beside any D12 text. The
+header is advisory and never changes the result's success. The parser keeps only members it knows, from
+fixed vocabularies, and rebuilds the text itself, so nothing the host wrote reaches the model.
+
 **D12 echo.** When the resulting verb runs as its owner AND is granted `llm`, the result carries
 `warnings: ["..."]` (also a model-visible text block): an elevated verb that can use `llm` makes its
 `execute` policy the spend policy of every connector it names (upstream ADR-0095 B4). Non-blocking. The

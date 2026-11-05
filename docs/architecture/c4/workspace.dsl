@@ -110,6 +110,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
                 route = component "route" "The one safe route and URL builder." "Rust module" "Component"
                 sse = component "sse" "An incremental parser for a text/event-stream body (the SSE wire format), used by restact events tail." "Rust module" "Component"
+                warning = component "warning" "The Restact-Warning response header: a comma-separated list of tokens with parameters." "Rust module" "Component"
             }
         }
 
@@ -339,7 +340,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
-        r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses" "" "Minor"
+        r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
@@ -519,7 +520,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registry_policy
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
-            exclude r_wasm_exec_executors
             autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
@@ -552,7 +552,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_coordinator
-            exclude r_wasm_exec_executors
             autoLayout tb
         }
         component restactd.host "HostDiscovery" {

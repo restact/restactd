@@ -552,7 +552,10 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs.
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  read boundary: its `execute` policy governs only the method it serves, and every other read of the
+  object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
+  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)).
 - Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 
