@@ -588,7 +588,7 @@ is untouched: on such a host the function is not advertised and refuses `unsuppo
 The implementing PR carries these alongside the code. Each is additive; no existing sentence is
 removed or altered except where a list is extended.
 
-**A.1 `spec/draft-byrd-restact-protocol-00.md` §Object Data Access** — a new bullet, placed after
+**A.1 Objects draft §Object Data Access** — a new bullet, placed after
 the `set-at-if`/`query` material and before the closing "Access is evaluated against the
 **runs-as-caller** principal" paragraph:
 
@@ -619,7 +619,7 @@ the `set-at-if`/`query` material and before the closing "Access is evaluated aga
 >   object or an existing `$policy`; `set`/`set-at`/`set-at-if` continue to refuse the reserved
 >   namespaces unchanged.
 
-**A.2 same draft, §Prefix-inherited object policy** — one clarifying sentence appended at the
+**A.2 Objects draft, §Prefix-inherited object policy** — one clarifying sentence appended at the
 end of the paragraph that begins "Under a governing anchor the effective policy governs
 descendants **absolutely**" (after its closing "…including an `inherit` marker if present)."),
 so the paragraph boundary is preserved:

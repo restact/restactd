@@ -41,7 +41,7 @@ explicit `event.publish` capability with an empty string hits the defect.
 
 `event_to_sse` (and `event_to_sse_no_id`, ADR-0083, which renders frames with the same
 substitution) MUST guarantee a `data:` line on every frame it emits. The capability's `data`
-argument is an **opaque payload** (§Publishing events) the host carries through unchanged, which
+argument is an **opaque payload** (Events draft §Publishing events) the host carries through unchanged, which
 rules out unifying explicit publishes with the auto-publish envelope.
 
 - **Non-empty `data`**: unchanged, byte-for-byte.
@@ -87,4 +87,4 @@ A consumer that reads empty-payload frames literally would now see `{}`; none is
 
 ## References
 
-ADR-0039, ADR-0059, ADR-0083; draft §Publishing events; WHATWG HTML §Server-sent events.
+ADR-0039, ADR-0059, ADR-0083; Events draft §Publishing events; WHATWG HTML §Server-sent events.
