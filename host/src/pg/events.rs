@@ -1510,6 +1510,12 @@ mod tests {
             let seeded = pg.store.registrations().expect("load").into_iter().find(|r| r.id == "s1002m").expect("row");
             assert_eq!(seeded.outcome, crate::store::RegOutcome::default(), "an old row has no outcome");
             let rec = sub_rec("s1002m", "t");
+            // A row that has never fired takes its first outcome whatever it is (the NULL column must not block it).
+            for (id, o, code) in [("s1002f1", "ok", None), ("s1002f2", "skipped", Some("quota"))] {
+                pg.store.put_registration(&sub_rec(id, "t")).expect("put");
+                pg.store.record_registration_outcome(&sub_rec(id, "t"), 50, o, code).expect("first outcome");
+                assert_eq!(outcome_row(&mut c, id).await.0.as_deref(), Some(o), "the first outcome ({o}) was not recorded");
+            }
             let rec_out = |at: u64, o: &str, code: Option<&str>| pg.store.record_registration_outcome(&rec, at, o, code).expect("record");
             rec_out(100, "error", Some("trap"));
             rec_out(200, "error", Some("trap"));

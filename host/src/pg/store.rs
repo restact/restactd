@@ -831,8 +831,8 @@ impl Store for PgStore {
                    last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
                    last_outcome = $2::text, last_outcome_at = $4::bigint \
                  WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint) \
-                   AND NOT ($2::text = 'ok' AND last_outcome = 'ok') \
-                   AND NOT ($2::text = 'skipped' AND last_outcome = 'skipped' \
+                   AND NOT ($2::text = 'ok' AND last_outcome IS NOT DISTINCT FROM 'ok') \
+                   AND NOT ($2::text = 'skipped' AND last_outcome IS NOT DISTINCT FROM 'skipped' \
                             AND last_error_code IS NOT DISTINCT FROM $3::text) \
                  RETURNING last_outcome, last_error_code, last_error_at, consecutive_failures, last_outcome_at",
             )
