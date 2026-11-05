@@ -398,6 +398,18 @@ impl Store for PgStore {
         })
     }
 
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], _pin: &crate::store::BlobPin) -> io::Result<()> {
+        self.put_blob(sha256, bytes)
+    }
+
+    fn release_blob_pins(&self, _scope: &str, _tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        Ok(crate::store::Reclaimed::default())
+    }
+
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         if has_nul(sha256) {
             return Ok(None);

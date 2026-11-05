@@ -109,6 +109,12 @@ impl Store for CountingStore {
         self.puts.lock().unwrap().push(a.to_string());
         self.inner.put_blob(a, b)
     }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        self.puts.lock().unwrap().push(a.to_string());
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }

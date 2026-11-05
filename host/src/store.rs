@@ -1244,6 +1244,64 @@ impl CountMap for BTreeMap<String, u64> {
 /// count. Written under `locks/object-index.lock`.
 pub const OBJECT_COUNTS_FILE: &str = "object-counts.json";
 
+/// Who holds a pending (written-through, not yet committed) data blob: the process `scope` and the
+/// invocation `tree` within it. A pin keeps the bytes from being reclaimed until its holder releases it.
+#[cfg_attr(not(test), allow(dead_code))] // the implementation wires these in later
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPin {
+    /// The process scope: the node instance id, or in an isolation worker the id the parent sent.
+    pub scope: String,
+    /// One `run_tree` within the scope (composed children share their root's tree).
+    pub tree: String,
+}
+
+/// What a release or reclaim freed, for the reclaim metric.
+#[cfg_attr(not(test), allow(dead_code))] // the implementation wires these in later
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// Blobs deleted.
+    pub blobs: u64,
+    /// Their total size in bytes.
+    pub bytes: u64,
+}
+
+/// Test seam for the blob reclaim races (cfg(test), no effect yet). The store calls
+/// [`fire_after_pin`](Self::fire_after_pin) inside `put_data_blob` between the pin and the bytes write, and
+/// [`fire_after_reclaim_decision`](Self::fire_after_reclaim_decision) in a reclaim between deciding the blob
+/// is unreferenced and deleting it. Both run while the per-blob lock is held, so a hook parks the thread and
+/// lets the test drive another thread against it. Each hook fires once.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct BlobGcHooks {
+    after_pin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_reclaim_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // the fire_* methods are called by the reclaim code, which does not exist yet
+impl BlobGcHooks {
+    /// Run `f` the next time a `put_data_blob` has pinned and not yet written the bytes.
+    pub(crate) fn after_next_pin(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_pin.lock_safe() = Some(f);
+    }
+    /// Run `f` the next time a reclaim has decided to delete a blob and not yet deleted it.
+    pub(crate) fn after_next_reclaim_decision(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_reclaim_decision.lock_safe() = Some(f);
+    }
+    pub(crate) fn fire_after_pin(&self) {
+        let f = self.after_pin.lock_safe().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+    pub(crate) fn fire_after_reclaim_decision(&self) {
+        let f = self.after_reclaim_decision.lock_safe().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
 /// The default `bound` of the foreign-descendant probe.
 pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 
@@ -1252,6 +1310,19 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 pub trait Store: Send + Sync {
     /// Store component bytes under their content hash (write-once; idempotent).
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
+    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// No trait default: every store and wrapper decides.
+    #[cfg_attr(not(test), allow(dead_code))] // the implementation wires these in later
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
+    /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
+    /// unreferenced. Idempotent. Returns what was freed.
+    #[cfg_attr(not(test), allow(dead_code))] // the implementation wires these in later
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
+    /// Rebuild the blob reference counts and code flags from the rows and the deployments (Fs boot, PG
+    /// repair; Mem has nothing to repair).
+    #[cfg_attr(not(test), allow(dead_code))] // the implementation wires these in later
+    fn recount_blob_refs(&self) -> io::Result<()>;
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
     /// Record (or replace) a verb deployment, keyed by route.
@@ -1940,9 +2011,18 @@ pub struct MemStore {
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    blob_gc_hooks: BlobGcHooks,
 }
 
 impl MemStore {
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    pub(crate) fn blob_gc_hooks(&self) -> &BlobGcHooks {
+        &self.blob_gc_hooks
+    }
+
     #[cfg_attr(not(test), allow(dead_code))] // the server opens with the cap; plain constructors are for tests
     pub fn new() -> Self {
         Self::default()
@@ -1984,6 +2064,15 @@ impl MemStore {
 impl Store for MemStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
         self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], _pin: &BlobPin) -> io::Result<()> {
+        self.put_blob(sha256, bytes)
+    }
+    fn release_blob_pins(&self, _scope: &str, _tree: Option<&str>) -> io::Result<Reclaimed> {
+        Ok(Reclaimed::default())
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
         Ok(())
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
@@ -2314,6 +2403,18 @@ pub struct FsStore {
     /// read is unaffected), so a test can reach "state file landed, index write failed".
     #[cfg(test)]
     fail_index_write: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
+    /// test can reach "counts moved, state file did not".
+    #[cfg(test)]
+    fail_state_write: std::sync::atomic::AtomicBool,
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    blob_gc_hooks: BlobGcHooks,
+    /// Test-only: a directory in which the next live `checkpoint` parks between `state/` and `blobs/`
+    /// (the same `reached` / `release` protocol as `RESTACT_TEST_CHECKPOINT_PAUSE_DIR`, but per store,
+    /// so it cannot stall the other checkpoint tests of this process).
+    #[cfg(test)]
+    checkpoint_pause_dir: Mutex<Option<PathBuf>>,
 }
 
 // ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
@@ -2631,7 +2732,45 @@ impl FsStore {
             index_parses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_state_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            blob_gc_hooks: BlobGcHooks::default(),
+            #[cfg(test)]
+            checkpoint_pause_dir: Mutex::new(None),
         })
+    }
+
+    /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
+    #[cfg(test)]
+    pub(crate) fn set_fail_index_write(&self, on: bool) {
+        self.fail_index_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the state-file write of `put_row` fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_state_write(&self, on: bool) {
+        self.fail_state_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    pub(crate) fn blob_gc_hooks(&self) -> &BlobGcHooks {
+        &self.blob_gc_hooks
+    }
+
+    /// Park the next live `checkpoint` of this store between `state/` and `blobs/`, writing `reached` in
+    /// `dir` and waiting (up to 60 s) for `release` there.
+    #[cfg(test)]
+    pub(crate) fn pause_next_checkpoint_in(&self, dir: PathBuf) {
+        *self.checkpoint_pause_dir.lock_safe() = Some(dir);
+    }
+
+    /// Boot pass (design 7.3 step 5): delete every blob that no row names and no deployment, history
+    /// entry or runner marks as code, after the boot recount and the bootstrap. Placeholder: frees nothing yet.
+    #[cfg_attr(not(test), allow(dead_code))] // the boot sequence calls it once it exists
+    pub(crate) fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
+        Ok(Reclaimed::default())
     }
 
     /// See [`MemStore::read_calls`] — the same test-only instrumentation, for `FsStore`.
@@ -2814,7 +2953,7 @@ impl FsStore {
         let prelim = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
         // A repeat write that moves no count and adds no index entry needs no lock (the common case).
         if prelim.is_empty() && self.objects.lock_safe().contains(object_path) {
-            return write_atomic(&self.state_path(object_path), &data);
+            return self.write_state_file(object_path, &data);
         }
         let _guard = self.index_lock()?;
         // The fresh index, read before anything is written: a damaged one refuses here, with the
@@ -2837,7 +2976,7 @@ impl FsStore {
         // path unindexed until its next write (`write_atomic` is rename-atomic and syncs the
         // file). The index is read-merge-written under the lock, so a parent and an isolation
         // worker (each its own `FsStore`) never clobber each other's additions.
-        if let Err(e) = write_atomic(&self.state_path(object_path), &data) {
+        if let Err(e) = self.write_state_file(object_path, &data) {
             // Nothing landed: put the count back. Once the state file is stored the owner stays
             // charged even if the index write below fails (never an undercount).
             if let Some(b) = before {
@@ -2846,6 +2985,15 @@ impl FsStore {
             return Err(e);
         }
         self.index_add_with(object_path, &mut idx)
+    }
+
+    /// The state-file write of `put_row` (a seam for the test fault flag).
+    fn write_state_file(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_state_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected state write failure"));
+        }
+        write_atomic(&self.state_path(object_path), data)
     }
 
     /// The (old, new) owner of every write of a batch, applied in order (a path may repeat).
@@ -2901,6 +3049,15 @@ impl Store for FsStore {
             return Ok(()); // content-addressed: identical bytes, write once
         }
         write_atomic(&path, bytes)
+    }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], _pin: &BlobPin) -> io::Result<()> {
+        self.put_blob(sha256, bytes)
+    }
+    fn release_blob_pins(&self, _scope: &str, _tree: Option<&str>) -> io::Result<Reclaimed> {
+        Ok(Reclaimed::default())
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        Ok(())
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.blob_path(sha256)) {
@@ -3427,6 +3584,14 @@ impl Store for FsStore {
         copy_store_root_with(self.root_dir(), dest, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
+                #[cfg(test)]
+                if let Some(dir) = self.checkpoint_pause_dir.lock_safe().take() {
+                    let _ = fs::write(dir.join("reached"), b"");
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while !dir.join("release").exists() && std::time::Instant::now() < end {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
             }
         })
     }

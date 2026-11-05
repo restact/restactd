@@ -30,6 +30,8 @@ macro_rules! log_head_sql {
     };
 }
 
+#[cfg(test)]
+mod blob_gc_tests;
 mod coordinator;
 mod events;
 mod shared;
