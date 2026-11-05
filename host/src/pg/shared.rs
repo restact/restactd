@@ -183,7 +183,8 @@ impl SharedState for PgSharedState {
             // change the rank), then locks only the rows past the newest MAX_OPERATIONS, with
             // SKIP LOCKED so it never waits on, or deadlocks with, the leader's retention prune,
             // which deletes overlapping settled rows. A target the prune holds is skipped: the
-            // prune deletes it when it commits, and if it rolls back the next create evicts it.
+            // prune deletes it when it commits; if the prune rolls back, the owner's next accepted
+            // create or the next prune tick removes it.
             // In that window an owner can hold more than 2 * MAX_OPERATIONS rows, and `op_list`
             // answers an error (see its backstop) rather than a short list.
             let mut tx = pool.begin().await.map_err(to_io)?;
