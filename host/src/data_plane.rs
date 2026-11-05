@@ -6,16 +6,8 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_single_media_type, media_base};
+use crate::http_util::{is_json_media_type, is_single_media_type};
 use crate::preconditions::ReadPrecondition;
-
-/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
-/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
-/// JSON noun (property-merge), not a binary blob.
-fn is_json_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
-}
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
@@ -143,9 +135,7 @@ pub(crate) fn data_plane_op(
     let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
-            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
-            // branches on `$blob` instead of `object_get_blob` (which re-read for every
-            // JSON object) followed by `object_get`. Same ACL gates as before.
+            // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes } => {

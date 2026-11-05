@@ -21,6 +21,10 @@ pub(crate) const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// script-frame `get-bytes`.
 pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
+/// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
+/// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
+pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
+
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.
 pub(crate) fn script_heap_for(source_sha256: Option<&str>) -> Option<usize> {
@@ -238,6 +242,18 @@ mod tests {
         let has_line = |src: &str, want: &str| src.lines().any(|l| l.trim() == want);
         assert!(has_line(JS, &decl), "js-runner must declare the host-error tag as the host spells it");
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
+        let codes = format!(
+            "const RUNNER_CODES: &[&str] = &[{}];",
+            RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
+        );
+        assert!(has_line(JS, &codes), "js-runner RUNNER_CODES drifted from the host's");
+        assert!(has_line(PY, &codes), "py-runner RUNNER_CODES drifted from the host's");
+        // The sentence a forged host code is answered with is spelled once in each of the three places
+        // that write it (`gate_guest_codes` and both runners); the shape is pinned here.
+        let forged = "format!(\"the verb raised '{code}', a code only the host may raise: {message}\"";
+        for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))] {
+            assert!(src.contains(forged), "{who} must word a forged host code as the other two do");
+        }
         assert!(
             JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
             "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"

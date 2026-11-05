@@ -13,6 +13,19 @@
 //!   qry <prefix> <order_by|-> <desc 0|1> <limit> -> one line per row "<path> ov=<kind>:<text> <k>=<kind>:<text>,.."
 //!   call <route> <rest...> -> compose::invoke(route, rest)    -> callee output
 //!
+//! Binary writes (#227, `object-binary-write`). A `<ct>` is percent-decoded (`%01` is U+0001) and
+//! `-` is the empty string:
+//!   setbytes <ct> <text...>            -> object::set-bytes(ct, text)            -> "ok"
+//!   setbytesat <path> <ct> <text...>   -> object::set-bytes-at(path, ct, text)   -> "ok"  (path percent-decoded)
+//!   setbytesn <ct> <n>                 -> set-bytes of n bytes of 0xAB  -> "ok"
+//!   setbytes-trap <ct> <text...>       -> set-bytes, THEN the invocation fails (code `probe-trap`)
+//!   setbytesat-trap <path> <ct> <text...> -> set-bytes-at, THEN the invocation fails
+//!   trap                               -> the invocation fails (code `probe-trap`)
+//!   bytestext / bytesattext <path>     -> `type=<ct> text=<utf-8, lossy>` | "<none>"
+//!   multi\n<cmd>\n<cmd>...             -> each line as its own command, in one invocation; a refused
+//!                                        line renders `ERR:<code>:<message>` and the run goes on,
+//!                                        a `probe-trap` ends the invocation with that error
+//!
 //! The `call` form lets a test compose two object-mutating verbs to prove the
 //! component data path never deadlocks (no store lock is held across a nested
 //! invocation).
@@ -60,13 +73,93 @@ fn fmt_shape(s: &object::ObjectShape) -> String {
     )
 }
 
+/// A content type argument: `-` is empty; otherwise as [`pct`].
+fn ct_arg(s: &str) -> String {
+    if s == "-" {
+        return String::new();
+    }
+    pct(s)
+}
+
+/// Percent-decode: `%XX` is a byte (so a test can name U+0000 or U+0001 in a path or a type).
+fn pct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() && s.is_char_boundary(i + 1) && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn trap() -> InvocationError {
+    err("probe-trap", "asked to trap")
+}
+
+fn render_bytes(v: Option<(String, Vec<u8>)>) -> Vec<u8> {
+    match v {
+        Some((ct, b)) => format!("type={} text={}", ct, String::from_utf8_lossy(&b)).into_bytes(),
+        None => b"<none>".to_vec(),
+    }
+}
+
+fn rethrow(e: object::InvocationError) -> InvocationError {
+    InvocationError { code: e.code, message: e.message }
+}
+
 impl Guest for Component {
     fn invoke(input: Payload) -> Result<Payload, InvocationError> {
         let s = String::from_utf8(input).map_err(|_| err("invalid-input", "not UTF-8"))?;
         let mut it = s.splitn(2, ' ');
         let cmd = it.next().unwrap_or("");
         let rest = it.next().unwrap_or("");
+        if let Some(body) = s.strip_prefix("multi\n") {
+            let mut out: Vec<String> = Vec::new();
+            for line in body.lines().filter(|l| !l.trim().is_empty()) {
+                match Self::invoke(line.as_bytes().to_vec()) {
+                    Ok(o) => out.push(String::from_utf8_lossy(&o).into_owned()),
+                    Err(e) if e.code == "probe-trap" => return Err(e),
+                    Err(e) => out.push(format!("ERR:{}:{}", e.code, e.message)),
+                }
+            }
+            return Ok(out.join("\n").into_bytes());
+        }
         match cmd {
+            "setbytes" | "setbytes-trap" => {
+                let (ct, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                object::set_bytes(&ct_arg(ct), text.as_bytes()).map_err(rethrow)?;
+                if cmd == "setbytes-trap" {
+                    return Err(trap());
+                }
+                Ok(b"ok".to_vec())
+            }
+            "setbytesat" | "setbytesat-trap" => {
+                let mut p = rest.splitn(3, ' ');
+                let (path, ct, text) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+                object::set_bytes_at(&pct(path), &ct_arg(ct), text.as_bytes()).map_err(rethrow)?;
+                if cmd == "setbytesat-trap" {
+                    return Err(trap());
+                }
+                Ok(b"ok".to_vec())
+            }
+            "setbytesn" => {
+                let (ct, n) = rest.split_once(' ').unwrap_or((rest, "0"));
+                let n: usize = n.trim().parse().map_err(|_| err("invalid-input", "setbytesn <ct> <n>"))?;
+                let data: Vec<u8> = vec![0xAB; n];
+                object::set_bytes(&ct_arg(ct), &data).map_err(rethrow)?;
+                Ok(b"ok".to_vec())
+            }
+            "trap" => Err(trap()),
+            "bytestext" => Ok(render_bytes(object::get_bytes())),
+            "bytesattext" => Ok(render_bytes(object::get_bytes_at(rest.trim()))),
             "set" => {
                 let mut p = rest.splitn(2, ' ');
                 let key = p.next().unwrap_or("");
@@ -164,7 +257,7 @@ impl Guest for Component {
             }
             _ => Err(err(
                 "invalid-input",
-                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|call",
+                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|trap|multi|call",
             )),
         }
     }
