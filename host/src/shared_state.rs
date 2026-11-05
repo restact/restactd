@@ -29,13 +29,12 @@ use crate::sync::LockExt;
 /// keeps them best-effort and ephemeral. (On the PostgreSQL backend the bound is
 /// re-established by background prune jobs — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
-/// NOTE — this constant means two different things by backend (ADR-0050):
-/// in-process [`InProcessSharedState`] applies it to the WHOLE operations table
-/// (FIFO-evicting settled ops, refusing once full of in-flight ops); the
-/// PostgreSQL [`PgSharedState`] reuses it as a PER-TENANT in-flight cap (so one
-/// tenant flooding async ops can't starve the cluster, while a background prune
-/// bounds total growth). It also bounds the rows `op_list` returns on PG, keeping
-/// `GET /operations` responses in line with the in-process ≤1024.
+/// The most settled operations one owner retains, and the most in-flight ones it may
+/// hold. In-process [`InProcessSharedState`] applies it to the WHOLE operations table
+/// (evicting the oldest settled entry, refusing once full of in-flight ones); the
+/// PostgreSQL [`PgSharedState`] applies it per owner: `op_create` deletes the owner's
+/// settled rows beyond the newest MAX_OPERATIONS and refuses at MAX_OPERATIONS in-flight
+/// rows, so `op_list` holds at most twice this on PG (ADR-0050).
 pub(crate) const MAX_OPERATIONS: usize = 1024;
 
 /// Result of claiming an Idempotency-Key for single-flight (M4).

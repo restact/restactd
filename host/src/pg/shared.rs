@@ -8,7 +8,8 @@
 //! `idem_claim` fails **closed** (`InProgress` → the HTTP layer 409s and the client
 //! retries; review SEC-H3 — a refusal beats letting a transient blip during a
 //! double-submit run BOTH side-effecting actions), `op_create` fails closed
-//! (`Saturated`), and reads (`op_get`/`op_list`) return empty. Quota
+//! (`Saturated`), `op_get` returns none, and `op_list` returns an error (the HTTP layer
+//! answers 503). Quota
 //! ([`PgQuotaStore`]) fails **open** — the cumulative circuit breaker opens on a DB
 //! blip rather than blocking everyone (a soft cap, not a hard gate).
 
@@ -157,25 +158,35 @@ impl SharedState for PgSharedState {
         let id_s = id.clone();
         let now = crate::store::now_unix() as i64;
         let r: io::Result<bool> = self.backend.block(async move {
-            // Bound the in-flight set PER TENANT, atomically (review SEC-H4/P-H3): the
-            // count + insert are ONE statement (no TOCTOU overshoot), and the count is
-            // scoped to `owner` so one tenant flooding async ops cannot deny them to
-            // every OTHER tenant cluster-wide (the `operations_inflight` partial index
-            // keeps the per-owner count cheap). The table is otherwise pruned by a
-            // background job (ADR-0050). `rows_affected() == 0` → at the cap → Saturated.
+            // ONE statement, so concurrent creates cannot overshoot. The insert is
+            // refused (no row) once `owner` holds MAX_OPERATIONS in-flight operations
+            // (the `operations_inflight` partial index keeps that count cheap), and a
+            // tenant flooding async ops cannot deny them to any other tenant. An
+            // accepted insert also deletes the owner's SETTLED operations beyond the
+            // newest MAX_OPERATIONS (`created_at DESC, id DESC`, served by
+            // `operations_owner`), the way the in-process table evicts its oldest
+            // settled entry; an in-flight row is never deleted.
             let inserted = sqlx::query(
-                "INSERT INTO operations (id, owner, created_at) \
-                 SELECT $1, $2, $3 \
-                 WHERE (SELECT count(*) FROM operations WHERE owner = $2 AND NOT done) < $4",
+                "WITH ins AS ( \
+                   INSERT INTO operations (id, owner, created_at) \
+                   SELECT $1, $2, $3 \
+                   WHERE (SELECT count(*) FROM operations WHERE owner = $2 AND NOT done) < $4 \
+                   RETURNING id), \
+                 ev AS ( \
+                   DELETE FROM operations WHERE owner = $2 AND done AND EXISTS (SELECT 1 FROM ins) \
+                   AND id IN (SELECT id FROM operations WHERE owner = $2 AND done \
+                              ORDER BY created_at DESC, id DESC OFFSET $4) \
+                   RETURNING 1) \
+                 SELECT id FROM ins",
             )
             .bind(&id_s)
             .bind(&owner_s)
             .bind(now)
             .bind(MAX_OPERATIONS as i64)
-            .execute(&pool)
+            .fetch_all(&pool)
             .await
             .map_err(to_io)?
-            .rows_affected();
+            .len();
             Ok(inserted == 1)
         });
         match r {
@@ -301,32 +312,35 @@ impl SharedState for PgSharedState {
         let pool = self.backend.pool();
         let owner_s = owner.to_string();
         let r: io::Result<Vec<(String, OperationView)>> = self.backend.block(async move {
-            // Oldest-first (insertion order ≈ created_at, id as the tiebreaker). Bounded
-            // by MAX_OPERATIONS so a busy tenant's `GET /operations` stays in line with
-            // the in-process ≤1024 — settled rows linger between prune ticks, so without
-            // a LIMIT the list (and its scan + serialize cost) could grow far past it.
-            let rows: Vec<OpListRow> =
-                sqlx::query_as(
-                    "SELECT id, done, result, error FROM operations \
-                     WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
-                )
-                .bind(&owner_s)
-                .bind(MAX_OPERATIONS as i64)
-                .fetch_all(&pool)
-                .await
-                .map_err(to_io)?;
+            // Oldest-first (`created_at`, then id). `op_create` keeps an owner at most
+            // MAX_OPERATIONS settled plus MAX_OPERATIONS in-flight rows, so the list is
+            // complete. The LIMIT is only a backstop one row past that ceiling: hitting
+            // it is an error, never a silently short list.
+            let cap = 2 * MAX_OPERATIONS;
+            let rows: Vec<OpListRow> = sqlx::query_as(
+                "SELECT id, done, result, error FROM operations \
+                 WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
+            )
+            .bind(&owner_s)
+            .bind(cap as i64 + 1)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            if rows.len() > cap {
+                return Err(io::Error::other(format!("owner holds more than {cap} operations")));
+            }
             Ok(rows
                 .into_iter()
                 .map(|(id, done, result, error)| (id, OperationView { done, result, error }))
                 .collect())
         });
-        Ok(r.unwrap_or_else(|e| {
+        if let Err(e) = &r {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "warning: async-op list failed: {e}"
             );
-            Vec::new()
-        }))
+        }
+        r
     }
 
     fn reset(&self) {

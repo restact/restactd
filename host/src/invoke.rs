@@ -470,10 +470,10 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 
 /// List the caller's asynchronous operations (ADR-0049): owner-scoped (the
 /// `/operations/{id}` rule — other tenants' work is invisible, not 403),
-/// oldest-first (`BoundedMap` insertion order). No pagination: the table is
-/// bounded by `MAX_OPERATIONS` and owner-filtered, so a page token would
-/// paginate at most a few hundred rows (the ADR records why AIP-158 is
-/// deliberately omitted).
+/// oldest-first. No pagination: each owner retains at most `MAX_OPERATIONS`
+/// settled plus `MAX_OPERATIONS` in-flight operations, so a response without a
+/// page token is the complete list (the ADR records why AIP-158 is deliberately
+/// omitted). A store failure answers `503` `unavailable`, never an empty list.
 pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: HeaderMap) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
@@ -498,7 +498,17 @@ async fn list_operations_inner(
     if state.is_anonymous_under_auth(&principal) {
         return json_response(StatusCode::OK, serde_json::json!({ "operations": [] }));
     }
-    let listed = state.shared.op_list(principal.label()).unwrap_or_default();
+    let listed = match state.shared.op_list(principal.label()) {
+        Ok(l) => l,
+        Err(_) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "operation store unavailable; retry later".to_string(),
+                "/operations",
+            )
+        }
+    };
     let mine: Vec<serde_json::Value> = listed
         .iter()
         .map(|(id, op)| operation_json(id, op))

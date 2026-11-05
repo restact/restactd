@@ -694,8 +694,7 @@ DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
-absent from the listing). The listing is unpaginated by design — the table is bounded and
-owner-filtered (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+absent from the listing). The listing is unpaginated by design — each owner keeps at most 1024 settled and 1024 in-flight operations, the oldest settled one evicted first (an evicted id is `404`), so a response is the complete list; a store failure on PostgreSQL is `503` `unavailable` (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 
