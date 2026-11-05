@@ -544,7 +544,7 @@ book-API demo's data plane).
 `kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
 **UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
 catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
-is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
+is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
 the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).

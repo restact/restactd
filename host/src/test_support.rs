@@ -63,6 +63,41 @@ impl ClosedPort {
     }
 }
 
+/// Has whatever listened on `addr` let go of it, within `within`? A rebind alone can't tell
+/// (restact#1093): the lib tests run in one process, so another test's bound-but-unlistened
+/// socket (a [`ClosedPort`], or a connect's ephemeral source port) may hold a freed port, and
+/// the rebind then fails with AddrInUse though nothing listens. So a successful bind or a refused
+/// connect both count as released. The connect probe runs at most once: if it is accepted,
+/// something listens there and retrying can't change that, while each further probe could use up
+/// another test's one-shot listener that took the port (restact#1033). Only a bind is retried.
+pub(crate) fn port_released(addr: SocketAddr, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    let mut probed = false;
+    loop {
+        match std::net::TcpListener::bind(addr) {
+            Ok(_) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && !probed => {
+                probed = true;
+                match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+                    Ok(_) => return false,
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Panic unless the port at `addr` is released within 5 s ([`port_released`]).
+pub(crate) fn assert_port_released(addr: SocketAddr) {
+    assert!(port_released(addr, std::time::Duration::from_secs(5)), "the port is free after Drop: {addr} is still listened on");
+}
+
 /// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
 /// TLS listeners differ only in how they handle a connection, which each passes in as `serve`.
 ///
@@ -283,7 +318,29 @@ mod tests {
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         drop(s);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+        assert_port_released(addr);
+    }
+
+    /// restact#1093: another test's bound-but-unlistened socket (a [`ClosedPort`], or a connect's
+    /// ephemeral source port) can take a freed port at any moment. A rebind then fails with
+    /// AddrInUse although no listener holds it, so the release check must still pass.
+    #[test]
+    fn a_port_held_by_a_socket_that_does_not_listen_counts_as_released() {
+        let holder = ClosedPort::bind();
+        let addr: SocketAddr = format!("127.0.0.1:{}", holder.port()).parse().expect("addr");
+        // The repro: the plain rebind check is fooled.
+        let err = std::net::TcpListener::bind(addr).expect_err("the holder keeps the port bound");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(port_released(addr, std::time::Duration::from_secs(2)), "no listener holds the port");
+    }
+
+    /// restact#1093: the release check still fails while a listener holds the port.
+    #[test]
+    fn a_port_with_a_live_listener_is_not_released() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = l.local_addr().expect("addr");
+        assert!(!port_released(addr, std::time::Duration::from_millis(300)), "a listener holds the port");
+        drop(l);
     }
 
     /// `Drop` wakes a handler blocked in `accept`, and its wake-up connect is never handed to the

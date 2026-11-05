@@ -1,11 +1,8 @@
 # REST:ACT reference implementation — Cargo workspace.
 #
-# The workspace contains the native host + the black-box conformance runner, plus
-# `cli` (the `restact` command line and client core; its `mcp` module is the `restact mcp`
-# bridge — a pure HTTP client of a REST:ACT host that ships in the Claude Code plugin; see
-# cli/CLAUDE.md). Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2`
-# and are built with `cargo-component`, so they are intentionally EXCLUDED from this
-# workspace (different target, different build tool).
+# The host, the conformance runner and `cli` (the `restact` client; its `mcp` module is the
+# `restact mcp` bridge, see cli/CLAUDE.md). Guest crates (`sdk/`, `examples/`) target
+# `wasm32-wasip2` with `cargo-component`, so they are excluded.
 [workspace]
 resolver = "2"
 members = ["host", "host/cwasm", "conformance", "cli"]
@@ -25,10 +22,8 @@ rust-version = "1.99"
 [workspace.dependencies]
 restact-cwasm = { path = "host/cwasm", version = "=0.0.0" }
 
-# Security-critical host: encode the invariants we already satisfy so they can't
-# silently rot (BP-H1). The host contains zero `unsafe` and zero panicking calls
-# on request paths; lock both in. `unwrap`/`expect` remain allowed in tests via
-# clippy.toml (allow-*-in-tests).
+# The host has no `unsafe` and no panicking calls on request paths; these lints keep it so.
+# Tests may still `unwrap`/`expect` (clippy.toml).
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
@@ -39,12 +34,9 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
-# Cold-start compile speed. A host with an empty compile cache (ADR-0119) compiles its
-# bootstrap components (the JS runner, and from the repo root the others) before it prints
-# its boot line. An unoptimized Cranelift compiling the JS runner is slow enough that several
-# cold hosts started together miss the harnesses' 30s boot bound. Optimizing only the compile
-# path (never our own crates) fixes that; `debug = "line-tables-only"` trims the extra build
-# time. Pinned by host/tests/adr0119_compile_cache_static.rs.
+# An unoptimized Cranelift compiling the JS runner on a cold compile cache (ADR-0119) is slow
+# enough that cold hosts miss the harnesses' 30s boot bound, so only the compile path is
+# optimized (`line-tables-only` trims debuginfo build time). Pinned by host/tests/adr0119_compile_cache_static.rs.
 [profile.dev.package.cranelift-codegen]
 opt-level = 3
 debug = "line-tables-only"

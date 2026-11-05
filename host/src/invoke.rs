@@ -668,7 +668,8 @@ fn produced_response_with_read_set(
     // A verb's output is attacker-controlled (it may render uploaded object data)
     // and is served on the host's own origin; every type is hardened in one place.
     crate::http_util::harden_verb_output_headers(h, &ct_str);
-    if is_presentation {
+    // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
+    if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
         if let Some((reqctx, principal)) = read_set {
             let (raw_paths, capped) = reqctx.read_paths();
             match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {

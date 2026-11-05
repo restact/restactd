@@ -15,6 +15,9 @@
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
+# RESTACT_PLUGINS_E2E_NO_BUILD=1 skips the cargo build and uses the binaries already in target/debug
+# (CI's suites lane: its warmup builds them, and a build here would swap restactd under the other lanes).
+#
 # Prereqs: the host + restact build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
 # jq is on PATH for the MCP JSON-RPC assertions.
@@ -51,7 +54,12 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p restact || exit 1
+if [ -z "${RESTACT_PLUGINS_E2E_NO_BUILD:-}" ]; then
+  cargo build -p restactd -p restact || exit 1
+fi
+for bin in "$RESTACTD" "$RESTACT"; do
+  [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
+done
 DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
