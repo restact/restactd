@@ -56,9 +56,10 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
     parse_window(std::env::var("RESTACT_QUOTA_WINDOW_SECS").ok())
 }
 
-/// Parse a `RESTACT_QUOTA_OBJECTS` value: unset, empty and `off` mean no cap, a whole number is the
-/// cap (`0` is a cap of zero), and anything else is an error naming the variable.
-pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// Parse a per-owner cap value for the variable `var`: unset, empty and `off` mean no cap, a whole
+/// number is the cap (`0` is a cap of zero), and anything else is an error naming `var` and the
+/// counted `unit`.
+fn parse_cap(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     let Some(raw) = raw else { return Ok(None) };
     let v = raw.trim();
     if v.is_empty() || v == "off" {
@@ -71,9 +72,14 @@ pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String>
         }
     }
     Err(format!(
-        "RESTACT_QUOTA_OBJECTS='{}' is not a whole number of objects, `off` or empty; refusing to start",
+        "{var}='{}' is not a whole number of {unit}, `off` or empty; refusing to start",
         crate::egress::escape_field(raw)
     ))
+}
+
+/// Parse a `RESTACT_QUOTA_OBJECTS` value.
+pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_OBJECTS", "objects", raw)
 }
 
 /// The ONE reader of `RESTACT_QUOTA_OBJECTS` for the server: the boot refusal for an unusable value.
@@ -93,6 +99,25 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
     }
 }
 
+/// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
+pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_VERBS", "verbs", raw)
+}
+
+/// Why `Executor::verb_creation_gate` refused a creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerbCapRefusal {
+    /// The owner already owns the cap many records.
+    AtCap,
+    /// The count could not be read; the creation is refused with the store-error response.
+    Store(String),
+}
+
+/// The ONE reader of `RESTACT_QUOTA_VERBS` for the server: the boot refusal for an unusable value.
+pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
+    parse_verb_cap(std::env::var("RESTACT_QUOTA_VERBS").ok().as_deref())
+}
+
 /// The text a parent hands a worker for a resolved cap.
 pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
@@ -104,7 +129,7 @@ pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
 /// stored bytes, or contact the operator.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, or one of ADR-0094 D6's three egress
+    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
@@ -135,6 +160,11 @@ impl QuotaHit {
         Self { dimension: "objects", retry_after_secs: None, pre_run: false }
     }
 
+    /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
+    pub(crate) fn verbs() -> Self {
+        Self { dimension: "verbs", retry_after_secs: None }
+    }
+
     /// The problem-details `detail` line (shared by the HTTP mapping, the
     /// worker wire mapping, and `InvokeError`'s `Display`).
     pub fn detail(&self) -> String {
@@ -144,6 +174,9 @@ impl QuotaHit {
                 .into(),
             ("objects", _) => "per-tenant objects quota exhausted; the object count does not \
                                expire with time — delete objects to free budget"
+                .into(),
+            ("verbs", _) => "per-tenant verbs quota exhausted; the deployed-verb count does not \
+                             expire with time — delete verbs to free budget"
                 .into(),
             (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
             (d, None) => format!("per-tenant {d} quota exhausted"),

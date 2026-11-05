@@ -291,6 +291,9 @@ pub(crate) struct ExecCtx {
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
+    /// HTTP management plane only, in the parent process.
+    verb_cap: Option<u64>,
     /// ADR-0087 D3: the configured secrets mount's route PATTERN
     /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
     /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
@@ -4798,6 +4801,31 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
+    pub fn set_verb_cap(&mut self, cap: Option<u64>) {
+        self.ctx.verb_cap = cap;
+    }
+
+    /// Whether a write at `route` would CREATE a stored record for `owner` past the cap
+    /// (`RESTACT_QUOTA_VERBS`). Always `Ok` with no cap. Decided from the stored record, not the
+    /// registry (which holds natives and can lag on PostgreSQL). A soft cap: the count is read, not
+    /// reserved, so concurrent creates by one owner can overshoot by their own number. A store
+    /// error is reported, never read as "under the cap".
+    pub fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        use crate::quota::VerbCapRefusal as R;
+        let Some(cap) = self.ctx.verb_cap else { return Ok(()) };
+        match self.store.deployment(&crate::registry::canonical_route(route)) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(R::Store(e.to_string())),
+        }
+        let all = self.store.deployments_where(&|_| true).map_err(|e| R::Store(e.to_string()))?;
+        if all.iter().filter(|r| r.owner == owner).count() as u64 >= cap {
+            return Err(R::AtCap);
+        }
+        Ok(())
     }
 
     /// Override prefix-policy inheritance (ADR-0062). Production derives it from
