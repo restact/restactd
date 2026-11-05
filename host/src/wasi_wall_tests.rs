@@ -39,7 +39,7 @@ fn probe_wasm() -> Option<Vec<u8>> {
 }
 
 /// Run `f` on a helper thread with a runtime; fail (not hang) if it does not finish.
-fn bounded<T: Send + 'static>(
+pub(crate) fn bounded<T: Send + 'static>(
     what: &str,
     f: impl FnOnce(&tokio::runtime::Runtime) -> T + Send + 'static,
 ) -> T {
@@ -232,7 +232,7 @@ fn instant_poll() -> Vec<u8> {
     wait_component("i32.const 64 i64.const -1 call $sub i32.store i32.const 64 i32.const 1 i32.const 128 call $poll")
 }
 
-fn wait_opts() -> DeployOptions {
+pub(crate) fn wait_opts() -> DeployOptions {
     DeployOptions {
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 300, ..Limits::default() },
