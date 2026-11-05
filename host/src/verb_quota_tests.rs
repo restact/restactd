@@ -6,11 +6,12 @@
 //!   `429`, the code `quota`, a detail naming verbs and no `Retry-After` when the new record's owner
 //!   already owns at least the cap many records; nothing is stored;
 //! - a replace (`POST /v1/modules` over an existing route, `PUT :verb/code`), a rollback, and a
-//!   policy or props write are never refused, and a delete frees a slot;
+//!   policy or props write on an existing record are never refused, and a delete frees a slot;
 //! - the count is per owner (bob is unaffected by alice), and wasm and script verbs count together;
 //! - every creation entry is checked: `POST /v1/modules` for wasm and for script source (also with
-//!   `If-None-Match: *`), and `PUT :verb/code` at an instance path of a wildcard definition, which
-//!   shadow-writes a NEW registration at the concrete route;
+//!   `If-None-Match: *`), and `PUT :verb/code` and `PUT :verb/policy` at an instance path of a
+//!   wildcard definition, which shadow-write a NEW record at the concrete route (`:props` never
+//!   creates: it is a 404 without a stored record);
 //! - boot deploys (`bootstrap.rs`) are exempt, so a tiny cap never stops a host booting with its
 //!   example content;
 //! - the value parses by the `RESTACT_QUOTA_OBJECTS` rules and an unusable one names the variable.
@@ -46,8 +47,14 @@ fn stores() -> Vec<(&'static str, Arc<dyn Store>, Option<tempfile::TempDir>)> {
 
 /// An auth-on host over `store` whose deployed-verb cap is `cap`, with the JS tier when `runner` is given.
 fn state(store: Arc<dyn Store>, cap: Option<u64>, runner: Option<&str>) -> Arc<AppState> {
+    state_with(store, cap, runner, |_| {})
+}
+
+/// [`state`], with `setup` run on the executor before it is shared (to register a native verb).
+fn state_with(store: Arc<dyn Store>, cap: Option<u64>, runner: Option<&str>, setup: impl FnOnce(&WasmtimeExecutor)) -> Arc<AppState> {
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_verb_cap(cap);
+    setup(&exec);
     let st = mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
@@ -87,6 +94,11 @@ async fn deploy_wasm(st: &Arc<AppState>, who: &str, route: &str, variant: bool, 
     let bytes = verb_component(if variant { "(core module)" } else { "" });
     let uri = format!("/v1/modules?verb={route}&kind=action&exec=public");
     call(st, "POST", &uri, who, Some("application/wasm"), extra, bytes).await
+}
+
+/// `POST /v1/modules` with no `exec` override (a non-owner replace of a native route refuses `exec`).
+async fn upload_plain(st: &Arc<AppState>, who: &str, route: &str) -> R {
+    call(st, "POST", &format!("/v1/modules?verb={route}&kind=action"), who, Some("application/wasm"), &[], verb_component("")).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, route: &str, src: &str, extra: &[(&str, &str)]) -> R {
@@ -294,11 +306,12 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
     }
 }
 
-/// `:policy` and `:props` writes at an instance path shadow-write a NEW registration too (ADR-0108
-/// D11): at the cap they are refused 429 and store nothing; with room they create it; and a policy
-/// write on an existing route at the cap still succeeds.
+/// A `:policy` write at a new instance path shadow-writes a NEW record (ADR-0108 D11): at the cap it
+/// is refused 429 and stores nothing; a policy write on an existing route at the cap still succeeds.
+/// A `:props` write at a new instance path never creates (it needs a stored record), so it is a 404
+/// and never a 429.
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_policy_and_props_writes_at_a_new_wildcard_instance_path_are_checked() {
+async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
@@ -317,12 +330,102 @@ async fn vq_policy_and_props_writes_at_a_new_wildcard_instance_path_are_checked(
             br#"[{"name":"p","acl":{"read":["public"],"write":["public"]}}]"#.to_vec(),
         )
         .await;
-        assert_verb_quota(&st, &r, "cap/8:v", &format!("[{n}] a props shadow-write creation at the cap"));
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] props never creates a record, so never 429: {}", r.text);
+        assert_eq!(r.json["restact_code"], "not-found", "[{n}] {}", r.text);
         // A policy write on an existing route at the cap still succeeds.
         let own = get(&st, "alice", "/v1/q:a1/policy").await;
         let r = call(&st, "PUT", "/v1/q:a1/policy", "alice", Some("application/json"), &[], own.text.clone().into_bytes()).await;
         assert_ok(&r, &format!("[{n}] policy write on an existing route at the cap"));
     }
+}
+
+/// The creation test reads the STORED record: an upload over a native exact route stores a new
+/// record, so it counts as a creation (a registry lookup would call it a replace).
+#[tokio::test(flavor = "multi_thread")]
+async fn vq_an_upload_over_a_native_exact_route_counts_as_a_creation() {
+    use crate::policy::{Policy, Subject};
+    use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+    let reg = |exec: &WasmtimeExecutor| {
+        let handler: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
+        let mut pol = Policy::default_for("anonymous");
+        pol.write = vec![Subject::Public];
+        exec.register_native_verb("nat:go", NativeVerbSpec::new(VerbKind::Action, pol), handler);
+    };
+    for (n, store, _d) in stores() {
+        let free = state_with(store, None, None, reg);
+        assert_ok(&upload_plain(&free, "alice", "nat:go").await, &format!("[{n}] control: the native route is replaceable"));
+    }
+    for (n, store, _d) in stores() {
+        let st = state_with(store, Some(1), None, reg);
+        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1"));
+        let r = upload_plain(&st, "alice", "nat:go").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] an upload over a native route at the cap: {}", r.text);
+        assert_eq!(r.json["restact_code"], "quota", "[{n}] {}", r.text);
+    }
+}
+
+/// A write-grantee's `:code` shadow-write at a new instance path creates a record owned by the
+/// DEFINITION's owner, so the owner's count decides, not the grantee's.
+#[tokio::test(flavor = "multi_thread")]
+async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
+    for (n, store, _d) in stores() {
+        let st = state(store, Some(2), None);
+        assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
+        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
+        let mut body = pol.json.clone();
+        body["write"] = json!(["owner", "sub:bob"]);
+        let r = call(&st, "PUT", "/v1/cap/%7Bid%7D:v/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await;
+        assert_ok(&r, &format!("[{n}] setup: bob may write"));
+        // Bob is under his own cap (0 records); alice (the owner) holds 1 and then 2.
+        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 2nd"));
+        let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
+        assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] bob's shadow-write is charged to alice, who is at the cap"));
+    }
+    for (n, store, _d) in stores() {
+        // The reverse: alice has room, bob is at his own cap; bob's shadow-write is allowed.
+        let st = state(store, Some(2), None);
+        assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
+        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:v/policy").await;
+        let mut body = pol.json.clone();
+        body["write"] = json!(["owner", "sub:bob"]);
+        assert_ok(&call(&st, "PUT", "/v1/cap/%7Bid%7D:v/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await, &format!("[{n}] setup"));
+        assert_created(&deploy_wasm(&st, "bob", "q:b1", false, &[]).await, &format!("[{n}] bob 1"));
+        assert_created(&deploy_wasm(&st, "bob", "q:b2", false, &[]).await, &format!("[{n}] bob 2"));
+        let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
+        assert_ok(&r, &format!("[{n}] bob is at his own cap but the record is alice's: allowed"));
+        assert!(st.exec.verb_registration_at("cap/7:v").is_some(), "[{n}] the shadow record exists");
+    }
+}
+
+/// Every 403 precedes the 429: a write-grantee who may not replace a runs-as-owner verb's code gets
+/// 403, not 429, while the owner is at the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap() {
+    for (n, store, _d) in stores() {
+        let st = state(store, Some(2), None);
+        let uri = "/v1/modules?verb=cap/{id}:ro&kind=action&exec=public&runs_as=owner";
+        let r = call(&st, "POST", uri, "alice", Some("application/wasm"), &[], verb_component("")).await;
+        assert_created(&r, &format!("[{n}] runs-as-owner definition"));
+        let pol = get(&st, "alice", "/v1/cap/%7Bid%7D:ro/policy").await;
+        let mut body = pol.json.clone();
+        body["write"] = json!(["owner", "sub:bob"]);
+        assert_ok(&call(&st, "PUT", "/v1/cap/%7Bid%7D:ro/policy", "alice", Some("application/json"), &[], body.to_string().into_bytes()).await, &format!("[{n}] setup"));
+        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice at the cap"));
+        let r = put_code_wasm(&st, "bob", "cap/7:ro", true).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the 403 comes first: {}", r.text);
+    }
+}
+
+/// A count that cannot be read refuses the creation with the store-error response, never `quota`.
+#[tokio::test(flavor = "multi_thread")]
+async fn vq_an_unreadable_count_is_a_store_error_not_a_quota_refusal() {
+    let fs = crate::admin_reown_tests::FailStore::new(Arc::new(MemStore::new()));
+    let st = state(fs.clone(), Some(5), None);
+    assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, "setup");
+    fs.fail_deployments(true);
+    let r = deploy_wasm(&st, "alice", "q:a2", false, &[]).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    assert_eq!(r.json["restact_code"], "store-error", "{}", r.text);
 }
 
 // ---- boot deploys are exempt ---------------------------------------------------------------
