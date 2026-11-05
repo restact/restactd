@@ -253,6 +253,9 @@ mod custom_route_credential_tests;
 // names, `?input=`). Written FIRST (TDD).
 #[cfg(test)]
 mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+mod strict_deploy_params_1153_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]

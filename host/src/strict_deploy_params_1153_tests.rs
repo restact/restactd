@@ -1,0 +1,222 @@
+//! restactd#1153: a deploy request carrying a parameter the server does not recognise is refused
+//! `400 invalid-input` naming it, and nothing is deployed. A typo, or a parameter a newer protocol
+//! adds (a `verify` this server lacks), would otherwise be a silent no-op that fails open.
+//!
+//! The deploy paths are `POST /v1/modules?verb=...` (the only one that takes parameters) and
+//! `PUT /v1/<route>/code` (a redeploy, which takes none). The tests named `*_pin` already hold.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::grants_tests::{backends, token, uniq};
+use crate::sec_principal_tests::{build, Cfg};
+use crate::store::Store;
+
+struct R {
+    status: StatusCode,
+    text: String,
+    json: Value,
+}
+
+async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct: &str, body: Vec<u8>) -> R {
+    let mut b = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, ct);
+    if let Some(t) = tok {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    R { status, text, json }
+}
+
+fn wasm() -> Vec<u8> {
+    crate::link_at_deploy_tests::verb_component("")
+}
+
+/// An auth-configured state: M3 makes an anonymous deploy a 401.
+fn auth_state(store: Arc<dyn Store>) -> Arc<AppState> {
+    build(store, Cfg::default())
+}
+
+async fn deploy(st: &Arc<AppState>, tok: Option<&str>, query: &str) -> R {
+    send(st, "POST", &format!("/v1/modules?{query}"), tok, "application/wasm", wasm()).await
+}
+
+/// The verb's meta document: 200 when deployed, 404 when not. A pin below proves a real deploy
+/// reads 200 here, so "not deployed" is never a vacuous 404.
+async fn meta(st: &Arc<AppState>, tok: &str, route: &str) -> R {
+    send(st, "GET", &format!("/v1/{route}/meta"), Some(tok), "application/json", Vec::new()).await
+}
+
+fn assert_refused_naming(r: &R, what: &str, names: &[&str]) {
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: want 400, got {}: {}", r.status, r.text);
+    assert_eq!(r.json["type"].as_str().map(|t| t.ends_with("invalid-input")), Some(true), "{what}: problem type is invalid-input: {}", r.text);
+    let detail = r.json["detail"].as_str().unwrap_or("");
+    assert!(names.iter().any(|n| detail.contains(n)), "{what}: the detail names one of {names:?}: {}", r.text);
+}
+
+/// An unrecognised parameter is 400, names it, and deploys nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_unknown_parameter_is_refused_and_deploys_nothing() {
+    for be in backends() {
+        let st = auth_state(be.store.clone());
+        let alice = token("alice");
+        let route = format!("{}:probe", uniq("s1153"));
+        let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&frobnicate=1")).await;
+        assert_refused_naming(&r, &format!("[{}] ?frobnicate=1", be.name), &["frobnicate"]);
+        assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "[{}] nothing was deployed", be.name);
+    }
+}
+
+/// A forward-looking parameter (#975's `verify`) is the case that fails open today.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_a_verify_parameter_is_refused_not_ignored() {
+    let be = backends().remove(0);
+    let st = auth_state(be.store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&verify=sig")).await;
+    assert_refused_naming(&r, "?verify=sig", &["verify"]);
+    assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "nothing was deployed");
+}
+
+/// A misspelt or wrongly cased known name is unknown: no fuzzy matching, no case folding.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_misspelt_known_parameter_is_refused() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    for (bad, extra) in [("run_as", "owner"), ("Runs_As", "owner"), ("Kind", "function"), ("wallms", "1000"), ("mem", "16")] {
+        let route = format!("{}:probe", uniq("s1153"));
+        let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{bad}={extra}")).await;
+        assert_refused_naming(&r, &format!("?{bad}={extra}"), &[bad]);
+        assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "{bad}: nothing was deployed");
+    }
+}
+
+/// An unknown name is refused whatever its value shape: empty, valueless, encoded.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_unknown_parameter_is_refused_with_any_value_shape() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    for q in ["frobnicate=", "frobnicate", "frobnicate=a%20b"] {
+        let route = format!("{}:probe", uniq("s1153"));
+        let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{q}")).await;
+        assert_refused_naming(&r, q, &["frobnicate"]);
+    }
+}
+
+/// Two unknown parameters: refused, naming at least one.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_two_unknown_parameters_are_refused() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&alpha=1&kind=action&beta=2")).await;
+    assert_refused_naming(&r, "two unknowns", &["alpha", "beta"]);
+    assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "nothing was deployed");
+}
+
+/// A refused redeploy leaves the previous version exactly as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_refused_redeploy_leaves_the_previous_version() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let first = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&description=first-version")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "setup deploy: {}", first.text);
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&description=second-version&frobnicate=1")).await;
+    assert_refused_naming(&r, "redeploy with an unknown parameter", &["frobnicate"]);
+    let m = meta(&st, &alice, &route).await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.text);
+    assert!(m.text.contains("first-version") && !m.text.contains("second-version"), "previous version unchanged: {}", m.text);
+}
+
+/// A redeploy through `PUT <route>/code` takes no parameters, so any is unknown. Judgment call
+/// for the implementer: this path has an empty known set.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_put_code_redeploy_refuses_an_unknown_parameter() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let first = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&description=first-version")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "setup deploy: {}", first.text);
+    let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
+    assert_refused_naming(&r, "PUT code ?frobnicate=1", &["frobnicate"]);
+}
+
+/// Pin: every parameter the host accepts today still deploys, one deploy each and then all
+/// together. Sourced from `UploadParams` plus the raw-query `description`, `input_schema`,
+/// `output_schema` in host/src/management.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_every_known_parameter_is_still_accepted_pin() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let schema = "%7B%22type%22%3A%22object%22%7D";
+    let each: Vec<String> = vec![
+        "kind=action".into(),
+        "kind=function".into(),
+        "exec=public".into(),
+        "exec=owner".into(),
+        "compose=deny".into(),
+        "object=deny".into(),
+        "event=deny".into(),
+        "llm=deny".into(),
+        "produces=text/plain".into(),
+        "calls=other:thing".into(),
+        "fuel=1000000".into(),
+        "mem_mb=16".into(),
+        "wall_ms=1000".into(),
+        "lang=application/wasm".into(),
+        "runs_as=owner".into(),
+        "runs_as=caller".into(),
+        "invoker=1".into(),
+        "description=a%20verb".into(),
+        format!("input_schema={schema}"),
+        format!("output_schema={schema}"),
+    ];
+    let all = format!(
+        "kind=action&exec=public&compose=deny&object=deny&event=deny&llm=deny&produces=text/plain&calls=other:thing&fuel=1000000&mem_mb=16&wall_ms=1000&lang=application/wasm&runs_as=owner&invoker=1&description=a%20verb&input_schema={schema}&output_schema={schema}"
+    );
+    for q in each.into_iter().chain([all]) {
+        let route = format!("{}:probe", uniq("s1153"));
+        let r = deploy(&st, Some(&alice), &format!("verb={route}&{q}")).await;
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::OK),
+            "a known parameter must deploy: ?{q} -> {}: {}",
+            r.status,
+            r.text
+        );
+        assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::OK, "?{q}: deployed and readable");
+    }
+}
+
+/// Order pin: authentication comes first. An anonymous caller on an authenticated host gets 401
+/// whether or not the query is clean, and the 401 does not teach it which names are unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, None, &format!("verb={route}&kind=action&frobnicate=1")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
+}
+
+/// On an open host (no auth configured) the rule is the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_open_host_refuses_too() {
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+    let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, None, &format!("verb={route}&kind=action&frobnicate=1")).await;
+    assert_refused_naming(&r, "open host", &["frobnicate"]);
+}
