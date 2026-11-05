@@ -554,7 +554,7 @@ fn spawn_prune_loop(backend: &PgBackend) {
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
     // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
-    // neither wait on nor deadlock with each other; a row the eviction holds is already going.
+    // neither wait on nor deadlock with each other; it skips only rows an eviction is deleting.
     prune(
         conn,
         "DELETE FROM operations WHERE id IN \

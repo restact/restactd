@@ -59,6 +59,8 @@ fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a pl
 
 For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
 
+Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
+
 Tuning variables, with defaults:
 
 | Variable | Default | Meaning |

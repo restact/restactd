@@ -710,7 +710,7 @@ DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
-absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. The listing can also answer `503` `unavailable` briefly while the retention prune holds an at-cap caller's old settled rows; retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 

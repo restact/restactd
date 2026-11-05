@@ -14,7 +14,7 @@ curl -gsS "$BASE/operations/$ID"
 | Op | Request | Notes |
 |---|---|---|
 | Poll | `GET /operations/{id}` | until `done: true` — `scripts/watch-operation.sh` loops this with a timeout |
-| List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, retry |
+| List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, or briefly while the retention prune holds an at-cap owner's old rows; retry |
 | Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item

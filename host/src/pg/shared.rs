@@ -179,13 +179,13 @@ impl SharedState for PgSharedState {
             // therefore holds at most 2 * MAX_OPERATIONS rows: settling converts a row
             // without adding one, and only an accepted create adds one.
             //
-            // The eviction picks its targets with SKIP LOCKED so it never waits on, or
-            // deadlocks with, the leader's retention prune, which deletes overlapping settled
-            // rows. A skipped row is one the prune holds and deletes when it commits; if the
-            // prune rolls back it stays until the next create evicts it. In that window an
-            // owner can hold more than 2 * MAX_OPERATIONS rows, and `op_list` answers an error
-            // (see its backstop) rather than a short list. The OFFSET counts skipped rows, so
-            // the newest MAX_OPERATIONS settled rows are still the ones kept.
+            // The eviction ranks the owner's settled rows without locking them (holders do not
+            // change the rank), then locks only the rows past the newest MAX_OPERATIONS, with
+            // SKIP LOCKED so it never waits on, or deadlocks with, the leader's retention prune,
+            // which deletes overlapping settled rows. A target the prune holds is skipped: the
+            // prune deletes it when it commits, and if it rolls back the next create evicts it.
+            // In that window an owner can hold more than 2 * MAX_OPERATIONS rows, and `op_list`
+            // answers an error (see its backstop) rather than a short list.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
                 .bind(OP_CREATE_LOCK_CLASS)
@@ -201,8 +201,10 @@ impl SharedState for PgSharedState {
                    RETURNING id), \
                  ev AS ( \
                    DELETE FROM operations WHERE owner = $2 AND done AND EXISTS (SELECT 1 FROM ins) \
-                   AND id IN (SELECT id FROM operations WHERE owner = $2 AND done \
-                              ORDER BY created_at DESC, id DESC OFFSET $4 FOR UPDATE SKIP LOCKED) \
+                   AND id IN (SELECT id FROM operations WHERE id IN \
+                              (SELECT id FROM operations WHERE owner = $2 AND done \
+                               ORDER BY created_at DESC, id DESC OFFSET $4) \
+                              FOR UPDATE SKIP LOCKED) \
                    RETURNING 1) \
                  SELECT id FROM ins",
             )
@@ -592,21 +594,19 @@ mod tests {
         lock_test_backend(url)
     }
 
-    /// Like [`op_backend`] for the #1110/#1111 tests, but it never overwrites a foreign value of the opt-out:
+    /// A migrated scratch backend that never overwrites a foreign value of the plaintext opt-out:
     /// `the_connect_audit_test_restores_the_plaintext_optout` parks a sentinel there between its own lock
-    /// holds, and a concurrent write turns that test red. Writes `1` only when the variable is unset, and
-    /// waits out a sentinel (bounded) instead of clobbering it.
+    /// holds, and a concurrent write turns that test red. Writes `1` only when the variable is unset,
+    /// accepts any value the host reads as "on", and waits out anything else (bounded).
     fn lock_test_backend(url: &str) -> Arc<PgBackend> {
         for _ in 0..500 {
             {
                 let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                match std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").as_deref() {
-                    Ok("1") => return PgBackend::connect(url).expect("connect postgres"),
-                    Err(_) => {
-                        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-                        return PgBackend::connect(url).expect("connect postgres");
-                    }
-                    Ok(_) => {}
+                if std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT").is_none() {
+                    std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+                }
+                if matches!(crate::env_switch("RESTACT_PG_ALLOW_PLAINTEXT"), Ok(true)) {
+                    return PgBackend::connect(url).expect("connect postgres");
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -944,6 +944,58 @@ mod tests {
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
         let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
         assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
+    }
+
+    /// #1111: the eviction locks only the rows it deletes. The newest settled row is held by another
+    /// transaction during the create; it is not a target, so every one of the 5 targets is deleted and the
+    /// owner is left with exactly MAX_OPERATIONS settled rows (a held row is still ranked, not skipped).
+    /// Kills: an eviction that locks the rows its OFFSET passes over, which skips the held newest row in
+    /// the rank, so a sixth row stays (MAX_OPERATIONS + 1 left), and that takes row locks on every settled row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_eviction_ranks_held_rows_and_locks_only_targets() {
+        use sqlx::Connection as _;
+        let Some(url) = op_url("pg_op_create_eviction_ranks_held_rows_and_locks_only_targets") else { return };
+        let backend = lock_test_backend(&url);
+        let s = Arc::new(PgSharedState::new(backend.clone()));
+        let tag = random_op_suffix();
+        let owner = format!("evict-rank-{tag}");
+        let prefix = format!("evr-{tag}-");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        const EXTRA: usize = 5;
+        seed_ops(&backend, &owner, &prefix, MAX_OPERATIONS + EXTRA, true, base);
+        let newest = format!("{prefix}{}", MAX_OPERATIONS + EXTRA);
+
+        let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+        let mut held = other.begin().await.expect("begin");
+        let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = $1 FOR UPDATE")
+            .bind(&newest)
+            .fetch_all(&mut *held)
+            .await
+            .expect("lock the newest row");
+        assert_eq!(got.len(), 1, "the fixture must hold the newest row");
+
+        let mut creator = {
+            let (s, owner) = (s.clone(), owner.clone());
+            tokio::task::spawn_blocking(move || s.op_create(&owner))
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut creator).await;
+        held.rollback().await.expect("release the held row");
+        let timed_out = waited.is_err();
+        let created = match waited {
+            Ok(r) => r.expect("creator thread"),
+            Err(_) => creator.await.expect("creator thread"),
+        };
+        assert!(!timed_out, "op_create waited on a row it does not delete");
+        assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed");
+        let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let targets: Vec<String> = (1..=EXTRA).map(|i| format!("{prefix}{i}")).collect();
+        assert_eq!(count_ids(&mut c, &targets).await, 0, "every unheld row past the newest MAX_OPERATIONS is evicted");
+        let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE owner = $1 AND done")
+            .bind(&owner)
+            .fetch_one(&mut c)
+            .await
+            .expect("count settled");
+        assert_eq!(settled, MAX_OPERATIONS as i64, "exactly the newest MAX_OPERATIONS settled rows remain");
     }
 
     /// #1111: the retention prune does not wait on rows another transaction holds (an eviction
