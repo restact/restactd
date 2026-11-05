@@ -1204,6 +1204,14 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(object_path, principal, raw)
     }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(route, caller, anonymous_only)
+    }
     fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
         self.inner.object_provenance(object_path, principal)
     }

@@ -3033,6 +3033,7 @@ fn cors_layer(
             LOCATION,
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
+            HeaderName::from_static("restact-warning"),
         ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
@@ -5094,6 +5095,9 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
     resp
 }
 
+/// The accessor names a bare-object `GET` dispatches to, in preference order.
+pub(crate) const GET_ACCESSORS: &[&str] = &["get", "list"];
+
 /// The representation accessors a bare-object HTTP method may dispatch to, in
 /// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
 /// §Active Properties). The first candidate actually deployed handles the request:
@@ -5109,7 +5113,7 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
 /// the returned `VerbKind`, so the caller's response handling is uniform.
 fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
     match *method {
-        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::GET => Some((VerbKind::Function, GET_ACCESSORS)),
         Method::PUT => Some((VerbKind::Action, &["update"])),
         Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
         Method::POST => Some((VerbKind::Action, &["create"])),

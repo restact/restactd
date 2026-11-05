@@ -351,6 +351,93 @@ impl WasmtimeExecutor {
         self.ctx.object_own_policy_raw(object_path)
     }
 
+    /// The read-boundary advisory for a `get`/`list` accessor route (restactd#1137): the object read
+    /// it fronts (the object, or the baseline an instance gets) against the verb's `execute`. Every
+    /// object consulted must be one `caller` manages, and an absent, refused or unreadable one looks
+    /// the same, so the outcome reveals nothing the caller could not already read via `?meta=policy`.
+    pub fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        use crate::executors::{AccessorAdvisory, AccessorTarget, AccessorVerb};
+        use crate::policy::{read_atoms, read_gap, ReadAtom};
+        let (obj, name) = split_route(route);
+        if !crate::GET_ACCESSORS.contains(&name) {
+            return None;
+        }
+        let verb = if name == "get" { AccessorVerb::Get } else { AccessorVerb::List };
+        let segs: Vec<&str> = obj.split('/').filter(|s| !s.is_empty()).collect();
+        let is_wild = |s: &str| s.starts_with('{') && s.ends_with('}');
+        let wild = segs.iter().filter(|s| is_wild(s)).count();
+        let inherit = self.ctx.policy_inheritance;
+        let default_read = || read_atoms(&crate::policy::ObjectPolicy::default().read, "anonymous", None);
+
+        let (r, target): (Vec<ReadAtom>, AccessorTarget) = if wild == 0 && !segs.is_empty() {
+            (self.managed_read_atoms(obj, caller)?, AccessorTarget::Object)
+        } else if segs.is_empty() || wild > 1 || !segs.last().is_some_and(|s| is_wild(s)) {
+            // A root accessor, or a wildcard before the last segment: under inheritance the governing
+            // anchor may sit under a wildcard, so the baseline is indeterminate.
+            if inherit {
+                return None;
+            }
+            (default_read(), AccessorTarget::Instance)
+        } else if !inherit {
+            (default_read(), AccessorTarget::Instance)
+        } else {
+            match crate::registry::concrete_ancestor(route) {
+                None => (default_read(), AccessorTarget::Instance),
+                Some(c) => {
+                    self.managed_read_atoms(&c, caller)?;
+                    // The walk starts at the strict ancestors of its argument, so a child of `c`
+                    // covers `c` itself.
+                    let anchor = self.ctx.nearest_marked_anchor(&format!("{c}/_")).ok()?;
+                    match anchor {
+                        Some((a, _)) => (self.managed_read_atoms(&a, caller)?, AccessorTarget::Instance),
+                        None => (default_read(), AccessorTarget::Instance),
+                    }
+                }
+            }
+        };
+
+        let pol = self.verb_policy(route)?;
+        let mut readers = 0usize;
+        let mut e: Vec<ReadAtom> = Vec::new();
+        for sub in &pol.execute {
+            match sub {
+                Subject::Readers(q) => {
+                    readers += 1;
+                    if readers > 8 {
+                        return None;
+                    }
+                    if let Some(q_atoms) = self.managed_read_atoms(q, caller) {
+                        e.extend(q_atoms);
+                    }
+                }
+                other => e.extend(read_atoms(std::slice::from_ref(other), &pol.owner, None)),
+            }
+        }
+        read_gap(&r, &e, anonymous_only).then_some(AccessorAdvisory { verb, target })
+    }
+
+    /// The effective object `read` of `path` as atoms, only when `path` exists, resolves and `caller`
+    /// holds its manage authority (the effective `write` policy); `None` otherwise.
+    fn managed_read_atoms(&self, path: &str, caller: &Principal) -> Option<Vec<crate::policy::ReadAtom>> {
+        if !is_addressable_object_path(path) {
+            return None;
+        }
+        let attrs = self.ctx.store.get_attrs(path).ok()?;
+        if attrs.is_empty() {
+            return None;
+        }
+        let eff = self.ctx.effective_object_policy(path, &attrs);
+        if matches!(eff.source, PolicySource::Unresolvable) || !eff.allows_write(caller) {
+            return None;
+        }
+        Some(eff.read_atoms())
+    }
+
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
@@ -3817,6 +3904,11 @@ impl<'a> EffectivePolicy<'a> {
 }
 
 impl EffectivePolicy<'_> {
+    /// The `read` matchers as atoms, resolved against the record that supplied the policy.
+    fn read_atoms(&self) -> Vec<crate::policy::ReadAtom> {
+        crate::policy::read_atoms(&self.policy.read, &self.owner, Some(&self.ctx_attrs))
+    }
+
     /// restact#205: an unresolvable governing policy is a store fault, so a write
     /// or delete answers `503` rather than the deny-all's `403`/`404`.
     pub(crate) fn require_resolved(&self) -> std::result::Result<(), InvokeError> {

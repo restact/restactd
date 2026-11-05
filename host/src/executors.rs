@@ -518,6 +518,19 @@ pub trait Executor: Send + Sync {
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
+    /// The read-boundary advisory for a `get`/`list` accessor route (restactd#1137): `Some` when its
+    /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
+    /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
+    /// any fault or refused gate is `None`. `anonymous_only` is true on a host with no authentication.
+    /// Required, with no default: a default `None` would silently drop the advisory under an executor
+    /// that forgot to delegate.
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<AccessorAdvisory>;
+
     /// ADR-0109 D10: the provenance record of `object_path` for
     /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
     /// object is absent or `principal` fails the object-level read gate -- the object's
@@ -648,5 +661,39 @@ pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.0.readers_can_read(path, principal)
+    }
+}
+
+/// Which accessor a read-boundary advisory is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorVerb {
+    Get,
+    List,
+}
+
+/// What the advisory's object read was taken from: the object the accessor is deployed on, or the
+/// baseline of an instance created without its own `$policy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorTarget {
+    Object,
+    Instance,
+}
+
+/// An accessor whose `execute` is narrower than the object read it fronts (restactd#1137).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessorAdvisory {
+    pub verb: AccessorVerb,
+    pub target: AccessorTarget,
+}
+
+impl AccessorAdvisory {
+    /// The `Restact-Warning` member. A fixed string per case: nothing request-derived reaches a header.
+    pub fn header_member(&self) -> &'static str {
+        match (self.verb, self.target) {
+            (AccessorVerb::Get, AccessorTarget::Object) => "accessor-read-boundary;verb=get;target=object",
+            (AccessorVerb::Get, AccessorTarget::Instance) => "accessor-read-boundary;verb=get;target=instance",
+            (AccessorVerb::List, AccessorTarget::Object) => "accessor-read-boundary;verb=list;target=object",
+            (AccessorVerb::List, AccessorTarget::Instance) => "accessor-read-boundary;verb=list;target=instance",
+        }
     }
 }
