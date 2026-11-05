@@ -94,6 +94,44 @@ fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
     (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
 }
 
+/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim,
+/// before de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
+const MAX_DECLARED_CALLS: usize = 256;
+
+/// The longest `produces` value, in bytes as received (query-decoded).
+const MAX_PRODUCES_BYTES: usize = 256;
+
+/// Bound the deploy-time `calls` entries and `produces` value; never truncates.
+fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
+    let max = state.max_route_bytes;
+    let mut count = 0usize;
+    for e in p.calls.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        count += 1;
+        if e.len() > max {
+            return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
+        }
+    }
+    if count > MAX_DECLARED_CALLS {
+        return Some(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
+            &p.verb,
+        ));
+    }
+    if let Some(pr) = &p.produces {
+        if pr.len() > MAX_PRODUCES_BYTES {
+            return Some(problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()),
+                &p.verb,
+            ));
+        }
+    }
+    None
+}
+
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
@@ -755,6 +793,9 @@ async fn upload_module_inner(
     if let Some(resp) = route_too_long(&state, &p.verb) {
         return resp;
     }
+    if let Some(resp) = declared_bounds_problem(&state, &p) {
+        return resp;
+    }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -983,6 +1024,10 @@ async fn upload_module_inner(
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(&p.verb, InvokeError::Quota(hit));
     }
+    let slot = match state.principal_inflight.try_acquire(&state, &principal, &p.verb) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
     // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
     // decision (no I/O on the reactor); a `strict`/wildcard/ownership rejection
@@ -1014,6 +1059,7 @@ async fn upload_module_inner(
     let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let advisory_on = state.accessor_dispatch;
     let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // MOD-D1 / restact#541: every deploy that ran validation is charged, whatever its outcome.

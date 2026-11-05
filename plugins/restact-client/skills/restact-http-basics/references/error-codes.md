@@ -25,7 +25,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
 | `415` | `invalid-input` | a non-empty data-plane `PUT` body, on a path no `:update` accessor serves, has no `Content-Type`, a blank or malformed one (a comma anywhere in it, or not `type/subtype`), or any `PUT` has more than one `Content-Type` line | send `application/json` (or a `+json` type) to merge properties, or the value's own media type for a binary value |
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
-| `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
+| `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted, or too many of the caller's verbs already executing | back off; quotas are cumulative per tenant; the concurrency refusal clears when one finishes (`Retry-After: 1`) |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
 | `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
 | `503` | `unavailable` | the store is unreachable, at capacity (e.g. SSE stream cap), a store failure while a verb's buffered writes commit (under `conditional` a retry can re-apply writes that already landed), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
@@ -37,6 +37,11 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 A deployed JS/Python verb that throws/raises at invoke returns `script-error`
 with the exception message in `detail` (source location included). That text is
 caller-visible by design — treat it as the debugging channel.
+
+A verb may raise only `invalid-input`, `forbidden`, `not-found` and `conflict` (plus codes of its own).
+Any other host-reserved code it returns (`unauthorized`, `quota`, `cpu-budget`, `timeout`, `egress-*`)
+answers `422` `invalid-input` naming the attempted code, with no `WWW-Authenticate` or `Retry-After`;
+only a refusal the host itself raised in the same request keeps its status and headers.
 
 ## Decoding quickly
 

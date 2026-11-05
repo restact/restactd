@@ -394,6 +394,103 @@ wasi_wall_matrix "wasi-wall-inproc"
 say "WASI sleeps end at the wall limit: process isolation"
 wasi_wall_matrix "wasi-wall-iso" RESTACT_ISOLATION=process
 
+# --- Per-principal in-flight wasm cap (restact#1026) -------------------------------------
+# One principal cannot hold every RESTACT_MAX_WASM_INFLIGHT permit. A sleeper (clock-probe
+# `sleep:<ms>`, no fuel burned) holds its slot for a known wall time. With a global cap of 4,
+# a per-principal cap of 2 and an anonymous cap of 3 under HS256:
+#   - alice's 4 parallel sleepers: 2 run, 2 are refused 429 quota (Retry-After: 1) at once;
+#   - meanwhile bob's call answers promptly (the issue's own test);
+#   - anonymous callers (a public sleeper) get their OWN cap, 3, not the per-principal 2;
+#   - a junk value of either variable stops the host, naming it.
+# A refusal that never fires would let the 2 extra sleepers run, so each cell asserts the 429s.
+pi_start() { # pi_start <label> <KEY=VAL env...>
+  local p="$1"; shift
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  PI_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-cap.XXXXXX")"
+  env RESTACT_DATA_DIR="$PI_DATA" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_WORKER_TIMEOUT_MS=60000 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$PI_DATA"; return 1; }
+}
+pi_fire() { # pi_fire <outdir> <n> <token|-> <ms>: n parallel sleepers; one "<code> <secs>" file each
+  local out="$1" n="$2" tok="$3" ms="$4" i
+  PI_PIDS=()
+  for i in $(seq 1 "$n"); do
+    ( if [ "$tok" = - ]; then
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+      else
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $tok" -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+      fi ) &
+    PI_PIDS+=($!)
+  done
+}
+pi_count() { # pi_count <outdir> <http-code> <max-secs|-> : files with that code (and, if given, answered within max-secs)
+  local f c t n=0
+  for f in "$1"/*.res; do
+    read -r c t <"$f"
+    [ "$c" = "$2" ] || continue
+    if [ "$3" != - ]; then awk -v t="$t" -v m="$3" 'BEGIN{exit !(t+0<m+0)}' || continue; fi
+    n=$((n+1))
+  done
+  echo "$n"
+}
+pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  pi_start "$p" RESTACT_MAX_WASM_INFLIGHT=4 RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=2 RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS=3 "$@" || return 1
+  local A; A="$(mint alice)"; local Bo; Bo="$(mint bob)"
+  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
+
+  local out; out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 4 "$A" 5000
+  sleep 1
+  # bob, while alice holds her two slots and has two refusals: prompt, successful.
+  local bt
+  bt="$(curl -gs -m 10 -o "$out/bob.body" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $Bo" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep")"
+  wait "${PI_PIDS[@]}"
+  [ "$(pi_count "$out" 200 -)" = 2 ] && ok "[$p] alice: exactly 2 of 4 parallel sleepers ran (200)" || bad "[$p] alice: wanted 2 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] alice: the other 2 were refused 429 in under 1 s" || bad "[$p] alice: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  grep -il '"restact_code":"quota"' "$out"/*.body >/dev/null 2>&1 && ok "[$p] the refusals carry restact_code=quota" || bad "[$p] no refusal carried restact_code=quota"
+  grep -il '^retry-after: 1' "$out"/*.hdr >/dev/null 2>&1 && ok "[$p] ... and Retry-After: 1" || bad "[$p] no refusal carried Retry-After: 1"
+  case "$bt" in "200 "*) ok "[$p] bob answered 200 while alice was at her cap (${bt#* }s)";; *) bad "[$p] bob wanted 200, got '$bt'";; esac
+  awk -v t="${bt#* }" 'BEGIN{exit !(t+0<2.5)}' && ok "[$p] ... in under 2.5 s" || bad "[$p] bob took ${bt#* }s"
+  grep -q 'slept:10' "$out/bob.body" && ok "[$p] ... with slept:10" || bad "[$p] bob's body: $(cat "$out/bob.body")"
+  code "[$p] alice is served again once her sleepers finished" 200 -m 10 -H "Authorization: Bearer $A" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep"
+  rm -rf "$out"
+
+  # Anonymous callers share their OWN bucket (3), not the per-principal cap (2).
+  out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 5 - 2500
+  wait "${PI_PIDS[@]}"
+  [ "$(pi_count "$out" 200 -)" = 3 ] && ok "[$p] anonymous: exactly 3 of 5 parallel sleepers ran (the anonymous cap)" || bad "[$p] anonymous: wanted 3 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] anonymous: the other 2 were refused 429 in under 1 s" || bad "[$p] anonymous: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1)"
+  rm -rf "$out"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$PI_DATA"
+}
+pi_junk() { # pi_junk <var> <value>: the host refuses to start and names the variable
+  local var="$1" val="$2"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-junk.XXXXXX")"
+  env RESTACT_DATA_DIR="$data" RESTACT_JWT_SECRET="$SECRET" "$var=$val" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local waited=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
+  if kill -0 "$HOST" 2>/dev/null; then bad "$var=$val must stop the host"; else ok "$var=$val stops the host"; fi
+  grep -q "$var" "$LOG" && ok "... and names $var" || bad "the refusal does not name $var"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$data"
+}
+
+say "Per-principal in-flight cap: in-process backend"
+pi_matrix "pi-inproc"
+say "Per-principal in-flight cap: process isolation"
+pi_matrix "pi-iso" RESTACT_ISOLATION=process
+say "Per-principal in-flight cap: junk values refuse boot"
+pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
+pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

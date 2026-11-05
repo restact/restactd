@@ -98,6 +98,22 @@
       "js": "obj.getBytesAt",
       "py": "obj.get_bytes_at"
     },
+    "object.set-bytes": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
+    "object.set-bytes-at": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
     "object.query": {
       "js": "obj.query",
       "py": "obj.query"

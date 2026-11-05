@@ -26,18 +26,19 @@
 //! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
 //! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
 //! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
-//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
-//! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
+//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`], …).
+//! Everything else stays crate-private and may churn (0.x).
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+
+pub(crate) use executors::Executor;
 
 mod admin;
 mod admin_reown;
@@ -93,6 +94,10 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+/// restact#1026: per-principal in-flight wasm cap.
+mod principal_inflight;
+#[cfg(test)]
+mod principal_inflight_http_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -145,6 +150,7 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+#[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
@@ -263,6 +269,9 @@ mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;
+/// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
+#[cfg(test)]
+mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 #[cfg(test)]
@@ -667,6 +676,25 @@ pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
 }
 
+/// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
+/// wording a composing guest sees.
+fn route_error(e: wasm_exec::InvokeError) -> InvocationError {
+    let (_, code, message) = http_util::invoke_error_parts(e);
+    InvocationError { code, message }
+}
+
+/// The data plane's `invalid-input` for a path no client can address.
+fn check_addressable(path: &str) -> Result<(), InvocationError> {
+    if is_addressable_object_path(path) {
+        Ok(())
+    } else {
+        Err(InvocationError {
+            code: "invalid-input".into(),
+            message: "object path is empty or uses the reserved '@' namespace".into(),
+        })
+    }
+}
+
 impl RouteExecutor {
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
@@ -683,10 +711,11 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
-    ) -> Result<bool, wasm_exec::InvokeError> {
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None)
+        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -696,7 +725,7 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
     ) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
-        self.inner.object_get_blob_checked(path, principal).map_err(wasm_exec::invoke_error_to_ie)
+        self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
@@ -708,8 +737,9 @@ impl RouteExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes, None)
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
+        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -727,14 +757,15 @@ impl RouteExecutor {
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
+    /// The route takes no leading slash (`"things/x:verb"`).
     pub fn invoke(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> Result<Vec<u8>, wasm_exec::InvokeError> {
-        self.inner.invoke(route, required, principal, input)
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
@@ -2004,6 +2035,8 @@ async fn serve(
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -2076,6 +2109,7 @@ async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        principal_inflight: Arc::new(principal_inflight),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -4822,7 +4856,20 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
+            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
+            let slot = if matches!(method, Method::PUT | Method::DELETE) {
+                match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                    Ok(s) => s,
+                    Err(r) => {
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                        return r;
+                    }
+                }
+            } else {
+                None
+            };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
+                let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
                     data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
@@ -4945,6 +4992,14 @@ async fn handle_v1_inner(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
             );
+            let slot = if validates {
+                match state.principal_inflight.try_acquire(&state, &principal, &route) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -4954,6 +5009,7 @@ async fn handle_v1_inner(
                 None
             };
             let run = move || {
+                let _slot = slot;
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
