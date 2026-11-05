@@ -883,7 +883,7 @@ mod tests {
     }
 
     /// An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
-    /// A heap below what a fresh context needs makes `Runtime::new` or `Context::full` fail.
+    /// A heap below what a fresh context needs makes `Context::full` (or else `install_globals`) fail.
     #[test]
     fn an_engine_that_cannot_be_set_up_answers_internal() {
         use super::{run_with_heap, validate_with_heap};

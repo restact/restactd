@@ -239,9 +239,15 @@ mod tests {
         assert!(has_line(JS, &decl), "js-runner must declare the host-error tag as the host spells it");
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
         assert!(
-            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
-            "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
+            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(heap);")),
+            "js-runner must size the QuickJS heap from new_runtime's heap argument"
         );
+        for call in [
+            "run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)",
+            "validate_with_heap(script, SCRIPT_HEAP_BYTES)",
+        ] {
+            assert!(has_line(JS, call), "js-runner production paths must pass SCRIPT_HEAP_BYTES: `{call}`");
+        }
         assert!(
             PY.contains("ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES)"),
             "py-runner must size the monty heap with SCRIPT_HEAP_BYTES"
