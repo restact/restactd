@@ -338,6 +338,7 @@ corrupt_matrix() {
     code "[$p] control: the GET on $o is 503" 503 "${BH[@]}" "$B/v1/$o"
     code "[$p] control: the JSON PUT on $o is 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/v1/$o"
     code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$BLOB" "$B/v1/$o"
+    code "[$p] the guest sees the refusal at the call, not a failed commit ($o)" 200 "${BH[@]}" -X POST --data set "$B/v1/$o:op"
     body "[$p] a bound set on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
     body "[$p] a bound set on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
     body "[$p] a bound remove on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"

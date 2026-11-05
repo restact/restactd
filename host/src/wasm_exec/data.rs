@@ -10215,4 +10215,72 @@ mod tests {
         );
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
     }
+
+    /// A bound set or remove of a DECLARED instance-scope member on an object whose governing policy
+    /// cannot be resolved is `unavailable` at the call, as an undeclared name is.
+    #[test]
+    fn bound_write_of_a_declared_member_on_an_unresolvable_policy_is_unavailable() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            for who in [alice(), bob()] {
+                let exec = plain_exec();
+                exec.ctx.registry.insert(
+                    "ws/a",
+                    "decl",
+                    verb_with("alice", vec![acl_pdef("dm", PropScope::Instance, Subject::Public, Subject::Public)]),
+                );
+                match shape {
+                    "bad-owner" => seed_unresolvable(&exec, "ws/a", true),
+                    "bad-policy" => seed_unresolvable(&exec, "ws/a", false),
+                    _ => seed_ownerless_unresolvable(&exec, "ws/a"),
+                }
+                let instance = exec.ctx.store.get_attrs("ws/a").expect("attrs");
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("ws/a", &instance, &BTreeMap::new(), "ws/a", &who, "dm", false);
+                assert!(
+                    matches!(&r, Err(Deny::Refused { code, .. }) if code == "unavailable"),
+                    "[{shape} {:?}] not an unavailable refusal (ok={})",
+                    who.subject,
+                    r.is_ok()
+                );
+            }
+        }
+    }
+
+    /// The atomic-invocation commit refuses a write set whose bound object's governing policy became
+    /// unresolvable between the call and the commit: `Unavailable` (not a trap) on every shape, and
+    /// nothing is committed.
+    #[test]
+    fn atomic_commit_on_an_unresolvable_policy_reports_unavailable() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_atomic_invocation(true);
+            if shape == "ownerless" {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+                exec.ctx.store.put_attrs("m3/1", &attrs).expect("seed");
+            } else {
+                put_protected(&exec, "m3/1", "alice", r#"{"write":["public"]}"#, &[]);
+            }
+            let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+            let mut d = super::load_object_snapshot(&exec.ctx, "m3/1", "m3/1", &dv, &bob());
+            d.instance_attrs.insert("ip".into(), "i".into());
+            d.wrote_instance.insert("ip".into());
+            let mut cur = exec.ctx.store.get_attrs("m3/1").expect("attrs");
+            match shape {
+                "bad-owner" => {
+                    cur.insert("$owner".to_string(), serde_json::json!(7));
+                }
+                _ => {
+                    cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+                }
+            }
+            exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
+            let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
+            assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
+        }
+    }
 }
