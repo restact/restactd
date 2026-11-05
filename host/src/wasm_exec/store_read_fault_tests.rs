@@ -340,8 +340,6 @@ fn bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never
     assert_eq!(ran.load(Ordering::SeqCst), runs, "the verb must not run on a snapshot it could not load");
 }
 
-/// A fault on an object the invocation does not touch changes nothing (the fail-closed rule is
-/// scoped to the records actually read).
 /// Log hygiene: the bound instance path is caller-chosen (`restact.guest.wasm`, never exported);
 /// only the deployed `@shared/{def}` key rides `restact.wasm`.
 #[test]
@@ -367,6 +365,8 @@ fn snapshot_store_fault_targets_follow_who_chose_the_key() {
     assert!(ev[0].1.contains("@shared/inv/{id}"), "{ev:?}");
 }
 
+/// A fault on an object the invocation does not touch changes nothing (the fail-closed rule is
+/// scoped to the records actually read).
 #[test]
 fn bound_snapshot_is_unaffected_by_a_fault_on_an_unrelated_object() {
     let (store, exec, _ran) = snapshot_exec();
