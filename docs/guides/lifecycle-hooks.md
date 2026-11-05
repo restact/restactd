@@ -42,7 +42,7 @@ onDelete 201
 A hook must be an action. Deploying one with `kind=function` is refused at deploy time:
 
 ```json
-{"detail":"lifecycle hook 'onChange' must be an action (got function)","restact_code":"invalid-input","status":400,…}
+{"detail":"'onChange' is a lifecycle hook name and must be an action (got function)","restact_code":"invalid-input","status":400,…}
 ```
 
 ## 3. Trigger the hooks

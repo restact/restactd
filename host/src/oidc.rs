@@ -453,12 +453,7 @@ impl OidcVerifier {
         verify_time(&claims, now)?;
         // #1092: refuse a delegated audience unconditionally (after signature/aud verification, so
         // only a token the issuer really signed is classified). Never a benign fall-through.
-        let names_delegated = match claims.get("aud") {
-            Some(serde_json::Value::String(s)) => s == crate::auth::DELEGATED_AUD,
-            Some(serde_json::Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(crate::auth::DELEGATED_AUD)),
-            _ => false,
-        };
-        if names_delegated {
+        if crate::auth::aud_names_delegated(&claims) {
             return Err(OidcError::DelegatedAudience);
         }
         self.principal_from_claims(&claims)

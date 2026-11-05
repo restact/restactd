@@ -556,6 +556,49 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
     }
 }
 
+/// What `is_lifecycle_hook` really gates, shown on `onFoo` against the `onCreate` control (the
+/// firing and runs-as-owner behaviour is pinned by the two tests above).
+///
+/// (a) the owner-only gate on replacing a hook's code: a non-owner with a `write` grant on the verb
+///     may replace an ordinary action's and an `onFoo`'s code, but is `403` for `onCreate`'s.
+/// (b) the reown outcome pauses `onCreate` but not `onFoo` (`ReownVerbOutcome::for_record`, which is
+///     what `/admin/reown` and its `dryRun` report as `paused`).
+/// (c) the delegation stamp (deploy.rs / manage.rs) is not pinned here: it needs a delegated write,
+///     which this file has no fixture for; it reads the same `is_lifecycle_hook`.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
+    let Some(st) = js_state(Arc::new(MemStore::new())) else { return };
+    let (alice, bob) = (token("alice"), token("bob"));
+    let obj = uniq("g1092");
+    let app = || crate::build_router(st.clone(), Vec::new());
+    let routes: Vec<(String, bool)> = vec![(format!("{obj}/{{id}}:onCreate"), true), (format!("{obj}/{{id}}:onFoo"), false), (format!("{obj}/{{id}}:bump"), false)];
+    for (route, _) in &routes {
+        let r = deploy_js(&st, &alice, route, "action", SRC_OK).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{route}: {}", r.text);
+        // alice grants write on the verb to everyone: the gate under test is the one `write` does not lift.
+        let enc = route.replace('{', "%7B").replace('}', "%7D");
+        let got = rq(app(), "GET", &format!("/v1/{enc}/policy"), Some(&alice), &[], None, "").await;
+        assert_eq!(got.status, StatusCode::OK, "{route}: {}", got.text);
+        let mut pol = got.json.clone();
+        pol["write"] = json!(["public"]);
+        let put = rq(app(), "PUT", &format!("/v1/{enc}/policy"), Some(&alice), &[], Some("application/json"), &pol.to_string()).await;
+        assert!(put.status.is_success(), "{route}: widen write: {} {}", put.status, put.text);
+    }
+    for (route, is_hook) in &routes {
+        let enc = route.replace('{', "%7B").replace('}', "%7D");
+        // (a) bob replaces the code.
+        let r = rq(app(), "PUT", &format!("/v1/{enc}/code"), Some(&bob), &[], Some("text/javascript"), r#"function invoke(i){ return "bob"; }"#).await;
+        if *is_hook {
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "(a) {route}: a non-owner may not replace hook code: {}", r.text);
+        } else {
+            assert!(r.status.is_success(), "(a) {route}: a write-grantee replaces ordinary code, got {}: {}", r.status, r.text);
+        }
+        // (b) + (c) from the stored record.
+        let rec = st.store.deployment(route).expect("store read").expect("record");
+        assert_eq!(crate::executors::ReownVerbOutcome::for_record(&rec).paused, *is_hook, "(b) {route}: reown pauses only the three hooks");
+    }
+}
+
 // =========================================================================
 // Item 4 -- `?input=` is a MUST: every function GET path takes it
 // =========================================================================
@@ -645,4 +688,27 @@ async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
     assert_eq!(role("onCreate"), json!("lifecycle-hook"));
     assert_ne!(role("online"), json!("lifecycle-hook"));
     assert_ne!(role("onboardUser"), json!("lifecycle-hook"));
+}
+
+/// A hook-NAMED function can reach discovery without passing `validate_accessor_kind` (a native
+/// registration, or a record reloaded from the store at boot). It must publish as an ordinary
+/// application verb: `{kind: function, role: lifecycle-hook}` is outside the schema's
+/// lifecycle-hook branch (which requires `kind: action`).
+#[tokio::test]
+async fn c1092_a_hook_named_function_is_not_tagged_lifecycle_hook() {
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+    native(&exec, "f1092/{id}:onFoo", crate::wasm_exec::VerbKind::Function, None, false, |_| Ok(b"{}".to_vec()));
+    native(&exec, "f1092/{id}:onBar", crate::wasm_exec::VerbKind::Action, None, false, |_| Ok(b"{}".to_vec()));
+    let st = state_with(exec, false, false);
+    let (s, _, b) = get(&st, "/.well-known/restact", "").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let doc: Value = serde_json::from_str(&b).expect("discovery json");
+    let find = |name: &str| -> Value {
+        let route = format!("f1092/{{id}}:{name}");
+        doc["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == route.as_str()).unwrap_or_else(|| panic!("{route}: {b}"))["verb"].clone()
+    };
+    let f = find("onFoo");
+    assert_eq!(f["kind"], json!("function"));
+    assert!(f.get("role").is_none_or(|r| r != "lifecycle-hook"), "a function is never a lifecycle-hook: {f}");
+    assert_eq!(find("onBar")["role"], json!("lifecycle-hook"), "control: the action is");
 }
