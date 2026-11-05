@@ -1177,6 +1177,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }

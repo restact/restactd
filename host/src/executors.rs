@@ -446,6 +446,15 @@ pub trait Executor: Send + Sync {
     /// exactly like `object_get_blob` above.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
+    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
+    /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
+    /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
+    fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,

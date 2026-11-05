@@ -505,21 +505,19 @@ fn object_binding_gate_decide(
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // A non-owner who may not read the object is answered as for an absent one.
-        Some(_) if !exec.object_directly_readable(&obj, principal) => {
-            // A denial that came from the store failing is not "cannot read": answering it as
-            // absent would let auto-create attempt a create over an object that exists.
-            if exec.object_governance_fault(&obj) {
-                return binding_gate_unavailable();
-            }
-            GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
-        }
-        Some(_) => GateDecision::Reject {
-            status: StatusCode::FORBIDDEN,
-            code: "forbidden",
-            detail: format!(
-                "'{}' may not define or modify a verb on object '{obj}'",
-                principal.label()
-            ),
+        // One read decides it: a fault in that read is not "cannot read". Answering it as absent
+        // would let auto-create attempt a create over an object that exists.
+        Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
+            Err(_) => binding_gate_unavailable(),
+            Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
+            Ok(true) => GateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                detail: format!(
+                    "'{}' may not define or modify a verb on object '{obj}'",
+                    principal.label()
+                ),
+            },
         },
         None => absent_object_decision(binding, obj),
     }

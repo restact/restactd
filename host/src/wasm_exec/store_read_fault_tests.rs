@@ -425,11 +425,7 @@ mod deploy_gate {
     /// 503. The fix consults `object_governance_fault`, which RE-READS the record, so a fault that has
     /// already passed is invisible to it. The readability probe must report the error itself
     /// (read once, return unreadable / faulted / readable).
-    ///
-    /// `#[ignore]`d: red against the current fix (see restact#1082), kept runnable with
-    /// `cargo test -p restactd --lib one_shot_fault -- --ignored`. Drop the attribute with the fix.
     #[test]
-    #[ignore = "restact#1082 follow-up: object_directly_readable swallows a one-shot read error"]
     fn one_shot_fault_in_the_readability_probe_is_503_not_hidden() {
         for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
             let (store, exec) = gate_exec();

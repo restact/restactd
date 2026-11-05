@@ -293,6 +293,9 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }

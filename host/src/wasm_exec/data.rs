@@ -174,6 +174,15 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable(path, principal)
     }
 
+    /// [`object_directly_readable`](Self::object_directly_readable) reporting a store fault.
+    pub(crate) fn object_directly_readable_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_directly_readable_checked(path, principal)
+    }
+
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
     pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.ctx.readers_can_read(path, principal)
@@ -3422,17 +3431,31 @@ impl ExecCtx {
     /// reveal, so re-checking at emission time — rather than snapshotting the gate
     /// outcome mid-invocation — is both simpler and the more current answer).
     pub(crate) fn object_directly_readable(&self, path: &str, principal: &Principal) -> bool {
+        self.object_directly_readable_checked(path, principal).unwrap_or(false)
+    }
+
+    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
+    /// from this one read: `Err` is `Unavailable` (the record, or a governing policy that cannot
+    /// be resolved), never `Ok(false)` (restact#1082).
+    pub(crate) fn object_directly_readable_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(path) {
-            return false;
+            return Ok(false);
         }
-        let attrs = match self.store.get_attrs(path) {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
         if attrs.is_empty() {
-            return false;
+            return Ok(false);
         }
-        self.object_read_allowed(path, &attrs, principal)
+        if self.object_read_allowed(path, &attrs, principal) {
+            return Ok(true);
+        }
+        if matches!(self.effective_object_policy(path, &attrs).source, PolicySource::Unresolvable) {
+            return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
+        }
+        Ok(false)
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
