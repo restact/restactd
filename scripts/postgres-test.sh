@@ -1629,13 +1629,19 @@ print($2)" 2>/dev/null; }
   # The failing subscription records on a delivery; the ok subscription records once and then stops writing.
   xmin() { pg_sql "SELECT xmin FROM registrations WHERE id = '$1'"; }
   put_t() { curl -s -m 10 -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/v1/$1"; }
-  put_t bellt/1 1; put_t bellt/2 1; sleep 3
+  put_t bellt/1 1; put_t bellt/2 1
+  # Sample the baselines only once both first deliveries are recorded (never on a timer), so the later
+  # comparison cannot race the delivery, the 3 s resync, or a slow runner: from here the ok row must
+  # not change at all, and the failing row must change on every failure.
+  poll_eq 1 tjson "$A/v1/subscriptions/$tbad" "v.get('consecutiveFailures')" || bad "T: the first failed delivery was not recorded"
+  poll_eq ok tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')" || bad "T: the first ok delivery was not recorded"
   xb1=$(xmin "$tbad"); xo1=$(xmin "$tok")
   for i in 2 3 4; do put_t bellt/1 $i; put_t bellt/2 $i; sleep 1.5; done
-  sleep 2
-  xb2=$(xmin "$tbad"); xo2=$(xmin "$tok")
   poll_eq 4 tjson "$A/v1/subscriptions/$tbad" "v['consecutiveFailures']" \
     && ok "T: the failing subscription counted its four failed deliveries" || bad "T: the failing subscription's streak is '$POLL_GOT' (want 4)"
+  # Sampled after the fourth failure is confirmed, and after the later ok deliveries have had time to land.
+  sleep 2
+  xb2=$(xmin "$tbad"); xo2=$(xmin "$tok")
   [ "$xb1" != "$xb2" ] && ok "T: a failing subscription rewrites its row on every failure (xmin $xb1 -> $xb2)" || bad "T: the failing subscription's row never changed (xmin $xb1)"
   [ "$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")" = ok ] && ok "T: the ok subscription shows lastOutcome=ok" || bad "T: the ok subscription shows '$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")'"
   [ -n "$xo1" ] && [ "$xo1" = "$xo2" ] && ok "T: an ok streak did not rewrite the row (xmin stayed $xo1)" || bad "T: the ok subscription's row was rewritten during an ok streak (xmin $xo1 -> $xo2)"

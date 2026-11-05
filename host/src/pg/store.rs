@@ -802,38 +802,66 @@ impl Store for PgStore {
         })
     }
 
+    fn decides_outcomes(&self) -> bool {
+        true
+    }
+
     fn record_registration_outcome(
         &self,
         rec: &RegistrationRecord,
         started_at: u64,
         outcome: &str,
         code: Option<&str>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<crate::store::RegOutcome>> {
         let pool = self.backend.pool();
         let (id, outcome, code) = (rec.id.clone(), outcome.to_string(), code.map(str::to_string));
         let at = started_at as i64;
+        type Row = (Option<String>, Option<String>, i64, i64, i64);
         self.backend.block(async move {
-            // One atomic statement from the node that won the claim: the streak is counted from
-            // the row (not this node's copy), an outcome older than the newest applied is
-            // refused by the WHERE, and a row deleted meanwhile matches nothing (no insert). An
-            // `ok` keeps the last error, as the in-memory record does.
-            sqlx::query(
+            // One atomic statement from the node that won the claim. The node's own copy of the
+            // record may be stale, so EVERY outcome comes here and the row decides: the streak is
+            // counted from the row, an outcome older than the newest applied is refused, an `ok`
+            // over an `ok` and a repeated identical skip change nothing (write on change), and a
+            // row deleted meanwhile matches nothing (no insert). An `ok` keeps the last error.
+            let won: Option<Row> = sqlx::query_as(
                 "UPDATE registrations SET \
                    consecutive_failures = CASE $2::text WHEN 'ok' THEN 0 \
                      WHEN 'error' THEN consecutive_failures + 1 ELSE consecutive_failures END, \
                    last_error_code = CASE WHEN $2::text = 'ok' THEN last_error_code ELSE $3::text END, \
                    last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
                    last_outcome = $2::text, last_outcome_at = $4::bigint \
-                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint)",
+                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint) \
+                   AND NOT ($2::text = 'ok' AND last_outcome = 'ok') \
+                   AND NOT ($2::text = 'skipped' AND last_outcome = 'skipped' \
+                            AND last_error_code IS NOT DISTINCT FROM $3::text) \
+                 RETURNING last_outcome, last_error_code, last_error_at, consecutive_failures, last_outcome_at",
             )
             .bind(&id)
             .bind(&outcome)
             .bind(&code)
             .bind(at)
-            .execute(&pool)
+            .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            Ok(())
+            let row = match won {
+                Some(r) => Some(r),
+                // Nothing changed (or the row is gone): read the row so the node's copy catches up.
+                None => sqlx::query_as(
+                    "SELECT last_outcome, last_error_code, last_error_at, consecutive_failures, \
+                     last_outcome_at FROM registrations WHERE id = $1",
+                )
+                .bind(&id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?,
+            };
+            Ok(row.map(|(last, code, err_at, fails, at)| crate::store::RegOutcome {
+                last,
+                error_code: code,
+                error_at: err_at.max(0) as u64,
+                consecutive_failures: fails.max(0) as u64,
+                at: at.max(0) as u64,
+            }))
         })
     }
 

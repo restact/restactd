@@ -131,6 +131,10 @@ const REGISTERED_CODES: &[&str] = &[
     "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
     "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
     "invalid-source", "invalid-input", "delegation-bound", "trap",
+    // The `llm` discovery codes the draft registers.
+    "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
+    "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
+    "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
@@ -142,10 +146,7 @@ const HOST_SIDE_CODES: &[&str] = &[
     "egress-method-refused", "splice-slot-conflict", "splice-body-not-json", "egress-busy",
     "egress-bounds-exceeded", "egress-redirect-refused", "egress-upstream-error",
     "secret-unresolvable", "secret-not-utf8", "egress-unavailable-in-worker",
-    "mediated-egress-unavailable", "typed-call-unavailable-under-isolation", "budget-unconfigured",
-    "llm-provider-unsupported", "connector-kind-mismatch", "llm-model-not-allowed",
-    "llm-request-too-large", "llm-calls-exceeded", "llm-upstream-error", "budget-ungoverned",
-    "budget-exhausted",
+    "mediated-egress-unavailable",
 ];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
@@ -641,8 +642,11 @@ mod tests {
                 "{code}"
             );
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "llm-upstream-error"] {
+        for code in ["unavailable", "egress-denied", "secret-denied"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "internal", "{code}");
+        }
+        for code in ["llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "internal");
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
@@ -659,6 +663,37 @@ mod tests {
             ] {
             let name = format!("{e:?}");
             assert_ne!(registration_error_code(e), "application-error", "{name} is a host code");
+        }
+    }
+
+    #[test]
+    fn every_code_in_the_status_table_is_kept_or_internal_exactly_once() {
+        let src = include_str!("http_util.rs");
+        let from = src.find("fn restact_status(code: &str)").expect("the table");
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").expect("end of the table")];
+        let mut codes = std::collections::BTreeSet::new();
+        for line in body.lines() {
+            let line = line.split("//").next().unwrap_or("");
+            let mut rest = line;
+            while let Some(a) = rest.find('"') {
+                let tail = &rest[a + 1..];
+                let Some(b) = tail.find('"') else { break };
+                codes.insert(tail[..b].to_string());
+                rest = &tail[b + 1..];
+            }
+        }
+        assert!(codes.len() > 40, "the scan found the table: {}", codes.len());
+        for c in &codes {
+            let kept = REGISTERED_CODES.contains(&c.as_str());
+            let internal = HOST_SIDE_CODES.contains(&c.as_str());
+            // The scripting tiers' own failures are the verb's, so they are in neither list.
+            let verb_side = c == "script-runtime" || c == "script-frame";
+            assert_eq!(
+                u8::from(kept) + u8::from(internal) + u8::from(verb_side),
+                1,
+                "{c}: a status-table code must be in exactly one of kept, internal, or the verb-side pair"
+            );
         }
     }
 

@@ -197,8 +197,9 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
             v["lastError"] = serde_json::json!({ "code": code, "at": o.error_at });
         }
     }
-    // Computed, never stored: a schedule that has fired is next due one interval after that.
-    if let (Some(i), true) = (rec.interval_seconds, rec.last_fired_unix > 0) {
+    // Computed, never stored: a schedule is next due one interval after its last firing (its
+    // creation time, until it first fires).
+    if let Some(i) = rec.interval_seconds {
         v["nextFireAt"] = rec.last_fired_unix.saturating_add(i).into();
     }
 }
@@ -206,10 +207,13 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
 /// Record one firing's outcome on registration `id` (restact#1002): `outcome` is `ok`, `error` or
 /// `skipped`, `code` the reserved code of the latter two, and `started_at` the firing's start
 /// (claim) time, not its finish time. The pool can finish one owner's firings out of order, so an
-/// outcome older than the newest applied one is ignored. Writes the store only when the persisted
-/// record changes (see [`crate::store::RegOutcome::apply`]). A missing id is a no-op, never an
-/// insert; the live write lock is held across the store write, as DELETE holds it across its
-/// removal, so a deleted registration is never resurrected.
+/// outcome older than the newest applied one is ignored. A single-node store decides here and
+/// writes only when the persisted record changes (see [`crate::store::RegOutcome::apply`]). A
+/// store shared by several nodes (`decides_outcomes`) is sent every outcome and decides in one
+/// statement, because this node's copy of the record can be stale; the row it answers with
+/// replaces the copy. A missing id is a no-op, never an insert; the live write lock is held across
+/// the store write, as DELETE holds it across its removal, so a deleted registration is never
+/// resurrected. A failed store write leaves the copy as it was, so the next firing tries again.
 pub(crate) fn record_outcome(
     state: &Arc<AppState>,
     id: &str,
@@ -219,15 +223,27 @@ pub(crate) fn record_outcome(
 ) {
     let mut live = state.regs.live.write_safe();
     let Some(cur) = live.get_mut(id) else { return };
+    let store = &state.regs.store;
+    let warn = |e: std::io::Error, rec: &RegistrationRecord| {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+            "[{} {}] its outcome could not be stored: {e}",
+            rec.kind, rec.id
+        );
+    };
+    if store.decides_outcomes() {
+        match store.record_registration_outcome(cur, started_at, outcome, code) {
+            Ok(Some(row)) => cur.outcome = row,
+            Ok(None) => {}
+            Err(e) => warn(e, cur),
+        }
+        return;
+    }
     let mut next = cur.clone();
-    let write = next.outcome.apply(started_at, outcome, code);
-    if write {
-        if let Err(e) = state.regs.store.record_registration_outcome(&next, started_at, outcome, code) {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                "[{} {}] its outcome could not be stored: {e}",
-                next.kind, next.id
-            );
+    if next.outcome.apply(started_at, outcome, code) {
+        if let Err(e) = store.record_registration_outcome(&next, started_at, outcome, code) {
+            warn(e, cur);
+            return;
         }
     }
     *cur = next;
@@ -772,17 +788,17 @@ pub(crate) async fn subscription_item(
 /// exactly as for an HTTP request. Errors are logged + swallowed (the hook
 /// precedent): a failing target never breaks the loops.
 ///
-/// ADR-0100 review B5: returns its [`ScheduleOutcome`] rather than recording
-/// `restact.schedule.fired` itself — this function is shared by the
-/// schedule loop (`fire_due_schedules`) AND subscription delivery
-/// (`deliver_event`), and D5's row is schedule fires ONLY. The caller
-/// records: `fire_due_schedules` does, `deliver_event` discards it. `None`
-/// when the target never ran: the registration's grant is dead or read-only,
-/// the quota gate refused the call, or a schedule was removed while this
-/// firing waited for its permit. None of those is a schedule/subscription
-/// OUTCOME, so no metric point at all.
+/// ADR-0100 review B5: returns a [`Fired`] -- the metric [`ScheduleOutcome`] and the registration
+/// outcome -- rather than recording anything itself: this function is shared by the schedule loop
+/// (`fire_due_schedules`) AND subscription delivery (`deliver_event`), and D5's
+/// `restact.schedule.fired` row is schedule fires ONLY. `fire_due_schedules` records the metric,
+/// `deliver_event` discards it; both record the registration outcome. The metric is `None` when
+/// the target never ran: a dead or read-only grant, the quota gate, a schedule removed while this
+/// firing waited for its permit, or an unreadable shared row -- none of those is a
+/// schedule/subscription metric point. The registration outcome (restact#1002) is a skip for the
+/// grant and quota refusals, an `internal` error for the unreadable row, and nothing at all for a
+/// registration removed while the firing waited.
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
-    use crate::telemetry::facade::ScheduleOutcome;
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
     // follows a grant fires only while that grant is live, and -- a target is
     // always an action -- only while it is not read-only. The skip is final
@@ -829,30 +845,57 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     let (kind, rec_id) = (rec.kind.clone(), rec.id.clone());
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
         if !regs.live.read_safe().contains_key(&rec_id) {
-            return None;
+            return Ran::Gone;
         }
         // On a store shared by several nodes the in-memory table can lag a peer's DELETE, so
         // the shared row decides (one primary-key read per firing). A failed read fails closed.
         match regs.store.registration_present_shared(&rec_id) {
-            Ok(Some(false)) => return None,
+            Ok(Some(false)) => return Ran::Gone,
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                     "[{kind} {rec_id}] not fired: its row could not be read: {e}"
                 );
-                return None;
+                return Ran::ReadFailed;
             }
         }
-        Some(crate::delegation::with_invoke_actor(actor, || {
+        Ran::Done(crate::delegation::with_invoke_actor(actor, || {
             exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
         }))
     })
     .await;
+    fired_from(rec, res)
+}
+
+/// How a firing's blocking step ended.
+enum Ran {
+    /// The registration was deleted while the firing waited: not an outcome.
+    Gone,
+    /// The shared row could not be read, so the target did not run: recorded as `internal`.
+    ReadFailed,
+    Done(Result<Vec<u8>, crate::wasm_exec::InvokeError>),
+}
+
+/// Classify a failed invocation by its code, wherever it was raised: a quota or delegation
+/// refusal is a skip (the target did not run for a reason that is not its fault), anything else
+/// an error. The code comes from the fixed vocabulary only.
+fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'static str) {
+    let code = crate::http_util::registration_error_code(err);
+    if matches!(code, "quota" | "delegation-bound") {
+        ("skipped", code)
+    } else {
+        ("error", code)
+    }
+}
+
+fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>) -> Fired {
+    use crate::telemetry::facade::ScheduleOutcome;
     match res {
-        Ok(None) => Fired { metric: None, record: None },
-        Ok(Some(Ok(_))) => Fired { metric: Some(ScheduleOutcome::Ok), record: Some(("ok", None)) },
-        Ok(Some(Err(err))) => {
+        Ok(Ran::Gone) => Fired { metric: None, record: None },
+        Ok(Ran::ReadFailed) => Fired { metric: None, record: Some(("error", Some("internal"))) },
+        Ok(Ran::Done(Ok(_))) => Fired { metric: Some(ScheduleOutcome::Ok), record: Some(("ok", None)) },
+        Ok(Ran::Done(Err(err))) => {
             let e = &err;
             // ADR-0100 D10 (guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
@@ -867,10 +910,8 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
                 "[{} {} -> {}] firing failed: {e}",
                 rec.kind, rec.id, target
             );
-            Fired {
-                metric: Some(ScheduleOutcome::VerbError),
-                record: Some(("error", Some(crate::http_util::registration_error_code(err)))),
-            }
+            let (outcome, code) = outcome_of_error(err);
+            Fired { metric: Some(ScheduleOutcome::VerbError), record: Some((outcome, Some(code))) }
         }
         Err(e) => {
             tracing::error!(

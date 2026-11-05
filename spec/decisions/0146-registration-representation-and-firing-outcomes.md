@@ -22,7 +22,8 @@ The record now says how the last firing went.
 - `lastError`: `{code, at}` of the last `error` or `skipped` firing. An `ok` leaves it in place.
 - `consecutiveFailures`: failed firings in a row. `ok` resets it, `skipped` leaves it unchanged. Present once
   `lastOutcome` is.
-- `nextFireAt` (schedules only, once fired): `lastFiredAt + intervalSeconds`, computed on read and never stored.
+- `nextFireAt` (schedules only): `lastFiredAt + intervalSeconds`, computed on read and never stored. A schedule that
+  has not fired counts from its creation.
 
 A create body that names any of them is ignored; there is no update route.
 
@@ -41,18 +42,23 @@ store.
 **D4. A read-gate refusal is never recorded.** A delivery refused by the ADR-0110 read gate leaves the record
 byte-identical. Recording it would tell the registrant that an event fired on a topic they cannot read.
 
-**D5. Write on change.** The store is written for the first firing, any `error` or `skipped`, and the first `ok`
-after a non-`ok`. A run of `ok` firings writes nothing. Outcomes are recorded in the parent process, after the
+**D5. Write on change.** The store is written for the first firing, any `error`, a `skipped` that differs from the
+stored one, and the first `ok` after a non-`ok`. A run of `ok` firings writes nothing, and a repeated identical skip
+writes nothing, so `lastError.at` keeps the first skip of the run. Outcomes are recorded in the parent process, after the
 firing returns, so in-process and process isolation behave alike. On PostgreSQL the outcome lives in columns beside
 `last_fired_unix`, written by one atomic `UPDATE` from the node that won the claim, so the failure streak counts
 once per firing cluster-wide and recording never rewrites the jsonb record.
 
 **D6. Ordering.** An outcome carries the firing's start (claim) time, not its finish time, and is applied only if
 that time is not older than the newest one applied. The firing pool can finish one owner's firings out of order, and
-a stale result must not undo a newer one. The start time advances in memory even when an `ok` writes nothing.
+a stale result should not undo a newer one. The start time advances in memory even when an `ok` writes nothing.
+On a store shared by several nodes the row decides: a node sends every outcome, because its own copy can be stale,
+and an `ok` over a stored `ok` is the only one skipped. The residual is that a late result from an older firing can
+land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that reason.
 
-**D7. No feature token.** A host that records nothing is indistinguishable from one that has not recorded a firing
-yet, so a client treats every member as optional.
+**D7. The feature token.** None is advertised yet. The token `registration-outcomes` lands with the
+strict-bodies/runAt change, pending the spec PR. Until then a host that records nothing is indistinguishable from one
+that has not recorded a firing yet, so a client treats every member as optional.
 
 ## Consequences
 

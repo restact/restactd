@@ -1471,18 +1471,25 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Whether this store, shared by several nodes, decides each outcome itself (see
+    /// [`Store::record_registration_outcome`]), because a node's copy of a record can be stale.
+    fn decides_outcomes(&self) -> bool {
+        false
+    }
     /// Persist one firing's outcome (restact#1002) for `rec`, whose `outcome` already has it
-    /// applied. A store shared by several nodes overrides this to update only the outcome
-    /// columns, atomically and guarded by `started_at`, and never inserts a row; the default
-    /// rewrites the record.
+    /// applied. A single-node store rewrites the record and returns `None`. A store that
+    /// `decides_outcomes` ignores `rec.outcome`: it applies the outcome to the stored row in one
+    /// atomic statement, guarded by `started_at`, never inserts a row, and returns the row's
+    /// outcome as it now stands (`None` when the row is gone).
     fn record_registration_outcome(
         &self,
         rec: &RegistrationRecord,
         _started_at: u64,
         _outcome: &str,
         _code: Option<&str>,
-    ) -> io::Result<()> {
-        self.put_registration(rec)
+    ) -> io::Result<Option<RegOutcome>> {
+        self.put_registration(rec)?;
+        Ok(None)
     }
     /// All registration records, sorted by id (to rebuild the in-memory
     /// registries on startup).
@@ -1717,18 +1724,27 @@ impl RegOutcome {
     }
 
     /// Apply one firing's outcome. Returns whether the PERSISTED record must change: the first
-    /// firing, any non-`ok`, and the first `ok` after a non-`ok` (an `ok` streak writes nothing).
+    /// firing, any `error`, a `skipped` that differs from the stored one, and the first `ok` after
+    /// a non-`ok` (an `ok` streak and a repeated identical skip write nothing).
     /// A firing older than the newest applied one is ignored entirely. The start time always
     /// advances in memory, so a later stale firing is still refused after an unwritten `ok`.
     pub fn apply(&mut self, started_at: u64, outcome: &str, code: Option<&str>) -> bool {
         if self.last.is_some() && started_at < self.at {
             return false;
         }
+        // A repeated identical skip is not a change: the streak keeps its first `error_at`.
+        let repeat_skip = outcome == "skipped"
+            && self.last.as_deref() == Some("skipped")
+            && self.error_code.as_deref() == code;
         let write = match outcome {
             "ok" => self.last.as_deref() != Some("ok"),
+            "skipped" => !repeat_skip,
             _ => true,
         };
         self.at = started_at;
+        if repeat_skip {
+            return false;
+        }
         match outcome {
             "ok" => self.consecutive_failures = 0,
             "error" => self.consecutive_failures = self.consecutive_failures.saturating_add(1),

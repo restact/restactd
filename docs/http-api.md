@@ -731,7 +731,7 @@ host writes. A caller cannot set them: `POST` ignores them and there is no `PATC
 | `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
 | `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
 | `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
-| `nextFireAt` | Schedules only, once the schedule has fired: `lastFiredAt + intervalSeconds`, unix seconds. Computed when read, never stored. |
+| `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
 
 `error` means the target ran and failed, or the firing task itself failed. `skipped` means the host
 did not run the target: the registrant is over quota (`quota`) or the delegation the registration
@@ -743,9 +743,10 @@ its own (a guest's code, or a script runtime error), or `internal` for any other
 (a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
 queue is full, or because its registration was deleted while it waited, records nothing, and neither
 does a delivery refused by the read gate below. A record changes only when its outcome does: the first
-firing, any failure or skip, and the first `ok` after one. A run of `ok` firings writes nothing.
+firing, any failure, a skip that differs from the last one, and the first `ok` after a non-`ok`. A run of `ok` firings
+writes nothing, and a repeated identical skip leaves `lastError.at` at the first skip of the run.
 When firings of one registration finish out of order, an outcome older than the newest one recorded
-is ignored.
+is normally ignored.
 
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
 

@@ -41,11 +41,13 @@ const GUEST_CODE: &str = "widget-sold-out-7f3a91";
 struct CountingStore {
     inner: Arc<dyn Store>,
     puts: AtomicUsize,
+    /// While set, the shared-row presence read fails.
+    present_err: AtomicBool,
 }
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(CountingStore { inner, puts: AtomicUsize::new(0) })
+        Arc::new(CountingStore { inner, puts: AtomicUsize::new(0), present_err: AtomicBool::new(false) })
     }
     fn puts(&self) -> usize {
         self.puts.load(Ordering::SeqCst)
@@ -446,7 +448,8 @@ async fn create_ignores_or_refuses_the_host_written_members_and_patch_is_not_a_r
         }
         let rec = fx.st.regs.live.read().unwrap().get(&id).cloned().unwrap();
         let stored = serde_json::to_string(&rec).unwrap();
-        assert!(!stored.contains("\"trap\"") && !stored.contains("99"), "{kind}: the stored record took the caller's values: {stored}");
+        assert!(!stored.contains("\"trap\""), "{kind}: the stored record took the caller's values: {stored}");
+        assert_eq!(rec.outcome, crate::store::RegOutcome::default(), "{kind}: the stored outcome took the caller's values");
 
         let before = fx.get(kind, &id).await;
         let patch = json!({ "lastOutcome": "error", "lastError": { "code": "trap", "at": 1 }, "consecutiveFailures": 99 });
@@ -658,7 +661,12 @@ impl Store for CountingStore {
         self.inner.put_registration(r)
     }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        if self.present_err.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected read failure"));
+        }
+        self.inner.registration_present_shared(id)
+    }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
     fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
@@ -689,4 +697,83 @@ impl Store for CountingStore {
     fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
     fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+// ---- review round 1: M3, M8 ----------------------------------------------------------------
+
+/// The sweep's claim persists the whole record, so it must carry the LIVE outcome, not the stale
+/// snapshot the sweep took. The hook lands an outcome between the snapshot and the claim; it is
+/// dated after the sweep, so the firing's own result is ignored and only the claim's copy is left.
+#[tokio::test]
+async fn a_sweep_claim_carries_the_outcome_recorded_after_its_snapshot() {
+    let mut fx = Fx::new();
+    let t = fx.target("claimcopy", false);
+    let id = fx.schedule(&t);
+    let st = fx.st.clone();
+    let hook_id = id.clone();
+    *fx.st.regs.sweep_hook.lock().unwrap() = Some(Arc::new(move |_| {
+        let (st, id) = (st.clone(), hook_id.clone());
+        Box::pin(async move { record_outcome(&st, &id, 9_000, "error", Some("trap")) })
+    }));
+    assert_eq!(fx.sweep_at(1000).await, 1);
+    let v = fx.get("schedule", &id).await;
+    assert_error(&v, "trap", 1);
+    let stored = fx.store.inner.registrations().unwrap().into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!(stored.outcome.last.as_deref(), Some("error"), "the claim wrote back a stale outcome");
+    assert_eq!(stored.outcome.consecutive_failures, 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_shared_row_is_an_internal_error_not_silence() {
+    let mut fx = Fx::new();
+    let t = fx.target("unreadable", false);
+    let id = fx.schedule(&t);
+    fx.store.present_err.store(true, Ordering::SeqCst);
+    fx.sweep_at(1000).await;
+    assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 0, "the target must not run");
+    assert_error(&fx.get("schedule", &id).await, "internal", 1);
+}
+
+#[tokio::test]
+async fn a_quota_refusal_raised_inside_invoke_is_a_skip_not_an_error() {
+    let mut fx = Fx::new();
+    let t = fx.target("refusal", false);
+    *fx.probe.err.lock().unwrap() = Some(("quota".into(), "m".into()));
+    let id = fx.schedule(&t);
+    fx.sweep_at(1000).await;
+    assert_eq!(fx.probe.runs.load(Ordering::SeqCst), 1, "the target ran and refused");
+    let v = fx.get("schedule", &id).await;
+    assert_eq!(v["lastOutcome"], "skipped", "{v}");
+    assert_eq!(v["lastError"]["code"], "quota", "{v}");
+    assert_eq!(failures(&v), 0, "a skip leaves the streak alone: {v}");
+}
+
+/// The classification is by code, wherever the refusal was raised. (A guest cannot forge
+/// `delegation-bound`; the host mints it, so this drives the classifier with the host's shapes.)
+#[test]
+fn the_classifier_skips_quota_and_delegation_bound_by_code_and_errors_the_rest() {
+    use crate::wasm_exec::InvokeError as E;
+    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None };
+    assert_eq!(super::outcome_of_error(E::Quota(hit())), ("skipped", "quota"));
+    assert_eq!(super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }), ("skipped", "delegation-bound"));
+    assert_eq!(
+        super::outcome_of_error(E::Remote { status: 403, code: "delegation-bound".into(), detail: "d".into() }),
+        ("skipped", "delegation-bound")
+    );
+    assert_eq!(super::outcome_of_error(E::Trap("t".into())), ("error", "trap"));
+    assert_eq!(super::outcome_of_error(E::Forbidden("f".into())), ("error", "forbidden"));
+}
+
+/// A repeated identical skip writes nothing and keeps the first skip's time.
+#[tokio::test]
+async fn a_repeated_identical_skip_keeps_the_first_time_and_writes_nothing() {
+    let mut fx = Fx::new();
+    let t = fx.target("skiprun", false);
+    let id = fx.schedule(&t);
+    record_outcome(&fx.st, &id, 100, "skipped", Some("quota"));
+    let puts = fx.store.puts();
+    record_outcome(&fx.st, &id, 200, "skipped", Some("quota"));
+    assert_eq!(fx.store.puts(), puts, "an identical skip must not write");
+    assert_eq!(fx.get("schedule", &id).await["lastError"]["at"], 100);
+    record_outcome(&fx.st, &id, 300, "skipped", Some("delegation-bound"));
+    assert_eq!(fx.store.puts(), puts + 1, "a different skip writes");
 }

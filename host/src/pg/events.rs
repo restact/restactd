@@ -1445,6 +1445,91 @@ mod tests {
         .await;
     }
 
+    // ---- restact#1002: registration firing outcomes ---------------------------------------------------
+
+    /// An AppState whose registration registry is `store` (a node of the cluster), holding `rec`.
+    fn node_state(store: Arc<dyn crate::store::Store>, rec: &crate::store::RegistrationRecord) -> Arc<crate::app_state::AppState> {
+        let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
+        let st = crate::http_tests::mk_state(exec, None, Default::default());
+        let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
+        regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
+        crate::http_tests::with_regs(st, regs)
+    }
+
+    async fn outcome_row(c: &mut sqlx::PgConnection, id: &str) -> (Option<String>, Option<String>, i64, i64) {
+        sqlx::query_as("SELECT last_outcome, last_error_code, consecutive_failures, last_error_at FROM registrations WHERE id = $1")
+            .bind(id)
+            .fetch_one(c)
+            .await
+            .expect("row")
+    }
+
+    /// Two nodes over one database: B records ok, A records an error, B records ok again. B's own copy still
+    /// says ok, so deciding locally would write nothing and leave the row at error for good. The row decides.
+    /// Kills: a node skipping the write from its own stale copy; an ok that does not reset the streak.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_an_ok_after_a_peers_error_is_recorded_though_this_nodes_copy_says_ok() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            let rec = sub_rec("s1002c", "pgev/outc");
+            a.store.put_registration(&rec).expect("put");
+            let (sa, sb) = (node_state(a.store.clone(), &rec), node_state(b.store.clone(), &rec));
+            crate::registrations::record_outcome(&sb, "s1002c", 100, "ok", None);
+            crate::registrations::record_outcome(&sa, "s1002c", 200, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002c").await, (Some("error".into()), Some("trap".into()), 1, 200));
+            crate::registrations::record_outcome(&sb, "s1002c", 300, "ok", None);
+            let row = outcome_row(&mut c, "s1002c").await;
+            assert_eq!((row.0.as_deref(), row.2), (Some("ok"), 0), "the ok after the peer's error was lost: {row:?}");
+            assert_eq!(row.1.as_deref(), Some("trap"), "an ok keeps the last error");
+            let live = sb.regs.live.read().unwrap().get("s1002c").cloned().expect("live");
+            assert_eq!(live.outcome.last.as_deref(), Some("ok"), "the node's copy caught up with the row");
+            // Write on change still holds across nodes: an ok over a stored ok is not written.
+            let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            crate::registrations::record_outcome(&sa, "s1002c", 400, "ok", None);
+            let after: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            assert_eq!(before, after, "an ok over an ok wrote the row");
+        })
+        .await;
+    }
+
+    /// Migration 0012 adds the outcome columns to an existing row, and the store applies the outcome rules to it.
+    /// Kills: a missing column default; a count that moves on a skip; an ok that clears the error; a stale
+    /// outcome that lands; a repeated skip that rewrites; a deleted id that is inserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_migration_0012_adds_the_outcome_columns_and_the_store_applies_the_rules() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            crate::pg::MIGRATOR.run_to(11, &mut c).await.expect("migrate through 0011");
+            sqlx::query("INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('s1002m', '{\"id\":\"s1002m\",\"kind\":\"subscription\",\"owner\":\"alice\",\"target\":\"root:act\",\"topic\":\"t\"}'::jsonb, 'subscription', NULL, 0)")
+                .execute(&mut c)
+                .await
+                .expect("seed");
+            crate::pg::MIGRATOR.run(&mut c).await.expect("migrate to the latest");
+            let pg = node(&url, big_bounds());
+            let seeded = pg.store.registrations().expect("load").into_iter().find(|r| r.id == "s1002m").expect("row");
+            assert_eq!(seeded.outcome, crate::store::RegOutcome::default(), "an old row has no outcome");
+            let rec = sub_rec("s1002m", "t");
+            let rec_out = |at: u64, o: &str, code: Option<&str>| pg.store.record_registration_outcome(&rec, at, o, code).expect("record");
+            rec_out(100, "error", Some("trap"));
+            rec_out(200, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("error".into()), Some("trap".into()), 2, 200));
+            rec_out(300, "skipped", Some("quota"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("skipped".into()), Some("quota".into()), 2, 300), "a skip leaves the count");
+            rec_out(400, "skipped", Some("quota"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await.3, 300, "an identical skip is not rewritten");
+            rec_out(500, "ok", None);
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("ok".into()), Some("quota".into()), 0, 300), "ok resets the count and keeps the code");
+            rec_out(450, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await.0.as_deref(), Some("ok"), "a stale error is refused");
+            let gone = pg.store.record_registration_outcome(&sub_rec("s1002gone", "t"), 100, "error", Some("trap")).expect("no-op");
+            assert!(gone.is_none(), "a deleted id answers nothing");
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM registrations WHERE id = 's1002gone'").fetch_one(&mut c).await.expect("count");
+            assert_eq!(n, 0, "a deleted id is never inserted");
+        })
+        .await;
+    }
+
     /// A live subscription whose cursor row is missing (an out-of-band edit) still claims: the claim recreates
     /// the row at the claimed seq instead of silently never firing.
     /// Kills: an UPDATE-only claim.
