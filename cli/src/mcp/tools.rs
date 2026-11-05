@@ -1363,6 +1363,35 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     result
 }
 
+/// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
+/// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
+/// `/v1/` target. Any other problem, including the other 3xx, is `None`.
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+) -> Option<CallToolResult> {
+    let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
+    let location = problem.location.as_deref()?;
+    let mut structured = serde_json::Map::new();
+    structured.insert("status".into(), Value::from(status));
+    structured.insert("location".into(), Value::from(location));
+    structured.insert(
+        "contentType".into(),
+        problem.content_type.as_deref().map_or(Value::Null, Value::from),
+    );
+    let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
+    let rel = location
+        .strip_prefix(base_url.trim_end_matches('/'))
+        .unwrap_or(location);
+    if let Some(path) = rel.strip_prefix("/v1/").filter(|p| !p.is_empty()) {
+        let path = restact::output::sanitize_line(path);
+        blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
+    }
+    let mut result = CallToolResult::success(blocks);
+    result.structured_content = Some(Value::Object(structured));
+    Some(result)
+}
+
 /// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
 /// reject a result without an object `structuredContent`, so a non-object body (string, array,
 /// empty, or non-JSON as reported by the invocation's `is_json`) is a tool error. The body text is

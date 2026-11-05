@@ -234,6 +234,15 @@ slim container image needs the `ca-certificates` package. On Linux, `SSL_CERT_FI
 verification. An `http://` server that redirects to `https://` is refused, so configure the https
 URL.
 
+### Redirects
+
+A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
+the token or a request body elsewhere. `invoke_verb` and a verb's own tool report a `302` or
+`303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
+`HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
+A `301`, `307` or `308` is a tool error naming the status and `Location`. Only discovery and the
+unauthenticated route probe follow redirects.
+
 ## Troubleshooting
 
 The bridge writes its log and warnings to stderr, each line starting with `restact mcp:` (the

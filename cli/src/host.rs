@@ -95,6 +95,24 @@ pub fn http_client_for(
             RedirectDecision::Error(e) => attempt.error(e),
         }
     });
+    client_with_policy(target, timeout, policy)
+}
+
+/// [`http_client_for`] that follows no redirect. A verb can choose a 3xx and its `Location`, so
+/// a request carrying the caller's bearer or a body must not be replayed there; the 3xx reaches
+/// the caller as the answer.
+pub fn http_client_no_redirect(
+    target: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
+    client_with_policy(target, timeout, reqwest::redirect::Policy::none())
+}
+
+fn client_with_policy(
+    target: Option<&str>,
+    timeout: Duration,
+    policy: reqwest::redirect::Policy,
+) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -209,7 +227,10 @@ impl std::error::Error for DiscoveryHttpFailure {}
 pub struct HostClient {
     base_url: String,
     bearer: Option<String>,
+    /// Follows no redirect: every request that can carry the bearer or a body.
     client: reqwest::Client,
+    /// Follows [`redirect_decision`]: only the bearer-free discovery and route probe.
+    redirecting: reqwest::Client,
     timeout: Duration,
 }
 
@@ -297,7 +318,8 @@ impl HostClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
-        let client = http_client_for(Some(url), timeout)?;
+        let client = http_client_no_redirect(Some(url), timeout)?;
+        let redirecting = http_client_for(Some(url), timeout)?;
         // The base is the parsed (canonical) spelling when the text parses, so the URL requests
         // go to is the one the proxy decision was made on.
         let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
@@ -305,6 +327,7 @@ impl HostClient {
             base_url: base.trim_end_matches('/').to_string(),
             bearer,
             client,
+            redirecting,
             timeout,
         })
     }
@@ -323,7 +346,7 @@ impl HostClient {
     /// directly rather than reading `self.bearer`.
     async fn discover(&self, bearer: Option<&str>) -> anyhow::Result<DiscoveryDoc> {
         let url = format!("{}/.well-known/restact", self.base_url);
-        let mut request = self.client.get(&url);
+        let mut request = self.redirecting.get(&url);
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
@@ -588,7 +611,7 @@ impl HostClient {
     pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
         let url = self.verb_url(route, None)?;
         let response = self
-            .client
+            .redirecting
             .request(reqwest::Method::OPTIONS, &url)
             .send()
             .await
@@ -739,6 +762,11 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
 
         if status.is_success() {
@@ -757,6 +785,12 @@ impl HostClient {
                 is_json,
                 etag,
             })
+        } else if status.is_redirection() {
+            Ok(Invocation::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )))
         } else {
             Ok(Invocation::Problem(Problem::from_http(
                 status.as_u16(),

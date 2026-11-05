@@ -37,8 +37,13 @@ async fn redirecting_host(status: u16) -> MockHost {
     .await
 }
 
+/// The bearer-carrying requests other than discovery. The bridge's bearer-free OpenAPI probe
+/// (and a redirect it follows) is excluded: it carries no credential and may follow.
 fn non_discovery(host: &MockHost) -> Vec<CapturedRequest> {
-    host.requests().into_iter().filter(|r| !r.path.starts_with("/.well-known/")).collect()
+    host.requests()
+        .into_iter()
+        .filter(|r| !r.path.starts_with("/.well-known/") && r.header("authorization").is_some())
+        .collect()
 }
 
 /// The redirect target was never requested, and the one request that was sent carried the bearer
