@@ -819,7 +819,9 @@ fn setup(c: &Client) -> Option<String> {
             }
         }
     };
-    deploy("conf:run&calls=conf:other", &demo);
+    // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
+    // limit ends in 408 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
+    deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);

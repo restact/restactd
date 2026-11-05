@@ -50,14 +50,15 @@ or flag is a usage error: the runner exits 2, naming the text, before it sends a
   deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `408`,
-  memory `507`), and a composed runaway ending at either the compute or the wall-clock limit; discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
+  memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result; a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
-  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
+  wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
