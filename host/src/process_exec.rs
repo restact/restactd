@@ -1215,6 +1215,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<(), InvokeError> {
         self.inner.object_delete(object_path, principal, cascade, pre)
     }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        self.inner.verb_creation_gate(route, owner)
+    }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
     }

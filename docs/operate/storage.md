@@ -124,6 +124,7 @@ Details of process isolation:
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Total binary-value bytes per tenant. A `PUT` over the cap gets `429` before anything is written. |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |
+| `RESTACT_QUOTA_VERBS` | unset | Deployed verbs one owner holds (stored deployment records). A write that creates a record over the cap gets `429` with no `Retry-After`; replaces, rollbacks, policy and props writes on an existing record, and deletes are never refused. Boot deploys are never refused but count toward `anonymous`. The cap is soft: concurrent creates can overshoot it. |
 | `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the calls and fuel caps into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. Storage bytes and the object count are levels, not rates, and are never windowed. |
 | `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
