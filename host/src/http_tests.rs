@@ -4286,6 +4286,273 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     );
 }
 
+/// HS256 state whose `AppState` shares the executor's event bus, as `lib.rs` wires it: `mk_state` gives
+/// `AppState` a separate bus, so the data plane's lifecycle auto-publish would never reach the SSE ring.
+fn auth_state_shared_bus() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+    st
+}
+
+/// restact#983 helper: open an SSE stream on `uri` as `token` (optionally with a cursor header or `?after=`),
+/// read until `want` arrives, then drain what is already queued. Returns the text read.
+async fn sse_replay_as(st: &Arc<AppState>, uri: &str, token: &str, last_event_id: Option<&str>, want: &str) -> String {
+    use tokio_stream::StreamExt;
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(id) = last_event_id {
+        b = b.header("last-event-id", id);
+    }
+    let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the subscriber passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = read_until(&mut stream, want).await;
+    assert!(text.contains(want), "stream never delivered {want:?}: {text:?}");
+    // Replay is a single batch ahead of the live arm; drain whatever else is immediately ready.
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// restact#983: alice's private object is deleted and mallory re-creates the path. Mallory's replay (no cursor,
+/// `Last-Event-ID: 0`, `?after=0`) must start at HER object's `onCreate`: nothing alice published, no `onDelete`.
+#[tokio::test]
+async fn sse_replay_does_not_cross_an_objects_deletion() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/r1", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/r1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    // Precondition that makes the test meaningful: the bus still retains alice's history.
+    let (retained, _rx) = st.event_bus.subscribe("rooms/r1", 0);
+    assert!(
+        retained.iter().any(|e| e.name == "secret-note"),
+        "setup: alice's events are retained on the topic: {:?}",
+        retained.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &mallory, br#"{"k":"mine"}"#).await,
+        StatusCode::CREATED,
+        "mallory re-creates the path and owns it"
+    );
+
+    for (label, uri, cursor) in [
+        ("no cursor", "/v1/rooms/r1", None),
+        ("Last-Event-ID: 0", "/v1/rooms/r1", Some("0")),
+        ("?after=0", "/v1/rooms/r1?after=0", None),
+    ] {
+        let text = sse_replay_as(&st, uri, &mallory, cursor, "onCreate").await;
+        assert!(text.contains("event: onCreate"), "{label}: mallory sees her own onCreate: {text:?}");
+        assert!(!text.contains("alice"), "{label}: alice's subject crossed the deletion: {text:?}");
+        assert!(!text.contains("alice-private-payload"), "{label}: a verb-published event crossed: {text:?}");
+        assert!(!text.contains("secret-note"), "{label}: a retained event crossed: {text:?}");
+        assert!(!text.contains("event: onDelete"), "{label}: alice's onDelete crossed: {text:?}");
+        assert!(!text.contains("event: onChange"), "{label}: alice's onChange crossed: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): a BINARY re-create publishes no `onCreate` (data plane, non-JSON PUT), so the only
+/// thing separating mallory's object from alice's history is alice's `onDelete` boundary. Her replay must show
+/// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
+#[tokio::test]
+async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
+    use tokio_stream::StreamExt;
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/bin", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    let (code, _, _) = send(&st, bin).await;
+    assert!(code.is_success(), "mallory re-creates the path with a binary body: {code}");
+
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/bin")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "mallory (the new owner) passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "replay after a binary re-create carried {bad:?}: {text:?}");
+    }
+    // Control: the stream is live. A JSON write by mallory arrives as an onChange.
+    assert_eq!(put_json_as(&st, "/v1/rooms/bin", &mallory, br#"{"k":"live"}"#).await, StatusCode::NO_CONTENT);
+    let live = read_until(&mut stream, "event: onChange").await;
+    assert!(live.contains("event: onChange"), "control: the stream delivers live events: {live:?}");
+}
+
+/// restact#983 (round 2): a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
+/// nothing of alice and no `onDelete`; mallory sees her own `onCreate`.
+#[tokio::test]
+async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    for (i, body) in [
+        &br#"{"k":"v","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v2","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v3","$policy":{"read":["owner"]}}"#[..],
+    ].into_iter().enumerate() {
+        assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
+    }
+    st.event_bus.publish("rooms/cur", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/cur", 0);
+    let inside = hist.iter().find(|e| e.name == "onChange").expect("alice's first onChange").seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/cur")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/cur", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let text = sse_replay_as(&st, "/v1/rooms/cur", &mallory, Some(&inside.to_string()), "onCreate").await;
+    assert!(text.contains("event: onCreate"), "mallory sees her own onCreate: {text:?}");
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "a cursor inside the old incarnation replayed {bad:?}: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): when the replay holds a boundary, every event the ring evicted predates it, so the
+/// stream sends no `gap` frame. The control topic (same eviction, no boundary) still gets one, so the setup
+/// provably evicts.
+#[tokio::test]
+async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    // Control: 300 events overflow the 256-event ring; a resume from seq 1 is told what was evicted.
+    assert_eq!(put_json_as(&st, "/v1/rooms/ctl", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    for i in 0..300 {
+        st.event_bus.publish("rooms/ctl", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let ctl = sse_replay_as(&st, "/v1/rooms/ctl", &alice, Some("1"), "event: n").await;
+    assert!(ctl.contains("event: gap"), "control: eviction without a boundary reports a gap: {ctl:?}");
+
+    // Same eviction on alice's old incarnation, then delete + mallory re-creates.
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/gp", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    let first = st.event_bus.publish("rooms/gp", "n", "{\"i\":-1}");
+    for i in 0..300 {
+        st.event_bus.publish("rooms/gp", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/gp", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let first_cursor = first.seq.to_string();
+    for cursor in [first_cursor.as_str(), "1"] {
+        let text = sse_replay_as(&st, "/v1/rooms/gp", &mallory, Some(cursor), "onCreate").await;
+        assert!(text.contains("event: onCreate"), "cursor {cursor}: mallory sees her onCreate: {text:?}");
+        assert!(
+            !text.contains("event: gap"),
+            "cursor {cursor}: evicted events predate the boundary, so no gap frame: {text:?}"
+        );
+    }
+}
+
+/// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
+/// incarnation's `onCreate` still resumes normally.
+#[tokio::test]
+async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/keep", "note", "{\"n\":1}");
+    let text = sse_replay_as(&st, "/v1/rooms/keep", &alice, None, "event: note").await;
+    assert!(text.contains("event: onCreate"), "undeleted: onCreate replays: {text:?}");
+    assert!(text.contains("event: onChange"), "undeleted: onChange replays: {text:?}");
+    assert!(text.contains("event: note"), "undeleted: the published event replays: {text:?}");
+
+    // Delete and re-create (as the same owner), then resume from a cursor past the new onCreate.
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/keep")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await,
+        StatusCode::CREATED
+    );
+    let (all, _rx) = st.event_bus.subscribe("rooms/keep", 0);
+    let create_seq = all.iter().rev().find(|e| e.name == "onCreate").expect("new onCreate").seq;
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"newer"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let resumed = sse_replay_as(&st, "/v1/rooms/keep", &alice, Some(&create_seq.to_string()), "event: onChange").await;
+    assert!(resumed.contains("event: onChange"), "a cursor past the new onCreate resumes: {resumed:?}");
+    assert!(!resumed.contains("event: onCreate"), "the acked onCreate is not replayed: {resumed:?}");
+}
+
 /// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
 /// A topic whose object is not publicly readable answers an anonymous subscriber
 /// 404 (indistinguishable from absent — the same no-oracle contract as the
@@ -15180,8 +15447,11 @@ fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
     let backend = TestSecretsBackend::new();
     exec.set_secrets_backend(backend.clone());
+    // Share the executor's bus, so a test can read what the host published on a mount topic.
+    let bus = exec.event_bus();
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
     (st, backend)
 }
 
@@ -24934,8 +25204,44 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
             "{name}: {}: a refused DELETE must not purge the secret",
             String::from_utf8_lossy(val)
         );
+        // restact#983: the onDelete boundary is recorded only for a delete that is not refused.
+        let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+        assert!(
+            replay.iter().all(|e| e.name != "onDelete"),
+            "{name}: {}: a refused DELETE must not publish an onDelete: {:?}",
+            String::from_utf8_lossy(val),
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
     }
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
+}
+
+/// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
+/// and the object survives.
+#[tokio::test]
+async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
+    struct Failing;
+    impl crate::events::EventTransport for Failing {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    let (alice, _bob) = alice_bob();
+    let uri = "/v1/rooms/r983";
+    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    bus.set_transport(Arc::new(Failing));
+    let r = send(&st, raw_req("DELETE", uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::SERVICE_UNAVAILABLE, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
+    assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
 }
 
 /// Guard: an unconditional mount DELETE by the owner still purges.
@@ -24945,6 +25251,9 @@ async fn secrets_mount_delete_without_a_header_still_204s() {
     let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
     assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
     assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+    // Positive control for the refusal test above: a real delete does record its boundary.
+    let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+    assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
 }
 
 /// Negative: a caller with no delete authority gets 403 for a malformed header, and

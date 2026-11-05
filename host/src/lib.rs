@@ -4333,20 +4333,26 @@ fn sse_subscribe(
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
-    let gap_frame = (missed > 0).then(|| {
+    // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
+    // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
+    let held_boundary = crate::events::has_incarnation_boundary(&replay);
+    let start = crate::events::current_incarnation_start(&replay);
+    let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
-        // the read decision for every other event on this topic, and gating each
-        // retained event would multiply store reads by the ring size.
+        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
+        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
+        // made the read decision for every other event on this topic, and gating each retained event would
+        // multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
                 replay
                     .into_iter()
+                    .skip(start)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )

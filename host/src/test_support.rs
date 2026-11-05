@@ -6,6 +6,8 @@
 
 use std::net::SocketAddr;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::telemetry::OPENTELEMETRY_ENV_PREFIX;
 
@@ -58,6 +60,75 @@ impl ClosedPort {
 
     pub(crate) fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
+/// TLS listeners differ only in how they handle a connection, which each passes in as `serve`.
+///
+/// - It binds the FIRST address its spec resolves to, so a `localhost` listener sits where the
+///   production resolver will dial (`::1` before `127.0.0.1` on some hosts).
+/// - It keeps a clone of the listening socket until `Drop` (restact#1033), so after `serve` returns
+///   the OS cannot hand the port to another test's listener.
+/// - `Drop` sets the stop flag, then connects to wake a `serve` blocked in `accept`. That wake-up
+///   lands on this server (the port is still held) and [`Incoming::next`] never yields it.
+pub(crate) struct LoopbackServer {
+    pub(crate) addr: SocketAddr,
+    pub(crate) port: u16,
+    pub(crate) handle: Option<std::thread::JoinHandle<()>>,
+    /// Set by `Drop` before its wake-up connect.
+    stop: Arc<AtomicBool>,
+    /// A clone of the listening socket, held until `Drop` so the port stays bound.
+    _keep_bound: std::net::TcpListener,
+}
+
+/// What `serve` accepts from: the listening socket and `Drop`'s stop flag.
+pub(crate) struct Incoming {
+    listener: std::net::TcpListener,
+    stop: Arc<AtomicBool>,
+}
+
+impl Incoming {
+    /// The next connection, or `None` once `Drop` has begun (its wake-up connect included) or
+    /// the accept fails.
+    pub(crate) fn next(&self) -> Option<std::net::TcpStream> {
+        let (sock, _) = self.listener.accept().ok()?;
+        (!self.stopped()).then_some(sock)
+    }
+
+    /// `Drop` has begun: a handler that blocks again after accepting (a read) checks this before
+    /// it serves.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+impl LoopbackServer {
+    /// Bind `bind_spec` (e.g. `localhost:0`, `127.0.0.2:0`) and run `serve` on its own thread.
+    pub(crate) fn start(bind_spec: &str, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
+        use std::net::ToSocketAddrs as _;
+        let bind_to = bind_spec
+            .to_socket_addrs()
+            .expect("resolve the bind address")
+            .next()
+            .expect("at least one address");
+        let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
+        let addr = listener.local_addr().expect("addr");
+        let keep_bound = listener.try_clone().expect("clone the listening socket");
+        let stop = Arc::new(AtomicBool::new(false));
+        let incoming = Incoming { listener, stop: stop.clone() };
+        let handle = std::thread::spawn(move || serve(incoming));
+        Self { addr, port: addr.port(), handle: Some(handle), stop, _keep_bound: keep_bound }
+    }
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -170,5 +241,92 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.iter().any(|(k, v)| *k == "RESTACT_PG_ALLOW_PLAINTEXT" && v.is_none()));
         assert!(envs.iter().all(|(k, _)| !FORWARD.iter().any(|f| *k == *f)));
+    }
+
+    /// Runs `f` on a thread and fails if it has not returned within 10 s, so a `Drop` that never
+    /// wakes its accept thread fails the test instead of hanging the suite.
+    fn within_10s(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("did not return within 10 s"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("panicked"),
+        }
+    }
+
+    /// restact#1033, held once for every one-shot listener (restact#1054): after the handler has
+    /// returned, the port stays bound until `Drop`, then is free.
+    #[test]
+    fn a_served_server_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let s = LoopbackServer::start("localhost:0", |incoming| {
+            if let Some(mut sock) = incoming.next() {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let addr = s.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !s.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the handler never returned");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(s);
+        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
+    }
+
+    /// `Drop` wakes a handler blocked in `accept`, and its wake-up connect is never handed to the
+    /// handler as a connection.
+    #[test]
+    fn drop_wakes_a_waiting_handler_without_handing_it_the_wake_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let handed = Arc::new(AtomicUsize::new(0));
+        let handed_w = handed.clone();
+        let s = LoopbackServer::start("localhost:0", move |incoming| {
+            while incoming.next().is_some() {
+                handed_w.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        within_10s(move || drop(s));
+        assert_eq!(handed.load(Ordering::SeqCst), 0, "the wake-up connect reached the handler");
+    }
+
+    /// `stopped()` is false while the server runs and true once `Drop` has begun (egress checks it
+    /// again after its read).
+    #[test]
+    fn the_handler_sees_stopped_once_drop_begins() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = LoopbackServer::start("localhost:0", move |incoming| {
+            let _ = tx.send(incoming.stopped());
+            while incoming.next().is_some() {}
+            let _ = tx.send(incoming.stopped());
+        });
+        let first = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("first report");
+        within_10s(move || drop(s));
+        let last = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("last report");
+        assert!(!first && last, "stopped() was {first} before Drop and {last} after");
+    }
+
+    /// The server binds the FIRST address its spec resolves to: the production resolver pins
+    /// `localhost`'s first address, which is `::1` before `127.0.0.1` on some hosts.
+    #[test]
+    fn the_server_binds_the_first_resolved_address() {
+        use std::net::ToSocketAddrs as _;
+        let first = "localhost:0".to_socket_addrs().expect("resolve").next().expect("an address");
+        let s = LoopbackServer::start("localhost:0", |_| {});
+        assert_eq!(s.addr.ip(), first.ip());
+        assert_eq!(s.port, s.addr.port());
+        assert_ne!(s.port, 0);
     }
 }
