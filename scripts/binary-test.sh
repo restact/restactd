@@ -334,12 +334,13 @@ write_matrix() {  # write_matrix <label> [extra env...]
   body "$P a write followed by a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytes-trap text/plain TRAPPED' "$B/v1/wr/shared:probe"
   body  "$P ... and the trapped write is not visible" 'before-trap' "${BOB[@]}" "$B/v1/wr/shared"
 
-  # A foreign write: committed at the call by default, discarded by a trap under atomic-invocation.
-  body "$P setbytesat then a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytesat-trap wr/shared text/plain foreign-trapped' "$B/v1/wr/shared:probe"
+  # A foreign write (another object than the bound one, whose -at is buffered like set-bytes): committed
+  # at the call by default, discarded by a trap under atomic-invocation.
+  body "$P setbytesat then a trap ends in the probe's trap (not a refused write)" 'probe-trap' "${BOB[@]}" -X POST --data-binary 'setbytesat-trap wr/foreign-trap text/plain foreign-trapped' "$B/v1/wr/shared:probe"
   if [ "${RESTACT_CONSISTENCY:-}" = atomic-invocation ] || printf '%s ' "$@" | grep -q 'RESTACT_CONSISTENCY=atomic-invocation'; then
-    nbody "$P atomic-invocation: the foreign write was discarded by the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/shared"
+    nbody "$P atomic-invocation: the foreign write was discarded by the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/foreign-trap"
   else
-    body  "$P conditional: the foreign write committed at the call and survived the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/shared"
+    body  "$P conditional: the foreign write committed at the call and survived the trap" 'foreign-trapped' "${BOB[@]}" "$B/v1/wr/foreign-trap"
   fi
   # Reading what the invocation wrote, before it ends.
   body "$P read-your-writes inside one invocation" 'type=text/plain text=ryw' "${BOB[@]}" -X POST --data-binary $'multi\nsetbytes text/plain ryw\nbytestext' "$B/v1/wr/shared:probe"

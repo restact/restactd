@@ -416,9 +416,10 @@ async fn sb1_exactly_the_cap_is_stored() {
     let fx = Fx::new(&wasm, b.store.clone(), Opts::default()).await;
     let home = fx.p("cap");
     fx.seed(&home, json!({"a":"1"}), OPEN).await;
+    let puts = fx.store.blob_puts();
     let out = fx.run("bob", "run", &home, &format!("setbytesn application/octet-stream {CAP}"));
     assert_eq!(out, ["ok"], "a write of exactly the cap is stored");
-    assert_eq!(fx.store.blob_puts(), 1);
+    assert_eq!(fx.store.blob_puts(), puts + 1, "the write reached put_blob once");
     let want: Vec<u8> = vec![0xAB; CAP];
     let r = fx.get("alice", &home).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -559,7 +560,9 @@ async fn sb3_the_verb_decides_as_a_binary_put_by_the_caller_does() {
         let hidden = fx.p("m-hidden");
         fx.seed(&hidden, json!({"k":"v"}), OWNER_ONLY).await;
         let out = fx.run("bob", "run", &home, &format!("setbytesat {hidden} image/png x"));
-        assert_eq!(line_code(&out[0]), code_of_status(fx.put_bin(&fx.bob, &fx.p("m-hidden-put-free"), "image/png", b"x").await.status).to_string(), "[{n}] {out:?}");
+        // A free path bob may create answers a non-reader's write with `not-found`, as the data plane's
+        // non-reader row does (http-api: "the creation rules' 403 or 404 where they refuse it, else 404").
+        assert_eq!(line_code(&out[0]), put_codes[3], "[{n}] {out:?}");
     }
 }
 
@@ -597,8 +600,10 @@ async fn sb3_the_connector_birth_rule_applies() {
     let fx = Fx::new(&wasm, b.store.clone(), Opts { connector: true, ..Opts::default() }).await;
     let (home, conn, plain) = (fx.p("c-home"), "ws/1/connectors/new".to_string(), fx.p("c-plain"));
     fx.seed(&home, json!({"k":"0"}), OPEN).await;
-    let want = code_of_status(fx.put_bin(&fx.alice, &conn, "image/png", b"c").await.status);
-    assert_ne!(want, "ok", "control: the data plane refuses a binary birth under the connector prefix");
+    let r = fx.put_bin(&fx.alice, &conn, "image/png", b"c").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "control: the data plane refuses a binary birth under the connector prefix");
+    let want = "connector-birth-ungoverned";
+    assert!(String::from_utf8_lossy(&r.body).contains(want), "control: the PUT's problem code is {want}");
     let puts = fx.store.blob_puts();
     let out = fx.run("alice", "run", &home, &format!("setbytesat {conn} image/png c\nsetbytesat {plain} image/png c"));
     assert_eq!(line_code(&out[0]), want, "the verb is refused as the PUT is: {out:?}");
