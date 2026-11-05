@@ -1533,6 +1533,13 @@ fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
     data::store_fault_answer(op, e)
 }
 
+fn lock_error_text(e: &InvokeError) -> String {
+    match e {
+        InvokeError::Trap(m) | InvokeError::Unavailable(m) => m.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// `Coordinator::with_locks` for a commit. A lock the coordinator could not take (a PostgreSQL
 /// outage, a failed lock file) never runs `body`; that failure is a store failure at commit, not
 /// success, whatever error type the coordinator reports it as.
@@ -1543,8 +1550,9 @@ fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::re
         body()
     });
     match r {
-        Err(_) if !entered => {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken");
+        Err(e) if !entered => {
+            // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(&e));
             Err(commit_store_failure())
         }
         other => other,

@@ -79,9 +79,16 @@ struct Seen {
 
 impl Fx {
     async fn new(store: Arc<dyn Store>, runner: &str, atomic: bool) -> Fx {
+        Fx::new_with(store, runner, atomic, None).await
+    }
+
+    async fn new_with(store: Arc<dyn Store>, runner: &str, atomic: bool, coord: Option<Arc<dyn crate::coordinator::Coordinator>>) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
-        let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
+        let mut exec = match coord {
+            Some(c) => WasmtimeExecutor::with_backends(dynstore.clone(), c, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor"),
+            None => WasmtimeExecutor::new(dynstore.clone()).expect("executor"),
+        };
         exec.set_atomic_invocation(atomic);
         let exec = Arc::new(exec);
         let st = crate::http_tests::mk_state(exec.clone(), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
@@ -403,8 +410,7 @@ async fn r5_atomic_a_creating_write_dropped_entirely_leaves_no_object() {
 // The cells above cover a write the host REFUSES at commit (policy, `final`): silent by design.
 // A store fault is different: the write was admitted and did not happen, so the caller must not
 // see success. Best-effort commits answer 503 `unavailable`, and leave no provenance stamp, no
-// change event and no hook run. The atomic commit already fails the whole call (a non-2xx); its
-// cells are the controls that pin that. Each cell first runs the same verb unfaulted (a live
+// change event and no hook run. The atomic commit answers 503 too and stores nothing of the set. Each cell first runs the same verb unfaulted (a live
 // control: the write lands) so a broken hold or a renamed route fails loudly.
 
 #[derive(Clone, Copy, Debug)]
@@ -455,9 +461,8 @@ impl Fx {
     }
 }
 
-/// `status_rule` false checks only the shared rule (nothing an observer can see moved); true
-/// adds the status the invocation must answer.
-async fn commit_fault(fault: Fault, atomic: bool, status_rule: bool) {
+/// Checks that nothing an observer can see moved, and that the invocation answers 503.
+async fn commit_fault(fault: Fault, atomic: bool) {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
         let case = format!("{fault:?} atomic={atomic} backend={}", b.name);
@@ -506,10 +511,8 @@ async fn commit_fault(fault: Fault, atomic: bool, status_rule: bool) {
         if matches!(fault, Fault::SharedPut | Fault::SharedReload) {
             assert_eq!(shared_cnt(), shared_before, "{case}: the shared value is unchanged");
         }
-        if status_rule {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: a store failure at commit must answer 503, observed {status}: {body}");
-            assert!(body.contains("unavailable"), "{case}: the problem code is `unavailable`: {body}");
-        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: a store failure at commit must answer 503, observed {status}: {body}");
+        assert!(body.contains("unavailable"), "{case}: the problem code is `unavailable`: {body}");
     }
 }
 
@@ -517,12 +520,12 @@ macro_rules! fault_cells {
     ($($name:ident, $atomic_status:ident => $fault:expr;)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            commit_fault($fault, false, true).await;
+            commit_fault($fault, false).await;
         }
         /// Atomic consistency discards the whole write set (nothing moves) and answers 503 too.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $atomic_status() {
-            commit_fault($fault, true, true).await;
+            commit_fault($fault, true).await;
         }
     )*};
 }
@@ -613,13 +616,19 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
 // ---- restact#947: a write lock the coordinator cannot take (a PostgreSQL outage, a failed lock
 // file) is a store failure at commit too: the body never runs, and the call must not answer 200.
 
-struct LockFailCoordinator(crate::coordinator::InProcessCoordinator);
+struct LockFailCoordinator(crate::coordinator::InProcessCoordinator, Arc<std::sync::atomic::AtomicU8>);
 
 impl crate::coordinator::Coordinator for LockFailCoordinator {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.0.lock_for(key)
     }
-    fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+        // Mode 0 delegates, 1 refuses every lock, 2 refuses only the verb's shared-scope key (so the
+        // bound step before it succeeds).
+        let mode = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        if mode == 0 || (mode == 2 && !keys.iter().any(|k| k.starts_with("@shared/"))) {
+            return self.0.with_locks(keys, body);
+        }
         Err(crate::wasm_exec::InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
     }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
@@ -639,7 +648,7 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
 fn lock_failure_at_commit(atomic: bool) {
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone())));
+    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone()), Arc::new(std::sync::atomic::AtomicU8::new(1))));
     let mut exec = WasmtimeExecutor::with_backends(store.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor");
     exec.set_atomic_invocation(atomic);
     let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
@@ -662,4 +671,23 @@ fn r947_lock_failure_at_commit_answers_unavailable() {
 #[test]
 fn r947_atomic_lock_failure_at_commit_answers_unavailable() {
     lock_failure_at_commit(true);
+}
+
+/// The shared-scope commit step takes its own lock: a refusal there answers 503 as well, after the
+/// bound step before it succeeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
+    let Some(runner) = have_runner() else { return };
+    let mem: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let armed = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(mem.clone()), armed.clone()));
+    let fx = Fx::new_with(mem, &runner, false, Some(coord)).await;
+    fx.deploy_fault_verbs().await;
+    let obj = fx.seed("bnd", "sub:bob").await;
+    armed.store(2, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = raw(&fx.st, "POST", &format!("/v1/{obj}:shr"), &fx.bob, None, "").await;
+    armed.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a shared-scope lock failure must answer 503: {body}");
+    let shared_key = format!("@shared/{}/{{id}}", fx.root);
+    assert!(fx.st.store.get_attrs(&shared_key).map(|a| a.str_of("cnt").is_none()).unwrap_or(true), "the shared write did not land");
 }
