@@ -117,12 +117,12 @@ pub struct QuotaHit {
 
 impl QuotaHit {
     pub(crate) fn storage() -> Self {
-        Self { dimension: "storage", retry_after_secs: None }
+        Self { dimension: "storage", retry_after_secs: None, pre_run: false }
     }
 
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
-        Self { dimension: "objects", retry_after_secs: None }
+        Self { dimension: "objects", retry_after_secs: None, pre_run: false }
     }
 
     /// The problem-details `detail` line (shared by the HTTP mapping, the
