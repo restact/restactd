@@ -102,7 +102,7 @@ pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
 /// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
 /// `detail`) so a refused caller learns what to do: wait out the window, free
 /// stored bytes, or contact the operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
     /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
@@ -113,6 +113,16 @@ pub struct QuotaHit {
     /// Set only by the parent-side gate that refuses an invocation before its target starts. A
     /// quota met while the target runs leaves it false, on every backend.
     pub pre_run: bool,
+}
+
+// `pre_run` is a classification marker, not part of the logged form, which operators and tests pin.
+impl std::fmt::Debug for QuotaHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaHit")
+            .field("dimension", &self.dimension)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .finish()
+    }
 }
 
 impl QuotaHit {
