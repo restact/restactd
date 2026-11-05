@@ -9,6 +9,7 @@ sources:
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/clocks.rs
   - path: host/src/wasm_exec/native.rs
   - path: host/src/registry.rs
   - path: wit/world.wit

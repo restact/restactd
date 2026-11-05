@@ -3701,13 +3701,10 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `wasi:io/streams` `[method]output-stream.write` and `.blocking-write-and-flush` so the length
-/// of the guest's `list<u8>` is checked BEFORE the bytes are copied out of guest memory: the stock
-/// functions lift the whole list into a host `Vec` first and check the permit (or ignore it, for the
-/// discarding sink) after, so a guest could make the host copy up to the hostcall-fuel budget per
-/// call. A write over the permit traps, as WASI specifies an over-permit write is an error. Everything
-/// else delegates to wasmtime-wasi's own implementation. Same literal-version caveat as
-/// [`clamp_monotonic_clock`]; `wasi_alloc_tests` fails if a bump moves the interface.
+/// Shadow `output-stream.write` and `.blocking-write-and-flush`: the stock functions copy the guest's
+/// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
+/// length is checked first and an over-permit write traps. Same literal-version caveat as
+/// [`clamp_monotonic_clock`].
 fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::{Resource, WasmList};
     use wasmtime::AsContext as _;
@@ -3754,12 +3751,10 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `wasi:io/poll.poll` so the guest's `list<borrow<pollable>>` is length-checked before it is
-/// lifted. The stock lift does `Vec::with_capacity(len)` from the guest-supplied length (12 bytes per
-/// element, outside every limiter) and only then fails at the per-store handle cap, and `poll` builds
-/// further per-element vectors. A list longer than [`MAX_LIVE_HANDLES_PER_STORE`] cannot hold distinct
-/// live pollables anyway (it would have to repeat one), so it traps; a shorter one is lifted and
-/// handed to wasmtime-wasi's own `poll`. Same literal-version caveat as [`clamp_monotonic_clock`].
+/// Shadow `poll` so the guest's `list<borrow<pollable>>` is length-checked before it is lifted. Borrow
+/// slots are not charged against the store's handle cap, so the stock lift (`Vec::with_capacity(len)`
+/// plus per-element vectors) is bounded only by fuel; this shadow is the bound. A longer list could only
+/// repeat a pollable. Same literal-version caveat as [`clamp_monotonic_clock`].
 fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::{Resource, WasmList};
     use wasmtime::AsContextMut as _;
