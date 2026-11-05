@@ -117,12 +117,14 @@ other owner's firings and stall the subscription loop, so the event tap lags. Th
   subscription the read gate at match time, the min gap, `claim_subscription_fire` and the min-gap
   record), so the cluster-wide single-fire guarantee is unchanged. They then hand the firing to a
   pool and return without awaiting it.
-- The pool is keyed by the registrant's principal label. All of one owner's schedules and subscriptions share one lane. On a host with no
-  authentication every registration is `anonymous`, so they all share one lane, which is the
-  serial behaviour of the original rule.
+- The pool is keyed by the registrant's principal label. All of one owner's schedules and
+  subscriptions share one lane. On a host with no authentication every registration is
+  `anonymous`, so they all share one lane, which is the serial behaviour of the original rule.
 - An owner has at most one firing in flight, run in FIFO order, so one subscription's deliveries
   stay in event order. At most four firings are in flight host-wide, and when a slot frees the next
-  owner with queued work is served round-robin.
+  owner with queued work is served round-robin. A small `RESTACT_MAX_WASM_INFLIGHT` lowers the four
+  to half its permits, never below one, so firings cannot hold every permit a direct invocation
+  needs. The numbers are constants, not settings, until an operator needs more.
 - A schedule with a firing queued or in flight is not claimed again. It stays due and fires once
   when that firing ends, so the "at most one catch-up, never a burst" rule holds.
 - Waiting firings are bounded at 64 per owner and 1024 host-wide. Room is reserved before the claim:

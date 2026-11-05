@@ -100,6 +100,13 @@ impl RegState {
             env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
             env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
         )
+        .with_firing_slots(firing_slots(env_u64("RESTACT_MAX_WASM_INFLIGHT", 256)))
+    }
+
+    /// Replace the (empty) firing pool with one of `slots` slots.
+    pub(crate) fn with_firing_slots(mut self, slots: usize) -> Self {
+        self.pool = FiringPool::new(slots);
+        self
     }
 
     pub(crate) fn new(
@@ -126,7 +133,7 @@ impl RegState {
             max_schedules,
             max_subscriptions,
             sub_min_gap_ms,
-            pool: FiringPool::new(),
+            pool: FiringPool::new(FIRING_SLOTS),
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
         }
@@ -835,8 +842,18 @@ async fn fire(
 
 /// Firings in flight host-wide. Small on purpose: each one holds a wasm permit and a blocking
 /// thread for up to the verb wall limit, and the pool exists to stop one owner's slow targets
-/// delaying the rest, not to raise throughput.
+/// delaying the rest, not to raise throughput. [`firing_slots`] lowers it on a small wasm budget.
 const FIRING_SLOTS: usize = 4;
+
+/// Firing slots for a host-wide wasm budget of `wasm_permits` (`RESTACT_MAX_WASM_INFLIGHT`, `0`
+/// = unbounded): at most half the budget, and at least one, so firings never hold every permit
+/// and direct invocations always have room.
+fn firing_slots(wasm_permits: u64) -> usize {
+    if wasm_permits == 0 {
+        return FIRING_SLOTS;
+    }
+    FIRING_SLOTS.min(usize::try_from(wasm_permits / 2).unwrap_or(usize::MAX)).max(1)
+}
 /// Pending firings one owner may have waiting behind its running one. A firing that finds the
 /// queue full is skipped before it is claimed.
 const OWNER_QUEUE_CAP: usize = 64;
@@ -857,6 +874,7 @@ type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
 /// catch-up, never a burst" rule.
 struct FiringPool {
     inner: Mutex<PoolInner>,
+    slots: usize,
 }
 
 struct QueuedFiring {
@@ -936,8 +954,8 @@ impl PoolInner {
 }
 
 impl FiringPool {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(PoolInner::default()) })
+    fn new(slots: usize) -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(PoolInner::default()), slots })
     }
 
     /// Reserve room for one firing of `owner` (and of schedule `sched`, if it is one).
@@ -973,7 +991,7 @@ impl FiringPool {
         loop {
             let (owner, firing) = {
                 let mut g = self.inner.lock_safe();
-                if g.running.len() >= FIRING_SLOTS {
+                if g.running.len() >= self.slots {
                     return;
                 }
                 let Some(owner) = g.ready.pop_front() else { return };
