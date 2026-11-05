@@ -69,6 +69,12 @@ The server clamps every request to its own ceilings, so ask for what the verb
 needs and let the clamp protect the host. Read back the *effective* limits from
 `GET /v1/<obj>:<verb>/meta` after deploying.
 
+## Hook names must be actions
+
+Any name of the form `on` plus an uppercase letter (`onCreate`, `onFoo`) is a hook name. Deploy it with
+`kind=action`; as `kind=function` it is refused `400`. Only `onCreate`, `onChange` and `onDelete` are fired
+by this host and get the owner-only treatment below. `on`, `online` and `onboardUser` are ordinary names.
+
 ## Lifecycle-hook code is owner-only
 
 Replacing the code of a lifecycle hook (`onCreate`, `onChange`, `onDelete`) is owner-only for every
