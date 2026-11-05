@@ -69,8 +69,8 @@ from invoking it directly.
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
   a restart resumes the cadence with **at most one catch-up firing, never a burst** of missed
   intervals. The first firing is one interval after registration (registering is not itself an
-  invocation). Firings are serialized within a sweep (a slow target delays later schedules by at
-  most its wall ceiling — acceptable at reference scale).
+  invocation). Firings run in a bounded pool that is fair across owners (see the amendment
+  below).
 - **Subscriptions:** the event bus gains a **global tap** (a broadcast over every non-captured
   publish; worker-captured events reach it on parent republish, so isolation works for free). The
   delivery loop matches **exact topic** (+ the optional event-name filter; no ancestor-prefix
@@ -109,9 +109,8 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
 
 ## Amendment (2026-11-04): firings run in a bounded per-owner-fair pool
 
-**Proposed; it takes effect on a maintainer's acceptance, and then replaces the sentence above that
-serializes firings.** Serializing lets one owner's target that runs to its wall limit delay every
-other owner's firings and stall the subscription loop, so the event tap lags. The rule becomes:
+**Accepted 2026-11-05.** A serial sweep lets one owner's target that runs to its wall limit delay
+every other owner's firings and stall the subscription loop, so the event tap lags. The rule:
 
 - The loops reserve room, then claim synchronously (the schedule `last_fired` advance, and for a
   subscription the read gate at match time, the min gap, `claim_subscription_fire` and the min-gap
@@ -119,7 +118,7 @@ other owner's firings and stall the subscription loop, so the event tap lags. Th
   pool and return without awaiting it.
 - The pool is keyed by the registrant's principal label. All of one owner's schedules and
   subscriptions share one lane. On a host with no authentication every registration is
-  `anonymous`, so they all share one lane, which is the serial behaviour of the original rule.
+  `anonymous` and shares one lane, so firings run one at a time.
 - An owner has at most one firing in flight, run in FIFO order, so one subscription's deliveries
   stay in event order. At most four firings are in flight host-wide, and when a slot frees the next
   owner with queued work is served round-robin. A small `RESTACT_MAX_WASM_INFLIGHT` lowers the four
