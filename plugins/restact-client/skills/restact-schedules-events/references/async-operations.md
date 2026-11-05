@@ -15,12 +15,14 @@ curl -gsS "$BASE/operations/$ID"
 |---|---|---|
 | Poll | `GET /operations/{id}` | until `done: true` — `scripts/watch-operation.sh` loops this with a timeout |
 | List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered) |
-| Cancel | `DELETE /operations/{id}` | best-effort |
+| Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
 route, absent from the listing. Poll with the SAME identity that made the
-original request; anonymous op ids carry an unguessable suffix and anonymous
-"ownership" is shared.
+original request. With auth configured an anonymous caller has no operations:
+`Prefer: respond-async` is ignored (the action runs sync), the list is empty,
+`GET` is `404` and `DELETE` is `401`. On an auth-less host anonymous
+"ownership" is shared. Every op id carries an unguessable random suffix.
 
 ## Idempotency (retry-safe actions)
 
@@ -33,7 +35,8 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 
 - A replay with the same key returns the **original** result — safe against
   network flakes and duplicated agents.
-- The same key with a *different* request → `409` (conflicting reuse).
+- A repeat while the first request is still running → `409`; once it has
+  finished, a repeat replays its result whatever the body.
 - Keys are honored **only for authenticated callers** (all anonymous callers
   share one identity, so their keys are ignored).
 - Combine with async: the replay of a 202-producing action returns the same

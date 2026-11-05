@@ -110,6 +110,8 @@ subscribes to its topic. For a **browser** client:
 - **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
   `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
   `Last-Event-ID`). Design the client to reconnect and resume from the cursor.
-- Verbs emitting `text/html` from attacker-controlled data get `nosniff` + a strict CSP from the
-  host, but **don't serve such output same-origin with privileged cookies** — keep the API on its
-  own origin, or rely on bearer auth (no ambient cookie authority).
+- Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
+  emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
+  own origin, or rely on bearer auth (no ambient cookie authority). The CSP's `frame-ancestors 'self'` means an app on
+  another origin cannot `<iframe>` a verb URL: fetch the HTML and show it in a `srcdoc` or `blob:` frame whose `sandbox`
+  attribute never includes `allow-same-origin` (the host's CSP does not reach that frame).

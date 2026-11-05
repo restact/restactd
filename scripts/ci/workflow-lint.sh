@@ -28,7 +28,7 @@ else
   run actionlint -color
 fi
 
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/workflow-lint.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 shopt -s nullglob
 actions=(.github/actions/*/action.yml .github/actions/*/action.yaml)
 if [ "${#actions[@]}" -gt 0 ]; then

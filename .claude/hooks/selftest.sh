@@ -11,6 +11,10 @@ HOOKS=$(cd "$(dirname "$0")" && pwd)
 PASS=0 FAIL=0
 SID=abcdef12-3456-7890-abcd-ef1234567890
 OTHER=99998888-0000-0000-0000-000000000000
+# Every case dir lives under one root, removed on exit: mkproj runs in a $(...) subshell, so a
+# trap set there would fire too early.
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/hooks-selftest.XXXXXX") || exit 2
+trap 'rm -rf "$TMPROOT"' EXIT
 
 ok() {
   PASS=$((PASS + 1))
@@ -26,7 +30,7 @@ hasnt() { if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1 (unexpected: $3)"
 
 # fresh project: shared pointer index (stale), and a program handoff owned by $SID.
 mkproj() {
-  D=$(mktemp -d "${TMPDIR:-/tmp}/hooks-selftest.XXXXXX")
+  D=$(mktemp -d "$TMPROOT/proj.XXXXXX")
   mkdir -p "$D/.claude" "$D/.superpowers/sdd/prog"
   printf '# HANDOFF pointer index\nsee per-program files\n' >"$D/.claude/HANDOFF.md"
   touch -d '3 hours ago' "$D/.claude/HANDOFF.md"
@@ -46,8 +50,8 @@ mktranscript() {
 }
 run() { # hook project json -> sets RC OUT ERR
   local out err
-  out=$(mktemp "${TMPDIR:-/tmp}/hooks-out.XXXXXX")
-  err=$(mktemp "${TMPDIR:-/tmp}/hooks-err.XXXXXX")
+  out=$(mktemp "$TMPROOT/out.XXXXXX")
+  err=$(mktemp "$TMPROOT/err.XXXXXX")
   printf '%s' "$3" | CLAUDE_PROJECT_DIR="$2" "$HOOKS/$1" >"$out" 2>"$err"
   RC=$?
   OUT=$(cat "$out")

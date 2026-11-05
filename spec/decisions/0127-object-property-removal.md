@@ -10,13 +10,13 @@ summary: >-
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
-Accepted 2026-10-29 (proposed 2026-10-23). Chris approved the direction for restactd #197, a migration need from
+Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
 stackumi. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
-This ADR asks for standard changes, each needing Chris's approval: two functions added to
+This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
 draft text listed under "Draft and registry changes". The restact-specs PR (#31) is still a draft.
@@ -108,8 +108,7 @@ Authority is decided before `final` and before the property's presence, so neith
 on what is stored for a caller who lacks authority. The credential's bounds are decided before
 existence, like every refusal that does not depend on stored state
 ([ADR-0023](0023-object-data-capability.md) A4, ADR-0109 D5, and the draft's non-reader rule), so a
-bounded caller cannot use a removal to learn whether an object outside its bounds exists (Chris,
-2026-10-29).
+bounded caller cannot use a removal to learn whether an object outside its bounds exists.
 
 The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
 ADR ids.
@@ -323,7 +322,7 @@ An effective removal is a change.
 
 ### D8. Draft and registry changes
 
-A separate restact-specs PR, after Chris approves this ADR:
+A separate restact-specs PR, after this ADR is accepted:
 
 1. `registries/feature-tokens.md`: rows for `object-remove` and `put-null-removes`.
 2. `registries/capability-interfaces.md`: the `rest-act:plugin/object` row adds `remove` and
@@ -433,7 +432,7 @@ the store and cross-node cases.
 
 Each task starts with test-engineer's failing tests and ends with code-reviewer.
 
-1. **Approval.** Chris approves this ADR, D1's WIT text, both tokens and the restact-specs PR (D8).
+1. **Approval.** The maintainer approves this ADR, D1's WIT text, both tokens and the restact-specs PR (D8).
 2. **Data plane.** `host/src/data_plane.rs` (the `PUT` loop), `write_object_props_held` in
    `host/src/wasm_exec/data.rs` (removals, D4), the `put-null-removes` token, the schema enum.
 3. **Verb tier.** `wit/object.wit`, the linker, the `ObjData` and foreign-buffer tombstones and both

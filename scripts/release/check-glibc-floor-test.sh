@@ -7,7 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 CHK="$here/check-glibc-floor.sh"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-glibc-floor-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }

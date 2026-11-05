@@ -4,6 +4,8 @@
 //! could otherwise disagree about what the body says. The rule follows I-JSON (RFC 7493
 //! section 2.3).
 //!
+//! A string or member name holding U+0000 is refused too (#863: PostgreSQL cannot store it).
+//!
 //! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
 //! is handed to the guest unparsed; a `json` property value a guest hands back does come through here.
 
@@ -15,6 +17,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 const DUPLICATE: &str = "duplicate member name";
+const NUL: &str = "U+0000 is not allowed in a string or member name";
 
 struct Strict(Value);
 
@@ -39,10 +42,16 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
         Ok(Strict(Number::from_f64(v).map_or(Value::Null, Value::Number)))
     }
-    fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Strict, E> {
+        if v.contains('\0') {
+            return Err(E::custom(NUL));
+        }
         Ok(Strict(Value::String(v.to_owned())))
     }
-    fn visit_string<E>(self, v: String) -> Result<Strict, E> {
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Strict, E> {
+        if v.contains('\0') {
+            return Err(E::custom(NUL));
+        }
         Ok(Strict(Value::String(v)))
     }
     fn visit_unit<E>(self) -> Result<Strict, E> {
@@ -64,6 +73,9 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
+            if k.contains('\0') {
+                return Err(de::Error::custom(NUL));
+            }
             if out.contains_key(&k) {
                 return Err(duplicate(&k));
             }
@@ -175,6 +187,13 @@ fn duplicate<E: de::Error>(k: &str) -> E {
 pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
     let detail = repeat_detail(body)?;
     Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {detail}"), instance))
+}
+
+/// The U+0000 refusal (400) when `body` holds U+0000 in a string or member name; any other parse
+/// error is left to the site's own parse. Lets a handler refuse before an existence check.
+pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
+    let e = from_slice(body).err().filter(|e| e.to_string().starts_with(NUL))?;
+    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
 }
 
 /// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.

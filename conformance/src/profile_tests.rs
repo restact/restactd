@@ -141,7 +141,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
 ];
 
 /// Every check id the runner registered before RD2 (the `r.run`/`r.run_cond`/`r.skip`/`r.fail`
-/// sites and the `for id in [...]` skip arrays at the base of this branch).
+/// sites and the `for id in [...]` skip arrays at the base of this branch), plus the checks main
+/// added after it: new ids, not renames.
 const LEGACY_IDS: &[&str] = &[
     "ACL/PROP-MATCHER",
     "AUTHZ/ANCESTOR-CLAIM",
@@ -294,6 +295,14 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
+    "OPT/BINARY-01",
+    "OPT/BINARY-02",
+    "OPT/BINARY-03",
+    "OPT/BINARY-04",
+    "OPT/BINARY-COND-01",
+    "OPT/BINARY-COND-02",
+    "OPT/DATAPLANE-CREATE-201",
+    "OPT/DATAPLANE-CREATE-201-BLOB",
     "OPT/DATAPLANE-01",
     "OPT/DATAPLANE-02",
     "OPT/DATAPLANE-03",

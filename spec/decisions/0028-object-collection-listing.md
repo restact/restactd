@@ -101,12 +101,12 @@ cardinality limit, and this line does not.
 
 ## Amendment (2026-10-19, restact#456): a `prefix` on the listing (feature `object-listing-prefix`)
 
-Driven by restact#456, which Chris approved on 2026-10-19 as the first of three options for a
-downstream consumer that pages through one subtree of the store. It
+Driven by restact#456, the first of three options for a downstream consumer that pages through
+one subtree of the store. It
 builds on restact#291 (sealed page tokens, [ADR-0071](0071-verb-object-query.md)'s amendment of the
 same date) and takes in the PostgreSQL fix for restact#378 as a prerequisite. New feature token:
-`object-listing-prefix`. On 2026-10-19 Chris approved the standard changes (L11) and the PostgreSQL
-change to byte order (L7), and ruled that a prefix must end in `/` (L2).
+`object-listing-prefix`. The standard changes (L11) and the PostgreSQL change to byte order (L7)
+are approved, and a prefix must end in `/` (L2).
 
 ### Context
 
@@ -295,8 +295,8 @@ gains one paragraph in §Object collection listing and one item in Security Cons
 feature-tokens registry gains the `object-listing-prefix` row; its `object-listing` row loses "under
 a prefix", which was never true. The x-restact schema's `featureToken` enum gains
 `object-listing-prefix`: spike-smoke validates live discovery against it
-(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. Chris
-approved all three on 2026-10-19.
+(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. All
+three are approved.
 
 ### Alternatives considered
 

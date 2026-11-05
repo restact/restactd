@@ -117,8 +117,8 @@ impl Fx {
 
     async fn setup(&self) {
         let open = r#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#;
-        assert_eq!(self.put(&self.alice, &self.gate(), r#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await, StatusCode::NO_CONTENT);
-        assert_eq!(self.put(&self.alice, &self.hits(), open).await, StatusCode::NO_CONTENT);
+        assert_eq!(self.put(&self.alice, &self.gate(), r#"{"x":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await, StatusCode::CREATED);
+        assert_eq!(self.put(&self.alice, &self.hits(), open).await, StatusCode::CREATED);
         let r = &self.root;
         let g = self.gate();
         // Each verb reads the gate mid-run: the store parks that read.
@@ -164,7 +164,7 @@ impl Fx {
     async fn seed(&self, name: &str, write: &str) -> String {
         let path = format!("{}/{name}", self.root);
         let body = json!({"k":"v0","$policy":{"read":["public"],"write":["owner", write],"delete":["owner"]}}).to_string();
-        assert_eq!(self.put(&self.alice, &path, &body).await, StatusCode::NO_CONTENT);
+        assert_eq!(self.put(&self.alice, &path, &body).await, StatusCode::CREATED);
         path
     }
 
@@ -336,7 +336,7 @@ async fn r5_atomic_a_write_dropped_for_an_already_set_final_property_leaves_no_t
 /// verb's commit).
 async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (StatusCode, StatusCode, usize, u64) {
     let path = format!("{}/{name}", fx.root);
-    assert_eq!(fx.put(&fx.alice, &path, body).await, StatusCode::NO_CONTENT);
+    assert_eq!(fx.put(&fx.alice, &path, body).await, StatusCode::CREATED);
     let park = fx.fault.park_next_get_attrs(&fx.gate());
     let (st, bob, uri) = (fx.st.clone(), fx.bob.clone(), format!("/v1/{path}:{verb}"));
     let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });

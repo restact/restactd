@@ -70,7 +70,7 @@ deploy_hooks() {
 firing_checks() {
   local p="$1"
   deploy_hooks "$p"
-  code "[$p] first PUT widget/1 -> 204"   204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
+  code "[$p] first PUT widget/1 -> 201"   201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
   body "[$p] onCreate fired"              "onCreate" -X GET "$B/v1/hooklog"
   body "[$p] onCreate carries path"       "widget/1" -X GET "$B/v1/hooklog"
   code "[$p] re-PUT widget/1 -> 204"      204 -X PUT -H "$JA" -d '{"color":"blue"}' "$B/v1/widget/1"
@@ -96,7 +96,7 @@ body "[gate] error says must be an action" "must be an action" -X POST --data-bi
 # Best-effort: a hook whose object capability is withheld errors, but the PUT is
 # kept (the hook's set-at to its log object is forbidden, so no log is written).
 code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
-code "[besteffort] PUT flaky/1 still -> 204" 204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/flaky/1"
+code "[besteffort] PUT flaky/1 still -> 201" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/flaky/1"
 body "[besteffort] mutation kept"            '"k"' -X GET "$B/v1/flaky/1"
 
 # Discovery advertises the feature, the service flag, and the hook verb's role.
@@ -107,7 +107,7 @@ body "[disc] hook verb role"           '"role":"lifecycle-hook"' -X GET "$B/.wel
 say "RESTACT_LIFECYCLE_HOOKS=off makes a deployed hook inert + omits the feature"
 start_host RESTACT_LIFECYCLE_HOOKS=off || exit 1
 code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
-code "[off] PUT widget/1 -> 204"                204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
+code "[off] PUT widget/1 -> 201"                201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
 code "[off] hook inert: GET hooklog -> 404"     404 -X GET "$B/v1/hooklog"
 # off disables AUTO-firing, NOT direct invocation: the hook is still a plain action.
 code "[off] direct POST widget/1:onCreate -> 200" 200 -X POST --data-binary 'onCreate' "$B/v1/widget/1:onCreate"
@@ -160,8 +160,8 @@ gate_checks() {
   local HL="${B_URL}/v1/hooklog" mark=0
   if [ "$via" = verb ]; then
     code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/v1/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
-    code "[$p] alice creates widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
-    code "[$p] alice creates widget/closed (owner-only read)" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
+    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
     code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/v1/poke:probe"
     body "[$p] control: the verb's write to the open object reached bob's hooklog" '"event\":\"onChange\",\"object\":\"widget/open' -H "$B" "$HL"
     # In the verb leg only the capability write (made inside the worker) may satisfy the stderr
@@ -170,11 +170,11 @@ gate_checks() {
     code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/v1/poke:probe"
     nbody "[$p] the verb's write to the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
   else
-    code "[$p] alice creates widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
+    code "[$p] alice creates widget/open" 201 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
     body "[$p] control: onCreate of the open object reached bob's hooklog" "widget/open" -H "$B" "$HL"
     code "[$p] alice re-PUTs widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"blue"}' "${B_URL}/v1/widget/open"
     body "[$p] control: onChange of the open object reached bob's hooklog" '"onChange' -H "$B" "$HL"
-    code "[$p] alice creates widget/closed (owner-only read)" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    code "[$p] alice creates widget/closed (owner-only read)" 201 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
     nbody "[$p] onCreate of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
     code "[$p] alice re-PUTs widget/closed" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"blue\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
     nbody "[$p] onChange of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"

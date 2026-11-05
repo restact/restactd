@@ -169,7 +169,7 @@ matrix() {
   qnbody "[$p] no \$owner in a row's properties" '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'            q:one '{"prefix":"t/rows/","limit":50}'
   # The prefix really scopes: a sibling tree is not swept in.
-  code "[$p] seed a sibling tree" 204 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
 
   say "[$p] ordering + equality predicate push down to the host"
@@ -245,7 +245,7 @@ sealed_cursor_leg() {
   say "[$p] GET /v1?prefix= narrows the listing (restact#456)"
   local lp
   for lp in lp/a/1 lp/a/2 lp/ab/1 lp/b/1; do
-    code "[$p] seed $lp" 204 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
+    code "[$p] seed $lp" 201 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
   done
   body  "[$p] prefix=lp/a/ lists lp/a/1"               '"path":"lp/a/1"'  "$B/v1?prefix=lp/a/"
   nbody "[$p] prefix=lp/a/ does not list lp/ab/1"      '"path":"lp/ab/1"' "$B/v1?prefix=lp/a/"
@@ -315,7 +315,7 @@ typed_query_matrix() {
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".
   local r
   for r in 'r1 {"v":"b"}' 'r2 {"v":10}' 'r3 {"v":9}' 'r4 {"v":true}' 'r5 {"v":false}' 'r6 {"v":[1]}' 'r7 {"v":{"a":1}}' 'r8 {"v":"a"}' 'r9 {"x":"only"}' 'r10 {"v":"10"}'; do
-    code "[$p] seed tq/${r%% *}" 204 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
+    code "[$p] seed tq/${r%% *}" 201 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
   done
   # ascending: strings/absent (bytewise: "" "10" "a" "b"), numbers (9 < 10), booleans, array, object.
   # r9 carries the unrelated member x; its order value is the absent-as-"" text.
@@ -359,9 +359,9 @@ order_scope_leg() {
 
   # (a) the declared owner-only ACL: orderValue is the path, rows in path order (restact#261).
   code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
-  code "[$p] alice seeds ordo/1 (m=b)"  204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
-  code "[$p] alice seeds ordo/2 (m=secret)" 204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
-  code "[$p] alice seeds ordo/3 (m=z)"  204 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
+  code "[$p] alice seeds ordo/1 (m=b)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
+  code "[$p] alice seeds ordo/2 (m=secret)" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
+  code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
   g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
   case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
   case "$g" in *'"orderValue":"ordo/1"'*'"orderValue":"ordo/2"'*'"orderValue":"ordo/3"'*) ok "[$p] owner-only P: orderValue is the path, in path order";; *) bad "[$p] owner-only P: wanted path-valued orderValue in path order, got '$g'";; esac
@@ -404,9 +404,9 @@ if command -v openssl >/dev/null 2>&1; then
 
   code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript&$WALL"
   # Two owner-only objects and one public one, all under the same prefix.
-  code "alice seeds vault/1"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
-  code "alice seeds vault/2"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
-  code "alice seeds vault/3"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  code "alice seeds vault/1"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
+  code "alice seeds vault/2"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
+  code "alice seeds vault/3"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
 
   qbody "owner's query sees s1"          '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
   qbody "owner's query sees s2"          '"body":"s2"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"

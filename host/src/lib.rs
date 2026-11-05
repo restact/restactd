@@ -92,6 +92,9 @@ mod page_token;
 mod preconditions;
 #[cfg(test)]
 mod install_layout_tests;
+/// restact#976: WASI sleeps and polls end at the verb's wall limit.
+#[cfg(test)]
+mod wasi_wall_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
@@ -123,6 +126,8 @@ mod request;
 // either way.
 #[allow(dead_code)]
 mod secrets;
+#[cfg(test)]
+mod test_support;
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
 // `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
 // default build's dependency graph and binary are unchanged. Same `dead_code`
@@ -161,6 +166,9 @@ mod paused_hook_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 mod hook_read_gate_tests;
+/// restact#984: a hook runs the definition its authority was resolved from.
+#[cfg(test)]
+mod hook_definition_tests;
 /// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
 #[cfg(test)]
 mod publish_integrity_tests;
@@ -209,8 +217,14 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+mod put_create_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// restactd#863: U+0000 is refused on every write surface, on every store.
+#[cfg(test)]
+mod nul_refusal_tests;
 /// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
 /// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
 #[cfg(test)]
@@ -239,6 +253,11 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;
@@ -658,8 +677,14 @@ impl RouteExecutor {
         self.inner.object_put(path, principal, incoming, None)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
-    pub fn object_get_blob(&self, path: &str, principal: &Principal) -> Option<(String, Vec<u8>)> {
-        self.inner.object_get_blob(path, principal)
+    /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
+    /// `Err`; an absent or unreadable object is `Ok(None)`.
+    pub fn object_get_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
+        self.inner.object_get_blob_checked(path, principal).map_err(wasm_exec::invoke_error_to_ie)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
@@ -1403,9 +1428,26 @@ async fn serve(
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding");
     }
     let bind_setting = bind_setting();
+    // restactd#998: the opt-out from the unauthenticated-bind refusal; a bad value refuses boot.
+    let allow_unauthenticated_bind = match env_switch(origin_guard::ALLOW_UNAUTHENTICATED_BIND) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
+            std::process::exit(1);
+        }
+        // Early, by presence, over the variables the authentication parsers read: with none of them
+        // set at all there is no authentication. One set to anything (empty included) is an intent
+        // the parsers below either honour or refuse with their own message; the authoritative
+        // check, on the parsed settings, follows the bind.
+        let auth_set = AUTH_ENV.iter().any(|k| std::env::var_os(k).is_some());
+        if origin_guard::unauthenticated_bind_refused(&sa, auth_set, allow_unauthenticated_bind) {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&bind_setting));
             std::process::exit(1);
         }
     }
@@ -2080,6 +2122,7 @@ async fn serve(
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
     let state_host_configured = state.host_allowlist.is_configured();
+    let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
@@ -2208,6 +2251,14 @@ async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
     }
+    // restactd#998, authoritative: the address bound and the authentication the host parsed.
+    if origin_guard::unauthenticated_bind_refused(&listener.local_addr()?, state_auth_configured, allow_unauthenticated_bind) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&addr));
+        std::process::exit(1);
+    }
+    if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_auth_configured {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_warning(&listener.local_addr()?));
+    }
     // Report the address the OS ACTUALLY bound, via
     // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
     // literal with a fixed port (`127.0.0.1:8080`, `[::1]:8080`) the two print byte-identically
@@ -2325,6 +2376,16 @@ pub(crate) fn build_router_with(
     // advertisement, the routes and authentication cannot disagree.
     let grants_live = grants::delegation_live(&state);
     build_router_assembled(state, custom_routes, builtin_site, grants_live)
+}
+
+/// #863: PostgreSQL cannot store U+0000, so a URL path naming it (`%00` is the only spelling of a
+/// decoded U+0000 in a path) is refused on every method and route. Only the path, never the query:
+/// verb input travels in `?input=`. The detail does not echo the path.
+async fn nul_path_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.uri().path().contains("%00") {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "a URL path may not contain U+0000".into(), "");
+    }
+    next.run(req).await
 }
 
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
@@ -2501,6 +2562,8 @@ pub(crate) fn build_router_rooted(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
+        // #863: innermost, so the transport guards keep precedence; refused before auth.
+        .layer(axum::middleware::from_fn(nul_path_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
         // first, then the cross-origin guard, then the handlers. Neither reads the body.
         .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::cross_origin_guard))
@@ -2965,6 +3028,22 @@ fn cors_layer(
 }
 
 /// Read an optional string env var, treating unset *or* empty as absent.
+/// restactd#998: every variable whose presence `check_auth_env` or `build_oidc_config` takes as an
+/// intent to configure authentication.
+const AUTH_ENV: [&str; 11] = [
+    "RESTACT_JWT_SECRET",
+    "RESTACT_TRUSTED_IDENTITY_HEADER",
+    "RESTACT_TRUSTED_ROLES_HEADER",
+    "RESTACT_TRUSTED_SCOPES_HEADER",
+    "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_OIDC_ISSUER",
+    "RESTACT_OIDC_JWKS_URL",
+    "RESTACT_OIDC_AUDIENCE",
+    "RESTACT_OIDC_JWT_HEADER",
+    "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_JWKS_TTL_SECS",
+];
+
 fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
 }
@@ -3356,7 +3435,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel) = delegation::with_invoke_actor(req.actor, || {
+        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
@@ -3384,6 +3463,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 outcome: None,
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
+                ran_produces,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -3402,6 +3482,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     outcome: Some(outcome),
                     hook_usage,
                     unlinkable,
+                    ran_produces,
                 }
             }
         };
@@ -3749,7 +3830,7 @@ async fn delegated_principal(
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
 /// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
-fn deny_anonymous_mutation(
+pub(crate) fn deny_anonymous_mutation(
     state: &AppState,
     principal: &Principal,
     method: &Method,
@@ -3758,7 +3839,7 @@ fn deny_anonymous_mutation(
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    if mutating && principal.is_anonymous() && state.auth_configured() {
+    if mutating && state.is_anonymous_under_auth(principal) {
         return Some(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -4175,7 +4256,7 @@ fn sse_subscribe(
         if state.auth_configured() && principal.is_anonymous() {
             return problem(
                 StatusCode::UNAUTHORIZED,
-                "unauthenticated",
+                "unauthorized",
                 format!("authentication required to subscribe to '{topic}'"),
                 topic,
             );
@@ -4778,6 +4859,10 @@ async fn handle_v1_inner(
         if let Some(resp) = strict_json::repeat_refusal(&body, &route) {
             return resp;
         }
+        // #863: U+0000 in a string or member name, likewise refused before any lookup.
+        if let Some(resp) = strict_json::nul_refusal(&body, &route) {
+            return resp;
+        }
     }
     // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
@@ -4904,6 +4989,11 @@ async fn handle_v1_inner(
                     .and_then(|v| v.to_str().ok())
                     .map(|v| v.contains("respond-async"))
                     .unwrap_or(false);
+                // Operations are owner-scoped by the caller's label, and every
+                // anonymous caller shares "anonymous", so under configured auth an
+                // anonymous caller's preference is ignored and the action runs
+                // synchronously (like its Idempotency-Key, see `invoke_action`).
+                let want_async = want_async && !state.is_anonymous_under_auth(&principal);
                 if want_async {
                     // ADR-0100 D10 fix round (R4/I5): `start_async` returns
                     // before this branch could log — an async-accepted
@@ -5014,32 +5104,31 @@ mod cors_tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
-    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    // The `RESTACT_CORS_ALLOW_ORIGIN` value is a local here, so the process environment is
+    // never touched and no other test can race it.
     #[test]
     fn cors_layer_env_gated() {
-        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
-        // single test (set → assert → unset) to avoid cross-test env races. This
-        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
-        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+        // restact#1030: the value is a local, never the process environment, so a spawned
+        // host or a parallel test cannot see it.
+        let mut val: Option<String>;
         let no_trusted = || auth::TrustedHeaders::default();
         let cors_secret = b"cors-test-secret".to_vec();
 
         // 1. Unset → no layer.
-        std::env::remove_var(VAR);
-        assert!(cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
+        val = None;
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
-        std::env::set_var(VAR, "  ");
+        val = Some("  ".to_string());
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5078,8 +5167,8 @@ mod cors_tests {
         );
 
         // 4. `*` → wildcard allow-origin.
-        std::env::set_var(VAR, "*");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("`*` → CORS on");
+        val = Some("*".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5113,8 +5202,8 @@ mod cors_tests {
         // sub-token-SHAPED-but-wrongly-signed bearer, and a mutating method
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5299,7 +5388,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);
@@ -5344,8 +5433,6 @@ mod cors_tests {
             Some("null")
         );
 
-        // Clean up so other tests see the var unset.
-        std::env::remove_var(VAR);
     }
 }
 

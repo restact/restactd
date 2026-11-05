@@ -5,9 +5,11 @@ It reads the server's discovery document, so it works with restactd or with any 
 implements the protocol. An agent connected through it can call verbs, read and write object data,
 and, when you allow it, write a new verb, deploy it and call it in the same session.
 
-The bridge is a plain HTTP client of the server. It holds no authority of its own: every request
-carries the bearer token you give it, or the one each MCP client sends, so an agent can do exactly
-what that user can do. Anything the agent deploys runs inside the server's sandbox, with the same
+The bridge is a plain HTTP client of the server. Its only authority is what you configure: a token
+and, optionally, a file root. Over stdio that serves the one client that started it; a listener
+shares it with every local process, so a listener refuses to start with either unless you
+acknowledge it (see [Transport](#transport)). Every request carries the bearer token you give it,
+or the one each HTTP client sends, so an agent can do exactly what that user can do. Anything the agent deploys runs inside the server's sandbox, with the same
 capability grants, metering, quotas and policy checks as a verb deployed any other way.
 
 restactd also has a smaller MCP endpoint built in (`RESTACT_MCP=1`), with four read and invoke
@@ -55,7 +57,8 @@ To register it with Claude Code by hand, add it to the project's `.mcp.json`:
 ```
 
 To serve several clients over the network instead, set `RESTACT_MCP_LISTEN` (see
-[Transport](#transport)). A client can then send its own `Authorization` header and act as itself.
+[Transport](#transport)). A client can then send its own `Authorization` header and act as itself. A listener is reachable
+by every user and process on the machine, loopback included.
 
 ## What the agent gets
 
@@ -81,7 +84,7 @@ otherwise:
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
 | `get_policy` | An object's policy. Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
-| `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values` |
+| `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
 | `list_registrations`, `get_operation` | List schedules and subscriptions; read an async operation. | `schedules` or `verb-subscriptions`; `get_operation` needs `async-operations` |
 | `host_features` | The features the server advertises. | |
@@ -127,7 +130,8 @@ Unset keeps the default; an empty value is an error.
   that defaults to the first entry.
 - `RESTACT_MCP_ALLOW_PLAINTEXT`: by default the bridge refuses to send a token to a non-loopback
   `http://` URL. That covers `RESTACT_MCP_BEARER` and, under `RESTACT_MCP_LISTEN`, every client's own
-  header. Turn this on to allow it. Every URL must still be `http` or `https` with a host and no
+  header. Turn this on to allow it for the URLs named by `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS`.
+  A context follows its own `allow-plaintext` setting, and `RESTACT_URL` and `--url` are never covered. Every URL must still be `http` or `https` with a host and no
   credentials, query or fragment.
 - `RESTACT_MCP_PAGE_SIZE`: sent as `pageSize` on the listing behind `resources/list`. Unset leaves
   the server's default. With `RESTACT_MCP_HOSTS` set, `resources/list` fetches each server's full
@@ -136,7 +140,8 @@ Unset keeps the default; an empty value is an error.
 ### Authentication
 
 - `RESTACT_MCP_BEARER`: the token sent to the server. Unset means anonymous, and the server's own
-  settings decide what an anonymous caller may do.
+  settings decide what an anonymous caller may do. Under `RESTACT_MCP_LISTEN` it is the identity of
+  every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
 - Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for that
@@ -160,26 +165,42 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
     can reach the port, so the bridge refuses to start unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1`
     or `true`. With it, the bridge starts and prints one warning on stderr. Loopback means an
     address in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback, and hostnames are refused.
+  - A listener, loopback included, is reachable by every local user and process. A request with no
+    `Authorization` header of its own falls back to the bridge's token, and `put_blob` and
+    `get_blob` act as the bridge's user under `RESTACT_MCP_FILE_ROOT`. So `RESTACT_MCP_LISTEN` with
+    `RESTACT_MCP_FILE_ROOT`, or with a fallback token (`RESTACT_MCP_BEARER`, a
+    `RESTACT_MCP_BEARER_<NAME>`), refuses to start, naming the variables,
+    unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` is `1`, `true`, `on` or `yes`. It takes the same
+    values as the other switches, and any other value, an empty one included, exits 2. It is
+    separate from `RESTACT_MCP_ALLOW_NONLOOPBACK`, which a non-loopback address still needs. A
+    listener with neither part needs nothing: each client sends its own token. Stdio is unchanged.
   - A `restact` context supplies the URL only. Neither its stored token nor `RESTACT_TOKEN` becomes
     the default identity; only `RESTACT_MCP_BEARER` does.
   - The bridge needs a chosen server here (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a
     context), since otherwise each client's header would go to the unchosen default.
 
+- `RESTACT_MCP_ALLOW_SHARED_LISTENER`: acknowledges that a listening bridge shares its fallback
+  token and its file root with every local user and process. Unset (or `0`/`false`/`off`/`no`)
+  keeps the refusal described above.
+
 ### Tools and limits
 
 - `RESTACT_MCP_ALLOW_DEPLOY`: off hides `deploy_verb`, `delete_verb` and `rollback_verb`, leaving a
   bridge that only reads and invokes. On by default.
-- `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`).
+- `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
   `runs_as`, `invoker` and `exec` to `deploy_verb`. Off by default.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
 - A tool that a setting hides is refused if a client calls it anyway.
-- `RESTACT_MCP_FILE_ROOT`: a directory. `put_blob` reads files from it and `get_blob` writes files
+- `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
+  `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
+  the two tools. `put_blob` reads files from it and `get_blob` writes files
   to it. A path with `..` in it, an absolute path, or one that leaves the root through a symbolic link is
   refused.
-  Unset leaves both tools out.
+  Unset leaves both tools out. Point it at a dedicated directory, not `$HOME`: `put_blob` reads any
+  regular file under it and `get_blob` can replace one.
 - `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves. Default
   26214400 (25 MiB).
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
@@ -233,8 +254,15 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   that would not be checked.
 - **A deploy fails with `422`.** The server rejected the source. The error points at
   `restact-mcp:guide/authoring`; the agent should read it and deploy again.
-- **A call fails with "the permission this session acts under does not allow this; ask the user".**
-  The token is a delegated one, and this action is outside what it was granted.
+- **A call fails with "a delegation refused this call; the host's detail says which one".**
+  Either this session's delegated grant does not allow the action, or the call reached a verb
+  installed under a delegation that is now paused. The host's detail says which, and what ends it
+  (for a paused stamp, its owner re-saving it).
+- **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
+  discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
+  non-problem body as an `HTTP <status>` problem line. This covers every tool, including
+  `deploy_verb`, `invoke_verb` and discovered-verb tools. Only a failure with no HTTP answer at all
+  (connection refused, DNS, TLS), or a discovery document that does not parse, is a protocol error.
 
 ## Development
 

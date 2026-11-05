@@ -93,28 +93,28 @@ suite() {
   code "[$m] the refused create does not exist" 404 "${AH[@]}" "$B/v1/zzz/never/seen"
 
   say "[$m] a MARKED self-anchoring create is admitted and governs its subtree"
-  code "[$m] alice PUT ws-gc (own \$policy, inherit:true) -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/ws-gc"
-  code "[$m] alice PUT ws-gc/child (policy-less, now governed) -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"under the new anchor"}' "$B/v1/ws-gc/child"
+  code "[$m] alice PUT ws-gc (own \$policy, inherit:true) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/ws-gc"
+  code "[$m] alice PUT ws-gc/child (policy-less, now governed) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"under the new anchor"}' "$B/v1/ws-gc/child"
   code "[$m] stranger carol 404 on the new anchor's child" 404 "${CH[@]}" "$B/v1/ws-gc/child"
   code "[$m] admitted editor bob 200 on the new anchor's child" 200 "${BH[@]}" "$B/v1/ws-gc/child"
 
   say "[$m] an UNMARKED self-anchoring create is admitted but governs only itself"
-  code "[$m] alice PUT plain-gc (own \$policy, unmarked, public read) -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/plain-gc"
+  code "[$m] alice PUT plain-gc (own \$policy, unmarked, public read) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/plain-gc"
   code "[$m] anonymous reads plain-gc (its own public policy took effect)" 200 "$B/v1/plain-gc"
   code "[$m] a policy-less child under plain-gc is STILL a bare ungoverned create -> 403" 403 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/plain-gc/child"
 
   say "[$m] rule 5 (ADR-0062) unaffected — a marked anchor governs exactly as without the gate"
-  code "[$m] alice PUT ws-gc2 (marked anchor) -> 204" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/ws-gc2"
+  code "[$m] alice PUT ws-gc2 (marked anchor) -> 201" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/ws-gc2"
   code "[$m] stranger carol cannot first-write under the tree (404)" 404 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"sneak"}' "$B/v1/ws-gc2/p1"
-  code "[$m] admitted editor bob first-writes under the tree (204)" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/v1/ws-gc2/p1"
+  code "[$m] admitted editor bob first-writes under the tree (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/v1/ws-gc2/p1"
   code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/v1/ws-gc2/p1"
 
   say "[$m] a self-anchoring create above another principal's object is refused 409 ancestor-claim"
-  code "[$m] alice creates sq-gc/inner (self-anchoring)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc/inner"
+  code "[$m] alice creates sq-gc/inner (self-anchoring)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc/inner"
   code "[$m] bob PUT sq-gc as a marked anchor above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
   body "[$m] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
   code "[$m] the refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-gc"
-  code "[$m] alice may create the anchor above her own object" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
+  code "[$m] alice may create the anchor above her own object" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
 }
 
 # off_leg — the gate OFF (inheritance may be on): the same bare-create request
@@ -122,7 +122,7 @@ suite() {
 off_leg() {
   say "[gate-off] byte-identical when the gate itself is disabled"
   nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
-  code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 204 (unconditional first-writer-owns)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
+  code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201 (unconditional first-writer-owns)" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
 }
 
 say "Build host"

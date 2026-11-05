@@ -286,7 +286,7 @@ fn assert_quota(r: &R, ctx: &str) {
 
 #[track_caller]
 fn assert_created(r: &R, ctx: &str) {
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{ctx}: want a created object (204), got {}: {}", r.status, r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{ctx}: want a created object (201), got {}: {}", r.status, r.text);
 }
 
 fn tag() -> String {

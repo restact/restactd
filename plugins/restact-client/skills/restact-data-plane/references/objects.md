@@ -4,7 +4,7 @@
 
 ```sh
 curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 200/204
+  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 201 created, 204 replaced
 curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
@@ -41,7 +41,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
-(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. `shared`-scoped
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
@@ -80,13 +80,14 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
+- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes` fails with the same status.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
   `get_blob {path, file, overwrite?, inline?}` saves one, returning
   `{bytes, contentType, etag}`. `file` is relative to the root — an absolute
   path, a `..` segment or a symlink out of it is refused; `get_blob` never
-  overwrites unless `overwrite: true` and never creates directories;
+  overwrites unless `overwrite: true` (which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`; the replaced file is written 0600) and never creates directories;
   `inline: true` returns base64 (at most 64 KiB) instead of writing a file;
   `put_blob` needs `RESTACT_MCP_ALLOW_DATA_WRITES` and refuses a file over
   `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) before sending. It also refuses a
@@ -97,7 +98,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
   `Vary: Authorization` (per-bearer browser caching; the content-hash ETag
   revalidates via `304`, which refreshes both headers).
-- Script-capable types (`text/html`, `image/svg+xml`, `*+xml`) are served
+- Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML
   value can't run same-origin script.
 - `application/json` / `*+json` bodies are never blobs — they're the normal

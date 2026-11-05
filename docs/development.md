@@ -17,9 +17,9 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 ```
 
 This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
-component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
+component tooling (`cargo-component` at the version CI uses and `wasm-tools` at the version `mise.toml` pins), and the
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
-(the pre-commit secret scan), cargo-deny, shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
+(the pre-commit secret scan), cargo-deny, cargo-nextest (parallel `host-tests`), shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
@@ -38,9 +38,11 @@ Makefile). Clippy with `-D warnings` is the enforced style gate.
 ### How long `make ci` takes
 
 As a rough guide, on a machine with six CPUs and a warm build directory, the parts of `make ci` take:
-1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for restactd's own
+1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, about 5 for restactd's own
 suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for cargo-deny and
-the secrets scan, and under 1 for the plugin lint. That is about 10 to 18 minutes on an unchanged
+the secrets scan, and under 1 for the plugin lint. (`host-tests` runs the integration binaries
+concurrently under cargo-nextest.)
+That is about 9 to 17 minutes on an unchanged
 tree, and about 25 after a change to the host crate, which rebuilds the test binaries. From a cold
 build directory, expect about 30 minutes. A machine with fewer cores, including a standard
 GitHub-hosted runner, takes longer. `make suites`, the black-box suites, add about 35 minutes on
@@ -73,9 +75,10 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 
 | Target | Runs |
 |---|---|
-| `make build` / `make build-release` | `cargo build -p restactd` (debug / release) |
+| `make build` | `cargo build -p restactd`, then `cargo build -p restact` (the client), debug |
+| `make build-release` | `cargo build -p restactd --release` |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
-| `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
+| `make run` | `RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd`, the host with the example content and the built-in site (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
@@ -90,8 +93,12 @@ Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 ```sh
 cargo build -p restactd          # or: make build
 cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
-                                      # (RESTACT_BUILTIN_SITE=1)
+                                      # and the example content (RESTACT_BUILTIN_SITE=1, RESTACT_EXAMPLES=1)
 ```
+
+Build `restactd` and `restact` with separate commands. A single `cargo build -p restactd -p restact`
+merges the two packages' dependency features, so the `cargo run -p restactd` after it recompiles about
+twenty shared crates.
 
 Build an example verb (from its own directory, since it's outside the workspace):
 
@@ -174,10 +181,10 @@ override it with the names clients use.
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)
-make docker-run                      # -p 127.0.0.1:8080:8080 (loopback; PORT=0.0.0.0:8080 exposes it), persisting to the `restact-data` volume
+make docker-run                      # -p 127.0.0.1:8080:8080 (loopback only; with no authentication a wider PORT is refused at boot), persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restactd:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restactd:dev
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 
@@ -187,7 +194,7 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The maintainer steps for cutting a release are in [Releasing](project/releasing.md).
+- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The steps a maintainer follows to cut a release are in [Releasing](project/releasing.md).
 - The `Dockerfile` build above is for development, and it targets `linux/amd64`.
   [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
   Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
@@ -218,7 +225,7 @@ executes that code on a GitHub-hosted runner with a read-only token and no secre
 
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
-subdirectory or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
+subdirectory (except `docs/guides/rust.md`, which `make check-rust-snippets` compiles) or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
 top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.

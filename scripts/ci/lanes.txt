@@ -13,7 +13,7 @@
 # under any host still starting), so it stays LAST in lane C. Under 3 lanes it would also swap restactd for
 # lanes A and B, which is why it stays gated off (restact#876).
 
-# --- warmup: builds + the cheap fixed-port smoke (spike-smoke binds 8087) -----------------------
+# --- warmup: builds + the cheap smoke (spike-smoke also binds the lane port + 1) ----------------
 warmup|build|cargo build -p restactd -p restact -p restact-conformance
 warmup|spike-smoke|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh

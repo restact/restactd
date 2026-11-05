@@ -96,9 +96,23 @@ pub fn base_env(stub: &OtlpStub) -> Vec<(String, String)> {
 /// serialized — the tests' traffic still runs in parallel.
 static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The mutex plus an advisory file lock: under cargo-nextest every test is its own process, so the
+/// mutex alone no longer serializes anything (#874). Both drop together when the boot returns.
+fn boot_guard() -> (std::sync::MutexGuard<'static, ()>, std::fs::File) {
+    let m = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("restactd-c8-boot.lock"))
+        .expect("open the boot lock file");
+    f.lock().expect("take the boot file lock");
+    (m, f)
+}
+
 pub fn start_host(env: &[(String, String)]) -> HostProc {
     let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _boot = boot_guard();
     HostProc::start(&refs)
 }
 
@@ -479,7 +493,7 @@ pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) 
     let runner = super::c7a_host::require_js_runner()?;
     let runner = runner.to_string_lossy().into_owned();
     let mut seed = {
-        let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _boot = boot_guard();
         HostProc::start_in(data, &[("RESTACT_JS_RUNNER_WASM", runner.as_str())])
     };
     let st = seed.deploy_js(route, kind, src);

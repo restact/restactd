@@ -54,7 +54,7 @@ curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/j
   localhost:8080/v1/links/rust-book
 ```
 
-Each returns `204 No Content`. Read the link back as Bob:
+Each creates its object and returns `201 Created`. Read the link back as Bob:
 
 ```sh
 curl -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book
@@ -112,7 +112,7 @@ curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @visit.js \
   'localhost:8080/v1/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
 ```
 
-Every deploy answers `201 Created` with a JSON descriptor of the verb, which the tutorial does not repeat.
+Every deploy answers `201 Created` with a small JSON object (`verb`, `kind`, `sha256`, `imports`), which the tutorial does not repeat.
 
 A new verb is private to its owner. `exec=public` lets anyone call it. Normally a verb runs with its caller's authority and so cannot write an object the caller does not own, which would stop Bob from bumping Alice's counter. `runs_as=owner` makes this one verb run with its owner's authority instead. That is a deliberate widening you opt into per verb; the default stays run-as-the-caller.
 

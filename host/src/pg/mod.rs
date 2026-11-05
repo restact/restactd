@@ -803,13 +803,58 @@ pub(crate) mod tests {
     /// always allowed; the loopback opt-out permits + defaults to `prefer`.
     #[test]
     fn connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret() {
-        let _g = ENV_LOCK.lock().expect("env lock");
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
         for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
             let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{url}: {e}");
             assert!(!e.to_string().contains("SENTINEL"), "{e}");
         }
+    }
+
+    /// Restores the opt-out under `ENV_LOCK` when dropped (never declare it after a held guard).
+    struct RestoreUnderLock(Option<PlaintextEnvRestore>);
+    impl Drop for RestoreUnderLock {
+        fn drop(&mut self) {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.take();
+        }
+    }
+
+    /// restact#1045: `connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret` removes
+    /// the opt-out, so it must put back what it found. Every read and write of the variable is
+    /// under `ENV_LOCK`, which is released only around the call under test (it takes the lock itself).
+    #[test]
+    fn the_connect_audit_test_restores_the_plaintext_optout() {
+        let _restore = {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let r = RestoreUnderLock(Some(PlaintextEnvRestore::capture()));
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "sentinel-1045");
+            r
+        };
+        connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT").as_deref(),
+            Some(std::ffi::OsStr::new("sentinel-1045")),
+            "the audit test left RESTACT_PG_ALLOW_PLAINTEXT removed"
+        );
+    }
+
+    /// restact#1045: a panic in one ENV_LOCK holder must not cascade into the audit test. The audit
+    /// test restores the variable under its own lock, so this test touches no environment.
+    #[test]
+    fn the_connect_audit_test_recovers_a_poisoned_env_lock() {
+        let _ = std::thread::spawn(|| {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("poison ENV_LOCK on purpose");
+        })
+        .join();
+        assert!(ENV_LOCK.is_poisoned(), "the setup must poison the lock");
+        let outcome = std::panic::catch_unwind(connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret);
+        ENV_LOCK.clear_poison();
+        assert!(outcome.is_ok(), "the audit test panicked on a poisoned ENV_LOCK");
     }
 
     #[test]

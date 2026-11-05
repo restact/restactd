@@ -147,7 +147,7 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   PG_CONTAINER="restact-pg-test-$$"
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p "${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
+    -p "127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
   for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
   export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
@@ -259,7 +259,7 @@ n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/race/1" | python3 -c
 [ "$n" = "20" ] && ok "20 concurrent cross-node writes: all 20 fields present (no lost update)" || bad "lost update: $n/20 fields survived"
 
 # 2b. Create-only PUT cross-node (restact#182): 8 racing `If-None-Match: *` first-creates on
-# ONE path, alternating nodes, resolve to exactly one 204 and seven 412s -- the check and the
+# ONE path, alternating nodes, resolve to exactly one 201 and seven 412s -- the check and the
 # write share the advisory lock, so two nodes cannot both see the object absent.
 codir=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-co.XXXXXX")
 co_pids=""
@@ -275,12 +275,12 @@ wait $co_pids
 cwin=0; cref=0
 for i in $(seq 1 8); do
   cc=$(cat "$codir/$i" 2>/dev/null)
-  case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac
+  case "$cc" in 201) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac
 done
 rm -rf "$codir"
 [ "$cwin" = "1" ] && [ "$cref" = "7" ] \
-  && ok "8 racing cross-node create-only PUTs: one 204, seven 412" \
-  || bad "cross-node create-only race: got ${cwin}x204, ${cref}x412 (want 1x204 + 7x412)"
+  && ok "8 racing cross-node create-only PUTs: one 201, seven 412" \
+  || bad "cross-node create-only race: got ${cwin}x201, ${cref}x412 (want 1x201 + 7x412)"
 
 # 3. Idempotency replay cross-node: key on A, repeat on B -> replay (side effect once).
 r1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/v1/counters/idem:increment")
@@ -323,6 +323,39 @@ if grep -aq "^event: onCreate" "$SSEF" && grep -aq "^event: onChange" "$SSEF"; t
   ok "cross-node SSE on B: replayed onCreate + live onChange from A ($nev event line(s))"
 else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $nev line(s): $(grep -a '^event:' "$SSEF" | tr '\n' ' ')"; fi
 
+# 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
+# every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
+# before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
+# paths too, cross-node. Probes alice's live op from test 4 and an anonymous-OWNED row seeded
+# straight into the table (what a pre-auth database or a no-auth peer node would hold), so the
+# list and GET gates, not an empty table, are what keep it from anonymous callers.
+if [ -n "$opid" ]; then
+  anon_seed="op-0-anonseed"
+  pg_sql "INSERT INTO operations (id, owner, done, result, created_at) VALUES ('$anon_seed','anonymous',true,'leak'::bytea,extract(epoch from now())::bigint)" >/dev/null
+  seeded=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$seeded" = "1" ] && ok "seeded one anonymous-owned operation row" || bad "seeding the anonymous operation row: count=$seeded (want 1)"
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B is empty (alice's op and the anonymous-owned row both withheld)" || bad "anonymous op_list on B: '$anon_l' (want {\"operations\":[]})"
+  ag=$(code_of "$B/operations/$opid")
+  [ "$ag" = "404" ] && ok "anonymous op_get on B of alice's op -> 404" || bad "anonymous op_get on B: $ag (want 404)"
+  ags=$(code_of "$B/operations/$anon_seed")
+  [ "$ags" = "404" ] && ok "anonymous op_get on B of the anonymous-owned row -> 404" || bad "anonymous op_get of the anonymous-owned row: $ags (want 404)"
+  adr=$(code_of -X DELETE "$B/operations/$opid"); adf=$(code_of -X DELETE "$B/operations/op-9999-nope"); ads=$(code_of -X DELETE "$B/operations/$anon_seed")
+  { [ "$adr" = "401" ] && [ "$adf" = "401" ] && [ "$ads" = "401" ]; } && ok "anonymous op_cancel on B -> 401 for a real, a made-up and the anonymous-owned id" || bad "anonymous op_cancel on B: real=$adr made-up=$adf anon-owned=$ads (want 401 x3)"
+  # An anonymous respond-async runs sync (200, no Location) and creates no shared-store operation.
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' \
+    "$A/v1/modules?verb=anonops:run&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "deploy anonops:run on A ($c)" || bad "deploy anonops:run: HTTP $c (want 201)"
+  anon_h=$(curl -gs -m 10 -D - -o /dev/null -X POST -H "Prefer: respond-async" --data-binary x "$A/v1/anonops:run" | tr -d '\r')
+  case "$(printf '%s' "$anon_h" | head -1)" in *" 200"*) ok "anonymous respond-async on A runs sync (200)";; *) bad "anonymous respond-async on A wanted 200, got: $(printf '%s' "$anon_h" | head -1)";; esac
+  printf '%s' "$anon_h" | grep -qi '^location:' && bad "anonymous respond-async on A returned a Location" || ok "anonymous respond-async on A has no Location"
+  n=$(pg_sql "SELECT count(*) FROM operations WHERE owner='anonymous'")
+  [ "$n" = "1" ] && ok "the operations table holds only the seeded anonymous row (respond-async created none)" || bad "anonymous operation rows: $n (want 1, the seeded one)"
+  pg_sql "DELETE FROM operations WHERE id='$anon_seed'" >/dev/null
+  anon_l=$(curl -s -m 10 "$B/operations" | tr -d ' \n')
+  [ "$anon_l" = '{"operations":[]}' ] && ok "anonymous op_list on B still empty after an anonymous respond-async" || bad "anonymous op_list after anonymous respond-async: '$anon_l'"
+fi
+
 # 6. Async op LIST + CANCEL cross-node (review E): reuse the op started on A in test 4.
 # op_list on B is owner-scoped (alice sees the op, bob doesn't); op_cancel on B routes to
 # the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
@@ -334,6 +367,22 @@ if [ -n "$opid" ]; then
   cb=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
   ca=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
   { [ "$cb" = "404" ] && [ "$ca" = "200" ]; } && ok "op_cancel on B is owner-scoped cross-node (bob 404, alice 200)" || bad "op_cancel cross-node: bob=$cb (want 404) alice=$ca (want 200)"
+  # #1025: a cancelled op's stored error is the same full problem value the in-memory backend
+  # stores (problem_value(200, "cancelled", ...)). Test 4's op has long settled, and a cancel
+  # leaves a done op alone, so seed an in-flight row with the same owner, cancel it on B and
+  # read the shared row back.
+  cseed="op-0-cancelseed"
+  pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null   # a row left by an aborted run would already be done
+  pg_sql "INSERT INTO operations (id, owner, done, created_at) SELECT '$cseed', owner, false, extract(epoch from now())::bigint FROM operations WHERE id='$opid'" >/dev/null
+  cc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$cseed")
+  [ "$cc" = "200" ] && ok "alice cancels the seeded in-flight op on B (200)" || bad "cancel of the seeded in-flight op on B: $cc (want 200)"
+  cerr=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations/$cseed" | python3 -c '
+import sys, json
+e = json.load(sys.stdin).get("error") or {}
+print(",".join(sorted(e)), e.get("type"), e.get("title"), e.get("status"), e.get("detail"), e.get("restact_code"))' 2>/dev/null)
+  cwant="detail,restact_code,restact_verb,status,title,type about:blank OK 200 operation cancellation requested cancelled"
+  [ "$cerr" = "$cwant" ] && ok "cancelled op error on B carries the full problem members" || bad "cancelled op error shape on B: '$cerr' (want '$cwant')"
+  pg_sql "DELETE FROM operations WHERE id='$cseed'" >/dev/null
 else
   bad "async op LIST/CANCEL: no op id captured in test 4"
 fi
@@ -1169,9 +1218,9 @@ else
   head -c "$CAP" /dev/zero | tr '\0' '\253' > "$ncap"
   head -c $((CAP + 1)) /dev/zero | tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
-  [ "$c" = 204 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 204)"
+  [ "$c" = 201 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 201)"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$nover" "$A/v1/media/over")
-  [ "$c" = 204 ] && ok "PUT the one-over blob on A ($c)" || bad "PUT one-over blob: HTTP $c (want 204)"
+  [ "$c" = 201 ] && ok "PUT the one-over blob on A ($c)" || bad "PUT one-over blob: HTTP $c (want 201)"
   rm -f "$ncap" "$nover"
   RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
@@ -1210,7 +1259,7 @@ else
     start_two $mode || exit 2
     PUBJS='function invoke(i){ var a = JSON.parse(i); publish("'"$T"'", a.n, a.d); return "ok"; }'
     c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/$T")
-    [ "$c" = 204 ] && ok "[$lbl] create $T on A" || bad "[$lbl] create $T: HTTP $c"
+    [ "$c" = 201 ] && ok "[$lbl] create $T on A" || bad "[$lbl] create $T: HTTP $c"
     c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$PUBJS" \
       "$A/v1/modules?verb=$V:pub&kind=action&lang=text/javascript&exec=public&$WALL")
     [ "$c" = 201 ] && ok "[$lbl] deploy $V:pub" || bad "[$lbl] deploy $V:pub: HTTP $c"
@@ -1367,9 +1416,9 @@ rput() { # rput <node> <subject> <path> -> status
 start_two RESTACT_QUOTA_OBJECTS=3 || exit 2
 RU0="oc$RTAG"
 for n in 1 2; do
-  c=$(rput "$A" "$RU0" "$RTAG/a$n"); [ "$c" = 204 ] && ok "R: node A creates object $n (HTTP $c)" || bad "R: node A creation $n: HTTP $c"
+  c=$(rput "$A" "$RU0" "$RTAG/a$n"); [ "$c" = 201 ] && ok "R: node A creates object $n (HTTP $c)" || bad "R: node A creation $n: HTTP $c"
 done
-c=$(rput "$B" "$RU0" "$RTAG/b3"); [ "$c" = 204 ] && ok "R: node B creates the third object (HTTP $c)" || bad "R: node B creation: HTTP $c"
+c=$(rput "$B" "$RU0" "$RTAG/b3"); [ "$c" = 201 ] && ok "R: node B creates the third object (HTTP $c)" || bad "R: node B creation: HTTP $c"
 for node in "$A" "$B"; do
   r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$RU0")" -H "$RJ" -d '{"k":"v"}' "$node/v1/$RTAG/over" | tr -d '\r')
   case "$r" in HTTP/*" 429"*) ok "R: the fourth creation on $node is 429";; *) bad "R: the fourth creation on $node: $(printf '%s' "$r" | head -1)";; esac
@@ -1380,7 +1429,7 @@ c=$(code_of -H "Authorization: Bearer $(mint "$RU0")" "$A/v1/$RTAG/over"); [ "$c
 c=$(rput "$B" "$RU0" "$RTAG/a1"); [ "$c" = 204 ] && ok "R: an update at the cap is allowed (HTTP $c)" || bad "R: update at the cap: HTTP $c"
 c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$RU0")" "$B/v1/$RTAG/a1")
 [ "$c" = 204 ] && ok "R: a delete on node B (HTTP $c)" || bad "R: delete on B: HTTP $c"
-c=$(rput "$A" "$RU0" "$RTAG/again"); [ "$c" = 204 ] && ok "R: the freed slot is usable from node A (HTTP $c)" || bad "R: creation after the delete: HTTP $c"
+c=$(rput "$A" "$RU0" "$RTAG/again"); [ "$c" = 201 ] && ok "R: the freed slot is usable from node A (HTTP $c)" || bad "R: creation after the delete: HTTP $c"
 
 # The race: a fresh owner at cap - 1, one creation sent to each node at once. Repeated, because a
 # lucky ordering would pass once.
@@ -1395,10 +1444,129 @@ for r in 1 2 3 4 5 6; do
   pb=$!
   wait "$pa" "$pb"
   ca=$(cat "$fa"); cb=$(cat "$fb"); rm -f "$fa" "$fb"
-  if { [ "$ca" = 204 ] && [ "$cb" = 429 ]; } || { [ "$ca" = 429 ] && [ "$cb" = 204 ]; }; then RACE_OK=$((RACE_OK+1)); else RACE_BAD=$((RACE_BAD+1)); echo "    race $r: A=$ca B=$cb"; fi
+  if { [ "$ca" = 201 ] && [ "$cb" = 429 ]; } || { [ "$ca" = 429 ] && [ "$cb" = 201 ]; }; then RACE_OK=$((RACE_OK+1)); else RACE_BAD=$((RACE_BAD+1)); echo "    race $r: A=$ca B=$cb"; fi
 done
 [ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
   || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+stop_hosts
+
+# ============================================================================
+# Phase S (restactd#863): U+0000 parity. PostgreSQL's text/jsonb cannot hold U+0000, so the host refuses
+# it on every write surface, before any side effect, as 400 invalid-input (422 through a verb). Before the
+# fix: a data-plane value or a %00 path was a 5xx, a verb's `set` answered 200 and the write was silently
+# dropped, and an async operation whose error held U+0000 never settled.
+say "Phase S: U+0000 is refused on every write surface (restactd#863)"
+# Steps 4 and 5 deploy JS verbs; the rest need no runner and always run.
+HAVE_JS=1
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  HAVE_JS=
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase S steps 4-5 skipped (scripts/build-js-runner.sh)"; fi
+fi
+{
+  for mode in "" "RESTACT_ISOLATION=process"; do
+    lbl="${mode:-in-process}"
+    s_pass=$(( ${s_pass:-0} + 1 )); ST="nulpg$$x$(date +%s)p$s_pass"
+    truncate_all
+    start_two $mode || exit 2
+    AH=(-H "Authorization: Bearer $ALICE"); SJ='Content-Type: application/json'
+    # 1. a NUL value is a 400 (it was a store error), and the object stays absent
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"k":"a\u0000b"}' "$A/v1/$ST/v")
+    [ "$c" = 400 ] && ok "[$lbl] S: a PUT with a U+0000 value is 400" || bad "[$lbl] S: NUL value PUT: HTTP $c (want 400)"
+    c=$(code_of "${AH[@]}" "$A/v1/$ST/v"); [ "$c" = 404 ] && ok "[$lbl] S: ... and the object stays absent" || bad "[$lbl] S: refused PUT left an object (HTTP $c)"
+    # a NUL member name
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a\u0000b":"1"}' "$A/v1/$ST/n")
+    [ "$c" = 400 ] && ok "[$lbl] S: a PUT with a U+0000 member name is 400" || bad "[$lbl] S: NUL name PUT: HTTP $c (want 400)"
+    # 2. a %00 path is a 400 on PUT and GET, on both nodes, not a 5xx
+    for node in "$A" "$B"; do
+      c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"k":"v"}' "$node/v1/$ST/a%00b")
+      [ "$c" = 400 ] && ok "[$lbl] S: PUT /v1/<obj>/a%00b is 400 on $node" || bad "[$lbl] S: %00 PUT on $node: HTTP $c (want 400)"
+      c=$(code_of "${AH[@]}" "$node/v1/$ST/a%00b")
+      [ "$c" = 400 ] && ok "[$lbl] S: GET /v1/<obj>/a%00b is 400 on $node" || bad "[$lbl] S: %00 GET on $node: HTTP $c (want 400)"
+    done
+    # 3. a deploy with a NUL description is a 400
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "ok"}' \
+      "$A/v1/modules?verb=$ST/dd:v&kind=action&lang=text/javascript&exec=public&description=a%00b&$WALL")
+    [ "$c" = 400 ] && ok "[$lbl] S: a deploy with description=a%00b is 400" || bad "[$lbl] S: NUL description deploy: HTTP $c (want 400)"
+    if [ -n "$HAVE_JS" ]; then
+    # 4. the silent drop: a verb's set of a NUL value is 422 invalid-input and stores nothing
+    SETJS='function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }'
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$SETJS" \
+      "$A/v1/modules?verb=$ST/%7Bid%7D:setter&kind=action&lang=text/javascript&exec=public&object=allow&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] S: deploy the setter verb" || bad "[$lbl] S: deploy setter: HTTP $c"
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"x":"1"}' "$A/v1/$ST/o1")
+    [ "$c" = 201 ] && ok "[$lbl] S: create the bound object" || bad "[$lbl] S: create bound object: HTTP $c"
+    r=$(curl -gs -m 10 -w '\n%{http_code}' -X POST "${AH[@]}" -d '{"k":"kz","v":"a\u0000b"}' "$A/v1/$ST/o1:setter")
+    case "$r" in *$'\n'422) ok "[$lbl] S: a verb's set of a U+0000 value is 422 (it was 200, the write silently dropped)";; *) bad "[$lbl] S: NUL set via a verb: $(printf '%s' "$r" | tail -1) (want 422)";; esac
+    case "$r" in *invalid-input*) ok "[$lbl] S: ... naming invalid-input";; *) bad "[$lbl] S: ... without invalid-input: $r";; esac
+    got=$(curl -gs -m 10 "${AH[@]}" "$A/v1/$ST/o1")
+    case "$got" in *'"kz"'*) bad "[$lbl] S: the refused verb write is stored: $got";; *) ok "[$lbl] S: ... and nothing named kz is stored";; esac
+    # 5. an async operation whose error holds U+0000 settles (it stayed running forever). The JS runner
+    #    carries the thrown message into the operation's detail, so this is the live PostgreSQL proof for
+    #    C7 (op_settle writes operations.error jsonb).
+    BOOMJS='function invoke(i){ throw new Error(JSON.parse(i).m); }'
+    c=$(code_of -X POST "${AH[@]}" -H 'Content-Type: text/javascript' --data-binary "$BOOMJS" \
+      "$A/v1/modules?verb=$ST/%7Bid%7D:boom&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] S: deploy the throwing verb" || bad "[$lbl] S: deploy boom: HTTP $c"
+    loc=$(curl -gs -m 10 -D - -o /dev/null -X POST "${AH[@]}" -H 'Prefer: respond-async' -d '{"m":"a\u0000b"}' "$A/v1/$ST/o1:boom" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+    if [ -z "$loc" ]; then bad "[$lbl] S: no operation Location from the async start"; else
+      done_=""; for _ in $(seq 1 40); do op=$(curl -gs -m 10 "${AH[@]}" "$A$loc"); case "$op" in *'"done":true'*) done_=1; break;; esac; sleep 0.25; done
+      [ -n "$done_" ] && ok "[$lbl] S: an async operation whose error held U+0000 settles" || bad "[$lbl] S: the operation never settled (got: ${op:0:300})"
+      case "$op" in *'\u0000'*) bad "[$lbl] S: the recorded error still holds U+0000: ${op:0:300}";; *) ok "[$lbl] S: ... and the recorded error holds no U+0000";; esac
+    fi
+    fi
+    # 6. controls: other control characters, the text backslash-u0000, and a binary body with a 0x00 byte
+    c=$(code_of -X PUT "${AH[@]}" -H "$SJ" -d '{"a":"x\u0001y","t":"\\u0000"}' "$A/v1/$ST/ctl")
+    [ "$c" = 201 ] && ok "[$lbl] S: control: U+0001 and the text backslash-u0000 are stored" || bad "[$lbl] S: control PUT: HTTP $c (want 201)"
+    got=$(curl -gs -m 10 "${AH[@]}" "$B/v1/$ST/ctl")
+    case "$got" in *'"t":"\\u0000"'*) ok "[$lbl] S: ... and read back from node B";; *) bad "[$lbl] S: control read-back: $got";; esac
+    c=$(printf 'a\0b' | curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT "${AH[@]}" -H 'Content-Type: application/octet-stream' --data-binary @- "$A/v1/$ST/bin")
+    [ "$c" = 201 ] && ok "[$lbl] S: control: a binary body with a 0x00 byte is stored" || bad "[$lbl] S: binary control PUT: HTTP $c (want 201)"
+    n=$(curl -s -m 10 "${AH[@]}" "$B/v1/$ST/bin" | wc -c | tr -d ' ')
+    [ "$n" = 3 ] && ok "[$lbl] S: ... and node B reads 3 bytes back" || bad "[$lbl] S: binary read-back is $n bytes (want 3)"
+    stop_hosts
+  done
+}
+
+# ============================================================================
+# Phase P: restact#999 -- a binary value whose blob row is damaged answers 500, never 404. The row's
+# bytes are replaced (they no longer hash to the key: an integrity fault) and then the row is deleted
+# (a dangling `$blob` reference). Both are 500 on the HTTP GET and, with the JS runner built, on a
+# script verb's get-bytes-at.
+say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
+truncate_all
+start_two || exit 2
+printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
+p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+[ "$c" = 201 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 201)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+[ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
+p999_js=
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+    "$A/v1/modules?verb=tools:p999&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && { p999_js=1; ok "P: deploy tools:p999 ($c)"; } || bad "P: deploy tools:p999: HTTP $c (want 201)"
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the get-bytes-at legs of phase P"; fi
+p999_read() { # <tag> <want>
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
+  [ "$c" = "$2" ] && ok "P: $1: GET ($c)" || bad "P: $1: GET HTTP $c (want $2)"
+  if [ -n "$p999_js" ]; then
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/p999' "$A/v1/tools:p999")
+    [ "$c" = "$2" ] && ok "P: $1: script get-bytes-at ($c)" || bad "P: $1: script get-bytes-at HTTP $c (want $2)"
+  fi
+}
+n=$(pg_sql "UPDATE blobs SET bytes = 'x'::bytea WHERE sha256 = '$p999_sha'")
+case "$n" in "UPDATE 1") ok "P: the blob row's bytes replaced" ;; *) bad "P: could not damage the blob row: $n" ;; esac
+p999_read "corrupt row (bytes do not hash to the key)" 500
+n=$(pg_sql "DELETE FROM blobs WHERE sha256 = '$p999_sha'")
+case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not delete the blob row: $n" ;; esac
+p999_read "deleted row (dangling ref)" 500
+c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
+[ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
+rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================

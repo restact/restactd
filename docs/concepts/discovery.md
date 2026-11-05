@@ -6,7 +6,7 @@ A client asks the server what it supports instead of assuming. The answer is a J
 curl localhost:8080/.well-known/restact
 ```
 
-The response has two top-level members: `service`, the server's configuration, and `verbs`, every deployed verb with its route and descriptor.
+The response has two top-level members: `service`, the server's configuration, and `verbs`, the deployed verbs visible to the caller (those it may read, run or own) with their route and descriptor.
 
 ```json
 {

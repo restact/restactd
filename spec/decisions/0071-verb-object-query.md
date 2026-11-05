@@ -194,10 +194,9 @@ value, per 10 000 rows scanned. The cursor also accepted any position a caller m
 draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
 `pageToken`).
 
-Ruling (Chris, 2026-10-18): seal both with authenticated encryption under a key the host generates
-at first boot and keeps in the shared store; refuse a token the server did not issue with
-`invalid-input`; keep `query-cursor` as declared, so the only `wit/` change is its doc comment; no
-draft change.
+Ruling: seal both with authenticated encryption under a key the host generates at first boot and
+keeps in the shared store; refuse a token the server did not issue with `invalid-input`; keep
+`query-cursor` as declared, so the only `wit/` change is its doc comment; no draft change.
 
 ### Decisions
 

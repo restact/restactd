@@ -125,7 +125,7 @@ esac
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
+if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
@@ -369,8 +369,8 @@ else
   else
     bad "sha mismatch: stdout is not empty, the binary may have run: $(cat "$BS_DIR/c2.out")"
   fi
-  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err"; then
-    ok "sha mismatch: stderr reports the mismatch"
+  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err" && grep -q 'not retried as a source build' "$BS_DIR/c2.err"; then
+    ok "sha mismatch: stderr reports the mismatch, and that it is not retried as a source build"
   else
     bad "sha mismatch: stderr does not report it: $(tail -n 3 "$BS_DIR/c2.err" | tr '\n' '|')"
   fi
