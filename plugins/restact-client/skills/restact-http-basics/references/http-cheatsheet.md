@@ -74,6 +74,8 @@ Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
 
+An unrecognised query parameter is `400 invalid-input` (named in `detail`); nothing is deployed.
+
 Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 
 | Property | GET | PUT | DELETE |

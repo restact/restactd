@@ -6,6 +6,8 @@ Content-Type: application/wasm | text/javascript | text/x-python
 <component bytes / script source>                → 201 Created
 ```
 
+An unrecognised parameter is refused `400 invalid-input` and nothing is deployed; names are case-sensitive. `PUT :verb/code` takes no parameters.
+
 | Param | Values | Effect |
 |---|---|---|
 | `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`; default at most 1024 bytes after decoding (`RESTACT_MAX_ROUTE_BYTES`; also applies to `PUT :verb/code` and `PUT :verb/policy`), else `400 invalid-input`) | where the verb binds: entity pattern / collection / unbound |
@@ -44,7 +46,7 @@ not accept deployment this way, and do not retry.
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (an unrecognised query parameter, named in `detail`; unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` or `verb` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |

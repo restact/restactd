@@ -64,6 +64,21 @@ pub(crate) struct UploadParams {
     // host's own non-lossy decode.
 }
 
+/// Every query parameter `POST /v1/modules` understands: `UploadParams`' fields plus the three
+/// read from the raw query. Any other name is refused, so a typo or a parameter this server
+/// lacks (a newer protocol's) cannot be silently ignored.
+pub(crate) const DEPLOY_PARAMS: &[&str] = &[
+    "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb",
+    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema",
+];
+
+/// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
+/// matched case-sensitively. The name is echoed only to a caller that has already authenticated.
+pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
+    let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
+    problem(StatusCode::BAD_REQUEST, "invalid-input", format!("unknown deploy parameter `{name}`"), verb)
+}
+
 /// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
 /// configuration knob — the schema itself carries no `maxLength` (another
 /// server may accept longer text and still validate), so this is purely this
@@ -135,21 +150,16 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
 /// for every OTHER param would need a second field on `UploadParams`, so
 /// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
-/// The KEY, `name`, is matched LITERALLY against each `pair`'s text
-/// before the `=` — never percent-decoded itself. A percent-encoded key
-/// spelling (e.g. `%64escription=…`, `d` percent-encoded) does not match, so
-/// it is silently treated as an unrelated, ignored query param — exactly as
-/// `Query<UploadParams>`'s own `serde_urlencoded` path already treats every
-/// OTHER param name (no host code anywhere in this file percent-decodes a
-/// query KEY, only values).
+/// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
+/// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
     let Some(raw_query) = raw_query else {
         return Ok(None);
     };
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
-        let key = parts.next().unwrap_or("");
-        if key != name {
+        let key = parts.next().unwrap_or("").replace('+', " ");
+        if percent_encoding::percent_decode_str(&key).decode_utf8_lossy() != name {
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
@@ -733,6 +743,21 @@ async fn upload_module_inner(
             "authentication required to deploy on this server".into(),
             &p.verb,
         );
+    }
+    // Keys are decoded as the typed extractor decodes them, so `%6Bind` is `kind`.
+    let keys: Vec<String> = raw_query
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
+        })
+        .collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if keys.iter().any(|k| !DEPLOY_PARAMS.contains(k)) {
+        return unknown_param_problem(&keys, DEPLOY_PARAMS, &p.verb);
     }
     // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
     // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
@@ -2827,5 +2852,27 @@ mod skipped_prepare_tests {
     #[test]
     fn a_skipped_preparation_that_passes_the_gate_is_a_retryable_conflict() {
         assert!(matches!(skipped_prepare_error(), DeployError::Conflict(_)));
+    }
+}
+
+#[cfg(test)]
+mod deploy_params_tests {
+    /// A field added to `UploadParams` must also join `DEPLOY_PARAMS`, or it would be refused.
+    #[test]
+    fn deploy_params_cover_every_upload_params_field() {
+        let src = include_str!("management.rs");
+        let start = src.find("pub(crate) struct UploadParams {").expect("struct");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("end")];
+        let fields: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("    "))
+            .filter(|l| !l.starts_with(' ') && !l.starts_with("//"))
+            .filter_map(|l| l.split_once(':').map(|(n, _)| n.trim()))
+            .collect();
+        assert!(fields.len() >= 15, "parsed the struct: {fields:?}");
+        for f in fields {
+            assert!(super::DEPLOY_PARAMS.contains(&f), "`{f}` is missing from DEPLOY_PARAMS");
+        }
     }
 }

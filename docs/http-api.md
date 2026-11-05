@@ -297,15 +297,19 @@ Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
 ```
 
+A query parameter outside this list is refused `400 invalid-input`, naming it in `detail`, and nothing is
+deployed. Names are case-sensitive (`Kind` is unknown) and are matched after percent-decoding. A
+caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
+query parameters, so any there is refused the same way.
+
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
 1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.) Absent or empty
 → none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
 `/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
-preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
-of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
-ignored as an unrelated query parameter; only the *value* is percent-decoded.
+preserve the currently-registered one. The KEY is percent-decoded before it is
+matched, so `%64escription=…` is `description`.
 
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
 input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most

@@ -4921,6 +4921,12 @@ async fn handle_v1_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
+            // `PUT :verb/code` takes no query parameter, so any is unknown.
+            if prop == "code" && method == Method::PUT {
+                if let Some(name) = params.keys().min() {
+                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
+                }
+            }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
