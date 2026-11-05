@@ -2601,7 +2601,9 @@ impl Store for MemStore {
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
         // ADR-0048 records the asymmetry). Blobs are hex-encoded: the dump is a
-        // diagnostic artifact, not a hot path.
+        // diagnostic artifact, not a hot path. It is not reference-closed: each map is read under its own
+        // lock, so a write or a reclaim between them can leave a row naming a blob the dump lacks. It has
+        // no restore, so nothing depends on it being closed (#722 §7.1).
         fs::create_dir_all(dest)?;
         let blobs: BTreeMap<String, String> = self
             .blobs
@@ -3256,6 +3258,12 @@ impl FsStore {
                 metas.entry(h.clone()).or_default().code = true;
             }
         }
+        // A checkpoint cannot be running at boot, so a hold left by a crash is stale.
+        match fs::remove_file(self.reclaim_hold_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         match fs::remove_dir_all(&self.blob_refs_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3358,6 +3366,11 @@ impl FsStore {
         if !meta.reclaimable() {
             return Ok(());
         }
+        // A live checkpoint is copying `state/`, which may still name this blob: keep the bytes and the
+        // meta (refs 0, no pins) for the pass that runs when the hold ends (#722 §7.1).
+        if self.reclaim_hold_path().exists() {
+            return self.write_meta(sha256, meta);
+        }
         #[cfg(test)]
         self.blob_gc_hooks.fire_after_reclaim_decision();
         let path = self.blob_path(sha256);
@@ -3371,6 +3384,37 @@ impl FsStore {
             Err(e) => return Err(e),
         }
         self.restore_meta(sha256, None)
+    }
+
+    /// The reclaim hold a live checkpoint keeps while it copies. It sits beside the index lock, outside
+    /// the store artifacts, so a snapshot never carries it.
+    fn reclaim_hold_path(&self) -> PathBuf {
+        self.index_lock_path.with_file_name("blob-reclaim.hold")
+    }
+
+    /// Start a reclaim hold for a live checkpoint; the guard ends it, also when the copy fails.
+    fn begin_reclaim_hold(&self) -> io::Result<ReclaimHold<'_>> {
+        let _guard = self.index_lock()?;
+        fs::write(self.reclaim_hold_path(), b"")?;
+        Ok(ReclaimHold { store: self })
+    }
+
+    /// Reclaim every blob whose reclaim a hold deferred. Caller holds the index lock.
+    fn reclaim_deferred_locked(&self) -> io::Result<Reclaimed> {
+        let mut freed = Reclaimed::default();
+        let entries = match fs::read_dir(&self.blob_refs_dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(freed),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(sha) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+            if let Some(meta) = self.read_meta(sha)? {
+                self.reclaim_locked(sha, &meta, &mut freed)?;
+            }
+        }
+        Ok(freed)
     }
 
     /// Rule C: every blob a row gains must have its bytes. Caller holds the index lock.
@@ -4310,6 +4354,8 @@ impl Store for FsStore {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
+        // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
+        let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
         copy_store_root_with(self.root_dir(), dest, |p| {
@@ -4325,6 +4371,29 @@ impl Store for FsStore {
                 }
             }
         })
+    }
+}
+
+/// A live checkpoint's reclaim hold (#722 §7.1). Dropping it removes the hold file and reclaims what the
+/// hold deferred, so a failed copy clears it too.
+struct ReclaimHold<'a> {
+    store: &'a FsStore,
+}
+
+impl Drop for ReclaimHold<'_> {
+    fn drop(&mut self) {
+        let end = || -> io::Result<Reclaimed> {
+            let _guard = self.store.index_lock()?;
+            match fs::remove_file(self.store.reclaim_hold_path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.store.reclaim_deferred_locked()
+        };
+        if let Err(e) = end() {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot end the blob reclaim hold: {e}");
+        }
     }
 }
 
