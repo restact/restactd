@@ -16,6 +16,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
+                    cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
                     egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
@@ -23,6 +24,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     lib = component "lib" "REST:ACT reference host." "Rust module" "Component"
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
+                    principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                 }
@@ -290,6 +292,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
         r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses" "" "Minor"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
+        r_principal_inflight_app_state = restactd.host.principal_inflight -> restactd.host.app_state "uses" "" "Minor"
+        r_principal_inflight_auth = restactd.host.principal_inflight -> restactd.host.auth "uses" "" "Minor"
+        r_principal_inflight_sync = restactd.host.principal_inflight -> restactd.host.sync "uses" "" "Minor"
         r_process_exec_auth = restactd.host.process_exec -> restactd.host.auth "uses" "" "Minor"
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
@@ -463,6 +468,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface" {
             include restactd.host.app_state
+            include restactd.host.cron
             include restactd.host.data_plane
             include restactd.host.egress
             include restactd.host.http_util
@@ -471,6 +477,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.principal_inflight
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.store

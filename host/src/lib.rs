@@ -54,6 +54,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -90,8 +93,15 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+/// restact#1026: per-principal in-flight wasm cap.
+mod principal_inflight;
+#[cfg(test)]
+mod principal_inflight_http_tests;
 #[cfg(test)]
 mod install_layout_tests;
+/// restact#976: WASI sleeps and polls end at the verb's wall limit.
+#[cfg(test)]
+mod wasi_wall_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
@@ -123,6 +133,8 @@ mod request;
 // either way.
 #[allow(dead_code)]
 mod secrets;
+#[cfg(test)]
+mod test_support;
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
 // `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
 // default build's dependency graph and binary are unchanged. Same `dead_code`
@@ -212,11 +224,19 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+mod put_create_tests;
+#[cfg(test)]
+mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+mod nul_937_tests;
 /// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
 /// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
 #[cfg(test)]
@@ -233,6 +253,10 @@ mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+mod core_rules_1092_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -245,6 +269,11 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;
@@ -1979,6 +2008,8 @@ async fn serve(
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -2051,6 +2082,7 @@ async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        principal_inflight: Arc::new(principal_inflight),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -3641,7 +3673,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }
@@ -4320,20 +4356,26 @@ fn sse_subscribe(
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
-    let gap_frame = (missed > 0).then(|| {
+    // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
+    // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
+    let held_boundary = crate::events::has_incarnation_boundary(&replay);
+    let start = crate::events::current_incarnation_start(&replay);
+    let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
-        // the read decision for every other event on this topic, and gating each
-        // retained event would multiply store reads by the ring size.
+        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
+        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
+        // made the read decision for every other event on this topic, and gating each retained event would
+        // multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
                 replay
                     .into_iter()
+                    .skip(start)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )
@@ -4786,7 +4828,20 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
+            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
+            let slot = if matches!(method, Method::PUT | Method::DELETE) {
+                match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                    Ok(s) => s,
+                    Err(r) => {
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                        return r;
+                    }
+                }
+            } else {
+                None
+            };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
+                let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
                     data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
@@ -4909,6 +4964,14 @@ async fn handle_v1_inner(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
             );
+            let slot = if validates {
+                match state.principal_inflight.try_acquire(&state, &principal, &route) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -4918,6 +4981,7 @@ async fn handle_v1_inner(
                 None
             };
             let run = move || {
+                let _slot = slot;
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
@@ -5091,32 +5155,31 @@ mod cors_tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
-    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    // The `RESTACT_CORS_ALLOW_ORIGIN` value is a local here, so the process environment is
+    // never touched and no other test can race it.
     #[test]
     fn cors_layer_env_gated() {
-        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
-        // single test (set → assert → unset) to avoid cross-test env races. This
-        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
-        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+        // restact#1030: the value is a local, never the process environment, so a spawned
+        // host or a parallel test cannot see it.
+        let mut val: Option<String>;
         let no_trusted = || auth::TrustedHeaders::default();
         let cors_secret = b"cors-test-secret".to_vec();
 
         // 1. Unset → no layer.
-        std::env::remove_var(VAR);
-        assert!(cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
+        val = None;
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
-        std::env::set_var(VAR, "  ");
+        val = Some("  ".to_string());
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5155,8 +5218,8 @@ mod cors_tests {
         );
 
         // 4. `*` → wildcard allow-origin.
-        std::env::set_var(VAR, "*");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("`*` → CORS on");
+        val = Some("*".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5190,8 +5253,8 @@ mod cors_tests {
         // sub-token-SHAPED-but-wrongly-signed bearer, and a mutating method
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        val = Some("http://localhost:8090".to_string());
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -5376,7 +5439,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);
@@ -5421,8 +5484,6 @@ mod cors_tests {
             Some("null")
         );
 
-        // Clean up so other tests see the var unset.
-        std::env::remove_var(VAR);
     }
 }
 

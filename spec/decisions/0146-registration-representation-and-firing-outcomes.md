@@ -31,8 +31,8 @@ rendered only when `last_fired > createdAt`. A firing in the creation second wou
 (default 10 s) makes that reachable only with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=0`.
 
 **D2. What each outcome means.** `error`: the target ran and failed, or the firing task itself failed
-(`internal`). `skipped`: the server refused the firing for quota (`quota`) or delegation (`delegation-bound`): the
-host raised the refusal, so a target that itself returns `quota` is an `error`. A firing that is dropped because
+(`internal`). `skipped`: the server refused the firing before the target ran, for quota (`quota`) or delegation
+(`delegation-bound`). A quota the target meets while running is an `error`. A firing that is dropped because
 the pool is full, or whose registration was deleted while it waited, is not an outcome and records nothing.
 
 **D3. A fixed vocabulary, no text.** `lastError.code` is decided after the error mapping, by one function. A code
@@ -60,8 +60,8 @@ and an `ok` over a stored `ok` is the only one skipped. The residual is that a l
 land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that reason.
 
 **D7. Feature token `registration-outcomes`.** A host that records nothing is indistinguishable from one that has not
-recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. It is
-advertised only alongside `schedules` or `verb-subscriptions`.
+recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. A host
+advertises it, only alongside `schedules` or `verb-subscriptions`.
 
 **D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
 `POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:

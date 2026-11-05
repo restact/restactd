@@ -799,7 +799,7 @@ run_verb_admin_round() {
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/v1/library/book/1")
-  [ "$RC" = "204" ] || bad "seed object library/book/1 failed (RC=$RC)"
+  [ "$RC" = "201" ] || bad "seed object library/book/1 failed (RC=$RC)"
   call get_policy '{"path":"library/book/1"}'
   if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy" | jq -cS '.')" ]; then
     ok "get_policy returns the host's ?meta=policy body"

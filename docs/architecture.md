@@ -105,8 +105,8 @@ only reach capabilities its WIT world *imports*.
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
   data viewed as the object's representation.
-- **Resource limits (the triad).** Epoch interruption (wall-clock → `408`), fuel (deterministic
-  CPU → `429`), and a `ResourceLimiter` (memory → `507`). These are normative regardless of which
+- **Resource limits (the triad).** Epoch interruption (wall-clock → `408`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
+  CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
   executor backend runs the verb.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).

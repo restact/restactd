@@ -745,13 +745,33 @@ async fn a_target_that_returns_quota_itself_is_an_error_that_counts() {
     assert_error(&v, "quota", 1);
 }
 
-/// The classification is by code, wherever the refusal was raised. (A guest cannot forge
+/// `skipped` is a refusal before the target ran: the parent-side quota gate (`pre_run`) or a
+/// host-honoured `delegation-bound`. A quota met while running, in-process or flattened to a
+/// `Remote` by an isolation worker, is an error on both backends. (A guest cannot forge
 /// `delegation-bound`; the host mints it, so this drives the classifier with the host's shapes.)
+/// The in-process root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
 #[test]
-fn the_classifier_skips_quota_and_delegation_bound_by_code_and_errors_the_rest() {
+fn the_in_process_root_quota_gate_marks_its_refusal_pre_run() {
+    let fx = Fx::over(Arc::new(MemStore::new()), Some(0));
+    fx.wasm_target("outc/gate:act", true);
+    let err = crate::executors::Executor::invoke(
+        &*fx.exec,
+        "outc/gate:act",
+        Some(VerbKind::Action),
+        &crate::Principal::anonymous(),
+        Vec::new(),
+    )
+    .expect_err("a zero calls cap refuses before anything runs");
+    assert!(matches!(err, crate::wasm_exec::InvokeError::Quota(h) if h.pre_run), "got {err:?}");
+}
+
+#[test]
+fn the_classifier_skips_only_pre_run_quota_and_delegation_bound() {
     use crate::wasm_exec::InvokeError as E;
-    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None };
-    assert_eq!(super::outcome_of_error(E::Quota(hit())), ("skipped", "quota"));
+    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
+    let gate = crate::quota::QuotaHit { pre_run: true, ..hit() };
+    assert_eq!(super::outcome_of_error(E::Quota(gate)), ("skipped", "quota"));
+    assert_eq!(super::outcome_of_error(E::Quota(hit())), ("error", "quota"), "a quota met while running counts");
     assert_eq!(super::outcome_of_error(E::Guest { code: "quota".into(), message: "m".into() }), ("error", "quota"));
     assert_eq!(super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into() }), ("error", "quota"));
     assert_eq!(super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }), ("skipped", "delegation-bound"));

@@ -47,6 +47,7 @@ fn audit_outcome(e: &InvokeError) -> &'static str {
     match e {
         InvokeError::Forbidden(_) => "denied",
         InvokeError::NotFound => "not-found",
+        InvokeError::Unavailable(m) if m.starts_with(crate::wasm_exec::EVENT_LOG_REFUSAL) => "event-log-error",
         InvokeError::Unavailable(_) => "backend-error",
         _ => "error",
     }
@@ -217,7 +218,7 @@ impl WasmtimeExecutor {
     /// authorization gates (RFC 9110 13.2.1: a caller who may not write gets `403`,
     /// never a `412` that would reveal whether the object exists), so the check and
     /// the write it guards are one atomic compare-and-swap (ADR-0061): two racing
-    /// conditional PUTs resolve to one `NO_CONTENT` and one `PreconditionFailed`
+    /// conditional PUTs resolve to one success and one `PreconditionFailed`
     /// (412), and `If-None-Match: *` is a create-only write.
     pub fn object_put(
         &self,
@@ -503,10 +504,11 @@ impl WasmtimeExecutor {
             ));
         }
         let pre_delete_attrs =
-            self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()))?;
-        // The lock is released BEFORE firing the onDelete hook (a hook that writes via
-        // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
-        // auto-publish + fire under registrant authority (ADR-0035/0039), best-effort.
+            self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
+        // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
+        // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
+        // the lock; a non-reentrant std mutex). Then fire it under registrant authority
+        // (ADR-0035/0039), best-effort.
         on_object_delete(
             &self.ctx,
             object_path,
@@ -517,18 +519,22 @@ impl WasmtimeExecutor {
     }
 
     /// The locked body of [`object_delete`](Self::object_delete): existence, delete
-    /// authority, (coupled mode) verb authority, preconditions, `pre_step`, the cascade and the store delete all run
+    /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
+    /// (restact#983), `pre_step`, the cascade and the store delete all run
     /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
-    /// caller fires `onDelete` AFTER the lock is released (the mutex is not
-    /// reentrant). `pre_step` runs once the delete is authorized and its preconditions hold,
-    /// before anything is removed; the secrets mount uses it to purge the backend inside the same
-    /// critical section as the reference removal.
+    /// caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
+    /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
+    /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
+    /// recorded, before anything is removed; the secrets mount uses it to purge the backend inside the
+    /// same critical section as the reference removal.
     fn object_delete_locked(
         &self,
         object_path: &str,
         principal: &Principal,
         cascade: bool,
         pre: Option<&crate::Preconditions>,
+        pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
     ) -> std::result::Result<Arc<crate::store::Attrs>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
@@ -594,7 +600,8 @@ impl WasmtimeExecutor {
             // Snapshot NOW: the delete gate above just confirmed this delete
             // proceeds, and `attrs` is exactly the object's state the instant before
             // it is removed — the same instant a `GET` would have read.
-            pre_delete_attrs = Some(Arc::new(attrs.clone()));
+            let boundary_attrs = Arc::new(attrs.clone());
+            pre_delete_attrs = Some(boundary_attrs.clone());
             if cascade {
                 // The definitions come from the STORE (not this node's registry), so one
                 // another node deployed is removed, and its authority checked, before this
@@ -638,6 +645,10 @@ impl WasmtimeExecutor {
                 if let Some(pre) = pending_pre.take() {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
+                pre_check(&attrs)?;
+                // restact#983: the onDelete boundary is recorded before anything is removed, and after
+                // every refusal a client can cause.
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs.clone())?;
                 pre_step(&attrs)?;
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
@@ -681,6 +692,10 @@ impl WasmtimeExecutor {
             }
             if !cascade {
                 // (the cascade branch above already ran it, after its own gates)
+                pre_check(&attrs)?;
+                // restact#983: the onDelete boundary is recorded before anything is removed, and after
+                // every refusal a client can cause.
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs)?;
                 pre_step(&attrs)?;
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
@@ -1019,6 +1034,8 @@ filled: delete and recreate the slot as the anchor owner"
             if *pre != crate::Preconditions::default() {
                 check_mount_preconditions(object_path, pre, true)?;
             }
+            Ok(())
+        }, &mut |_attrs| {
             backend.delete(object_path).map_err(|e| {
                 InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
             })
@@ -3964,6 +3981,12 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
         e.to_string(),
     ));
+    store_fault_answer(op, e)
+}
+
+/// The caller-facing half of [`store_fault`]: the fixed `503` message, with no log record. A commit
+/// that logs its own record (restact#947) uses this.
+pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     let what = if op == "read" { "read" } else { "written" };
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
@@ -7053,6 +7076,126 @@ mod tests {
             !exec.object_readable_from_snapshot("ws/note", snapshot, &carol()),
             "carol was NEVER readable (own policy beats the anchor) — the pre-delete gate must not leak to her"
         );
+    }
+
+    /// An event transport that records, for each publish, whether the object at `topic` still existed in the
+    /// store at that instant, and can be told to fail (seq 0, the PostgreSQL transport's failure signal).
+    struct BoundaryProbe {
+        store: Arc<MemStore>,
+        seen: std::sync::Mutex<Vec<(String, bool)>>,
+        fail_ondelete: bool,
+    }
+    impl crate::events::EventTransport for BoundaryProbe {
+        fn publish(&self, topic: &str, name: &str, _data: &str) -> u64 {
+            let existed = !crate::store::Store::get_attrs(&*self.store, topic).expect("probe read").is_empty();
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((name.to_string(), existed));
+            if self.fail_ondelete && name == "onDelete" {
+                return 0;
+            }
+            seen.len() as u64
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+
+    fn probed_exec(fail_ondelete: bool) -> (WasmtimeExecutor, Arc<MemStore>, Arc<BoundaryProbe>) {
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let probe = Arc::new(BoundaryProbe { store: mem.clone(), seen: Default::default(), fail_ondelete });
+        exec.event_bus().set_transport(probe.clone());
+        (exec, mem, probe)
+    }
+
+    /// restact#983 round 2: the `onDelete` boundary is on the bus BEFORE the store delete (so before the path can be
+    /// re-created). Seam: a transport that observes the store at the instant `onDelete` is published; it must still
+    /// hold the object, and `onDelete` must be published exactly once.
+    #[test]
+    fn object_delete_publishes_the_ondelete_boundary_before_the_store_delete() {
+        let (exec, _mem, probe) = probed_exec(false);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
+        exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+        let seen = probe.seen.lock().unwrap().clone();
+        let deletes: Vec<_> = seen.iter().filter(|(n, _)| n == "onDelete").collect();
+        assert_eq!(deletes.len(), 1, "exactly one onDelete per delete: {seen:?}");
+        assert!(
+            deletes[0].1,
+            "the onDelete was published AFTER the object left the store; a re-create could slip in before the boundary: {seen:?}"
+        );
+    }
+
+    /// restact#983 round 2: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
+    /// refused as a store fault and the object is untouched. (Not asserted: that no `onDelete` hook fired; the
+    /// refusal returns before `on_object_delete`, and a deterministic hook probe needs a deployed guest.)
+    #[test]
+    fn object_delete_is_refused_and_nothing_is_deleted_when_the_boundary_cannot_be_published() {
+        let (exec, mem, _probe) = probed_exec(true);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
+        let r = exec.object_delete("rooms/r1", &alice(), false, None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a boundary that cannot be recorded refuses the delete: {r:?}");
+        assert!(
+            !crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty(),
+            "the object must still exist after a refused delete"
+        );
+    }
+
+    /// restact#983 round 3: a coupled-mode (cascade) delete whose boundary cannot be recorded removes nothing, so the
+    /// verb anchored at the object survives with it.
+    #[test]
+    fn cascade_delete_keeps_the_anchored_verb_when_the_boundary_cannot_be_published() {
+        let (exec, mem, _probe) = probed_exec(true);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.object_put("rooms/r1", &alice(), attrs, None).expect("put");
+        let rec: crate::store::DeploymentRecord = serde_json::from_value(serde_json::json!({
+            "route": "rooms/r1:v", "kind": "action", "sha256": "0".repeat(64),
+            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1, "owner": "alice"
+        }))
+        .expect("record");
+        crate::store::Store::put_deployment(&*mem, &rec).expect("anchor a verb at the object");
+        let r = exec.object_delete("rooms/r1", &alice(), true, None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert!(
+            !crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty(),
+            "the object survives the refused cascade"
+        );
+        assert!(
+            crate::store::Store::deployment(&*mem, "rooms/r1:v").expect("read").is_some(),
+            "the anchored verb survives the refused cascade"
+        );
+    }
+
+    /// restact#983 round 3: a secrets-mount delete whose boundary cannot be recorded purges nothing: the backend still
+    /// holds the value, the reference stays, and the refusal is audited as an event-log fault, not a backend one.
+    #[test]
+    fn secret_mount_delete_keeps_the_value_when_the_boundary_cannot_be_published() {
+        let (exec, backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
+            .expect("create");
+        exec.event_bus().set_transport(Arc::new(FailingTransport));
+        let r = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false);
+        let Err(e) = r else { panic!("the delete must be refused") };
+        assert!(matches!(e, InvokeError::Unavailable(_)), "{e:?}");
+        assert_eq!(audit_outcome(&e), "event-log-error");
+        assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the backend still holds the value");
+        assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "the reference stays");
+    }
+
+    /// A transport that records nothing (seq 0 for every publish).
+    struct FailingTransport;
+    impl crate::events::EventTransport for FailingTransport {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
     }
 
     /// The inherited case (no own `$policy` at all): the pre-delete snapshot

@@ -23,7 +23,7 @@ same set.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open); set but empty, non-Unicode or shorter than 32 bytes refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
-| `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that sets it and strips client copies.** |
+| `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that removes the client's copies of every trusted header (identity, roles, groups, scopes) and sets its own; appending is not enough.** |
 | `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. Need `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |
 | `RESTACT_RESERVED_SUBJECT_PREFIXES` | *(unset)* | Comma-separated subject prefixes (e.g. `agent:`) that OIDC and the trusted header may never produce (`401`); HS256 bearers may use them. End each with its separator. A bad entry refuses boot. |
 | `RESTACT_EXTERNAL_SUBJECT_ALLOW` | *(unset)* | `colon` and/or `whitespace`: relax the default refusal of `:` and whitespace in OIDC / trusted-header subjects (set `colon` for workload issuers such as GitHub Actions, Kubernetes, SPIFFE). Control and format characters are always refused; reserved prefixes still apply. Unknown token refuses boot. |
@@ -58,11 +58,13 @@ tokens `401`).
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. Counted per `$owner`, cluster-wide on PG. An over-cap creation → `429` `quota`, no `Retry-After`; updates, deletes and reowns are never refused. With no auth every caller is anonymous and shares one count. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
-| `RESTACT_MAX_ROUTE_BYTES` | `1024` | Max verb route length (decoded bytes) on deploy and `PUT :code`/`:policy`; `400` over it. Bad value = fatal boot. |
+| `RESTACT_MAX_ROUTE_BYTES` | `1024` | Max verb route length (decoded bytes) on deploy and `PUT :code`/`:policy`, and max length of each `calls` entry on deploy; `400` over either. Bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
+| `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` | `64` | Per-principal share of that cap (a quarter, min 1); over it `429` `quota`. `0`/`off` disables. |
+| `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` | `128` | Same for all anonymous callers together, only when auth is configured. `0`/`off` disables. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
-| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to; overflow → `400`. Also sizes the memory pool's per-slot reservation (virtual, not resident); an unreservable ceiling falls back to on-demand allocation with a warning. |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to (`mem_mb` bounds the total across a verb's linear memories); overflow → `400`. Also sizes the memory pool's per-slot reservation (virtual, not resident); an unreservable ceiling falls back to on-demand allocation with a warning. |
 | `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real per-frame CPU bound. |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; over → `413`. |
 
@@ -171,7 +173,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 ## Production checklist
 
 - [ ] `RESTACT_JWT_SECRET` (or OIDC / trusted-header) set — auth on.
-- [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy strips client copies. Prefer OIDC.
+- [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy removes client copies of every trusted header (identity, roles, groups, scopes). Prefer OIDC.
 - [ ] A filtering proxy that inspects request bodies reads them as restactd does: a data-plane write body carries a media type (`415` otherwise), JSON escapes are decoded, repeated member names get `400` (see `docs/operate/production.md`, "Running behind a filtering proxy").
 - [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.

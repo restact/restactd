@@ -20,7 +20,7 @@ resources (ADR-0045), async operations were the one standing-work kind that wasn
 Add **`GET /operations`**: the caller's own async operations, **owner-scoped** by the same rule as
 `GET /operations/{id}` (another tenant's operations are invisible — never 403, no existence
 oracle), rendered with the same `operation_json` shape as the item route, **oldest-first**
-(insertion order in-process; on PostgreSQL `ORDER BY created_at, id`, bounded by retention pruning, [ADR-0050](0050-postgres-active-active-backend.md)), wrapped as `{"operations":[…]}` — mirroring the
+(insertion order in-process; on PostgreSQL `ORDER BY created_at, id`, each owner bounded at create time to `MAX_OPERATIONS` in flight with its settled operations past the newest `MAX_OPERATIONS` evicted, so at most twice the bound, [ADR-0050](0050-postgres-active-active-backend.md)), wrapped as `{"operations":[…]}` — mirroring the
 `{"schedules":[…]}`/`{"subscriptions":[…]}` listing shape of ADR-0045.
 
 Auth matches the item route: a malformed bearer token is 401; an anonymous caller is a valid

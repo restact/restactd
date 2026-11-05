@@ -19,7 +19,8 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 - `postgres-test.sh` starts its throwaway PostgreSQL on host port `RESTACT_PG_TEST_PORT` (default 5433) when `RESTACT_DATABASE_URL` is unset.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
-  `spike-smoke.sh`'s delegation host `RESTACT_SPIKE_DELEG_PORT` (8087), `egress-test.sh` (OS-chosen),
+  `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
+  `egress-test.sh` (OS-chosen),
   `checkpoint-test.sh` (8085), `reset-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9*`/`m10` suites keep their dedicated ports.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.

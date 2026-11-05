@@ -59,9 +59,9 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # The native verb is advertised in the discovery document like any verb.
   body "[$label] discovery advertises sys:objects" '"route":"sys:objects"' -X GET "$B/.well-known/restact"
   # Seed two objects via the data plane (anonymous-open: no auth configured). A
-  # successful bare-object PUT returns 204 No Content.
-  code "[$label] PUT rooms/1" 204 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
-  code "[$label] PUT rooms/2" 204 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
+  # bare-object PUT that creates returns 201 Created.
+  code "[$label] PUT rooms/1" 201 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
+  code "[$label] PUT rooms/2" 201 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
   # The native verb dispatches over GET and returns the stored object paths — proving
   # native dispatch + the native `query` capability (ACL-filtered as the caller).
   code "[$label] GET sys:objects" 200 -X GET "$B/v1/sys:objects"
@@ -144,7 +144,7 @@ run_auth_scoping() {
   start_host RESTACT_JWT_SECRET="$SECRET" || return
   local ALICE BOB; ALICE="$(mint alice)"; BOB="$(mint bob)"
   # alice (authenticated) creates a read-restricted object (only `sub:alice` may read).
-  code "[auth] alice PUTs a read-restricted object" 204 \
+  code "[auth] alice PUTs a read-restricted object" 201 \
        -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
        -d '{"$policy":{"read":["sub:alice"]},"name":"secret"}' "$B/v1/items/alice"
   # alice's query (run as alice) sees her object; bob's + anonymous's do NOT — the

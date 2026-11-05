@@ -73,9 +73,13 @@ impl Fx {
     /// A state with a zero subscription min-gap (the tests drive several events at one
     /// subscription) and no auth configured (a host topic is then readable by any registrant).
     fn new() -> Self {
+        Self::with_regs(RegState::new(Arc::new(MemStore::new()), true, 1, 1000, 1000, 0))
+    }
+
+    fn with_regs(regs: RegState) -> Self {
         let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
         let st = crate::http_tests::mk_state(exec.clone(), None, Default::default());
-        let regs = Arc::new(RegState::new(Arc::new(MemStore::new()), true, 1, 1000, 1000, 0));
+        let regs = Arc::new(regs);
         let st = crate::http_tests::with_regs(st, regs);
         Self { probe: Arc::new(Probe::default()), exec, st, n: 0 }
     }
@@ -283,6 +287,32 @@ async fn at_most_four_firings_run_at_once_across_owners() {
     assert_eq!(max, 4, "only {max} ran at once: firings are not concurrent across owners");
 }
 
+/// A small wasm budget lowers the firing slots to half of it, never below one, so firings
+/// cannot hold every permit; an unbounded budget keeps the default.
+#[test]
+fn firing_slots_take_at_most_half_the_wasm_budget() {
+    use crate::registrations::firing_slots;
+    for (permits, slots) in [(0, 4), (256, 4), (8, 4), (7, 3), (6, 3), (3, 1), (2, 1), (1, 1)] {
+        assert_eq!(firing_slots(permits), slots, "RESTACT_MAX_WASM_INFLIGHT={permits}");
+    }
+}
+
+/// The pool honours a lowered slot count: with two slots, eight due owners run two at a time.
+#[tokio::test]
+async fn a_pool_with_two_slots_runs_two_firings_at_once() {
+    let mut fx = Fx::with_regs(RegState::new(Arc::new(MemStore::new()), true, 1, 1000, 1000, 0).with_firing_slots(2));
+    for i in 0..8 {
+        let who = format!("owner{i}");
+        let t = fx.target(&who, 300, false);
+        fx.schedule(&who, &t);
+    }
+    let sweep = fx.sweep();
+    let probe = fx.probe.clone();
+    wait_until("all eight firings ran", 30, || probe.total() == 8).await;
+    sweep.await.unwrap();
+    assert_eq!(fx.probe.max_inflight.load(Ordering::SeqCst), 2, "the pool ran other than two firings at once");
+}
+
 /// An owner's queue holds 64 pending firings; the 65th and later are dropped, the earlier ones
 /// kept. Seventy events reach one subscription whose first delivery is held; the rest queue.
 /// (One delivery is in flight and 64 queued, or 64 in all if the pool counts the running one.)
@@ -350,7 +380,8 @@ async fn a_firing_queued_for_a_deleted_registration_does_not_run() {
     let st2 = st.clone();
     let vid = victim.clone();
     wait_until("the victim's delivery was claimed and queued behind the held firing", 3, move || st2.regs.sub_last_fired.lock().unwrap().contains_key(&vid)).await;
-    assert_eq!(fx.probe.inflight.load(Ordering::SeqCst), 1, "the blocker is not the one holding alice's slot");
+    let held = fx.probe.clone();
+    wait_until("the blocker holds alice's slot", 3, move || held.inflight.load(Ordering::SeqCst) == 1).await;
     // DELETE as the handler does it: store row and live entry.
     st.regs.live.write().unwrap().remove(&victim);
     st.regs.store.delete_registration(&victim).expect("delete");

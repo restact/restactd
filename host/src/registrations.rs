@@ -100,6 +100,13 @@ impl RegState {
             env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
             env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
         )
+        .with_firing_slots(firing_slots(env_u64("RESTACT_MAX_WASM_INFLIGHT", 256)))
+    }
+
+    /// Replace the (empty) firing pool with one of `slots` slots.
+    pub(crate) fn with_firing_slots(mut self, slots: usize) -> Self {
+        self.pool = FiringPool::new(slots);
+        self
     }
 
     pub(crate) fn new(
@@ -126,7 +133,7 @@ impl RegState {
             max_schedules,
             max_subscriptions,
             sub_min_gap_ms,
-            pool: FiringPool::new(),
+            pool: FiringPool::new(FIRING_SLOTS),
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
         }
@@ -933,15 +940,15 @@ enum Ran {
     Done(Result<Vec<u8>, crate::wasm_exec::InvokeError>),
 }
 
-/// Classify a failed invocation by who refused it: `skipped` is the HOST refusing the firing for
-/// quota (the `Quota` variant, raised by the host) or delegation (`delegation-bound`, which the
-/// executor honours from a guest only when the host really refused, wasm_exec's
-/// `gate_guest_delegation_bound`). A guest or worker that merely RETURNS `quota` is an ordinary
-/// error with that (registered) code, so a verb cannot keep its failures out of the count.
+/// `skipped` is the server refusing the firing BEFORE the target ran: the parent-side quota gate
+/// (`QuotaHit::pre_run`, identical in-process and under isolation) or a `delegation-bound` the
+/// executor honours only when the host really refused (`gate_guest_delegation_bound`, applied in
+/// the worker too). A quota met while running (object caps) and a `quota` the target returns are
+/// errors with that registered code, so a verb cannot keep its failures out of the count.
 fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'static str) {
     use crate::wasm_exec::InvokeError as E;
     let host_refusal = match &err {
-        E::Quota(_) => Some("quota"),
+        E::Quota(hit) if hit.pre_run => Some("quota"),
         E::Guest { code, .. } | E::Remote { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
         _ => None,
     };
@@ -1011,8 +1018,18 @@ impl Fired {
 
 /// Firings in flight host-wide. Small on purpose: each one holds a wasm permit and a blocking
 /// thread for up to the verb wall limit, and the pool exists to stop one owner's slow targets
-/// delaying the rest, not to raise throughput.
+/// delaying the rest, not to raise throughput. [`firing_slots`] lowers it on a small wasm budget.
 const FIRING_SLOTS: usize = 4;
+
+/// Firing slots for a host-wide wasm budget of `wasm_permits` (`RESTACT_MAX_WASM_INFLIGHT`, `0`
+/// = unbounded): at most half the budget, and at least one, so firings never hold every permit
+/// and direct invocations always have room.
+fn firing_slots(wasm_permits: u64) -> usize {
+    if wasm_permits == 0 {
+        return FIRING_SLOTS;
+    }
+    FIRING_SLOTS.min(usize::try_from(wasm_permits / 2).unwrap_or(usize::MAX)).max(1)
+}
 /// Pending firings one owner may have waiting behind its running one. A firing that finds the
 /// queue full is skipped before it is claimed.
 const OWNER_QUEUE_CAP: usize = 64;
@@ -1030,10 +1047,10 @@ type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
 /// [`TOTAL_QUEUE_CAP`] in all; room is reserved BEFORE the claim, so a full queue skips a firing
 /// without spending its claim. A schedule with a firing queued or in flight is not claimed again
 /// (it stays due, and fires once when the earlier firing ends), which keeps the "at most one
-/// catch-up, never a burst" rule. Queued firings are never refused by the per-principal
-/// invocation cap (a refusal there would be a silently skipped firing); they wait instead.
+/// catch-up, never a burst" rule.
 struct FiringPool {
     inner: Mutex<PoolInner>,
+    slots: usize,
 }
 
 struct QueuedFiring {
@@ -1113,8 +1130,8 @@ impl PoolInner {
 }
 
 impl FiringPool {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(PoolInner::default()) })
+    fn new(slots: usize) -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(PoolInner::default()), slots })
     }
 
     /// Reserve room for one firing of `owner` (and of schedule `sched`, if it is one).
@@ -1150,7 +1167,7 @@ impl FiringPool {
         loop {
             let (owner, firing) = {
                 let mut g = self.inner.lock_safe();
-                if g.running.len() >= FIRING_SLOTS {
+                if g.running.len() >= self.slots {
                     return;
                 }
                 let Some(owner) = g.ready.pop_front() else { return };

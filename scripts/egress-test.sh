@@ -230,7 +230,7 @@ for ISO in "" "process"; do
   has "$LABEL: ... and names the rule" "$body" "connector-birth-ungoverned"
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/plain/thing" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}')
-  chk "$LABEL: the same create OUTSIDE the prefix is ordinary" "$code" "204"
+  chk "$LABEL: the same create OUTSIDE the prefix is ordinary" "$code" "201"
 
   # ---- the fixture: a governed connector + a bound, mount-resident secret ---
   curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/secrets/key" -H "$JA" \
@@ -247,7 +247,7 @@ JSON
 )
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/api" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d "$conn")
-  chk "$LABEL: a born-governed connector is created" "$code" "204"
+  chk "$LABEL: a born-governed connector is created" "$code" "201"
 
   # ---- (4) the credentialed round trip -------------------------------------
   : > "$ORIGIN_LOG"

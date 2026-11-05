@@ -102,7 +102,7 @@ impl Visit for FieldVisitor {
 /// so a first hit always combines every live dispatcher. They answer `sometimes` to every
 /// callsite (never `never`), `false` to `enabled`, and an `OFF` max-level hint, so they
 /// record nothing and do not raise the static level.
-fn keep_callsite_registry_in_many_mode() {
+pub(crate) fn keep_callsite_registry_in_many_mode() {
     use tracing::subscriber::Interest;
     struct Keep;
     impl tracing::Subscriber for Keep {

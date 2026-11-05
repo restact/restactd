@@ -88,6 +88,20 @@ pub(super) enum BindValue {
     Int(i64),
 }
 
+/// A PostgreSQL text parameter cannot hold U+0000 (ADR-0140: nothing stored does), so a read
+/// parameter carrying one matches nothing, as on Mem and Fs, rather than failing the bind.
+pub(super) fn has_nul(s: &str) -> bool {
+    s.contains('\0')
+}
+
+/// True when a NUL in the prefix, predicate or cursor means no stored object can match.
+/// An order-by key with a NUL is not here: it orders as an absent key (see `build_query`).
+pub(super) fn query_matches_nothing(q: &Query) -> bool {
+    has_nul(&q.prefix)
+        || q.predicate.as_ref().is_some_and(|(k, v)| has_nul(k) || has_nul(v))
+        || q.cursor.as_ref().is_some_and(|c| has_nul(&c.path) || has_nul(&c.order_value))
+}
+
 /// The SQL and binds of one [`Query`], in placeholder order (`binds[i]` is `$(i+1)`).
 #[derive(Debug)]
 pub(super) struct BuiltQuery {
@@ -136,13 +150,22 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
     }
     // ADR-0136 D4: the sort key is (type rank, within-rank value, path); `K` is the order-by
     // property name, bound once. Rank 1 is strings and absent, 2 numbers, 3 booleans, 4/5 containers.
-    let ord_k = q.order_by.as_ref().map(|col| ph(&mut binds, BindValue::Text(col.clone())));
+    // An order key holding U+0000 names a property no object has (ADR-0140): it is never bound
+    // and reads as an absent property, which is how Mem and Fs order it.
+    let ord_k: Option<(String, String)> = q.order_by.as_ref().map(|col| {
+        if has_nul(col) {
+            ("NULL::jsonb".to_string(), "NULL::text".to_string())
+        } else {
+            let k = ph(&mut binds, BindValue::Text(col.clone()));
+            (format!("(attrs->{k})"), format!("(attrs->>{k})"))
+        }
+    });
     let (rank, txt, num, bol) = match &ord_k {
-        Some(k) => (
-            format!("(CASE jsonb_typeof(attrs->{k}) WHEN 'number' THEN 2 WHEN 'boolean' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'string' THEN attrs->>{k} ELSE '' END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'number' THEN (attrs->>{k})::numeric END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'boolean' THEN (attrs->>{k})::boolean END)"),
+        Some((kj, kt)) => (
+            format!("(CASE jsonb_typeof({kj}) WHEN 'number' THEN 2 WHEN 'boolean' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'string' THEN {kt} ELSE '' END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'number' THEN ({kt})::numeric END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'boolean' THEN ({kt})::boolean END)"),
         ),
         None => (String::new(), String::new(), String::new(), String::new()),
     };
@@ -376,6 +399,9 @@ impl Store for PgStore {
     }
 
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        if has_nul(sha256) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let key = sha256.to_string();
         self.backend.block(async move {
@@ -436,6 +462,9 @@ impl Store for PgStore {
     }
 
     fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        if has_nul(prefix) {
+            return Ok(Vec::new());
+        }
         let want = crate::registry::split_segments(prefix).join("/");
         if want.is_empty() {
             return Ok(Vec::new());
@@ -486,6 +515,9 @@ impl Store for PgStore {
     }
 
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        if has_nul(route) {
+            return Ok(None);
+        }
         // Indexed point lookup on the PK (review P-H1): the per-route cross-node reload
         // fetches one row instead of scanning + deserializing the whole table per node.
         let pool = self.backend.pool();
@@ -534,6 +566,9 @@ impl Store for PgStore {
     }
 
     fn get_attrs(&self, object_path: &str) -> io::Result<crate::store::Attrs> {
+        if has_nul(object_path) {
+            return Ok(BTreeMap::new());
+        }
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
@@ -605,6 +640,9 @@ impl Store for PgStore {
         self.object_cap
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        if has_nul(owner) {
+            return Ok(0);
+        }
         let pool = self.backend.pool();
         let owner = owner.to_string();
         self.backend.block(async move {
@@ -698,6 +736,9 @@ impl Store for PgStore {
     /// in-memory `finish_query`. (For an empty `order_by` the order value IS the path, so the
     /// keyset reduces to `object_path ~</~>~ $cursor`.)
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        if query_matches_nothing(q) {
+            return Ok((Vec::new(), None));
+        }
         let pool = self.backend.pool();
         let q = q.clone();
         self.backend.block(async move {
@@ -903,6 +944,9 @@ impl Store for PgStore {
     }
 
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        if has_nul(id) {
+            return Ok(Some(false));
+        }
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
@@ -1081,6 +1125,9 @@ impl Store for PgStore {
     }
 
     fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        if has_nul(code_hash) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let code_hash = code_hash.to_string();
         self.backend.block(async move {
@@ -1149,6 +1196,9 @@ impl Store for PgStore {
     }
 
     fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        if has_nul(id) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
@@ -1236,6 +1286,9 @@ impl Store for PgStore {
     }
 
     fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(subject) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let subject = subject.to_string();
         self.backend.block(async move {
@@ -1252,6 +1305,9 @@ impl Store for PgStore {
     }
 
     fn grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(actor_sub) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let actor_sub = actor_sub.to_string();
         self.backend.block(async move {
@@ -1268,6 +1324,9 @@ impl Store for PgStore {
     }
 
     fn exchanged_grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(actor_sub) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let actor_sub = actor_sub.to_string();
         self.backend.block(async move {
