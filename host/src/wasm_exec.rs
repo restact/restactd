@@ -2126,16 +2126,16 @@ impl HostState {
             Some(heap) => match read(heap / 4) {
                 Ok(v) => Ok(v),
                 Err(BlobReadError::Fault(e)) => Err(e),
-                Err(BlobReadError::OverCap) => Ok(Some((
-                    format!(
-                        "{}memory-limit\u{1}binary value is over the {}-byte read limit for script verbs \
+                Err(BlobReadError::OverCap) => {
+                    let detail = format!(
+                        "binary value is over the {}-byte read limit for script verbs \
                          (a quarter of the {} MiB script heap); read it from a compiled verb",
-                        frame::HOST_ERROR_TAG,
                         heap / 4,
                         heap / (1024 * 1024)
-                    ),
-                    Vec::new(),
-                ))),
+                    );
+                    self.delegation_refusal.lock_safe().record("memory-limit", &detail);
+                    Ok(Some((format!("{}memory-limit\u{1}{detail}", frame::HOST_ERROR_TAG), Vec::new())))
+                }
             },
             None => match read(usize::MAX) {
                 Ok(v) => Ok(v),
@@ -3276,7 +3276,7 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Binary read of the bound object `this` (ADR-0053). Gated on the `object`
-        // grant; the object-level read policy is applied in `object_get_blob`.
+        // grant; the object-level read policy is applied in `object_get_blob_checked`.
         if !self.effective.data {
             return Ok(None);
         }
@@ -3286,7 +3286,7 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes_at(&mut self, path: String) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
-        // up front. (`object_get_blob` re-checks addressability, so this is defensive.)
+        // up front. (`object_get_blob_checked` re-checks addressability, so this is defensive.)
         if !self.effective.data || !is_addressable_object_path(&path) {
             return Ok(None);
         }
@@ -3683,38 +3683,81 @@ impl HostState {
 /// restact#266: see `HostState::delegation_refusal`.
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
-/// What the host itself refused in one request tree, so a verb that propagates a refusal can be
-/// told from one that forges the code. First refusal of each kind wins.
+/// The most details kept per code, so a loop that is refused again and again stays bounded.
+const MAX_DETAILS_PER_CODE: usize = 8;
+
+/// The codes the host itself minted anywhere in one request tree, each with the details it gave,
+/// so a verb that propagates a refusal can be told from one that forges the code. Every error the
+/// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
 #[derive(Default)]
 struct TreeRefusals {
-    /// The `delegation-bound` detail.
-    delegation: Option<String>,
-    /// The detail of the first stored verb in the tree that did not link.
-    unlinkable: Option<String>,
+    minted: std::collections::HashMap<String, Vec<String>>,
 }
 
-/// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266).
-/// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
-/// proves nothing about who said it. Honoured only when the host really refused in this tree,
-/// and then with the HOST's recorded detail, never the guest's text; otherwise an ordinary
-/// application error (422 `invalid-input`) that does not carry the code.
-fn gate_guest_delegation_bound(
+impl TreeRefusals {
+    fn record(&mut self, code: &str, detail: &str) {
+        let details = self.minted.entry(code.to_string()).or_default();
+        if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
+            details.push(detail.to_string());
+        }
+    }
+
+    /// The host's own words for `code`: the guest's message when it equals one the host gave,
+    /// else the first the host gave. `None` when the host never minted the code in this tree.
+    fn attested_detail(&self, code: &str, message: &str) -> Option<String> {
+        let details = self.minted.get(code)?;
+        Some(details.iter().find(|d| *d == message).or(details.first())?.clone())
+    }
+}
+
+thread_local! {
+    /// The record of the request tree running on this thread. The whole tree runs on one thread,
+    /// so `ie` reaches it without every host import carrying a handle.
+    static CURRENT_TREE: std::cell::RefCell<Option<DelegationRefusal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `refusal` the current tree's record for this thread, restoring the previous one on drop
+/// (a lifecycle hook tree runs inside its parent's).
+struct TreeScope(Option<DelegationRefusal>);
+
+impl TreeScope {
+    fn enter(refusal: &DelegationRefusal) -> Self {
+        TreeScope(CURRENT_TREE.with(|c| c.replace(Some(refusal.clone()))))
+    }
+}
+
+impl Drop for TreeScope {
+    fn drop(&mut self) {
+        CURRENT_TREE.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Note that the host minted `code` for a guest in the current tree.
+fn record_minted(code: &str, detail: &str) {
+    CURRENT_TREE.with(|c| {
+        if let Some(r) = c.borrow().as_ref() {
+            r.lock_safe().record(code, detail);
+        }
+    });
+}
+
+/// Judges a guest-returned error: a host code the verb may not raise survives only if the host
+/// minted it in this tree, else it is `invalid-input` naming it (ADR-0147).
+fn gate_guest_codes(
     result: std::result::Result<Vec<u8>, InvokeError>,
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
-        // `verb-unlinkable` is the host's own code for a stored component that does not link; a
-        // guest that returns it is reporting an application error like any other.
-        Err(InvokeError::Guest { code, message }) if code == "verb-unlinkable" => {
-            Err(match refusal.lock_safe().unlinkable.clone() {
+        Err(InvokeError::Guest { code, message })
+            if crate::http_util::is_host_code(&code) && !crate::http_util::guest_raisable(&code) =>
+        {
+            let attested = refusal.lock_safe().attested_detail(&code, &message);
+            Err(match attested {
                 Some(detail) => InvokeError::Guest { code, message: detail },
-                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
-            })
-        }
-        Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
-            Err(match refusal.lock_safe().delegation.clone() {
-                Some(detail) => InvokeError::Guest { code, message: detail },
-                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
+                None => InvokeError::Guest {
+                    code: "invalid-input".to_string(),
+                    message: format!("the verb raised '{code}', a code only the host may raise: {message}"),
+                },
             })
         }
         other => other,
@@ -3722,6 +3765,7 @@ fn gate_guest_delegation_bound(
 }
 
 fn ie(code: &str, message: String) -> InvocationError {
+    record_minted(code, &message);
     InvocationError {
         code: code.to_string(),
         message,
@@ -3750,7 +3794,8 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // An object or an unaddressable composed target (ADR-0138 D2.4).
         InvokeError::NotFound => ie("not-found", "not found".into()),
         InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
-        InvokeError::Guest { code, message } => ie(&code, message),
+        // A verb's own error is passed on as it came, never recorded as the host's.
+        InvokeError::Guest { code, message } => InvocationError { code, message },
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
@@ -3770,6 +3815,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // error never appears on an in-process sub-invocation, but the match
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
+        InvokeError::BadRequest(m) => ie("invalid-input", m),
         InvokeError::Trap(m) => ie("trap", m),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
@@ -4100,10 +4146,12 @@ fn invoke_core(
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
-    invoke_core_resolved(
+    let result = invoke_core_resolved(
         ctx, route, input, pool, llm_calls, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
     )
-    .map_err(rewrite_not_deployed)
+    .map_err(rewrite_not_deployed);
+    // A composed child is judged at its own boundary, so its caller never reads a forged code.
+    gate_guest_codes(result, delegation_refusal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4219,7 +4267,7 @@ fn invoke_core_resolved(
                     .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so
                 // a guest that propagates this refusal can be told from one that forges it.
-                delegation_refusal.lock_safe().delegation.get_or_insert_with(|| detail.clone());
+                delegation_refusal.lock_safe().record("delegation-bound", &detail);
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
                     detail,
@@ -4318,7 +4366,7 @@ fn invoke_core_resolved(
             // passes it on is told from one that forges the code.
             if let InvokeError::Refused { code, detail } = &e {
                 if code == "verb-unlinkable" {
-                    delegation_refusal.lock_safe().unlinkable.get_or_insert_with(|| detail.clone());
+                    delegation_refusal.lock_safe().record("verb-unlinkable", detail);
                 }
             }
             Err(e)
@@ -4402,6 +4450,15 @@ fn invoke_core_resolved(
                 }
                 (r, store)
             });
+            // The script runners mint these themselves and refuse a script's forgery of them, so
+            // from a script frame they are the host's.
+            if dv.source_sha256.is_some() {
+                if let Err(InvokeError::Guest { code, message }) = &r {
+                    if frame::RUNNER_CODES.contains(&code.as_str()) {
+                        delegation_refusal.lock_safe().record(code, message);
+                    }
+                }
+            }
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
             // net effect on the pool is exactly `-consumed`, so after the whole tree
@@ -4630,6 +4687,10 @@ fn invoke_native(
     let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
+        // A native verb is host code: what it refuses with is the host's word.
+        if let Err(g) = &result {
+            delegation_refusal.lock_safe().record(&g.code, &g.message);
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
@@ -5071,6 +5132,7 @@ fn run_tree(
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
+    let _tree_scope = TreeScope::enter(&delegation_refusal);
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -5090,8 +5152,7 @@ fn run_tree(
         ctx, route, input, &pool, &llm_calls, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
     )
     .map_err(rewrite_not_deployed);
-    // restact#266: the only place a guest-returned `delegation-bound` is judged.
-    let result = gate_guest_delegation_bound(result, &delegation_refusal);
+    let result = gate_guest_codes(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
 }
@@ -5775,7 +5836,7 @@ mod script_blob_read_tests {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
                 other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
             }
-            assert!(exec.object_get_blob("media/evil", &alice).is_none(), "{ct:?}: nothing stored");
+            assert!(exec.object_get_blob_checked("media/evil", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
         }
         // An ordinary parameterised type still stores.
         exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
@@ -5806,7 +5867,7 @@ mod script_blob_read_tests {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
                 other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
             }
-            assert!(exec.object_get_blob("media/bad", &alice).is_none(), "{ct:?}: nothing stored");
+            assert!(exec.object_get_blob_checked("media/bad", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
         }
         // Accepted: a plain type, a parameterised one, a structured suffix, and the empty type
         // (which defaults to application/octet-stream).
@@ -5816,7 +5877,7 @@ mod script_blob_read_tests {
         {
             let p = format!("media/ok{i}");
             exec.object_put_blob(&p, &alice, ct, vec![1], None).unwrap_or_else(|e| panic!("{ct:?} must store: {e:?}"));
-            assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
+            assert!(exec.object_get_blob_checked(&p, &alice).unwrap().is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
     }
@@ -6026,12 +6087,83 @@ mod frame_boundary_tests {
         assert_eq!(code_of(&k), "other\u{1}x");
     }
 
+    fn gate(code: &str, minted: &[(&str, &str)]) -> InvokeError {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        for (c, d) in minted {
+            tree.lock_safe().record(c, d);
+        }
+        gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
+    }
+
+    #[test]
+    fn a_host_code_the_host_never_minted_becomes_invalid_input_naming_it() {
+        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied"] {
+            match gate(c, &[]) {
+                InvokeError::Guest { code, message } => {
+                    assert_eq!(code, "invalid-input");
+                    assert!(message.contains(c), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_code_the_host_minted_in_the_tree_keeps_its_code_and_the_hosts_detail() {
+        match gate("quota", &[("quota", "the host's words")]) {
+            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("quota", "the host's words")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_four_raisable_codes_and_unreserved_codes_are_the_verbs_own() {
+        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed", "script-error"] {
+            match gate(c, &[]) {
+                InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, "m")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_tree_scope_restores_the_outer_tree_on_drop() {
+        let a = Arc::new(Mutex::new(TreeRefusals::default()));
+        let b = Arc::new(Mutex::new(TreeRefusals::default()));
+        let outer = TreeScope::enter(&a);
+        {
+            let _inner = TreeScope::enter(&b);
+            let _ = ie("quota", "in b".into());
+        }
+        let _ = ie("timeout", "back in a".into());
+        drop(outer);
+        let _ = ie("unavailable", "in no tree".into());
+        assert!(a.lock_safe().attested_detail("quota", "").is_none());
+        assert_eq!(a.lock_safe().attested_detail("timeout", "").as_deref(), Some("back in a"));
+        assert!(a.lock_safe().attested_detail("unavailable", "").is_none());
+        assert_eq!(b.lock_safe().attested_detail("quota", "").as_deref(), Some("in b"));
+        assert!(b.lock_safe().attested_detail("timeout", "").is_none());
+    }
+
+    #[test]
+    fn ie_records_what_the_host_hands_a_guest_in_the_current_tree() {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        {
+            let _scope = TreeScope::enter(&tree);
+            let _ = ie("precondition-failed", "stale".into());
+        }
+        let _ = ie("quota", "outside any tree".into());
+        let t = tree.lock_safe();
+        assert_eq!(t.attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
+        assert!(t.attested_detail("quota", "x").is_none());
+    }
+
     #[test]
     fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
         for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
             let e = guest_error(c.to_string(), "m".into());
-            let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
+            let out = gate_guest_codes(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
         }
     }
