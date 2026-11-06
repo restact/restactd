@@ -86,6 +86,17 @@ pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option
 /// with an optional native default `(route, owner)` registered first.
 fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    shared_coordinator_state_on(store, coord, native, ObjectBinding::Implicit)
+}
+
+/// [`shared_coordinator_state`] over a caller-chosen coordinator (and object-binding mode), e.g.
+/// one PostgreSQL node's (restact#204).
+pub(crate) fn shared_coordinator_state_on(
+    store: Arc<dyn Store>,
+    coord: Arc<dyn crate::coordinator::Coordinator>,
+    native: Option<(&str, &str)>,
+    binding: ObjectBinding,
+) -> Arc<AppState> {
     let exec = crate::wasm_exec::WasmtimeExecutor::with_backends(
         store.clone(),
         coord.clone(),
@@ -108,7 +119,7 @@ fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>)
             Arc::new(|_ctx| Ok(Vec::new())),
         );
     }
-    let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::http_tests::mk_state_bound(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.coordinator = coord;

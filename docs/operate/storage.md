@@ -64,7 +64,7 @@ Tuning variables, with defaults:
 | Variable | Default | Meaning |
 |---|---|---|
 | `RESTACT_PG_POOL_SIZE` | 16 | Query connections per node. |
-| `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold object-write locks; the ceiling on concurrent object writes per node. |
+| `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold write locks; the ceiling on concurrent object writes and verb-management writes per node. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a hot-key lock wait. |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | 10000 | How long a writer waits for a pooled connection before failing. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys and settled operations. The event log is bounded on insert instead. |

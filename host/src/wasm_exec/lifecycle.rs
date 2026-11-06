@@ -408,29 +408,35 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
+        if let Err(e) = self.refresh_route(route) {
+            // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
+            let route = crate::egress::escape_field(route);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: registry reload of '{route}' failed to read store: {e}"
+            );
+        }
+    }
+
+    /// [`reload_route`](Self::reload_route) returning the store error (restact#204).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub fn refresh_route(&self, route: &str) -> std::io::Result<()> {
         // Reconciles run one at a time; the floor is taken before the store read, so anything
         // this node writes or removes after it is newer than the read.
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
         // scan `deployments` once per node per deploy.
-        let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
-            Ok(rec) => rec,
-            Err(e) => {
-                // ADR-0100 D10:
-                // `route` is a PEER's `pg_notify` payload -- a deployer's own
-                // route, verbatim (`pg/events.rs`'s listener), so it carries
-                // the same forgery risk F-1 proved for the durable record.
-                let route = crate::egress::escape_field(route);
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: registry reload of '{route}' failed to read store: {e}"
-                );
-                return;
-            }
-        };
+        let rec = self.store.deployment(&crate::registry::canonical_route(route))?;
         match rec {
             Some(rec) => {
-                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut BlobMemo::new()));
+                let mut blobs = BlobMemo::new();
+                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs));
+                // A present record that failed to index because the blob READ failed leaves the
+                // route unregistered, and a write deciding on that would be wrong (restact#204).
+                // A deterministic skip (bad component, blob absent) is not a read error.
+                if let Some(Err(e)) = blobs.0.get(&rec.sha256) {
+                    return Err(std::io::Error::other(format!("blob read failed: {e}")));
+                }
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
@@ -438,6 +444,7 @@ impl WasmtimeExecutor {
                 self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
             }
         }
+        Ok(())
     }
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every stored

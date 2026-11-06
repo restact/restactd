@@ -482,7 +482,8 @@ The item numbers are cited by code and tests; they are stable labels.
    nothing runs with the new owner's authority until the new owner acts (D3, D4). An operator who
    holds the host can already do worse with `/admin/reset` or the store itself.
 7. **Concurrent deploys.** A redeploy by `from` that races the reown is serialized by the per-verb
-   critical section, which is per process like every other management write (ADR-0108 D11). If
+   critical section, which spans nodes on PostgreSQL like every other management write (ADR-0108
+   D11, amended 2026-11-04 for restact#204). If
    `from` wins, the reown sees the new record and moves it. If the reown wins, `from` is no longer
    the owner, and its redeploy of a hook or of an elevated verb is refused.
 8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in

@@ -277,7 +277,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
-    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::with_verb_key`).
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL).
     /// `None` when the route has no stored deployment or its owner is no longer `from`.
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
@@ -314,6 +314,12 @@ pub(crate) trait Executor: Send + Sync {
     // Only the PostgreSQL deployment listener calls this; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     fn reload_route(&self, route: &str);
+
+    /// [`reload_route`](Self::reload_route) that returns the store error, for the multi-node verb
+    /// critical section (restact#204): a failed re-read must refuse the write, not decide on
+    /// stale local state. No default: a silent no-op would fail open.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn refresh_route(&self, route: &str) -> std::io::Result<()>;
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every
     /// stored deployment and drop any in-memory entry the store no longer has. Run by

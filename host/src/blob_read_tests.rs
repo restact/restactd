@@ -362,3 +362,21 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
     }
     assert_eq!(totals[0], totals[1], "blob reads per load must not grow with the script verb count: {totals:?}");
 }
+
+/// restact#204: `refresh_route` (the multi-node verb section's re-read) reports a blob READ error
+/// instead of leaving the route unregistered and answering Ok; `reload_route` stays best-effort.
+#[test]
+fn refresh_route_reports_a_blob_read_error() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap(); // B starts empty and stale
+    let a = WasmtimeExecutor::new(store).unwrap();
+    let info = a.deploy("blob:peer", &component(0), opts("application/wasm")).unwrap();
+    faulty.fail_get_blob(&info.sha256);
+    assert!(b.refresh_route("blob:peer").is_err(), "a failed blob read must not read as a clean refresh");
+    assert!(b.verb_info("blob:peer").is_none());
+    b.reload_route("blob:peer"); // log-and-ignore, never panics
+    faulty.heal();
+    b.refresh_route("blob:peer").unwrap();
+    assert!(b.verb_info("blob:peer").is_some());
+}

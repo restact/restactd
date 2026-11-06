@@ -295,7 +295,8 @@ pub(crate) fn run(
         } else {
             // The same per-verb critical section as `POST /v1/modules` and every verb-management
             // write (ADR-0108 D11).
-            let moved = crate::management::with_verb_key(&rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to));
+            let moved = crate::management::verb_section(env.coordinator, None, &rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to))
+                .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
             match moved {
                 None => continue,
                 Some(Ok(o)) => o,
