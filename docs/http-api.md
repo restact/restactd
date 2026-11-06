@@ -470,7 +470,7 @@ write to a verb, and every `POST /v1/modules` to the same exact path pattern and
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
 facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
 holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
-if that re-read fails the answer is `503` and nothing is written. In-process and filesystem hosts serialize within the
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. In-process and filesystem hosts serialize within the
 process. An `If-Match` or `If-None-Match`
 value that is not visible ASCII is `400`, never ignored.
 Without the token,

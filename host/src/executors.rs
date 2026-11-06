@@ -317,9 +317,10 @@ pub(crate) trait Executor: Send + Sync {
 
     /// [`reload_route`](Self::reload_route) that returns the store error, for the multi-node verb
     /// critical section (restact#204): a failed re-read must refuse the write, not decide on
-    /// stale local state. No default: a silent no-op would fail open.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    fn refresh_route(&self, route: &str) -> std::io::Result<()>;
+    /// stale local state. It also fails when a record IS stored but this node cannot build its
+    /// registry entry from it. `pattern` additionally refreshes the definition an instance path
+    /// resolves to. No default: a silent no-op would fail open.
+    fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()>;
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every
     /// stored deployment and drop any in-memory entry the store no longer has. Run by

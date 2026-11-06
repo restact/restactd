@@ -601,54 +601,74 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// How [`verb_section`] re-reads the route on a multi-node coordinator before its body decides.
+#[derive(Clone, Copy)]
+pub(crate) enum Refresh<'a> {
+    /// The body reads the store itself (`reown`'s `move_verb`), so no registry refresh is needed.
+    Skip,
+    /// Re-read the exact key (a deploy's checks only look at the exact key).
+    Exact(&'a dyn crate::executors::Executor),
+    /// Re-read the exact key and the pattern defining it (a property op may resolve an instance path).
+    WithPattern(&'a dyn crate::executors::Executor),
+}
+
 /// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
-/// [`with_verb_key`]. A multi-node `f` must start with [`refresh_for_decision`] (restact#204).
-/// Mem/Fs: no extra lock, exactly the per-process section.
+/// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
+/// store per `refresh` so `f` decides on the latest commit (restact#204). Any failure to lock or
+/// re-read is `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// Mem/Fs: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
+    refresh: Refresh<'_>,
     anchor: Option<&str>,
     route: &str,
     f: impl FnOnce() -> R,
 ) -> Result<R, InvokeError> {
-    let vkey = coord.spans_nodes().then(|| format!("verb:{}", canonical_verb_key(route)));
+    let multi = coord.spans_nodes();
+    let vkey = multi.then(|| format!("verb:{}", canonical_verb_key(route)));
     let keys: Vec<&str> = anchor.into_iter().chain(vkey.as_deref()).collect();
     if keys.is_empty() {
         return Ok(with_verb_key(route, f));
     }
-    let (mut f, mut out) = (Some(f), None);
-    coord.with_locks(&keys, &mut || {
-        if let Some(f) = f.take() {
-            out = Some(with_verb_key(route, f));
+    let body = move || -> Result<R, InvokeError> {
+        if multi {
+            let (exec, pattern) = match refresh {
+                Refresh::Skip => (None, false),
+                Refresh::Exact(e) => (Some(e), false),
+                Refresh::WithPattern(e) => (Some(e), true),
+            };
+            if let Some(e) = exec {
+                e.refresh_route(route, pattern).map_err(|e| {
+                    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
+                    InvokeError::Unavailable("the verb registry could not be refreshed from the store; retry".to_string())
+                })?;
+            }
         }
-        Ok(())
-    })?;
-    out.ok_or_else(|| InvokeError::Unavailable("the verb section did not run".to_string()))
+        Ok(f())
+    };
+    let (mut body, mut out) = (Some(body), None);
+    coord
+        .with_locks(&keys, &mut || {
+            if let Some(b) = body.take() {
+                out = Some(with_verb_key(route, b));
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the verb section's lock could not be taken: {e:?}");
+            InvokeError::Unavailable("the verb section lock is unavailable; retry".to_string())
+        })?;
+    out.unwrap_or_else(|| Err(InvokeError::Unavailable("the verb section did not run".to_string())))
 }
 
-/// Inside a multi-node [`verb_section`]: re-read `route` (and the pattern defining it) from the
-/// shared store, so the gate, create-only and `If-Match` decide on the latest commit. A read
-/// error is returned (the caller answers 503 and writes nothing). No-op on one node.
-fn refresh_for_decision(
-    coord: &dyn crate::coordinator::Coordinator,
-    exec: &dyn crate::executors::Executor,
-    route: &str,
-) -> Result<(), String> {
-    if !coord.spans_nodes() {
-        return Ok(());
+/// The 503 detail of a failed [`verb_section`].
+fn section_detail(e: InvokeError) -> String {
+    match e {
+        InvokeError::Unavailable(d) => d,
+        other => format!("the verb section failed: {other:?}"),
     }
-    let fail = |e: std::io::Error| {
-        tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
-        "the verb registry could not be refreshed from the store; retry".to_string()
-    };
-    exec.refresh_route(route).map_err(fail)?;
-    if let Some(info) = exec.verb_info(route) {
-        if crate::registry::canonical_route(&info.route) != crate::registry::canonical_route(route) {
-            exec.refresh_route(&info.route).map_err(fail)?;
-        }
-    }
-    Ok(())
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
@@ -1137,9 +1157,6 @@ async fn upload_module_inner(
             Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts))
         };
         let run = || {
-        if let Err(detail) = refresh_for_decision(&*coordinator, &*exec, &verb) {
-            return Err(GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail });
-        }
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -1375,18 +1392,8 @@ async fn upload_module_inner(
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
-        let deployed = verb_section(&*coordinator, anchor.as_deref(), &verb, run)
-            .map_err(|e| {
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_MGMT,
-                    "verb deploy: the verb section's lock could not be taken: {e:?}"
-                );
-                GateOrDeploy::Gate {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    code: "unavailable",
-                    detail: "the verb section lock is unavailable; retry".to_string(),
-                }
-            })?;
+        let deployed = verb_section(&*coordinator, Refresh::Exact(&*exec), anchor.as_deref(), &verb, run)
+            .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
         let (info, created, req_actor) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
         // (a hook that writes the same object takes the lock again).
@@ -1575,26 +1582,10 @@ fn property_op_inner(
     // uploaded bytes and the registration, and must not hold the object lock (or a pooled
     // connection). The locked half uses it only if the registration is unchanged.
     let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
-    let run = || {
-        if let Err(detail) = refresh_for_decision(&*state.coordinator, &*state.exec, route) {
-            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, route);
-        }
-        property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
-    };
-    match verb_section(&*state.coordinator, anchor.as_deref(), route, run) {
+    let run = || property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint);
+    match verb_section(&*state.coordinator, Refresh::WithPattern(&*state.exec), anchor.as_deref(), route, run) {
         Ok(r) => r,
-        Err(e) => {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_MGMT,
-                "verb property write: the verb section's lock could not be taken: {e:?}"
-            );
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the verb section lock is unavailable; retry".to_string(),
-                route,
-            )
-        }
+        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
     }
 }
 

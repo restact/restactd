@@ -240,12 +240,12 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   canonical (path pattern, verb name) of the request's own route (an instance path of a wildcard
   verb is its own key, because that is the key a write lands on), so it exists before any registration does, covers the check and the write for every
   facet, and covers **every** `POST /v1/modules` to the key: the replacement gate, the
-  create-only check and the deploy (`with_verb_key` in `management.rs`). *Amended 2026-11-04
+  create-only check and the deploy (`verb_section` in `management.rs`). *Amended 2026-11-04
   (restact#204, approved by Nathan):* on a coordinator that spans nodes (the PostgreSQL one) the
   section is cluster-wide. It takes a `verb:`-namespaced advisory lock on the same canonical key,
   in the same `with_locks` call as any anchor object lock, and re-reads the route from the store
   before the gate, the precondition and the write, so every node decides on committed state and a
-  failed re-read refuses the write (`503`). Create-only is therefore atomic across nodes, as the
+  failed re-read, or a stored verb this node cannot load, refuses the write (`503`). Create-only is therefore atomic across nodes, as the
   draft requires. The in-process and filesystem backends are unchanged (one process, no extra lock
   or read). The token stays advertised.
 

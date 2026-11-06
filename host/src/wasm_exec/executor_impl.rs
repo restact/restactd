@@ -197,8 +197,8 @@ impl Executor for WasmtimeExecutor {
     fn reload_route(&self, route: &str) {
         WasmtimeExecutor::reload_route(self, route)
     }
-    fn refresh_route(&self, route: &str) -> std::io::Result<()> {
-        WasmtimeExecutor::refresh_route(self, route)
+    fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_route(self, route, pattern)
     }
     fn reload_all(&self) {
         WasmtimeExecutor::reload_all(self)
