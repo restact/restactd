@@ -282,7 +282,7 @@ anything else is refused `invalid-input` at publish (a verb surfaces it as `422`
 one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
 `$publisher` member and leaves the rest of the text as the verb wrote it. The topic is at most 1024 bytes
 (else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
-invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 object-too-large`
+invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 payload-too-large`
 with nothing stored or broadcast. A verb that publishes to a topic
 others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
@@ -426,7 +426,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes and at most 256 declarations, else `400 invalid-input`, never truncated) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -588,7 +588,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
 | `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner itself failed while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |

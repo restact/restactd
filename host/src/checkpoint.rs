@@ -37,6 +37,18 @@ pub(crate) const HOST_CHECKPOINT_TOPIC: &str = "@host/checkpoint";
 /// `RESTACT_CHECKPOINT_KEEP` overrides (0 → keep everything).
 const DEFAULT_KEEP: usize = 8;
 
+/// Route-level off-gate: off -> 404 for every method, so a stray verb never reveals the route.
+pub(crate) async fn off_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.checkpoint_policy.is_none() {
+        return not_configured();
+    }
+    next.run(req).await
+}
+
 fn not_configured() -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", "no such endpoint".into(), ROUTE)
 }
