@@ -141,7 +141,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ))
   p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
-mkblob() { [ -f "$TMP/blob-$1" ] || head -c "$1" /dev/zero | tr '\0' '\253' > "$TMP/blob-$1"; }  # N bytes of 0xAB
+mkblob() { [ -f "$TMP/blob-$1" ] || head -c "$1" /dev/zero | LC_ALL=C tr '\0' '\253' > "$TMP/blob-$1"; }  # N bytes of 0xAB
 
 need_runner() {  # need_runner <wasm> <label> <REQUIRE_VAR>: 0 when the leg should run
   [ -f "$1" ] && return 0
@@ -325,7 +325,7 @@ write_matrix() {  # write_matrix <label> [extra env...]
   # The cap (RESTACT_MAX_BLOB_BYTES=1 MiB here): exactly the cap is stored, one byte over is 413.
   code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048576' "$B/v1/wr/shared:probe"
   curl -gs "${BOB[@]}" "$B/v1/wr/shared" -o "$TMP/wr-cap.bin"
-  [ "$(wc -c < "$TMP/wr-cap.bin")" = 1048576 ] && ok "$P exactly the cap reads back whole" || bad "$P the cap-sized write reads back $(wc -c < "$TMP/wr-cap.bin") bytes"
+  [ "$(wc -c < "$TMP/wr-cap.bin")" -eq 1048576 ] && ok "$P exactly the cap reads back whole" || bad "$P the cap-sized write reads back $(wc -c < "$TMP/wr-cap.bin") bytes"
   code "$P a write one byte over the cap → 413" 413 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048577' "$B/v1/wr/shared:probe"
   cmp -s <(head -c 1048576 "$TMP/wr-cap.bin") "$TMP/wr-cap.bin" && ok "$P ... and the stored value is the cap-sized one" || bad "$P the over-cap write replaced the value"
 
