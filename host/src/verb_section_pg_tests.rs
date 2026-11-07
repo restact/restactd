@@ -124,7 +124,7 @@ async fn pg_vcr_create_only_concurrent() {
         let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
         let mut got = [sa, sb];
         got.sort();
-        assert_eq!(got, [StatusCode::PRECONDITION_FAILED, StatusCode::CREATED], "route {r}: exactly one 201 and one 412 ({ba} / {bb})");
+        assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "route {r}: exactly one 201 and one 412 ({ba} / {bb})");
         let winner = if sa == StatusCode::CREATED { sha_of(&ba) } else { sha_of(&bb) };
         assert_eq!(stored(&a, &r).sha256, winner, "route {r}: the stored code is the winner's");
     }
@@ -205,7 +205,7 @@ async fn pg_vcr_create_only_auto_create_two_keys() {
     let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
     let mut got = [sa, sb];
     got.sort();
-    assert_eq!(got, [StatusCode::PRECONDITION_FAILED, StatusCode::CREATED], "exactly one 201 and one 412 ({ba} / {bb})");
+    assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
     assert!(
         a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
         "the winner's backing object exists"
