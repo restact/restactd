@@ -50,7 +50,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     verb_schema = component "verb_schema" "Verb-schema profile validator and $ref relocation." "Rust module" "Component"
                 }
                 group "Support" {
-                    .claude = component ".claude" "" "Rust module" "Component"
                     admin = component "admin" "The operator clean-reset endpoint." "Rust module" "Component"
                     admin_reown = component "admin_reown" "The operator ownership-recovery endpoint." "Rust module" "Component"
                     ancestry_audit = component "ancestry_audit" "The read-only ancestry audit." "Rust module" "Component"
@@ -563,7 +562,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport1" {
-            include restactd.host..claude
             include restactd.host.admin
             include restactd.host.admin_reown
             include restactd.host.ancestry_audit
@@ -575,6 +573,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
+            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -586,11 +585,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.install_layout
@@ -602,9 +601,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.store
             exclude r_egress_store
-            exclude r_events_store
             exclude r_page_token_store
             autoLayout tb
         }
@@ -612,7 +611,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
