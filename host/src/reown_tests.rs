@@ -331,12 +331,12 @@ fn move_object_owner_moves_the_count_past_the_cap() {
 
 // ---- #1169: the coupled anchor's lock ----
 
-/// A thread holds the anchor `ws/a` lock; `run` (bob -> alice) is driven on this thread. The holder reports
-/// the owner of `ws/a:z` after `hold` (or, with `until_done`, whether `run` returned while it held the lock).
 fn verb_owner(store: &dyn Store) -> String {
     store.deployments_where(&|r| r == "ws/a:z").expect("list").pop().expect("the verb").owner
 }
 
+/// A thread holds the anchor `ws/a` lock; `run` (bob -> alice) is driven on this thread. The holder reports
+/// the owner of `ws/a:z` after `hold` (or, with `until_done`, whether `run` returned while it held the lock).
 fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, String, bool) {
     use std::sync::mpsc::channel;
     // Verb only: an object move takes its own write lock on `ws/a`, which would block the control too.
