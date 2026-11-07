@@ -2047,7 +2047,15 @@ async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (Strin
     let body = json!({"from": "bob", "to": "alice", "path": "ws/a", "subtree": true, "dryRun": false}).to_string();
     let st2 = st.clone();
     let call = tokio::spawn(async move { raw(&st2, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    if binding.is_coupled() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    } else {
+        // Uncoupled: wait (bounded) for the call to finish while the lock is still held, so a loaded runner can't flake it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !call.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     let during = store.deployment("ws/a:z").expect("read").expect("verb").owner;
     let returned = call.is_finished();
     release_tx.send(()).unwrap();
