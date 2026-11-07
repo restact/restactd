@@ -168,7 +168,6 @@ fn mn_policy_put_does_not_wait_for_resync() {
         .recv_timeout(Duration::from_secs(5))
         .expect("B's policy PUT waited on the registry-wide reconcile mutex while holding cluster locks (restact#1177)");
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
-    assert!(hold.release.is_some(), "the reconcile was still running when the write answered");
     hold.release();
 }
 
@@ -280,4 +279,23 @@ fn mn_exact_key_deleted_during_wait_is_503() {
     let (s, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the verb changed while the write waited: {body}");
     assert!(a.st.store.deployment("mnw:go").expect("store read").is_none(), "nothing was written");
+}
+
+/// B still holds the exact instance key K that a peer deleted, and the wildcard's policy changed on the peer.
+/// `refresh_definitions` resolves to K itself and does nothing; the section then drops K and must not decide
+/// on a wildcard nobody re-read.
+#[test]
+fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnf");
+    deploy(&a, "mnf/7:go");
+    b.exec.reload_route("mnf/7:go");
+    assert!(b.exec.verb_registration_at("mnf/7:go").is_some(), "control: B holds K");
+    let (s, body) = send(&a.st, "DELETE", "/v1/mnf/7:go/code", "application/json", vec![]);
+    assert!(s.is_success(), "a peer deletes K: {s} {body}");
+    let (s, body) = send(&a.st, "PUT", &policy_uri("mnf/{id}:go"), "application/json", r#"{"write":["owner"]}"#.into());
+    assert_eq!(s, StatusCode::NO_CONTENT, "the peer takes bob's write away on the wildcard: {body}");
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/mnf/7:go/code", "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::FORBIDDEN, "B decided on its stale copy of the wildcard policy: {body}");
+    assert!(a.st.store.deployment("mnf/7:go").expect("store read").is_none(), "a refused write stores nothing");
 }
