@@ -43,7 +43,7 @@ verb-management writes, `management::verb_section`, restact#204). Snapshot reads
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
 (no reconcile mutex, no floor), and resolves wildcard definitions before the section with
-`Executor::refresh_definitions`; neither has a default, so a custom executor implements both. The
+`Executor::refresh_definitions` (internal traits, not part of the embedding API). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
 method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
 
