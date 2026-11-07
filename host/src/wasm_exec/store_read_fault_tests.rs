@@ -96,6 +96,7 @@ impl ShapeOut for wasmtime::Result<ObjectShape> {
 fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
     HostState {
         wall: WallGuard::default(),
+        tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: 64 * 1024 * 1024,
