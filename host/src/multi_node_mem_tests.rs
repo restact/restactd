@@ -257,7 +257,10 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
 /// A peer deletes the exact key while B's write waits for the cluster lock: B answers 503 and writes nothing.
 #[test]
 fn mn_exact_key_deleted_during_wait_is_503() {
-    let (a, b) = pair();
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
     deploy(&a, "mnw:go");
     b.exec.reload_route("mnw:go");
     let (held_tx, held_rx) = channel::<()>();
@@ -271,8 +274,9 @@ fn mn_exact_key_deleted_during_wait_is_503() {
         });
     });
     held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mnw:go was taken (intercept fired)");
+    let read = fs.signal_on_deployment_read("mnw:go");
     let rx = send_bg(&b.st, "PUT", policy_uri("mnw:go"), "application/json", PUBLIC.into());
-    std::thread::sleep(Duration::from_millis(500));
+    read.recv_timeout(Duration::from_secs(10)).expect("B read the exact key from the store before the row is deleted (intercept did not fire)");
     assert!(rx.try_recv().is_err(), "B's write answered although the cluster lock is held (intercept did not fire)");
     a.st.store.delete_deployment("mnw:go").expect("a peer deletes the row");
     drop(release);
@@ -408,4 +412,55 @@ fn props_declarations_on_one_object_serialize_on_a_single_node() {
     let (sb, bb) = rb.recv_timeout(Duration::from_secs(10)).expect("B answers once A is done");
     assert_eq!((sa, sb), (StatusCode::NO_CONTENT, StatusCode::CONFLICT), "{ba} / {bb}");
     assert_eq!(n.st.store.deployment("mps:b").unwrap().unwrap().data_properties.len(), 0);
+}
+
+/// Store a root-scope definition (an operator-only deploy over HTTP) as a copy of an ordinary one.
+fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
+    let seed = format!("seed{}:go", a.st.store.deployments().expect("store read").len());
+    deploy(a, &seed);
+    let mut rec = a.st.store.deployment(&seed).expect("store read").expect("seed stored");
+    rec.route = route.to_string();
+    rec.write = write;
+    a.st.store.put_deployment(&rec).expect("store write");
+}
+
+/// A leading-wildcard definition `{id}:go` a peer stored is found by the `{id}` scan prefix: B holds
+/// only the root `:go` (bob may write), the peer's `{id}:go` is owner-only and resolves deeper.
+#[test]
+fn mn_instance_write_sees_peer_leading_wildcard_definition() {
+    let (a, b) = pair();
+    store_root_scope(&a, ":go", vec!["sub:bob".into()]);
+    b.exec.reload_route(":go");
+    store_root_scope(&a, "{id}:go", vec!["owner".into()]);
+    assert!(b.exec.verb_registration_at("{id}:go").is_none(), "control: B has not loaded {{id}}:go");
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/x:go/code", "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::FORBIDDEN, "B decided on the root definition, not the stored {{id}}:go: {body}");
+    assert!(a.st.store.deployment("x:go").expect("store read").is_none(), "a refused write stores nothing");
+}
+
+/// A root verb a peer stored is found by the `:` scan prefix: B holds nothing, the peer's `:go` is owner-only.
+#[test]
+fn mn_instance_write_sees_peer_root_definition() {
+    let (a, b) = pair();
+    store_root_scope(&a, ":go", vec!["owner".into()]);
+    assert!(b.exec.verb_registration_at(":go").is_none(), "control: B has not loaded :go");
+    let (s, body) = send_as(&b.st, "bob", "PUT", "/v1/x:go/code", "application/wasm", verb_component(""));
+    assert_eq!(s, StatusCode::FORBIDDEN, "B decided without the stored root definition: {body}");
+    assert!(a.st.store.deployment("x:go").expect("store read").is_none(), "a refused write stores nothing");
+}
+
+/// The store scan of an instance write fails: 503 and nothing written.
+#[test]
+fn mn_instance_write_store_scan_error_is_503() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
+    generic_for_bob(&a, &b, "mnq");
+    fs.fail_deployment_routes();
+    let (s, body) = bob_puts_code(&b, "mnq");
+    assert!(fs.injected() > 0, "the definition scan never ran (intercept did not fire)");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "an unreadable store must not admit the write: {body}");
+    fs.heal();
+    assert!(!instance_stored(&a, "mnq"), "nothing was written");
 }

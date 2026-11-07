@@ -1286,7 +1286,9 @@ pub trait Store: Send + Sync {
     /// Stored routes beginning with `prefix` (bytewise), optionally only those ending `:<verb>`;
     /// routes only, sorted bytewise (restact#1167). An empty prefix or one holding a NUL lists
     /// nothing. The default filters `deployments()` (Mem/Fs hold every record in memory);
-    /// PostgreSQL overrides it with an index-only range scan of the route index.
+    /// PostgreSQL overrides it with an index-only range scan of the route index. Cost: the scan
+    /// grows with the routes under `prefix`, and `refresh_definitions` runs it, for a caller who
+    /// is not yet authorized, while holding the reconcile mutex.
     fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
         if prefix.is_empty() {
             return Ok(Vec::new());

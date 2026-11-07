@@ -456,6 +456,10 @@ impl WasmtimeExecutor {
     /// not this node's stale registry (restact#1167). For a caller holding NO cluster lock (it may
     /// wait on the reconcile mutex behind `reload_all`, #1177). The caller skips it when the exact
     /// key is stored, since that is the most specific definition.
+    ///
+    /// Cost: any authenticated caller can reach this before authorization, and it holds this node's
+    /// reconcile mutex across the range scans. The first-segment scan grows with that subtree's
+    /// route count, and LISTEN reloads queue behind it.
     pub fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         let (object_path, verb) = split_route(route);
         let first = crate::registry::split_segments(object_path).first().copied();

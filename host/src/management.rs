@@ -1565,10 +1565,6 @@ fn property_op_inner(
     // inside both, so a write that loses to the DELETE finds the verb gone and is
     // answered as for an absent one.
     let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
-    // The compile of a code replacement runs here, before any lock: it depends only on the
-    // uploaded bytes and the registration, and must not hold the object lock (or a pooled
-    // connection). The locked half uses it only if the registration is unchanged.
-    let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
     // Multi-node: the exact key, when stored, is the most specific definition (nothing else is
     // consulted); otherwise every definition that could resolve is re-read from the store. The
     // refresh may wait on the reconcile mutex, so it runs before every cluster lock (restact#1167).
@@ -1588,6 +1584,13 @@ fn property_op_inner(
             }
         }
     }
+    // The compile of a code replacement runs here, before any lock but AFTER the refresh above (its
+    // write gate reads the refreshed registry): it depends only on the uploaded bytes and the
+    // registration, and must not hold the object lock (or a pooled connection). The locked half
+    // uses it only if the registration is unchanged.
+    let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
+    // A definition a peer creates or changes during the lock wait is not seen (single-node parity;
+    // only the exact key's deletion is, by the check below).
     let run = || {
         // A peer deleted the exact key while this write waited for the lock: decide nothing on a gone verb.
         if exact_stored && state.exec.verb_registration_at(route).is_none() {

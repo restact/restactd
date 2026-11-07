@@ -59,11 +59,19 @@ pub(crate) struct FaultStore {
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     fail_routes: std::sync::atomic::AtomicBool,
+    on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None) })
+    }
+    /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
+    /// (after the read), proving a code path ran.
+    pub(crate) fn signal_on_deployment_read(&self, route: &str) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.on_deployment_read.lock().unwrap() = Some((route.to_string(), tx));
+        rx
     }
     /// Arm (restact#1168): `deployment_routes` now returns `Err` (counted by `injected()`).
     pub(crate) fn fail_deployment_routes(&self) {
@@ -204,6 +212,16 @@ impl Store for FaultStore {
             f();
         }
         Ok(snap)
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        let r = self.inner.deployment(route);
+        let mut armed = self.on_deployment_read.lock().unwrap();
+        if armed.as_ref().is_some_and(|(k, _)| k == route) {
+            if let Some((_, tx)) = armed.take() {
+                let _ = tx.send(());
+            }
+        }
+        r
     }
     fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
         if self.fail_routes.load(Ordering::SeqCst) {
