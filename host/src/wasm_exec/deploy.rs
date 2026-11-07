@@ -77,7 +77,8 @@ fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
 /// schema enforces this), and the contradiction is caught fast at deploy rather
 /// than only at the runtime compose refusal in `invoke_core`. A callee declared
 /// before it exists, or one later redeployed as an action, is still caught at
-/// runtime; the full per-edge-kind call-graph model is M11.
+/// runtime; the full per-edge-kind call-graph model is M11. On a multi-node coordinator the
+/// registry may also lag a peer's deploy; the runtime refusal is the guarantee.
 fn validate_function_call_edges(
     registry: &Registry,
     kind: VerbKind,

@@ -1595,7 +1595,13 @@ fn property_op_inner(
         }
         property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
     };
-    let held: Vec<&str> = anchor.as_deref().into_iter().collect();
+    // restact#1168: a props declaration is checked against every sibling verb's, so declarations on one
+    // object serialize on `props:<object pattern>`, on every backend (one `with_locks` call, never nested).
+    let props_key = matches!((prop, method), ("props", &Method::PUT)).then(|| {
+        let k = canonical_verb_key(route);
+        format!("props:{}", k.rsplit_once(':').map_or(k.as_str(), |(p, _)| p))
+    });
+    let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
@@ -2181,6 +2187,30 @@ fn property_op_locked(
                     ),
                     route,
                 );
+            }
+            // Multi-node: the registry may lag a peer's declaration, so check the store, under `props:`.
+            if state.coordinator.spans_nodes() {
+                let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
+                match crate::registry::stored_property_conflict(&*state.store, route, &names) {
+                    Err(e) => {
+                        tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
+                        return problem(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "unavailable",
+                            "the verb declarations could not be read from the store; retry".to_string(),
+                            route,
+                        );
+                    }
+                    Ok(Some((name, other))) => {
+                        return problem(
+                            StatusCode::CONFLICT,
+                            "conflict",
+                            format!("property '{name}' is already declared by verb '{other}' on this object"),
+                            route,
+                        )
+                    }
+                    Ok(None) => {}
+                }
             }
             match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {

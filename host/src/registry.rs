@@ -930,6 +930,29 @@ pub(crate) fn canonical_route(route: &str) -> String {
     render_route(&parse_pattern(object_path), verb)
 }
 
+/// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
+/// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
+/// (the registry may lag a peer). The caller holds `props:<pattern>`.
+pub(crate) fn stored_property_conflict(
+    store: &dyn crate::store::Store,
+    route: &str,
+    names: &[String],
+) -> std::io::Result<Option<(String, String)>> {
+    let own = canonical_route(route);
+    let (object_path, _) = crate::wasm_exec::split_route(route);
+    for r in store.deployment_routes(&format!("{}:", render_path(&parse_pattern(object_path))), None)? {
+        if r == own {
+            continue;
+        }
+        if let Some(rec) = store.deployment(&r)? {
+            if let Some(p) = rec.data_properties.iter().find(|p| names.contains(&p.name)) {
+                return Ok(Some((p.name.clone(), crate::wasm_exec::split_route(&r).1.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
 // MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn render_path(path: &[Seg]) -> String {

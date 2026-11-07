@@ -445,7 +445,9 @@ impl WasmtimeExecutor {
 
     /// Replace a verb's declared data properties (the `props` property), keeping
     /// its code/policy/etc. Re-persists the record and re-indexes. None if the
-    /// verb does not exist.
+    /// verb does not exist. The sibling-declaration check runs here only on a single-node
+    /// coordinator (inside the caller's `props:` lock); a multi-node caller has already checked
+    /// the store (`registry::stored_property_conflict`), since the registry may lag a peer.
     pub fn set_properties(
         &self,
         route: &str,
@@ -460,7 +462,12 @@ impl WasmtimeExecutor {
         // registry order (review M-sec1).
         let (op, v) = split_route(route);
         let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
-        if let Some((name, other)) = self.ctx.registry.property_conflict(op, v, &names) {
+        if let Some((name, other)) = self
+            .ctx
+            .registry
+            .property_conflict(op, v, &names)
+            .filter(|_| !self.ctx.coordinator.spans_nodes())
+        {
             return Some(Err(DeployError::Conflict(format!(
                 "property '{name}' is already declared by verb '{other}' on this object"
             ))));
