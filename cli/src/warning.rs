@@ -160,6 +160,8 @@ mod tests {
             "accessor-read-boundary;verb=x;target=object",
             "accessor-read-boundary;verb=get",
             "accessor-read-boundary;verb",
+            "accessor-read-boundary;verb=get;target=object;verb",
+            "accessor-read-boundary;verb=get;target=object;target",
             "",
         ] {
             assert!(one(v).is_empty(), "{v}");
