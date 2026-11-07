@@ -177,14 +177,14 @@ impl Fx {
     async fn assert_paused(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
         assert_eq!(meta["verb"]["paused"], json!(true), "precondition: meta shows paused: {meta}");
-        assert_eq!(self.create(object).await, StatusCode::NO_CONTENT);
+        assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(!self.fired(label, object).await, "precondition: the paused hook must not fire: {}", self.hits().await);
     }
 
     async fn assert_resumed(&self, route: &str, label: &str, object: &str) {
         let meta = self.meta(route).await;
         assert!(meta["verb"].get("paused").is_none(), "meta must carry no `paused` member: {meta}");
-        assert_eq!(self.create(object).await, StatusCode::NO_CONTENT);
+        assert_eq!(self.create(object).await, StatusCode::CREATED);
         assert!(self.fired(label, object).await, "the resumed hook must fire for {object}: {}", self.hits().await);
     }
 }
@@ -208,7 +208,7 @@ async fn paused_hook_is_not_fired() {
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         // Control: unpaused, a create fires it.
         let p0 = format!("{}/0", fx.root("pw"));
-        assert_eq!(fx.create(&p0).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.create(&p0).await, StatusCode::CREATED);
         assert!(fx.fired("h", &p0).await, "control: the unpaused hook fires: {}", fx.hits().await);
         fx.seed_paused(&route);
         let p1 = format!("{}/1", fx.root("pw"));
@@ -225,7 +225,7 @@ async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
         fx.deploy_ok(&far, &marker(&fx.tag, "far", 1)).await;
         fx.deploy_ok(&near, &marker(&fx.tag, "near", 1)).await;
         let p1 = format!("{}/b/1", fx.root("pa"));
-        assert_eq!(fx.create(&p1).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.create(&p1).await, StatusCode::CREATED);
         assert!(fx.fired("near", &p1).await, "control: the nearer hook runs: {}", fx.hits().await);
         assert!(!fx.fired("far", &p1).await, "control: only the nearer hook runs: {}", fx.hits().await);
         fx.seed_paused(&near);
@@ -267,6 +267,7 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         assert_eq!(r.status, StatusCode::CREATED, "register the schedule: {}", r.text);
         let t0 = crate::store::now_unix();
         assert_eq!(crate::registrations::fire_due_schedules(&fx.st, t0 + 10).await, 1);
+        fx.st.regs.firings_idle().await;
         assert!(fx.fired("h", &target).await, "the schedule ran the paused hook as its registrant: {}", fx.hits().await);
         assert!(fx.hits().await.contains("bob"), "as bob: {}", fx.hits().await);
     });
@@ -397,7 +398,7 @@ async fn carried_by(act: &str) {
         assert!(rec.paused, "durable record still paused after a {act} write");
         assert!(fx.reloaded().meta(&route).await["verb"]["paused"] == json!(true), "reload after a {act} write");
         let p2 = format!("{}/2", fx.root("pw"));
-        assert_eq!(fx.create(&p2).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.create(&p2).await, StatusCode::CREATED);
         assert!(!fx.fired("h", &p2).await, "and still not fired: {}", fx.hits().await);
     }
 }
@@ -436,7 +437,7 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
         let meta = fx.meta(&inst).await;
         assert_eq!(meta["verb"]["paused"], json!(true), "shadow meta shows paused: {meta}");
         let obj = format!("{}/7", fx.root("pw"));
-        assert_eq!(fx.create(&obj).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.create(&obj).await, StatusCode::CREATED);
         assert!(!fx.fired("h", &obj).await, "the shadow's hook must not fire: {}", fx.hits().await);
     });
 }
@@ -465,7 +466,7 @@ async fn paused_new_verb_is_never_paused() {
         let meta = fx.meta(&route).await;
         assert!(meta["verb"].get("paused").is_none(), "a fresh deploy's meta has no `paused`: {meta}");
         let p1 = format!("{}/1", fx.root("pw"));
-        assert_eq!(fx.create(&p1).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.create(&p1).await, StatusCode::CREATED);
         assert!(fx.fired("h", &p1).await, "and it fires: {}", fx.hits().await);
     });
 }

@@ -42,8 +42,9 @@ fixture setup.
 
 ## Reading the results
 
-Each check has an id mapped to a draft section (`CORE/METH-03`, `OPT/COMP-03`, `OPT/ASYNC-02`) and
-one of four outcomes:
+Each check has an id and a `<document> §<section>` label naming the draft section that defines it
+(`CORE/METH-03`, `OPT/COMP-03`, `OPT/ASYNC-02`); `--profile core` runs only the core document's checks.
+A check ends in one of four outcomes:
 
 | Outcome | Meaning | Action |
 |---|---|---|

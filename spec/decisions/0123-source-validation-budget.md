@@ -33,7 +33,8 @@ verdicts on the host's budget, not on the source.
 3. **Validation holds a permit** from `RESTACT_MAX_WASM_INFLIGHT` like an invocation, on `POST
    /v1/modules`, `PUT :verb/code`, `PUT :verb/policy` (a source verb is re-validated) and rollback,
    and runs off the async reactor. The permit is taken before the per-verb lock (a bounded wait for
-   the management writes, then 503 + Retry-After).
+   the management writes, then 503 + Retry-After). *Amended by ADR-0144: validation also takes a
+   per-principal slot, refused at once with 429 before the permit wait.*
 4. **A validation timeout is 503, not 422.** The window elapsing says nothing about the source, so
    the response is problem type `unavailable` (the host's existing capacity code) with
    `Retry-After`, and nothing is stored. A parse error, fuel exhaustion, memory limit or trap

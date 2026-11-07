@@ -199,10 +199,10 @@ impl Fx {
     /// and `acmeX:v`. Carol owns the object `acme/carols` and the verb `acme:cv`.
     async fn seed(&self) {
         for p in [&self.acme, &format!("{}/x", self.acme), &self.acmex] {
-            assert_eq!(self.put_obj("bob", p).await, StatusCode::NO_CONTENT, "bob creates {p}");
+            assert_eq!(self.put_obj("bob", p).await, StatusCode::CREATED, "bob creates {p}");
         }
         let carols = format!("{}/carols", self.acme);
-        assert_eq!(self.put_obj("carol", &carols).await, StatusCode::NO_CONTENT, "carol creates {carols}");
+        assert_eq!(self.put_obj("carol", &carols).await, StatusCode::CREATED, "carol creates {carols}");
         self.deploy_ok("bob", &self.v(), &marker(&self.tag, "v", 1), "").await;
         self.deploy_ok("bob", &self.elev(), INVOKER_JS, "&runs_as=owner&invoker=1&exec=public").await;
         self.deploy_ok("bob", &self.hook(), &marker(&self.tag, "h", 1), "").await;
@@ -263,7 +263,7 @@ impl Fx {
 
     /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
     async fn create(&self, path: &str) {
-        assert_eq!(self.put_obj("carol", path).await, StatusCode::NO_CONTENT, "carol creates {path}");
+        assert_eq!(self.put_obj("carol", path).await, StatusCode::CREATED, "carol creates {path}");
     }
 
     /// Did the marker `label` run as `who` for `object`? (Reads `who`'s own hits object.)
@@ -383,7 +383,7 @@ async fn reown_sub_token_is_403() {
         let st = gate_state(b.store.clone(), true);
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
         let mk = raw(&st, "PUT", "/v1/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(mk.status, StatusCode::NO_CONTENT, "[{}] the operator owns ws/1: {}", b.name, mk.text);
+        assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
         let mint = raw(&st, "POST", "/v1/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#).await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
@@ -539,7 +539,7 @@ async fn reown_from_anonymous_is_allowed() {
         st.store = b.store.clone();
         let anon = Arc::new(st);
         let r = raw(&anon, "PUT", &format!("/v1/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] anonymous create: {}", b.name, r.text);
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] anonymous create: {}", b.name, r.text);
 
         // The same store, now behind an auth-on host.
         let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
@@ -640,7 +640,7 @@ async fn reown_never_selects_native_verbs() {
         st.store = b.store.clone();
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
         let put = raw(&st, "PUT", &format!("/v1/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
         let before = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
         assert_eq!(before.json["owner"], json!("bob"), "[{n}] precondition: the native is bob's: {}", before.text);
 
@@ -673,7 +673,7 @@ async fn reown_skips_and_counts_secret_slots() {
     let st = with_reown_policy(st, &["sub:op"]);
 
     let put = raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
-    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+    assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     // Bob's value-less slot under the mount, written as the store holds it.
     let attrs: crate::store::Attrs =
         [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
@@ -885,7 +885,7 @@ async fn reown_unblocks_a_strict_binding_root() {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = b.store.clone();
         let fx = Fx::with_state(with_reown_policy(Arc::new(st), &["sub:op"]), &runner, None);
-        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::NO_CONTENT, "[{n}] bob creates the root");
+        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::CREATED, "[{n}] bob creates the root");
         let route = format!("{}:av", fx.acme);
         let before = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
         assert_eq!(before.status, StatusCode::FORBIDDEN, "[{n}] strict: alice cannot deploy under bob's root: {}", before.text);
@@ -1000,14 +1000,19 @@ async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
 }
 
 /// A store that fails exactly one `put_attrs`: the `n`-th since [`FailStore::arm`].
-struct FailStore {
+pub(crate) struct FailStore {
     inner: Arc<dyn Store>,
     countdown: AtomicI64,
+    /// While set, every read of the deployment table fails.
+    fail_deployments: std::sync::atomic::AtomicBool,
 }
 
 impl FailStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, countdown: AtomicI64::new(0) })
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, countdown: AtomicI64::new(0), fail_deployments: Default::default() })
+    }
+    pub(crate) fn fail_deployments(&self, on: bool) {
+        self.fail_deployments.store(on, Ordering::SeqCst);
     }
     fn arm(&self, n: i64) {
         self.countdown.store(n, Ordering::SeqCst);
@@ -1018,7 +1023,12 @@ impl Store for FailStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        if self.fail_deployments.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected deployments read failure"));
+        }
+        self.inner.deployments()
+    }
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
@@ -1420,6 +1430,7 @@ struct ConflictExec {
 }
 
 impl Executor for ConflictExec {
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
     fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
@@ -1479,7 +1490,6 @@ impl Executor for ConflictExec {
     }
     fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
     fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
-    fn object_get_blob(&self, p: &str, who: &crate::auth::Principal) -> Option<(String, Vec<u8>)> { self.inner.object_get_blob(p, who) }
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }

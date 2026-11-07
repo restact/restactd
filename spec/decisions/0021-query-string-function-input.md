@@ -60,3 +60,12 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
 - Feature token `query-input` is in the `x-restact` schema's `featureToken` enum; covered by
   `scripts/spike-smoke.sh` and a token-gated conformance check, on both executor backends (sourcing
   happens in the protocol layer, ahead of the `Executor` seam).
+
+## Amendment (2026-11-05, stackumi/restact#64): query input is required
+
+The "Optional + advertised" rule above is superseded. The core draft's "Verb invocation (the bare
+verb)" now makes `?input=` a MUST: a server accepts a function's input there, MAY also accept it in
+the body, and the body wins when both are present. `query-input` stays registered and is one of the
+core tokens every conformant server advertises (the feature-token registry's "Core tokens" table), so
+a client can still check for it. [ADR-0141](0141-core-query-input-upload-and-wall-clock-bound.md)
+records the change. The reference host's behavior is unchanged.

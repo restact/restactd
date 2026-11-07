@@ -165,7 +165,7 @@ C3="$(count_or_zero)"; sleep 1.3; C4="$(count_or_zero)"
 
 # ADR-0110: a subscription binds an EXISTING, readable topic object, so the
 # topic is created first and the firing is its next write (an onChange).
-code "PUT widget/7 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
+code "PUT widget/7 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
 C4="$(count_or_zero)"
 SUBREG="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/7","target":"npc:tick"}' "$B/v1/subscriptions")"
 SUBID="$(printf '%s' "$SUBREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -189,6 +189,27 @@ say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR
 start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 nbody "events off: discovery omits verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
 nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
+# #1092: Restact-Read-Set(-Coarse) rides the same switch as `targeted-invalidation`, so with eventing off a
+# ui+json view that reads an object carries neither header (the control below proves it carries one with eventing on).
+RSV='function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }'
+rs_headers() {
+  curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z'
+}
+rs_setup() {
+  code "[$1] seed rs1092/data" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  code "[$1] deploy rs1092:view (ui+json)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RSV" \
+    "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+}
+rs_setup "events off"
+H="$(rs_headers)"
+case "$H" in *"application/vnd.restact.ui+json"*) ok "events off: the ui+json view ran" ;; *) bad "events off: the view did not answer ui+json: $H" ;; esac
+nbody "events off: discovery omits targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$H" in *"restact-read-set"*) bad "events off: a Restact-Read-Set header was emitted without targeted-invalidation (#1092)" ;; *) ok "events off: no Restact-Read-Set(-Coarse) header" ;; esac
+start_host || exit 1
+rs_setup "events on"
+body "events on: discovery advertises targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$(rs_headers)" in *"restact-read-set: rs1092/data"*) ok "events on (control): the exact Restact-Read-Set is emitted" ;; *) bad "events on (control): no Restact-Read-Set for rs1092/data" ;; esac
+start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"
@@ -226,13 +247,13 @@ if command -v openssl >/dev/null 2>&1; then
   bcount0() { local c; c="$(bcount)"; echo "${c:-0}"; }
   code "deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
     --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
-  code "alice PUT secret/1 (read: owner only)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT secret/1 (read: owner only)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"s":"v","$policy":{"read":["owner"]}}' "$B/v1/secret/1"
   code "bob registering on alice's unreadable object -> 404" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/1","target":"bnpc:tick"}' "$B/v1/subscriptions"
   code "bob registering on an absent topic -> 404 (identical refusal)" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/never","target":"bnpc:tick"}' "$B/v1/subscriptions"
-  code "alice PUT shared/1 (read: owner + bob)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT shared/1 (read: owner + bob)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
   GREG="$(curl -gs -X POST -H "$JA" -H "$BH" -d '{"topic":"shared/1","target":"bnpc:tick"}' "$B/v1/subscriptions")"
   case "$GREG" in *'"owner":"bob"'*) ok "bob registered on the topic he can read";; *) bad "bob's readable registration failed: $GREG";; esac
@@ -262,8 +283,8 @@ deploy_targets "isolation"
 # topics are created here, seconds before anything subscribes, so the tap has
 # long finished with their creating events and none can arrive late as a
 # delivery to a subscription registered afterwards.
-code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
-code "PUT widget/10 (creates the fence topic object)" 204 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
+code "PUT widget/9 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
+code "PUT widget/10 (creates the fence topic object)" 201 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
 IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
 ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
@@ -401,7 +422,7 @@ publisher_check() {
   local PING='function invoke(i){ publish("pubint/t", "ping", "{}"); return "x"; }'
   deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; }
   deploy_js pubr1:rec "$REC"; deploy_js pubr2:rec "$REC"; deploy_js pubint:onchg "$OC"; deploy_js pubint:ping "$PING"
-  code "[$p] create the topic object" 204 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
   local s1 s2
   s1="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr1:rec","event":"ping"}' "$B/v1/subscriptions")"
   s2="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr2:rec","event":"onChange"}' "$B/v1/subscriptions")"
@@ -430,6 +451,55 @@ publisher_check "publisher"
 say "restact#311: delivered events carry their publisher (process isolation)"
 start_host RESTACT_ISOLATION=process || exit 1
 publisher_check "publisher-isolation"
+
+# ---------------------------------------------------------------------------
+# restact#1044: a slow target of one owner must not delay another owner's firings. Alice registers four
+# schedules whose target busy-waits 3 s; bob registers one fast schedule. With firings awaited one at a time a
+# sweep takes 12 s+ and bob fires at most once in it; with the per-owner-fair pool bob keeps his own 1 s cadence.
+# Bob's firings are counted on an object he owns. Alice's wall limit is lifted so the busy-wait is not cut short.
+fairness_check() {
+  local p="$1" i n=0 t0 t1 BUSY
+  BUSY='function invoke(i){ obj.set("n", "1"); var e = Date.now() + 3000; while (Date.now() < e) {} return "slow"; }'
+  code "[$p] deploy slow:wait (alice, busy-waits 3 s)" 201 -X POST -H 'Content-Type: text/javascript' -H "$AH" \
+    --data-binary "$BUSY" "$B/v1/modules?verb=slow:wait&kind=action&lang=text/javascript&wall_ms=30000&fuel=100000000000"
+  code "[$p] deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
+    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
+  for i in 1 2 3 4; do
+    code "[$p] alice registers slow schedule $i" 201 -X POST -H "$JA" -H "$AH" -d '{"target":"slow:wait","intervalSeconds":1}' "$B/v1/schedules"
+  done
+  code "[$p] bob registers a fast schedule" 201 -X POST -H "$JA" -H "$BH" -d '{"target":"bnpc:tick","intervalSeconds":1}' "$B/v1/schedules"
+  t0=$(date +%s)
+  while :; do
+    n="$(curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; n="${n:-0}"
+    [ "$n" -ge 3 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 9 ] && break
+    sleep 0.25
+  done
+  t1=$(( $(date +%s) - t0 ))
+  [ "$n" -ge 3 ] && ok "[$p] bob's schedule fired $n times in ${t1}s while alice's targets ran 3 s each" \
+    || bad "[$p] bob's schedule fired only $n times in ${t1}s: alice's slow targets delayed another owner's firings"
+  # The control: alice's slow firing itself completed (the busy-wait ran to its end and wrote), so bob was not
+  # fast merely because alice's targets never ran.
+  local a=0
+  t0=$(date +%s)
+  while :; do
+    a="$(curl -gs -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
+    [ "$a" -ge 1 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 15 ] && break
+    sleep 0.5
+  done
+  [ "$a" -ge 1 ] && ok "[$p] alice's slow firing completed (n=$a)" || bad "[$p] alice's slow firing never completed: the cell proved nothing"
+}
+if command -v openssl >/dev/null 2>&1; then
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (in-process)"
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  fairness_check "fairness"
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (process isolation)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1
+  fairness_check "fairness-isolation"
+else
+  echo "  (skip) fairness cell: openssl unavailable"
+fi
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

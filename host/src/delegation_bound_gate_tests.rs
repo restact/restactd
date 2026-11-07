@@ -81,7 +81,9 @@ async fn gate(w: &W) {
         let r = w.hit(&at, &route).await;
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {}", r.text);
         assert_ne!(code(&r), "delegation-bound", "{what}: {}", r.text);
-        assert!(!r.text.contains("delegation-bound"), "{what}: the code must be absent: {}", r.text);
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(v["restact_code"], "invalid-input", "{what}: {}", r.text);
+        assert!(v["detail"].as_str().unwrap().contains("delegation-bound"), "{what}: the detail names the attempted code: {}", r.text);
     }
 
     // 2. A real refusal propagated through a hop: 403 with the HOST's detail.
@@ -137,7 +139,9 @@ async fn tree_isolation(w: &W) {
     let r = w.hit(&at, &format!("{outer}:run")).await;
     assert_eq!(w.text(&at, &mark, "r").await, "refused", "the hook was really refused in its own tree");
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "a refusal in another tree must not honour this tree's forgery: {}", r.text);
-    assert!(!r.text.contains("delegation-bound"), "{}", r.text);
+    let v: Value = serde_json::from_str(&r.text).unwrap();
+    assert_eq!(v["restact_code"], "invalid-input", "{}", r.text);
+    assert!(v["detail"].as_str().unwrap().contains("delegation-bound"), "the detail names the attempted code: {}", r.text);
 }
 
 #[tokio::test(flavor = "multi_thread")]

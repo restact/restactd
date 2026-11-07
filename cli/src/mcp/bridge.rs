@@ -1229,7 +1229,8 @@ impl BridgeServer {
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
-            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
+                .unwrap_or_else(|| problem.into_tool_error())),
             Err(err) => tools::host_failure(err),
         }
     }
@@ -1342,7 +1343,8 @@ impl BridgeServer {
             // error the caller should see, not a protocol error (see the
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
             // The bridge itself stays healthy; only this one call is reported failed.
-            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
+                .unwrap_or_else(|| problem.into_tool_error())),
             Err(err) => tools::host_failure(err),
         }
     }

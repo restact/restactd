@@ -1349,7 +1349,7 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
 /// invocation surface by construction), and the data-plane reads
 /// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
-/// host response is always an empty 204 (see `put_object_success_result`/
+/// host response is always an empty 2xx (201 on create, 204 on replace; see `put_object_success_result`/
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
@@ -1361,6 +1361,53 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // MCP types `structuredContent` as an object: a string/array/number body is text only.
     result.structured_content = body.is_object().then_some(body);
     result
+}
+
+/// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
+/// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
+/// `/v1/` target. Any other problem, including the other 3xx, is `None`.
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+) -> Option<CallToolResult> {
+    let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
+    let location = problem.location.as_deref()?;
+    let mut structured = serde_json::Map::new();
+    structured.insert("status".into(), Value::from(status));
+    structured.insert("location".into(), Value::from(location));
+    structured.insert(
+        "contentType".into(),
+        problem.content_type.as_deref().map_or(Value::Null, Value::from),
+    );
+    let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
+    if let Some(path) = same_origin_object_path(location, base_url) {
+        let path = restact::output::sanitize_line(&path);
+        blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
+    }
+    let mut result = CallToolResult::success(blocks);
+    result.structured_content = Some(Value::Object(structured));
+    Some(result)
+}
+
+/// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
+/// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
+fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
+    let base = reqwest::Url::parse(base_url).ok()?;
+    let target = base.join(location).ok()?;
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let rest = target.path().strip_prefix(&prefix).filter(|r| !r.is_empty())?;
+    restact::route::check_data_path("path", rest, "").ok()?;
+    Some(rest.to_string())
 }
 
 /// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
@@ -1476,7 +1523,7 @@ pub async fn get_object_impl(
 }
 
 /// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 204 (no representation to shape
+/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
 pub async fn put_object_impl(
     host: &HostCall<'_>,
@@ -3014,6 +3061,27 @@ mod tests {
         );
     }
 
+    /// restact#1017: the host answers `201 Created` to a PUT that creates the object, with an
+    /// empty body; the bridge treats it as the same success as the `204` of a replace.
+    #[tokio::test]
+    async fn put_object_impl_treats_a_201_create_as_success() {
+        let (url, handle) = mock_once(201, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/2".to_string(),
+                value: json!({"title": "Emma"}),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_ne!(result.is_error, Some(true), "a 201 create is a success");
+        assert_eq!(result.structured_content, Some(json!({"path": "library/book/2"})));
+    }
+
     #[tokio::test]
     async fn put_object_impl_problem_becomes_tool_error() {
         let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;
@@ -4033,6 +4101,31 @@ mod tests {
         )
         .is_ok());
         assert!(check_list_options(None, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn the_object_path_hint_needs_a_same_origin_path_get_object_accepts() {
+        let cases = [
+            ("http://h", "/v1/a/b", Some("a/b")),
+            ("http://h/api", "/api/v1/x", Some("x")),
+            ("http://h/api", "/v1/x", None),
+            ("http://h", "/v1/../admin", None),
+            ("http://h", "/v1/reports:latest", None),
+            ("http://h", "/v1/a%2Fb?x=1", None),
+            ("http://h", "https://h/v1/x", None),
+            ("http://h", "http://other/v1/x", None),
+            ("http://h", "http://u:p@h/v1/x", None),
+            ("http://h", "http://h:81/v1/x", None),
+            ("http://h", "http://h/v1/", None),
+            ("http://h", "http://h/v1/x", Some("x")),
+        ];
+        for (base, location, want) in cases {
+            assert_eq!(
+                same_origin_object_path(location, base).as_deref(),
+                want,
+                "{base} {location}"
+            );
+        }
     }
 
     #[test]

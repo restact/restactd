@@ -21,6 +21,9 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
+    /// `Location` of a 3xx answer (never followed), and its `Content-Type`.
+    pub location: Option<String>,
+    pub content_type: Option<String>,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
     /// hand it back verbatim (a front end can return it as structured content).
@@ -72,8 +75,30 @@ impl Problem {
             detail: str_field("detail"),
             restact_code: str_field("restact_code"),
             restact_verb: str_field("restact_verb"),
+            location: None,
+            content_type: None,
             raw,
         }
+    }
+
+    /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
+    /// problems reports it; `location` rides along for the one caller that renders 302/303 as
+    /// success.
+    pub fn redirect(status: u16, location: Option<&str>, content_type: Option<&str>) -> Problem {
+        let detail = match location {
+            Some(l) => {
+                let l: String = l.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+                format!("the host redirected to Location: {l}; the redirect was not followed")
+            }
+            None => "the host sent a redirect without a Location; it was not followed".into(),
+        };
+        let mut p = Problem::from_value(
+            status,
+            json!({"status": status, "title": format!("HTTP {status}"), "detail": detail}),
+        );
+        p.location = location.map(str::to_string);
+        p.content_type = content_type.map(str::to_string);
+        p
     }
 
     /// The `{code_or_title} (HTTP {status}): {detail}` core of a human-readable problem

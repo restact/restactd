@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
+Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
+
 
 ## Context
 
@@ -144,8 +146,10 @@ connection is held separately from the query pool.
   side-effecting actions run, so a refusal beats a double-execute); `op_create` is fail-closed
   (`Saturated`). Quota is the sole fail-**open** seam — the cumulative cap is a soft circuit breaker,
   so a blip opens it (logged `restact.pg.quota read_failed fail_open=true`) rather than blocking
-  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (one
-  `INSERT … WHERE count(owner) < cap`), so one tenant can't starve the cluster.
+  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (a per-owner
+  `pg_advisory_xact_lock` serializes one owner's creates, then one
+  `INSERT … WHERE count(owner) < cap` that also evicts the owner's settled operations past the newest
+  `MAX_OPERATIONS`), so one tenant can't starve the cluster and an owner's listing is complete.
 - **Write concurrency is bounded by the lock pool.** Each in-flight object write holds one
   `lock_pool` connection for its critical section, so the per-node concurrent-write ceiling is the
   lock-pool size (`RESTACT_PG_LOCK_POOL_SIZE`, default 16) — tune it (and `RESTACT_PG_POOL_SIZE`)

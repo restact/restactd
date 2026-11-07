@@ -91,9 +91,10 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/Book" }
       responses:
+        "201": { description: Created. }
         "204":
           description: >-
-            Stored (PUT merges string-valued fields; per-property write ACLs
+            Replaced (PUT merges string-valued fields; per-property write ACLs
             and `final` are honored).
         "403": { $ref: "#/components/responses/Problem" }
     delete:
@@ -126,7 +127,8 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/Author" }
       responses:
-        "204": { description: Stored. }
+        "201": { description: Created. }
+        "204": { description: Replaced. }
         "403": { $ref: "#/components/responses/Problem" }
     delete:
       operationId: deleteAuthor
@@ -158,7 +160,8 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/Series" }
       responses:
-        "204": { description: Stored. }
+        "201": { description: Created. }
+        "204": { description: Replaced. }
         "403": { $ref: "#/components/responses/Problem" }
     delete:
       operationId: deleteSeries

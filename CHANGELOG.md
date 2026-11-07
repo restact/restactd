@@ -29,7 +29,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A deploy refuses a `calls` list of more than 256 entries, a `calls` entry longer than `RESTACT_MAX_ROUTE_BYTES`, and a `produces` value longer than 256 bytes with `400 invalid-input`, before anything is stored.
+- A composed call tree runs within the root verb's wall-clock limit; a composed verb no longer gets a fresh one.
 - A lifecycle hook runs the definition its owner, pause state, delegation, read check, quota and fuel were checked against, and an invocation runs the definition whose kind and fuel limit were checked. A definition deployed after that lookup takes effect on the next call or write (a hook then runs under its own owner).
+- Replay on an event stream never includes events from before the object was last deleted. A delete is refused with `503` when the event log cannot record it.
 - A response's media type and its security headers come from the definition that produced it. A definition deployed after the run no longer changes the `Content-Type`, the hardening headers or the presentation read-set header, in-process or under process isolation. A replayed idempotent action is served with the type its first response had.
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
 

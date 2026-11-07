@@ -8,8 +8,7 @@
 #   RESTACT_LANES_DRY_RUN=1   print the plan (lane, port, TMPDIR, command) and exit
 #   RESTACT_LANES_ONLY=a,b    run only the entries with these labels
 #   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
-#   RESTACT_GATE_MCP (default: run) / RESTACT_GATE_PLUGINS_E2E (default: OFF until restact#876 folds the
-#     plugins-e2e job in; `true` runs it)   `false` skips the gated entries
+#   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E (default: run)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
 #
 # Each entry runs as `bash -c COMMAND` with RESTACT_TEST_PORT = its lane's base port (a lane owns P..P+3)
@@ -48,7 +47,7 @@ LANE=(); LABEL=(); CMD=(); STATUS=()
 gate_open() { # gate -> 0 if the entry may run
   case "$1" in
     mcp) [ "${RESTACT_GATE_MCP:-true}" != false ] ;;
-    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-false}" = true ] ;;
+    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-true}" != false ] ;;
     *) return 0 ;;
   esac
 }

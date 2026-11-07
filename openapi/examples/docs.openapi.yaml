@@ -227,7 +227,8 @@ paths:
               type: object
               additionalProperties: { type: string }
       responses:
-        "204": { description: Stored. }
+        "201": { description: Created. }
+        "204": { description: Replaced. }
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
     delete:

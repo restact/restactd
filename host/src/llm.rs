@@ -1364,34 +1364,34 @@ mod tests {
         }
     }
 
-    // ---- a tiny loopback stub (mirrors egress.rs's own `Listener`, kept
-    // minimal since this module cannot reach that one's test-private items)
+    // ---- a tiny loopback stub (its own handler: egress.rs's `Listener` is test-private
+    // there, and this one reads until `Content-Length` is satisfied)
 
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct Listener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         seen: Arc<Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
-            use std::net::ToSocketAddrs as _;
-            // Bind on the same address family the host's own resolver will pin
-            // for "localhost" — which is `::1` before `127.0.0.1` on some
-            // hosts. A listener hardcoded to `127.0.0.1:0` then connects
-            // nothing there and `send()` reports a bare connect failure; this
-            // mirrors `egress.rs`'s own `Listener::build`.
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
+            // address (restact#888): two lookups of "localhost" can disagree on which of `::1` /
+            // `127.0.0.1` comes first under concurrent load, and the call then dials the family
+            // nothing listens on. Every test here calls `complete` on its own thread, after its
+            // latest `Listener::start`.
+            let server = crate::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
                 // A single `read()` can return only the headers when ureq
@@ -1438,11 +1438,8 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
-            Self {
-                addr,
-                seen,
-                handle: Some(handle),
-            }
+            crate::egress::set_resolver_override(vec![server.addr]);
+            Self { server, seen }
         }
 
         fn port(&self) -> u16 {
@@ -1454,14 +1451,27 @@ mod tests {
         }
     }
 
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = Listener::start(ok_reply("{}"));
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        crate::test_support::assert_port_released(addr);
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
@@ -1870,7 +1880,12 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
+        // restact#888: another thread that reaches the `audit` callsite first can
+        // cache `Interest::never` for the whole process; keep the registry in
+        // many-dispatcher mode and rebuild the cache inside the scope.
+        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             audit(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
         });
 
@@ -2490,7 +2505,7 @@ mod tests {
         );
         let exec = executor_with(listener.port(), &[]);
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
-        assert_eq!(err.code, LLM_UPSTREAM_ERROR);
+        assert_eq!(err.code, LLM_UPSTREAM_ERROR, "{err:?}");
     }
 
     // ---- (8) response bounded at the D6 cap --------------------------------

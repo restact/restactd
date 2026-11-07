@@ -16,6 +16,12 @@ use std::sync::Mutex;
 
 use tracing::field::{Field, Visit};
 
+/// The OpenTelemetry environment-variable prefix, for `test_support`'s scrub of a spawned
+/// host's inherited environment (restact#1030). Spelled here so the prefix stays inside D1's
+/// one module.
+#[cfg(test)]
+pub(crate) const OPENTELEMETRY_ENV_PREFIX: &str = "OTEL_";
+
 /// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
@@ -421,6 +427,7 @@ pub(crate) fn is_worker() -> bool {
 ///
 /// Held for the lifetime of the worker's request handling; dropping it exits
 /// the span.
+#[doc(hidden)]
 pub struct WorkerRootGuard {
     #[cfg(feature = "otel")]
     _entered: Option<tracing::span::EnteredSpan>,
@@ -428,6 +435,7 @@ pub struct WorkerRootGuard {
     _noop: (),
 }
 
+#[doc(hidden)]
 pub fn enter_worker_root() -> WorkerRootGuard {
     #[cfg(feature = "otel")]
     {

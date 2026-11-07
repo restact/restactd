@@ -291,6 +291,9 @@ pub(crate) struct ExecCtx {
     /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
     /// the signing secret nor the resolved binding mode. `Off` by default.
     ancestry_guard: crate::ancestry_guard::AncestryGuard,
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
+    /// HTTP management plane only, in the parent process.
+    verb_cap: Option<u64>,
     /// ADR-0087 D3: the configured secrets mount's route PATTERN
     /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
     /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
@@ -843,19 +846,52 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
-/// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
-/// the bus and fire the object's guest `onDelete` hook under registrant authority.
-/// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
-/// removed — so a hook bound to the deleted path was itself cascade-removed and
-/// won't fire, while an ancestor/`{id}` hook still resolves and runs.
+/// The prefix of the refusal [`publish_delete_boundary`] returns; the audit tells an event-log refusal apart by it.
+pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
+
+/// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
+/// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
+/// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
+/// transport cannot record it (PostgreSQL reports seq 0), the delete is refused as a store fault and
+/// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
+/// which is the safe direction. A no-op when events are disabled.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin)
-/// is the object's own attrs the instant before removal, captured under
-/// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
-/// It is carried ONLY in-memory on the published [`crate::events::Event`]
-/// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection
-/// read-gate can evaluate the PRE-DELETE effective policy — never serialized, never
-/// part of the client-visible `{event, object, subject}` payload below.
+/// The boundary is published before the delete completes, so a delete that FAILS after it (the store
+/// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
+/// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
+/// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
+///
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
+/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
+/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+fn publish_delete_boundary(
+    ctx: &ExecCtx,
+    object_path: &str,
+    subject: Option<&str>,
+    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+) -> std::result::Result<(), InvokeError> {
+    if !ctx.events_enabled {
+        return Ok(());
+    }
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
+    let stamped = crate::events::with_host_publisher(payload);
+    ctx.event_bus
+        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .map(|_| ())
+        .map_err(|()| {
+            InvokeError::Unavailable(format!(
+                "{EVENT_LOG_REFUSAL} the deletion, so the object was not deleted"
+            ))
+        })
+}
+
+/// React to a successful object DELETE (ADR-0035/0039): fire the object's guest `onDelete` hook under
+/// registrant authority (the bus event was already published by [`publish_delete_boundary`], before the
+/// store delete). Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are removed, so a
+/// hook bound to the deleted path was itself cascade-removed and won't fire, while an ancestor/`{id}` hook
+/// still resolves and runs.
 fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
@@ -865,15 +901,6 @@ fn on_object_delete(
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    if ctx.events_enabled {
-        let stamped = crate::events::with_host_publisher(payload.clone());
-        ctx.event_bus.publish_delete(
-            object_path,
-            "onDelete",
-            &stamped.to_string(),
-            pre_delete_attrs.clone(),
-        );
-    }
     fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
 }
 
@@ -890,10 +917,15 @@ fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
 
 /// Per-`Store` host state.
 struct HostState {
+    /// restact#976: this frame's wall-clock limit, armed by `instantiate_and_call`. A WASI clock
+    /// subscription is cut to it so a guest cannot park inside a host call past its limit.
+    wall: WallGuard,
     // WASI (capability-denied) + memory limiter bookkeeping.
     wasi: WasiCtx,
     table: ResourceTable,
     max_memory: usize,
+    /// Store-wide linear-memory and table totals (the limiter below bounds the SUM, not each one).
+    tally: LimitTally,
     oom: bool,
     // Shared execution context (engine, linker, pre-cache, registry).
     ctx: ExecCtx,
@@ -914,6 +946,9 @@ struct HostState {
     /// property), not a defect. What actually closes the CROSS-TREE spend is
     /// the budget plane (shared per connector, across every tree).
     llm_calls: Arc<AtomicU32>,
+    /// The wall-clock deadline of the whole composition tree, shared by every frame so a child never
+    /// gets a fresh one; it starts when the root frame is armed.
+    tree_deadline: Arc<TreeDeadline>,
     /// restact#266: the host's own `delegation-bound` refusal of THIS invocation tree,
     /// if any -- the detail the host wrote when it refused a stamped authority switch
     /// (D6 c) that a guest then saw. Minted once per tree (`run_tree`), cloned into
@@ -1079,10 +1114,12 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks), or when a
-/// buffered removal names a reserved (`$`/`@`) property (restact#784): the
-/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks), when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
+/// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
+/// A refusal discards the invocation's writes and the caller receives it. The policy drops at
+/// commit (`final`, `$policy`, the size caps) stay silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1094,13 +1131,13 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
-    // write-back erase every other key on the object (review M-int1). Bail and
-    // log instead; a `put_attrs` failure after a successful invocation is logged
-    // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
-    // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
-    // `error` or `restact.wasm=off`.
-    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| {
-        let _ = ctx.coordinator.with_locks(&[key], &mut || {
+    // write-back erase every other key on the object (review M-int1). Bail instead.
+    // A reload, `put_attrs` or lock failure is logged (stderr; worker-stdout is sacred;
+    // conditional on `RESTACT_LOG`, which can silence the `TARGET_WASM` line) and returned
+    // as `Unavailable`, so the call never reports success for a write that did not happen.
+    let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
+        let mut failure: Option<InvokeError> = None;
+        let locked = commit_locked(ctx, &[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1113,6 +1150,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
                     );
+                    failure = Some(commit_fault("read", &e));
                     return Ok(());
                 }
             };
@@ -1156,6 +1194,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             );
             if let Err(e) = put_result {
                 // ADR-0100 D10: see the reload arm above.
+                failure = Some(commit_fault("write", &e));
                 let key = crate::egress::escape_field(key);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
@@ -1164,6 +1203,10 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             }
             Ok(())
         });
+        if let Err(e) = locked {
+            failure = Some(e);
+        }
+        failure
     };
     // The instance write captures whether this was a create (no prior stored data)
     // for the lifecycle reaction below. The lock is released (with_locks returns)
@@ -1171,7 +1214,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // re-acquire it.
     let mut instance_change: Option<bool> = None;
     if !d.wrote_instance.is_empty() {
-        let _ = ctx.coordinator.with_locks(&[d.object_path.as_str()], &mut || {
+        let locked = commit_locked(ctx, &[d.object_path.as_str()], &mut || {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
@@ -1374,6 +1417,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
+                // A commit that changed only the binary reference fires no event (#227).
+                let blob_only = admitted.iter().all(|(n, _)| data::is_blob_ref_key(n));
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1448,7 +1493,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         "warning: object-data persist failed for '{}': {e}",
                         object_path_esc
                     );
-                } else {
+                    claim = Some(commit_fault("write", &e));
+                } else if !blob_only {
                     instance_change = Some(created);
                 }
             }
@@ -1460,15 +1506,19 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     object_path_esc
                 );
+                claim = Some(commit_fault("read", &e));
             }
         }
         Ok(())
         });
+        if let Err(e) = locked {
+            claim = Some(e);
+        }
     }
     // A refused creation discards the whole invocation, shared scope included.
     if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
-        merge(&key, &d.wrote_shared, &d.shared_attrs);
+        claim = merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
     // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
     // publish + fire guest hooks. Done after the lock is released (see above).
@@ -1476,6 +1526,45 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The failure a store fault at commit answers (restact#947): the write did not happen, so the
+/// call must not report success. The one place the status is chosen (`unavailable`, 503).
+fn commit_store_failure() -> InvokeError {
+    InvokeError::Unavailable("the object store failed while committing the invocation's writes".into())
+}
+
+/// A commit-time store fault with its error in hand: the same fixed `503` message as the data
+/// plane's (`data::store_fault`), including the objects.json-damage wording. The commit logs its
+/// own record, so this adds none.
+fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
+    data::store_fault_answer(op, e)
+}
+
+fn lock_error_text(e: &InvokeError) -> String {
+    match e {
+        InvokeError::Trap(m) | InvokeError::Unavailable(m) => m.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `Coordinator::with_locks` for a commit. A lock the coordinator could not take (a PostgreSQL
+/// outage, a failed lock file) never runs `body`; that failure is a store failure at commit, not
+/// success, whatever error type the coordinator reports it as.
+fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::result::Result<(), InvokeError>) -> std::result::Result<(), InvokeError> {
+    let mut entered = false;
+    let r = ctx.coordinator.with_locks(keys, &mut || {
+        entered = true;
+        body()
+    });
+    match r {
+        Err(e) if !entered => {
+            // The coordinator's own error names its failure (a timeout, a refused connection); it carries no caller data.
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "warning: object-data commit failed: the write locks could not be taken ({})", lock_error_text(&e));
+            Err(commit_store_failure())
+        }
+        other => other,
+    }
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -1504,10 +1593,11 @@ fn log_ancestry_discard(path: &str) {
 /// conditional path's narrower MOD-A3 final/`$policy` re-checks); **any
 /// commit-time refusal — or any reload failure — discards the ENTIRE set**
 /// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
-/// per-key write is applied. A mid-apply I/O failure is logged: ADR-0013's
-/// levels are *observable* guarantees — durability/crash atomicity stay
-/// implementation-defined (no journal; recorded in ADR-0046). Lifecycle
-/// reactions fire per changed OBJECT after all locks are released.
+/// per-key write is applied. A store failure at commit (reload, batch write or lock) returns
+/// `Unavailable`. ADR-0013's levels are *observable* guarantees: on PostgreSQL the batch is one
+/// transaction, but on FsStore a batch that fails part-way can leave earlier keys written
+/// (no journal; recorded in ADR-0046). Lifecycle reactions fire per changed OBJECT after all
+/// locks are released.
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
@@ -1569,7 +1659,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
     let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
-    let committed = ctx.coordinator.with_locks(&keys, &mut || {
+    let committed = commit_locked(ctx, &keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
@@ -1587,7 +1677,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         key_esc
                     );
-                    return Err(InvokeError::Trap("atomic-invocation reload failed".into()));
+                    return Err(commit_fault("read", &e));
                 }
             };
             let created = fresh.is_empty();
@@ -1606,8 +1696,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 continue;
             }
             // Authority sees each removed name as a member being written.
+            // The binary reference (#227) is not a property write: its authority is the
+            // object-level write grant `check_object_write` applies to a member-less write.
             let authz: crate::store::Attrs = incoming
                 .iter()
+                .filter(|(k, _)| !data::is_blob_ref_key(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .chain(removed.iter().map(|n| ((*n).clone(), serde_json::Value::from(String::new()))))
                 .collect();
@@ -1780,7 +1873,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
-            return Err(InvokeError::Trap("atomic-invocation persist failed".into()));
+            return Err(commit_fault("write", &e));
         }
         Ok(())
     });
@@ -1792,6 +1885,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             if !*effective {
                 continue;
             }
+            // A commit that changed only the binary reference fires no event, as a binary PUT
+            // fires none (#227; whether it should is #1099).
+            if p.written.iter().all(|n| data::is_blob_ref_key(n)) {
+                continue;
+            }
             if let Some(op) = p.object_path {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
@@ -1800,7 +1898,38 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
+        Err(e @ InvokeError::Unavailable(_)) => Err(e),
         _ => Ok(()),
+    }
+}
+
+/// The ancestor-creation guard's answer for the bound object's creation, asked once per
+/// invocation and reused by every later creating write (`set`, `set-bytes`). Foreign creations
+/// already staged count against the owner too.
+fn bound_creation_admission(ctx: &ExecCtx, principal: &Principal, d: &mut ObjData, site: &str) -> std::result::Result<(), InvocationError> {
+    let verdict = match &d.ancestry_checked {
+        Some(v) => v.clone(),
+        None => {
+            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+            let v = match ctx.admit_creation_pending(
+                &d.object_path,
+                principal,
+                true,
+                crate::ancestry_guard::CreateOrigin::VerbFrame,
+                site,
+                staged,
+            ) {
+                Ok(()) => None,
+                Err(InvokeError::Refused { detail, .. }) => Some(detail),
+                Err(e) => return Err(invoke_error_to_ie(e)),
+            };
+            d.ancestry_checked = Some(v.clone());
+            v
+        }
+    };
+    match verdict {
+        Some(detail) => Err(ie(crate::ancestry_guard::CLAIM_CODE, detail)),
+        None => Ok(()),
     }
 }
 
@@ -1813,39 +1942,62 @@ impl WasiView for HostState {
     }
 }
 
-/// Max elements a single guest table may grow to (MOD-D2). Tables live in host
+/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
 /// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
 /// for legitimate verbs (function/element tables rarely exceed thousands).
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+/// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
+///
+/// A component can hold many core instances, each with a memory and tables of its own, so comparing
+/// each against the cap on its own would let one invocation hold N times the verb's `memory_bytes`.
+/// Each frame (a compose callee included) has its own store, so the bound is per frame, like fuel's
+/// per-frame wall; across a compose tree the total is bounded by depth x cap.
+///
+/// The tally only ever grows, and `memory_grow_failed` / `table_grow_failed` are deliberately not
+/// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
+/// delta, a memory growth the engine refuses before asking), so backing out "the last approved grow" would let a guest
+/// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
+/// an approved grow fails only past the guest's own declared maximum.
+#[derive(Default)]
+struct LimitTally {
+    mem: usize,
+    tables: usize,
+}
+
 impl wasmtime::ResourceLimiter for HostState {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        if desired > self.max_memory {
+        // Memories never shrink, so `desired >= current`; the initial allocation arrives with
+        // `current == 0`. Saturating so a hostile size cannot wrap the sum.
+        let delta = desired.saturating_sub(current);
+        if self.tally.mem.saturating_add(delta) > self.max_memory {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.mem += delta;
             Ok(true)
         }
     }
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        // MOD-D2: bound table growth too. A table's elements live in host memory
-        // OUTSIDE the linear-memory limiter, so an unconditional `Ok(true)` let a
-        // guest grow a funcref/externref table toward exhaustion (and the on-demand
-        // allocator fallback has no pool cap). Refuse past `MAX_TABLE_ELEMENTS`.
-        if desired > MAX_TABLE_ELEMENTS {
+        // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
+        // linear-memory limiter, so the elements of ALL the store's tables together are held to
+        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        let delta = desired.saturating_sub(current);
+        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
             self.oom = true;
             Ok(false)
         } else {
+            self.tally.tables += delta;
             Ok(true)
         }
     }
@@ -1958,22 +2110,29 @@ impl HostState {
     /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
     /// (ADR-0126 D2/D3); any other frame reads the whole value.
     fn read_blob(&self, path: &str) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
+        // Read-your-writes (#227): an object this invocation has staged a `set-bytes` for is read
+        // through the staged view, under the same read gate. Every other path reads the store.
+        let overlay = self.staged_blob_view(path);
+        let read = |cap: usize| match &overlay {
+            Some(attrs) => self.ctx.object_get_blob_overlay(path, &self.principal, attrs, cap),
+            None => self.ctx.object_get_blob_capped(path, &self.principal, cap),
+        };
         let capped = match self.script_heap {
-            Some(heap) => match self.ctx.object_get_blob_capped(path, &self.principal, heap / 4) {
+            Some(heap) => match read(heap / 4) {
                 Ok(v) => Ok(v),
                 Err(BlobReadError::Fault(e)) => Err(e),
-                Err(BlobReadError::OverCap) => Ok(Some((
-                    format!(
-                        "{}memory-limit\u{1}binary value is over the {}-byte read limit for script verbs \
+                Err(BlobReadError::OverCap) => {
+                    let detail = format!(
+                        "binary value is over the {}-byte read limit for script verbs \
                          (a quarter of the {} MiB script heap); read it from a compiled verb",
-                        frame::HOST_ERROR_TAG,
                         heap / 4,
                         heap / (1024 * 1024)
-                    ),
-                    Vec::new(),
-                ))),
+                    );
+                    self.delegation_refusal.lock_safe().record("memory-limit", &detail);
+                    Ok(Some((format!("{}memory-limit\u{1}{detail}", frame::HOST_ERROR_TAG), Vec::new())))
+                }
             },
-            None => match self.ctx.object_get_blob_capped(path, &self.principal, usize::MAX) {
+            None => match read(usize::MAX) {
                 Ok(v) => Ok(v),
                 Err(BlobReadError::Fault(e)) => Err(e),
                 // `usize::MAX` is never exceeded; kept total rather than unreachable.
@@ -1981,6 +2140,25 @@ impl HostState {
             },
         };
         capped.map_err(|e| wasmtime::Error::new(BlobReadTrap(e)))
+    }
+
+    /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
+    /// overlay, or (at `atomic-invocation`) a foreign buffer's. A pending creator stands in as the
+    /// owner, as every buffered read of a not-yet-committed object resolves it (ADR-0112 D5).
+    fn staged_blob_view(&self, path: &str) -> Option<crate::store::Attrs> {
+        let d = self.data.as_ref()?;
+        let (mut attrs, pending_create) = if d.object_path == path {
+            d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
+        } else if self.ctx.atomic_invocation {
+            let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
+            (b.attrs.clone(), b.pending_create)
+        } else {
+            return None;
+        };
+        if pending_create && !attrs.contains_key("$owner") {
+            attrs.insert("$owner".to_string(), self.principal.label().into());
+        }
+        Some(attrs)
     }
 
     fn compose_invoke_inner(
@@ -2071,6 +2249,7 @@ impl HostState {
             input,
             &self.pool,
             &self.llm_calls,
+            &self.tree_deadline,
             &self.delegation_refusal,
             &self.call_stack,
             &self.principal,
@@ -2208,30 +2387,7 @@ impl HostState {
                 // The ancestor-creation guard, asked once per invocation when this write would
                 // create the bound object; the answer is reused for every later `set`.
                 if d.pending_create {
-                    let verdict = match &d.ancestry_checked {
-                        Some(v) => v.clone(),
-                        None => {
-                            // Foreign creations already staged count against the owner too.
-                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
-                            let v = match self.ctx.admit_creation_pending(
-                                &d.object_path,
-                                &self.principal,
-                                true,
-                                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                                "verb set",
-                                staged,
-                            ) {
-                                Ok(()) => None,
-                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                                Err(e) => return Err(invoke_error_to_ie(e)),
-                            };
-                            d.ancestry_checked = Some(v.clone());
-                            v
-                        }
-                    };
-                    if let Some(detail) = verdict {
-                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
-                    }
+                    bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
                 }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
@@ -2383,6 +2539,195 @@ impl HostState {
             .map_err(object_write_error_to_ie)
     }
 
+}
+
+impl HostState {
+    /// `set-bytes` / `set-bytes-at` (#227, feature `object-binary-write`): write the BINARY
+    /// representation of the bound object (`path` `None`) or of `path`, authorized as a binary
+    /// `PUT /v1/<path>` by the runs-as-caller principal would be. The bytes are written through
+    /// to the blob store at the call (idempotent, so ordering needs nothing else) and the
+    /// REFERENCE (`$blob`/`$blob-type`/`$blob-size`) rides the same buffers and commit paths a
+    /// `set` / `set-at` does.
+    fn set_bytes_value(
+        &mut self,
+        path: Option<String>,
+        content_type: String,
+        data: Vec<u8>,
+    ) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // Function purity (C2): refused before anything is checked or buffered.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        if self.data.is_none() {
+            return Err(ie("forbidden", "object-data state unavailable".into()));
+        }
+        refuse_nul(path.as_deref(), "", &[])?;
+        // A `set-bytes-at` of the verb's OWN bound object is `set-bytes`.
+        let bound_path = self.data.as_ref().map(|d| d.object_path.clone());
+        let bound = match (&path, &bound_path) {
+            (None, _) => true,
+            (Some(p), Some(b)) => p == b,
+            _ => false,
+        };
+        let target = match (&path, &bound_path) {
+            (Some(p), _) => p.clone(),
+            (None, Some(b)) if !b.is_empty() => b.clone(),
+            _ => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let ctx = self.ctx.clone();
+        let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
+        ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
+        // The delegation paths are reserved on every server, as for `set-at`.
+        data::write_stateless_refusal(&ctx.registry, &target, &self.principal, &crate::store::Attrs::new())
+            .map_err(invoke_error_to_ie)?;
+        // The storage quota, before any store access and before the bytes are written (as the
+        // data plane checks it before its PUT), charged to the FRAME principal: the owner for a
+        // `runs-as=owner` verb. A worker under a cap cannot meter it yet (dispatch b of #227):
+        // fail closed, never write unmetered.
+        let tenant = self.principal.label().to_string();
+        if ctx.quotas.worker_storage_unmetered() {
+            return Err(ie(
+                "unavailable",
+                "binary writes are refused under process isolation while RESTACT_QUOTA_STORAGE_BYTES is set \
+                 (the storage quota is not yet metered in the worker)"
+                    .into(),
+            ));
+        }
+        if ctx.quotas.is_storage_exceeded(&tenant, data.len() as u64) {
+            return Err(invoke_error_to_ie(InvokeError::Quota(crate::quota::QuotaHit::storage())));
+        }
+        let len = data.len();
+        let sha = crate::store::sha256_hex(&data);
+        if bound {
+            self.stage_bound_blob(&target, ct, data, sha)?;
+        } else if ctx.atomic_invocation {
+            self.buffer_foreign_blob(&target, ct, data, sha)?;
+        } else {
+            // Default (`conditional`) level: the foreign write runs as the caller and commits
+            // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
+            // object's buffered create is not in the owner's count yet; the count check adds it.
+            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+            ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending)
+                .map_err(object_write_error_to_ie)?;
+        }
+        ctx.quotas.debit_storage(&tenant, len as u64);
+        Ok(())
+    }
+
+    /// Stage a `set-bytes` of the bound object: decide against the stored snapshot, write the
+    /// bytes through, then put the reference in the overlay so it commits with the frame.
+    fn stage_bound_blob(&mut self, path: &str, ct: String, data: Vec<u8>, sha: String) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+        ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged)
+            .map_err(object_write_error_to_ie)?;
+        if d.pending_create {
+            bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
+        }
+        // The per-object size caps on the candidate, with the `$owner` a create stamps (M1b).
+        let mut candidate = d.instance_attrs.clone();
+        data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
+        if d.pending_create && !candidate.contains_key("$owner") {
+            candidate.insert("$owner".to_string(), self.principal.label().into());
+        }
+        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
+        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        data::insert_blob_ref(&mut d.instance_attrs, &sha, &ct, data.len());
+        d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        Ok(())
+    }
+
+    /// Buffer a FOREIGN `set-bytes-at` under atomic-invocation: the same snapshot, 32-path cap and
+    /// call-time decision [`Self::buffer_foreign_set`] makes, with the binary write's decision
+    /// core; the bytes are written through and the reference joins the buffer.
+    fn buffer_foreign_blob(&mut self, path: &str, ct: String, data: Vec<u8>, sha: String) -> std::result::Result<(), InvocationError> {
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        let pending_creates = d
+            .foreign
+            .iter()
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .count() as u64
+            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+        if !d.foreign.contains_key(path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                }
+            };
+            d.foreign.insert(
+                path.to_string(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let buf = match d.foreign.get_mut(path) {
+            Some(b) => b,
+            None => return Err(ie("internal", "foreign write buffer missing".into())),
+        };
+        let checked = ctx
+            .blob_write_gate(path, &self.principal, &buf.stored, None, true, pending_creates)
+            // The ancestor-creation guard, at the call, after the authorization gates; a create
+            // the guard admitted once is not asked again for this buffer.
+            .and_then(|()| {
+                if buf.ancestry_admitted {
+                    return Ok(());
+                }
+                ctx.admit_creation_pending(
+                    path,
+                    &self.principal,
+                    buf.pending_create,
+                    crate::ancestry_guard::CreateOrigin::VerbFrame,
+                    "verb set-bytes-at",
+                    pending_creates,
+                )?;
+                buf.ancestry_admitted = true;
+                Ok(())
+            });
+        if let Err(e) = checked {
+            return Err(object_write_error_to_ie(e));
+        }
+        let mut candidate = buf.attrs.clone();
+        data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
+        if buf.pending_create && !candidate.contains_key("$owner") {
+            candidate.insert("$owner".to_string(), self.principal.label().into());
+        }
+        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
+        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        data::insert_blob_ref(&mut buf.attrs, &sha, &ct, data.len());
+        buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
+        Ok(())
+    }
 }
 
 impl HostState {
@@ -2923,7 +3268,7 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Binary read of the bound object `this` (ADR-0053). Gated on the `object`
-        // grant; the object-level read policy is applied in `object_get_blob`.
+        // grant; the object-level read policy is applied in `object_get_blob_checked`.
         if !self.effective.data {
             return Ok(None);
         }
@@ -2933,11 +3278,19 @@ impl rest_act::plugin::object::Host for HostState {
 
     fn get_bytes_at(&mut self, path: String) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
         // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
-        // up front. (`object_get_blob` re-checks addressability, so this is defensive.)
+        // up front. (`object_get_blob_checked` re-checks addressability, so this is defensive.)
         if !self.effective.data || !is_addressable_object_path(&path) {
             return Ok(None);
         }
         self.read_blob(&path)
+    }
+
+    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        self.set_bytes_value(None, content_type, data)
+    }
+
+    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
+        self.set_bytes_value(Some(path), content_type, data)
     }
 
     fn query(
@@ -3322,38 +3675,81 @@ impl HostState {
 /// restact#266: see `HostState::delegation_refusal`.
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
-/// What the host itself refused in one request tree, so a verb that propagates a refusal can be
-/// told from one that forges the code. First refusal of each kind wins.
+/// The most details kept per code, so a loop that is refused again and again stays bounded.
+const MAX_DETAILS_PER_CODE: usize = 8;
+
+/// The codes the host itself minted anywhere in one request tree, each with the details it gave,
+/// so a verb that propagates a refusal can be told from one that forges the code. Every error the
+/// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
 #[derive(Default)]
 struct TreeRefusals {
-    /// The `delegation-bound` detail.
-    delegation: Option<String>,
-    /// The detail of the first stored verb in the tree that did not link.
-    unlinkable: Option<String>,
+    minted: std::collections::HashMap<String, Vec<String>>,
 }
 
-/// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266).
-/// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
-/// proves nothing about who said it. Honoured only when the host really refused in this tree,
-/// and then with the HOST's recorded detail, never the guest's text; otherwise an ordinary
-/// application error (422 `invalid-input`) that does not carry the code.
-fn gate_guest_delegation_bound(
+impl TreeRefusals {
+    fn record(&mut self, code: &str, detail: &str) {
+        let details = self.minted.entry(code.to_string()).or_default();
+        if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
+            details.push(detail.to_string());
+        }
+    }
+
+    /// The host's own words for `code`: the guest's message when it equals one the host gave,
+    /// else the first the host gave. `None` when the host never minted the code in this tree.
+    fn attested_detail(&self, code: &str, message: &str) -> Option<String> {
+        let details = self.minted.get(code)?;
+        Some(details.iter().find(|d| *d == message).or(details.first())?.clone())
+    }
+}
+
+thread_local! {
+    /// The record of the request tree running on this thread. The whole tree runs on one thread,
+    /// so `ie` reaches it without every host import carrying a handle.
+    static CURRENT_TREE: std::cell::RefCell<Option<DelegationRefusal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `refusal` the current tree's record for this thread, restoring the previous one on drop
+/// (a lifecycle hook tree runs inside its parent's).
+struct TreeScope(Option<DelegationRefusal>);
+
+impl TreeScope {
+    fn enter(refusal: &DelegationRefusal) -> Self {
+        TreeScope(CURRENT_TREE.with(|c| c.replace(Some(refusal.clone()))))
+    }
+}
+
+impl Drop for TreeScope {
+    fn drop(&mut self) {
+        CURRENT_TREE.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// Note that the host minted `code` for a guest in the current tree.
+fn record_minted(code: &str, detail: &str) {
+    CURRENT_TREE.with(|c| {
+        if let Some(r) = c.borrow().as_ref() {
+            r.lock_safe().record(code, detail);
+        }
+    });
+}
+
+/// Judges a guest-returned error: a host code the verb may not raise survives only if the host
+/// minted it in this tree, else it is `invalid-input` naming it (ADR-0147).
+fn gate_guest_codes(
     result: std::result::Result<Vec<u8>, InvokeError>,
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
-        // `verb-unlinkable` is the host's own code for a stored component that does not link; a
-        // guest that returns it is reporting an application error like any other.
-        Err(InvokeError::Guest { code, message }) if code == "verb-unlinkable" => {
-            Err(match refusal.lock_safe().unlinkable.clone() {
+        Err(InvokeError::Guest { code, message })
+            if crate::http_util::is_host_code(&code) && !crate::http_util::guest_raisable(&code) =>
+        {
+            let attested = refusal.lock_safe().attested_detail(&code, &message);
+            Err(match attested {
                 Some(detail) => InvokeError::Guest { code, message: detail },
-                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
-            })
-        }
-        Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
-            Err(match refusal.lock_safe().delegation.clone() {
-                Some(detail) => InvokeError::Guest { code, message: detail },
-                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
+                None => InvokeError::Guest {
+                    code: "invalid-input".to_string(),
+                    message: format!("the verb raised '{code}', a code only the host may raise: {message}"),
+                },
             })
         }
         other => other,
@@ -3361,6 +3757,7 @@ fn gate_guest_delegation_bound(
 }
 
 fn ie(code: &str, message: String) -> InvocationError {
+    record_minted(code, &message);
     InvocationError {
         code: code.to_string(),
         message,
@@ -3389,7 +3786,8 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // An object or an unaddressable composed target (ADR-0138 D2.4).
         InvokeError::NotFound => ie("not-found", "not found".into()),
         InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
-        InvokeError::Guest { code, message } => ie(&code, message),
+        // A verb's own error is passed on as it came, never recorded as the host's.
+        InvokeError::Guest { code, message } => InvocationError { code, message },
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
@@ -3409,6 +3807,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // error never appears on an in-process sub-invocation, but the match
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
+        InvokeError::BadRequest(m) => ie("invalid-input", m),
         InvokeError::Trap(m) => ie("trap", m),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
@@ -3476,6 +3875,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     use wasmtime::component::HasSelf;
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+    clamp_monotonic_clock(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3552,9 +3952,12 @@ fn instantiate_and_call(
     pre: &VerbPre,
     state: HostState,
     deadline: u64,
+    tick_ms: u64,
     fuel: u64,
     payload: Vec<u8>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
+    let mut state = state;
+    state.wall.arm(deadline, tick_ms);
     let mut store = Store::new(engine, state);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
@@ -3571,7 +3974,84 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
+    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
+    // deadline and may return before the next epoch check. A success past the limit is a timeout.
+    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
+    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
     (r, store)
+}
+
+/// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
+/// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
+/// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
+/// never produces an unbounded wait.
+#[derive(Default)]
+struct WallGuard {
+    deadline: Option<std::time::Instant>,
+    slack: std::time::Duration,
+    clamped: bool,
+}
+
+impl WallGuard {
+    fn arm(&mut self, ticks: u64, tick_ms: u64) {
+        let tick = std::time::Duration::from_millis(tick_ms.max(1));
+        let wall = tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX));
+        self.deadline = std::time::Instant::now().checked_add(wall);
+        self.slack = tick;
+    }
+
+    /// The longest a subscription may wait, from now, given the guest asked for `want`.
+    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+        let Some(deadline) = self.deadline else { return want };
+        let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
+        if want > cap {
+            self.clamped = true;
+            cap
+        } else {
+            want
+        }
+    }
+
+    fn expired_in_host_call(&self) -> bool {
+        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+/// Shadow `wasi:clocks/monotonic-clock`'s two subscribe functions with versions that cut the wait to
+/// the calling frame's wall deadline (restact#976), then delegate to wasmtime-wasi's own so the
+/// pollables behave as before. `now`/`resolution` stay the stock ones. wasmtime-wasi 50 links the
+/// interface once, as `@0.2.12`; the linker resolves a guest's import of any other `0.2.x` to it.
+/// The version is a literal because the linker cannot list its instances. If a wasmtime-wasi bump links
+/// another version, this would shadow a stray instance and leave the stock one unclamped; the
+/// `wasi_wall_tests` wat cells import `@0.2.0` and then fail, which is what flags the bump.
+fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::Resource;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::clocks::WasiClocksView as _;
+    use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as _;
+    use wasmtime_wasi::p2::DynPollable;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    inst.func_wrap(
+        "subscribe-duration",
+        |mut c: StoreContextMut<'_, HostState>, (ns,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let ns = u64::try_from(st.wall.clamp(std::time::Duration::from_nanos(ns)).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    inst.func_wrap(
+        "subscribe-instant",
+        |mut c: StoreContextMut<'_, HostState>, (when,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            let now = st.clocks().now()?;
+            let want = std::time::Duration::from_nanos(when.saturating_sub(now));
+            let ns = u64::try_from(st.wall.clamp(want).as_nanos()).unwrap_or(u64::MAX);
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
 }
 
 /// What a calling frame contributes to a sub-invocation: its effective (attenuated)
@@ -3649,6 +4129,7 @@ fn invoke_core(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
+    tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
@@ -3658,10 +4139,12 @@ fn invoke_core(
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
-    invoke_core_resolved(
-        ctx, route, input, pool, llm_calls, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
+    let result = invoke_core_resolved(
+        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
     )
-    .map_err(rewrite_not_deployed)
+    .map_err(rewrite_not_deployed);
+    // A composed child is judged at its own boundary, so its caller never reads a forged code.
+    gate_guest_codes(result, delegation_refusal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3673,6 +4156,7 @@ fn invoke_core_resolved(
     // D3 (ADR-0095): the tree-shared `llm.complete` call counter, threaded
     // exactly like `pool` (see `HostState::llm_calls`'s doc comment).
     llm_calls: &Arc<AtomicU32>,
+    tree_deadline: &Arc<TreeDeadline>,
     // restact#266: the tree-shared host refusal record (`HostState::delegation_refusal`).
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
@@ -3777,7 +4261,7 @@ fn invoke_core_resolved(
                     .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so
                 // a guest that propagates this refusal can be told from one that forges it.
-                delegation_refusal.lock_safe().delegation.get_or_insert_with(|| detail.clone());
+                delegation_refusal.lock_safe().record("delegation-bound", &detail);
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
                     detail,
@@ -3809,6 +4293,7 @@ fn invoke_core_resolved(
             input,
             pool,
             llm_calls,
+            tree_deadline,
             delegation_refusal,
             call_stack,
             principal,
@@ -3844,8 +4329,8 @@ fn invoke_core_resolved(
         }
     }
 
-    // A worker past its wasm deadline starts no further frame.
-    if worker_deadline_passed() {
+    // A worker past its wasm deadline, or a tree past its own, starts no further frame.
+    if worker_deadline_passed() || tree_deadline.passed() {
         return Err(InvokeError::Timeout);
     }
 
@@ -3854,16 +4339,6 @@ fn invoke_core_resolved(
     if pool.load(Ordering::Acquire) == 0 {
         return Err(InvokeError::BudgetExhausted);
     }
-    // MIN-2: the wall-clock (epoch) deadline is PER-FRAME — each composed child's
-    // store gets its own `wall_clock_ms` deadline, unlike fuel (C3: one shared budget
-    // across the tree). So a depth-D tree can take up to D× the per-frame wall in the
-    // worst case. This is BOUNDED: D ≤ `MAX_DEPTH` (8) and each frame's wall is
-    // ceiling-clamped at deploy (M1, default ≤30 s), and the outer HTTP request
-    // timeout (`RESTACT_REQUEST_TIMEOUT_MS`, default 60 s) is the real wall bound for
-    // a request. A SHARED tree deadline (an absolute epoch propagated from the root,
-    // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
-    // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
-    // tracked as a refinement.
     let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
@@ -3876,7 +4351,7 @@ fn invoke_core_resolved(
             // passes it on is told from one that forges the code.
             if let InvokeError::Refused { code, detail } = &e {
                 if code == "verb-unlinkable" {
-                    delegation_refusal.lock_safe().unlinkable.get_or_insert_with(|| detail.clone());
+                    delegation_refusal.lock_safe().record("verb-unlinkable", detail);
                 }
             }
             Err(e)
@@ -3904,13 +4379,16 @@ fn invoke_core_resolved(
                 None
             };
             let state = HostState {
+                wall: WallGuard::default(),
                 wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
+                tally: LimitTally::default(),
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
                 llm_calls: llm_calls.clone(),
+                tree_deadline: tree_deadline.clone(),
                 delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
@@ -3939,14 +4417,18 @@ fn invoke_core_resolved(
             let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
-                if worker_deadline_passed() {
+                let tree_at = tree_deadline.get();
+                if worker_deadline_passed() || std::time::Instant::now() >= tree_at {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store);
                 }
-                let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
-                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+                // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
+                let left_ms = tree_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                let tree_ticks = left_ms.div_ceil(ctx.tick_ms.max(1)).max(1);
+                let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
+                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() {
@@ -3958,6 +4440,15 @@ fn invoke_core_resolved(
                 }
                 (r, store)
             });
+            // The script runners mint these themselves and refuse a script's forgery of them, so
+            // from a script frame they are the host's.
+            if dv.source_sha256.is_some() {
+                if let Err(InvokeError::Guest { code, message }) = &r {
+                    if frame::RUNNER_CODES.contains(&code.as_str()) {
+                        delegation_refusal.lock_safe().record(code, message);
+                    }
+                }
+            }
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
             // net effect on the pool is exactly `-consumed`, so after the whole tree
@@ -3971,6 +4462,30 @@ fn invoke_core_resolved(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
+/// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
+/// it at entry) and shared by every frame.
+struct TreeDeadline {
+    wall: std::time::Duration,
+    at: std::sync::OnceLock<std::time::Instant>,
+}
+
+impl TreeDeadline {
+    fn new(wall: std::time::Duration) -> Self {
+        Self { wall, at: std::sync::OnceLock::new() }
+    }
+
+    /// The deadline, starting the clock on first use (the root, before any child can run).
+    fn get(&self) -> std::time::Instant {
+        *self.at.get_or_init(|| std::time::Instant::now() + self.wall)
+    }
+
+    /// Has a started clock run out? Never starts it.
+    fn passed(&self) -> bool {
+        self.at.get().is_some_and(|at| std::time::Instant::now() >= *at)
+    }
 }
 
 /// The instant by which a process-isolation worker must have stopped running wasm, set once
@@ -4115,6 +4630,7 @@ fn invoke_native(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
+    tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
@@ -4139,6 +4655,9 @@ fn invoke_native(
             )));
         }
     }
+    if std::time::Instant::now() >= tree_deadline.get() {
+        return Err(InvokeError::Timeout);
+    }
     // A drained shared pool means an ancestor wasm frame already spent the request's
     // compute budget; a native frame burns none but shouldn't keep working a dead tree.
     if pool.load(Ordering::Acquire) == 0 {
@@ -4151,13 +4670,16 @@ fn invoke_native(
         None
     };
     let state = HostState {
+        wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: dv.limits.memory_bytes,
+        tally: LimitTally::default(),
         oom: false,
         ctx: ctx.clone(),
         pool: pool.clone(),
         llm_calls: llm_calls.clone(),
+        tree_deadline: tree_deadline.clone(),
         delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
@@ -4180,8 +4702,14 @@ fn invoke_native(
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
+    // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code.
+    let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
+        // A native verb is host code: what it refuses with is the host's word.
+        if let Err(g) = &result {
+            delegation_refusal.lock_safe().record(&g.code, &g.message);
+        }
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
@@ -4193,6 +4721,10 @@ fn invoke_native(
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) => ie("forbidden", m),
+                        InvokeError::Unavailable(m) => {
+                            store_fault = Some(InvokeError::Unavailable(m.clone()));
+                            ie("unavailable", m)
+                        }
                         other => ie("trap", other.to_string()),
                     });
                 }
@@ -4204,6 +4736,9 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
+    if let Some(e) = store_fault {
+        return Err(e);
+    }
     result.map_err(|g| guest_error(g.code, g.message))
 }
 
@@ -4299,6 +4834,31 @@ impl WasmtimeExecutor {
         self.ctx.atomic_invocation = on;
     }
 
+    /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
+    pub fn set_verb_cap(&mut self, cap: Option<u64>) {
+        self.ctx.verb_cap = cap;
+    }
+
+    /// Whether a write at `route` would CREATE a stored record for `owner` past the cap
+    /// (`RESTACT_QUOTA_VERBS`). Always `Ok` with no cap. Decided from the stored record, not the
+    /// registry (which holds natives and can lag on PostgreSQL). A soft cap: the count is read, not
+    /// reserved, so concurrent creates by one owner can overshoot by their own number. A store
+    /// error is reported, never read as "under the cap".
+    pub fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        use crate::quota::VerbCapRefusal as R;
+        let Some(cap) = self.ctx.verb_cap else { return Ok(()) };
+        match self.store.deployment(&crate::registry::canonical_route(route)) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(R::Store(e.to_string())),
+        }
+        let all = self.store.deployments_where(&|_| true).map_err(|e| R::Store(e.to_string()))?;
+        if all.iter().filter(|r| r.owner == owner).count() as u64 >= cap {
+            return Err(R::AtCap);
+        }
+        Ok(())
+    }
+
     /// Override prefix-policy inheritance (ADR-0062). Production derives it from
     /// `RESTACT_POLICY_INHERITANCE` in `new()`; this test-only seam flips the
     /// resolver without touching process-global env (which would race parallel
@@ -4327,6 +4887,23 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_quotas(&mut self, max_fuel: Option<u64>, max_calls: Option<u64>) {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
+    }
+
+    /// Test seam (#227): the per-tenant storage-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`), with a
+    /// fresh tally, without touching process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_test(None, None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
+    }
+
+    /// Test seam (#227): the quotas of a process-isolation worker holding this storage cap.
+    #[cfg(test)]
+    pub(crate) fn set_worker_storage_quota(&mut self, max: Option<u64>) {
+        let mut q = crate::quota::Quotas::for_worker(None);
+        q.set_storage_cap(max);
+        self.ctx.quotas = Arc::new(q);
     }
 
     /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
@@ -4598,7 +5175,9 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
+    let tree_deadline = Arc::new(TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms)));
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
+    let _tree_scope = TreeScope::enter(&delegation_refusal);
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -4615,11 +5194,10 @@ fn run_tree(
         kind: None,
     };
     let result = invoke_core_resolved(
-        ctx, route, input, &pool, &llm_calls, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
+        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
     )
     .map_err(rewrite_not_deployed);
-    // restact#266: the only place a guest-returned `delegation-bound` is judged.
-    let result = gate_guest_delegation_bound(result, &delegation_refusal);
+    let result = gate_guest_codes(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
 }
@@ -4770,26 +5348,27 @@ mod llm_call_site_tests {
     /// tests assert on connection COUNT, never request content (that's
     /// `llm.rs`'s own suite's job). Replies immediately so a mutated
     /// (guard-deleted) run doesn't hang waiting for a response.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct CountingListener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         count: Arc<AtomicUsize>,
-        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for CountingListener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl CountingListener {
         fn start() -> Self {
-            use std::net::ToSocketAddrs as _;
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
                 count_w.fetch_add(1, Ordering::SeqCst);
@@ -4797,7 +5376,7 @@ mod llm_call_site_tests {
                 let _ = sock.read(&mut buf);
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             });
-            Self { addr, count, handle: Some(handle) }
+            Self { server, count }
         }
 
         fn port(&self) -> u16 {
@@ -4809,14 +5388,27 @@ mod llm_call_site_tests {
         }
     }
 
-    impl Drop for CountingListener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks.
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = CountingListener::start();
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(l);
+        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
@@ -4923,13 +5515,16 @@ mod llm_call_site_tests {
     /// `llm_calls` counter at zero, the caller-supplied kind/grant.
     fn frame(exec: &Arc<WasmtimeExecutor>, kind: VerbKind, effective_llm: bool) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
+            tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
@@ -5112,13 +5707,16 @@ mod script_blob_read_tests {
         bound: Option<&str>,
     ) -> HostState {
         HostState {
+            wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             max_memory: 64 * 1024 * 1024,
+            tally: LimitTally::default(),
             oom: false,
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
+            tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
@@ -5285,7 +5883,7 @@ mod script_blob_read_tests {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
                 other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
             }
-            assert!(exec.object_get_blob("media/evil", &alice).is_none(), "{ct:?}: nothing stored");
+            assert!(exec.object_get_blob_checked("media/evil", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
         }
         // An ordinary parameterised type still stores.
         exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
@@ -5316,7 +5914,7 @@ mod script_blob_read_tests {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
                 other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
             }
-            assert!(exec.object_get_blob("media/bad", &alice).is_none(), "{ct:?}: nothing stored");
+            assert!(exec.object_get_blob_checked("media/bad", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
         }
         // Accepted: a plain type, a parameterised one, a structured suffix, and the empty type
         // (which defaults to application/octet-stream).
@@ -5326,7 +5924,7 @@ mod script_blob_read_tests {
         {
             let p = format!("media/ok{i}");
             exec.object_put_blob(&p, &alice, ct, vec![1], None).unwrap_or_else(|e| panic!("{ct:?} must store: {e:?}"));
-            assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
+            assert!(exec.object_get_blob_checked(&p, &alice).unwrap().is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
     }
@@ -5536,13 +6134,100 @@ mod frame_boundary_tests {
         assert_eq!(code_of(&k), "other\u{1}x");
     }
 
+    fn gate(code: &str, minted: &[(&str, &str)]) -> InvokeError {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        for (c, d) in minted {
+            tree.lock_safe().record(c, d);
+        }
+        gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
+    }
+
+    #[test]
+    fn a_host_code_the_host_never_minted_becomes_invalid_input_naming_it() {
+        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied"] {
+            match gate(c, &[]) {
+                InvokeError::Guest { code, message } => {
+                    assert_eq!(code, "invalid-input");
+                    assert!(message.contains(c), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_code_the_host_minted_in_the_tree_keeps_its_code_and_the_hosts_detail() {
+        match gate("quota", &[("quota", "the host's words")]) {
+            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("quota", "the host's words")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_four_raisable_codes_and_unreserved_codes_are_the_verbs_own() {
+        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed", "script-error"] {
+            match gate(c, &[]) {
+                InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, "m")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_tree_scope_restores_the_outer_tree_on_drop() {
+        let a = Arc::new(Mutex::new(TreeRefusals::default()));
+        let b = Arc::new(Mutex::new(TreeRefusals::default()));
+        let outer = TreeScope::enter(&a);
+        {
+            let _inner = TreeScope::enter(&b);
+            let _ = ie("quota", "in b".into());
+        }
+        let _ = ie("timeout", "back in a".into());
+        drop(outer);
+        let _ = ie("unavailable", "in no tree".into());
+        assert!(a.lock_safe().attested_detail("quota", "").is_none());
+        assert_eq!(a.lock_safe().attested_detail("timeout", "").as_deref(), Some("back in a"));
+        assert!(a.lock_safe().attested_detail("unavailable", "").is_none());
+        assert_eq!(b.lock_safe().attested_detail("quota", "").as_deref(), Some("in b"));
+        assert!(b.lock_safe().attested_detail("timeout", "").is_none());
+    }
+
+    #[test]
+    fn ie_records_what_the_host_hands_a_guest_in_the_current_tree() {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        {
+            let _scope = TreeScope::enter(&tree);
+            let _ = ie("precondition-failed", "stale".into());
+        }
+        let _ = ie("quota", "outside any tree".into());
+        let t = tree.lock_safe();
+        assert_eq!(t.attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
+        assert!(t.attested_detail("quota", "x").is_none());
+    }
+
     #[test]
     fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
         for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
             let e = guest_error(c.to_string(), "m".into());
-            let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
+            let out = gate_guest_codes(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_deadline_unit_tests {
+    use super::TreeDeadline;
+    use std::time::Duration;
+
+    #[test]
+    fn the_clock_starts_on_the_first_get_and_never_moves() {
+        let d = TreeDeadline::new(Duration::from_secs(5));
+        assert!(!d.passed(), "an unstarted deadline has not passed");
+        assert!(d.at.get().is_none(), "passed() must not start the clock");
+        let first = d.get();
+        assert!(d.at.get().is_some(), "get() starts the clock");
+        assert_eq!(d.get(), first, "a later get() returns the same instant");
     }
 }

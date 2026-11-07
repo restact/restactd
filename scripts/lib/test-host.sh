@@ -75,11 +75,12 @@ test_host_kill_port() {
   return 0
 }
 
-# test_host_preflight [PORT [COMM_GLOB]] : exit 2 with a clear message if PORT is held by something that is
-# not a restactd (a restactd is left to the caller: kill it with test_host_kill_port, or
-# let the suite's own "already answers" guard refuse).
+# test_host_preflight [PORT [COMM_GLOB [KNOB]]] : exit 2 with a clear message if PORT is held by something
+# that is not a restactd (a restactd is left to the caller: kill it with test_host_kill_port, or
+# let the suite's own "already answers" guard refuse). KNOB (default RESTACT_TEST_PORT) is the
+# variable the message tells the user to change.
 test_host_preflight() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" pid comm holder='' any=''
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" knob="${3:-RESTACT_TEST_PORT}" pid comm holder='' any=''
   for pid in $(test_host_listeners "$port"); do
     comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
     any=1
@@ -92,7 +93,7 @@ test_host_preflight() {
   fi
   if [ -n "$holder" ]; then
     echo "error: port $port is held by something that is not a restactd:$holder" >&2
-    echo "       pick a free port: RESTACT_TEST_PORT=<free port> $0" >&2
+    echo "       pick a free port: $knob=<free port> $0" >&2
     exit 2
   fi
 }

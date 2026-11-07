@@ -6,16 +6,8 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_single_media_type, media_base};
+use crate::http_util::{is_json_media_type, is_single_media_type};
 use crate::preconditions::ReadPrecondition;
-
-/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
-/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
-/// JSON noun (property-merge), not a binary blob.
-fn is_json_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
-}
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
@@ -143,9 +135,7 @@ pub(crate) fn data_plane_op(
     let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
-            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
-            // branches on `$blob` instead of `object_get_blob` (which re-read for every
-            // JSON object) followed by `object_get`. Same ACL gates as before.
+            // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes } => {
@@ -328,10 +318,10 @@ pub(crate) fn data_plane_op(
                     (pre != Preconditions::default()).then_some(pre),
                     origin,
                 ) {
-                    Ok(_created) => {
+                    Ok(created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
                         state.exec.quota_debit_storage(tenant, n); // the stored bytes
-                        empty_response(StatusCode::NO_CONTENT)
+                        put_success(created)
                     }
                     Err(e) => write_error_to_problem(object_path, e),
                 };
@@ -441,9 +431,9 @@ pub(crate) fn data_plane_op(
                         &pre,
                         origin,
                     ) {
-                        Ok(_was_created) => {
+                        Ok(was_created) => {
                             state.exec.quota_debit(tenant, 0);
-                            empty_response(StatusCode::NO_CONTENT)
+                            put_success(was_created)
                         }
                         Err(e) => write_error_to_problem(object_path, e),
                     };
@@ -572,11 +562,11 @@ pub(crate) fn data_plane_op(
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
                 // lock — so they can't race a concurrent first PUT and behave
-                // identically on both executor backends. The returned flag is unused
-                // here.
-                Ok(_was_created) => {
+                // identically on both executor backends. The returned flag selects
+                // the status: 201 when the PUT created the object, 204 on a replace.
+                Ok(was_created) => {
                     state.exec.quota_debit(tenant, 0);
-                    empty_response(StatusCode::NO_CONTENT)
+                    put_success(was_created)
                 }
                 Err(e) => write_error_to_problem(object_path, e),
             }
@@ -615,9 +605,9 @@ pub(crate) fn data_plane_op(
                 cascade,
                 (pre != Preconditions::default()).then_some(&pre),
             ) {
-                // The `onDelete` hook (registrant authority + event auto-publish,
-                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
-                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // The `onDelete` bus event is recorded inside the executor BEFORE the store delete
+                // (restact#983), and the `onDelete` hook (registrant authority, ADR-0035/0039) fires
+                // there after the delete (and any coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
@@ -730,6 +720,12 @@ pub(crate) fn meta_op(
             object_path,
         ),
     }
+}
+
+/// The success status of a data-plane `PUT`: `201 Created` when it created the
+/// object, `204 No Content` when it replaced one. No body, no `Location`.
+fn put_success(was_created: bool) -> Response {
+    empty_response(if was_created { StatusCode::CREATED } else { StatusCode::NO_CONTENT })
 }
 
 /// restact#999: the `500` a binary read answers for a `$blob` reference whose bytes are missing

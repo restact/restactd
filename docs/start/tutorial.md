@@ -54,7 +54,7 @@ curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/j
   localhost:8080/v1/links/rust-book
 ```
 
-Each returns `204 No Content`. Read the link back as Bob:
+Each creates its object and returns `201 Created`. Read the link back as Bob:
 
 ```sh
 curl -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book

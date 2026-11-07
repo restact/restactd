@@ -2338,7 +2338,7 @@ async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object(
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     let (s, b) = get_as(&st, "/v1/spans/policyOwn", &alice).await;
@@ -2381,7 +2381,7 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // No-oracle read refusal (this codebase's standing convention for an
@@ -2412,8 +2412,8 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_as(&st, "/v1/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(put_as(&st, "/v1/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_as(&st, "/v1/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+    assert_eq!(put_as(&st, "/v1/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (s, b) = post_as(
         &st,
@@ -2472,7 +2472,7 @@ async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    assert_eq!(put_as(&st, "/v1/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_as(&st, "/v1/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (s, b) = post_as(
         &st,
@@ -2563,7 +2563,7 @@ async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding)
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
     assert_eq!(get_as(&st, "/v1/spansHidden", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
 
@@ -2619,7 +2619,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     let (s, b) = put_as(&st, "/v1/spans/policyWriteDeny", &bob, r#"{"k":"v2"}"#).await;
@@ -2658,7 +2658,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     let status = delete_as(&st, "/v1/spans/policyDeleteDeny", &bob).await;
@@ -2698,7 +2698,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     let (s, b) = put_blob_as(
@@ -2749,7 +2749,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     let (s, b) = get_as(&st, "/v1/spans/policyMetaReadDeny?meta=policy", &bob).await;
@@ -2791,7 +2791,7 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::CREATED
     );
 
     // Three UNDECLARED properties in one PUT, all admitted (alice is owner).
@@ -2869,7 +2869,7 @@ async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id()
     const SENTINEL: &str = "storeop-get-SENTINEL-4471";
     let path = format!("/v1/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     let (s, b) = get(&st, &path).await;
@@ -2890,7 +2890,7 @@ async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id()
 
     let (layer, _guard) = install_capture();
     let (s, b) = put_plain(&st, &path, r#"{"k":"v"}"#).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let ops = layer.spans_named("restact.store.op");
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
@@ -2904,7 +2904,7 @@ async fn store_op_records_cas_for_an_if_match_gated_write() {
     const SENTINEL: &str = "storeop-cas-SENTINEL-6693";
     let path = format!("/v1/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     let (s, b) = put_if_match(&st, &path, "*", r#"{"k":"v2"}"#).await;
@@ -2927,7 +2927,7 @@ async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_i
     const SENTINEL: &str = "storeop-delete-SENTINEL-7714";
     let path = format!("/v1/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     assert_eq!(delete(&st, &path).await, StatusCode::NO_CONTENT);
@@ -2944,7 +2944,7 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
     const SENTINEL: &str = "storeop-list-SENTINEL-8825";
     let path = format!("/v1/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     let (s, b) = get(&st, "/v1").await;
@@ -3010,7 +3010,7 @@ async fn store_op_concrete_object_id_never_leaks_in_any_encoded_form() {
     const SENTINEL: &str = "storeop-battery-SENTINEL-9931";
     let path = format!("/v1/spans/{SENTINEL}");
     let (st, _dir) = js_fs_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     assert_eq!(get(&st, &path).await.0, StatusCode::OK);
@@ -3116,7 +3116,7 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
 #[tokio::test]
 async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
     let st = crate::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     assert_eq!(delete(&st, "/v1/spansObjDelPlain").await, StatusCode::NO_CONTENT);
@@ -3160,14 +3160,10 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
 
     let (layer, _guard) = install_capture();
     let t0 = crate::store::now_unix();
-    // A bare `#[tokio::test]` body enters no
-    // span of its own, so a mutation that dropped `parent: None` from
-    // `schedule_fire_span()` (letting it inherit ambient-current instead)
-    // had NOTHING to inherit and stayed undetected. Enter a real,
-    // CAPTURABLE span first — the same `restact.test_probe` target/pattern
-    // `spawn_blocking_carries_the_calling_span_into_the_blocking_closure`
-    // above uses, held across the `.await` on the same `current_thread`
-    // guarantee documented there — so that mutation becomes observable.
+    // The pool runs the firing in its own task, so it inherits no ambient span whatever the
+    // facade does; the facade itself is pinned by
+    // `firing_spans_have_no_parent_inside_an_entered_ambient_span` below. This keeps the
+    // end-to-end shape: one root span per tick, with an ambient span entered around the sweep.
     let ambient = tracing::info_span!(target: "restact.test_probe", "schedule_fire_ambient_probe");
     let ambient_id = ambient.id().expect("span id");
     let fired = {
@@ -3175,6 +3171,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
         crate::registrations::fire_due_schedules(&st, t0 + 10).await
     };
     assert_eq!(fired, 1, "expected exactly one due schedule to fire");
+    st.regs.firings_idle().await;
 
     let fires = layer.spans_named("restact.schedule.fire");
     assert_eq!(fires.len(), 1, "one root restact.schedule.fire span per tick; captured: {:?}", layer.spans());
@@ -3185,6 +3182,22 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
         ambient_id.into_u64(),
         fires[0].parent
     );
+}
+
+/// The facade mints both firing spans as ROOTS: inside an entered ambient span neither has a
+/// parent (a recording layer sees the parent at `on_new_span`).
+#[test]
+fn firing_spans_have_no_parent_inside_an_entered_ambient_span() {
+    let (layer, _guard) = install_capture();
+    let ambient = tracing::info_span!(target: "restact.test_probe", "firing_ambient_probe");
+    let _entered = ambient.enter();
+    let _sched = crate::telemetry::facade::schedule_fire_span();
+    let _sub = crate::telemetry::facade::subscription_deliver_span();
+    for name in ["restact.schedule.fire", "restact.subscription.deliver"] {
+        let spans = layer.spans_named(name);
+        assert_eq!(spans.len(), 1, "{name} was not recorded; captured: {:?}", layer.spans());
+        assert_eq!(spans[0].parent, None, "{name} inherited the ambient span");
+    }
 }
 
 /// Subscription delivery (`deliver_event` ->
@@ -3217,14 +3230,8 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         data: "{}".to_string(),
         ..Default::default()
     };
-    // The SAME defect the schedule_fire_span pin above fixed — a bare
-    // `#[tokio::test]` body enters no span
-    // of its own, so a mutation that dropped `parent: None` from
-    // `subscription_deliver_span()` had NOTHING to inherit and stayed
-    // undetected. Enter a real, CAPTURABLE span first (the same
-    // `restact.test_probe` pattern `schedule_fire_span_is_a_root_span_per_
-    // tick` above uses), held across the `.await`, so that mutation becomes
-    // observable.
+    // As above: the pool task inherits no ambient span, and the facade is pinned by
+    // `firing_spans_have_no_parent_inside_an_entered_ambient_span`.
     let ambient =
         tracing::info_span!(target: "restact.test_probe", "subscription_deliver_ambient_probe");
     let ambient_id = ambient.id().expect("span id");
@@ -3233,6 +3240,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         crate::registrations::deliver_event(&st, &ev).await
     };
     assert_eq!(fired, 1, "expected exactly one matching subscription to fire");
+    st.regs.firings_idle().await;
 
     let delivers = layer.spans_named("restact.subscription.deliver");
     assert_eq!(
@@ -3357,7 +3365,7 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
     const TOPIC_SENTINEL: &str = "sse-topic-SENTINEL-9911";
     let path = format!("/v1/spans/{TOPIC_SENTINEL}");
     let st = js_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     let req = Request::builder()
@@ -3398,7 +3406,7 @@ async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     const TOPIC_SENTINEL: &str = "sse-topic-battery-SENTINEL-2244";
     let path = format!("/v1/spans/{TOPIC_SENTINEL}");
     let st = js_state();
-    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
     let req = Request::builder()
@@ -3577,7 +3585,7 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
         let (status, body) = send(&st, req).await;
         assert_eq!(
             status,
-            StatusCode::NO_CONTENT,
+            StatusCode::CREATED,
             "seed PUT spanvol/{i:02} failed: {body}"
         );
     }

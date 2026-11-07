@@ -1,6 +1,6 @@
 # Add authentication
 
-By default restactd has no authentication: every caller is anonymous and can do anything. This guide turns on authentication with signed tokens, shows two users getting different results from the same verb, and then covers verifying tokens from a real identity provider and running behind an authenticating proxy.
+By default restactd has no authentication: every caller is anonymous and can do anything. This guide turns on authentication with signed tokens, shows two users getting different results from the same verb, and then covers verifying tokens from a real identity provider, running behind an authenticating proxy and signing in from a browser app.
 
 ## Prerequisites
 
@@ -16,7 +16,7 @@ restactd resolves the caller in a fixed order and uses the first source that ide
 3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
 4. Anonymous.
 
-A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous.
+A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous. A token whose `aud` names `restact-delegated` is refused `401` ("delegated tokens are not accepted by this server") on every credential carrier when delegation is not live, and an OIDC token naming that audience is refused `401` always, because delegated tokens are HS256-only on this host.
 
 | Mode | Use it for |
 |---|---|
@@ -288,9 +288,63 @@ curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
 ```
 
 > [!WARNING]
-> restactd does not check a signature on these headers. Any client that can reach restactd directly can claim any identity by sending the header. Use this mode only when the proxy is the sole route to restactd, and the proxy removes any copy of the header the client sends. Keep restactd bound to a private address or network so nothing bypasses the proxy. Prefer OIDC when your provider supports it.
+> restactd does not check a signature on these headers. Any client that can reach restactd directly can claim any identity by sending the header. Use this mode only when the proxy is the sole route to restactd, and the proxy removes any copy of these headers the client sends, including a roles, groups or scopes header it does not set itself. Keep restactd bound to a private address or network so nothing bypasses the proxy. Prefer OIDC when your provider supports it.
 
 At startup the host logs which header it trusts, so the mode is never silent.
+
+## Sign in from a browser app
+
+restactd authenticates each request on its own, from a bearer token or from the identity header of a proxy you trust. It has no login page, runs no login flow, sets no cookies and keeps no login sessions. Sign-in happens somewhere else, in your identity provider or in a proxy in front of restactd, and the browser then sends proof of who the user is on each request. There are two arrangements.
+
+### A single-page app with an OIDC provider
+
+The app signs the user in with the provider using the authorization code flow with PKCE, receives an access token, and sends it to restactd as `Authorization: Bearer <token>`. restactd never sees the login. It only checks the token against the provider's keys, as described in [Verify tokens from an identity provider](#verify-tokens-from-an-identity-provider), so the access token has to be a JWT signed with RS256 or ES256. A provider that issues opaque access tokens does not work here.
+
+Configure restactd, reached at `https://api.example.com`, for an app served from `https://app.example.com` and a provider at `https://auth.example.com`:
+
+```sh
+RESTACT_OIDC_ISSUER=https://auth.example.com/ \
+RESTACT_OIDC_JWKS_URL=https://auth.example.com/.well-known/jwks.json \
+RESTACT_OIDC_AUDIENCE=restactd \
+RESTACT_CORS_ALLOW_ORIGIN=https://app.example.com \
+RESTACT_ALLOWED_HOSTS=api.example.com \
+restactd
+```
+
+The issuer must match the `iss` in the provider's tokens exactly, trailing slash included. For the audience, register restactd with the provider as an API (some providers call it a resource server) and use the identifier you give it, so that access tokens issued for restactd carry it in `aud`. Do not use the app's client ID: the provider puts that in the app's ID token, and an ID token is not meant to be sent to an API.
+
+`RESTACT_CORS_ALLOW_ORIGIN` takes the app's origin, which lets the browser call restactd from another origin. Keep the token in `Authorization`: a page on another origin can send only the request headers that restactd's CORS allows, and a custom `RESTACT_OIDC_JWT_HEADER` is not one of them. `RESTACT_ALLOWED_HOSTS` takes the host name the app uses to reach restactd. Without it, a request for that name gets `403`, and a non-loopback `RESTACT_BIND` refuses to start. Both variables are in [Configuration](../configuration.md#core).
+
+Keep the access token in a JavaScript variable, not in `localStorage`. Any script on the app's origin can read `localStorage`, so a cross-site scripting bug can copy the token out and use it elsewhere until it expires. A token held only in memory is harder to copy, but the user signs in again after a reload unless the provider renews it, with a refresh token or its own session. Neither choice stops injected script from calling restactd as the user while the page is open, and restactd cannot tell that call from one the app made. Keep access tokens short-lived either way.
+
+### Behind an authenticating proxy
+
+With oauth2-proxy or a similar proxy, the proxy owns the login and the session cookie, and forwards each request to restactd with the user's identity in a header. Set `RESTACT_TRUSTED_IDENTITY_HEADER` as shown in [Run behind an authenticating proxy](#run-behind-an-authenticating-proxy). If the proxy forwards the browser's `Host`, list the public host name in `RESTACT_ALLOWED_HOSTS`, or restactd answers `403`. For a browser app:
+
+- restactd must be reachable only through the proxy, and the proxy must remove the client's copy of every header restactd trusts: the identity header and any roles, groups or scopes header you configure, including one the proxy never sets. restactd checks no signature on them, and when a header appears twice it reads the first copy, so a proxy that adds its own value after the client's is not enough.
+- Serve the app from the proxy's own origin. restactd's CORS responses never allow credentials, so a page on another origin cannot use the proxy's cookie to call restactd and read the answer.
+- A page on another site can still make the browser send a request that carries the cookie, a form post for instance. restactd refuses a browser request from another origin when its method is not `GET`, `HEAD` or `OPTIONS`, and, while the MCP facet is mounted, any such request to `/mcp`, unless the origin is listed in `RESTACT_CORS_ALLOW_ORIGIN`. A listed origin passes that check on every request, form posts included, so with the app on the proxy's origin leave the variable unset.
+
+A lone `*` in `RESTACT_CORS_ALLOW_ORIGIN` does less here. It still refuses a cross-origin request that a browser sends without a preflight check, such as a form post, but it lets through, from any origin, a request that needed a preflight and a `GET` to `/mcp`. For those it relies on the browser, which neither sends cookies with a preflighted request nor shows the page the answer to a request that carried them, unless the response allows credentials. restactd's responses never do, but a proxy that adds CORS headers of its own can. Leave the variable unset behind a cookie-session proxy.
+
+### What restactd does and does not do
+
+- It authenticates a request from a bearer token, HS256 or OIDC, or from the identity header of a proxy you trust, which it takes at face value. That is the whole of authentication.
+- It sets no cookies and does not read them, so the app has to send the token itself. Its CORS responses never allow credentials.
+- It stores no login state. Each request stands on its own token or header.
+- It has no sign-up, invitations, user provisioning (SCIM) or login page. Your identity provider, proxy or app supplies them.
+
+### Revoking access
+
+How you cut off a signed-in user depends on the token:
+
+| Credential | How access ends |
+|---|---|
+| OIDC token | Revoke the session at the provider and keep token lifetimes short. restactd checks `exp` and the signature, not the provider's session, so a token already issued works until it expires. |
+| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation. |
+| Delegated token | The user who made the grant ends it with `DELETE /v1/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
+| Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
+| Trusted header | The proxy's session ends the access; restactd keeps nothing. |
 
 ## Keep a subject namespace for your own services
 
