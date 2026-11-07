@@ -216,6 +216,9 @@ pub(crate) struct Env<'a> {
     pub(crate) secrets_mount: Option<&'a str>,
     /// Who the object provenance names: the HTTP operator, or `restactd:reown` (ADR-0131 D6).
     pub(crate) updated_by: &'a str,
+    /// Take the coupled anchor object's lock around each verb move (coupled binding; #1169).
+    #[allow(dead_code)] // scaffolding for #1169: the implementer reads it in `run` and drops this attribute
+    pub(crate) lock_anchors: bool,
 }
 
 /// One committed item (on a dry run, one selected item).

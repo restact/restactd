@@ -129,6 +129,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         verbs: &ExecVerbs(state.exec.as_ref()),
         secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
+        lock_anchors: false,
     };
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }

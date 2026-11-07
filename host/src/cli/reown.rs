@@ -219,6 +219,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
         verbs: &verbs,
         secrets_mount: mount.as_deref(),
         updated_by: ACTOR,
+        lock_anchors: false,
     };
 
     // A real move asks first, after selecting (the lock is held through the prompt).
