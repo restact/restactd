@@ -648,21 +648,24 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
+fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
+    let detail = host_err_text(err);
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "request timed out",
+        "detail": detail,
+    }));
+    result.content = vec![ContentBlock::text(format!("Host request timed out: {detail}"))];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
-        let detail = host_err_text(&err);
-        let mut result = CallToolResult::structured_error(json!({
-            "title": "request timed out",
-            "detail": detail,
-        }));
-        result.content = vec![ContentBlock::text(format!(
-            "Host request timed out: {detail}"
-        ))];
-        return Ok(result);
+        return Ok(timeout_tool_error(&err));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
@@ -679,6 +682,52 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         format!("host call failed: {}", host_err_text(&err)),
         None,
     ))
+}
+
+/// The protocol-error text for a discovery failure that stays a protocol error (`tools/list`,
+/// resources: a listing is not a tool call), built from the typed error's fields so
+/// "discovery failed" is said once. `host_idx` names the host in a multi-host catalog build.
+pub(crate) fn discovery_failed_text(err: &anyhow::Error, host_idx: Option<usize>) -> String {
+    let detail = match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => format!("HTTP {} body={}", failure.status, failure.body_text()),
+        None => host_err_text(err),
+    };
+    match host_idx {
+        Some(idx) => format!("discovery failed for host {idx}: {detail}"),
+        None => format!("discovery failed: {detail}"),
+    }
+}
+
+/// A discovery failure inside a TOOL call that has an answer for the caller: a deadline overrun,
+/// or any HTTP answer from the host (a problem body as a problem tool error, anything else as
+/// the usual `HTTP <status>` problem line). `Err` hands back a failure with no HTTP answer
+/// (refused, DNS, TLS), which stays a protocol error. Decided by type, never by message text.
+pub(crate) fn discovery_tool_error(err: anyhow::Error) -> Result<CallToolResult, anyhow::Error> {
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        return Ok(timeout_tool_error(&err));
+    }
+    match err.downcast_ref::<restact::host::DiscoveryHttpFailure>() {
+        Some(failure) => Ok(restact::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        )
+        .into_tool_error()),
+        None => Err(err),
+    }
+}
+
+/// A discovery fetch made by a tool call: the document, or the tool error to return.
+pub(crate) fn discovery_for_tool(
+    outcome: anyhow::Result<DiscoveryDoc>,
+) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
+    match outcome {
+        Ok(doc) => Ok(Ok(doc)),
+        Err(err) => match discovery_tool_error(err) {
+            Ok(result) => Ok(Err(result)),
+            Err(err) => Err(McpError::internal_error(discovery_failed_text(&err, None), None)),
+        },
+    }
 }
 
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
@@ -1312,6 +1361,53 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // MCP types `structuredContent` as an object: a string/array/number body is text only.
     result.structured_content = body.is_object().then_some(body);
     result
+}
+
+/// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
+/// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
+/// `/v1/` target. Any other problem, including the other 3xx, is `None`.
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+) -> Option<CallToolResult> {
+    let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
+    let location = problem.location.as_deref()?;
+    let mut structured = serde_json::Map::new();
+    structured.insert("status".into(), Value::from(status));
+    structured.insert("location".into(), Value::from(location));
+    structured.insert(
+        "contentType".into(),
+        problem.content_type.as_deref().map_or(Value::Null, Value::from),
+    );
+    let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
+    if let Some(path) = same_origin_object_path(location, base_url) {
+        let path = restact::output::sanitize_line(&path);
+        blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
+    }
+    let mut result = CallToolResult::success(blocks);
+    result.structured_content = Some(Value::Object(structured));
+    Some(result)
+}
+
+/// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
+/// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
+fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
+    let base = reqwest::Url::parse(base_url).ok()?;
+    let target = base.join(location).ok()?;
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let rest = target.path().strip_prefix(&prefix).filter(|r| !r.is_empty())?;
+    restact::route::check_data_path("path", rest, "").ok()?;
+    Some(rest.to_string())
 }
 
 /// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
@@ -4005,6 +4101,31 @@ mod tests {
         )
         .is_ok());
         assert!(check_list_options(None, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn the_object_path_hint_needs_a_same_origin_path_get_object_accepts() {
+        let cases = [
+            ("http://h", "/v1/a/b", Some("a/b")),
+            ("http://h/api", "/api/v1/x", Some("x")),
+            ("http://h/api", "/v1/x", None),
+            ("http://h", "/v1/../admin", None),
+            ("http://h", "/v1/reports:latest", None),
+            ("http://h", "/v1/a%2Fb?x=1", None),
+            ("http://h", "https://h/v1/x", None),
+            ("http://h", "http://other/v1/x", None),
+            ("http://h", "http://u:p@h/v1/x", None),
+            ("http://h", "http://h:81/v1/x", None),
+            ("http://h", "http://h/v1/", None),
+            ("http://h", "http://h/v1/x", Some("x")),
+        ];
+        for (base, location, want) in cases {
+            assert_eq!(
+                same_origin_object_path(location, base).as_deref(),
+                want,
+                "{base} {location}"
+            );
+        }
     }
 
     #[test]

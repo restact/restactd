@@ -72,6 +72,21 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
 is the exception and gets the synchronous result).
 
+### Store failures at commit
+
+A store failure while a verb's buffered writes commit (a reload, a write, or a write lock that cannot be
+taken) fails the call with `503` `unavailable`; the caller never sees success for a write that did not
+happen. No lifecycle hook, change event or provenance stamp follows the failed write.
+
+- `atomic-invocation`: a reload or lock failure stores nothing. The write set commits in one transaction
+  on PostgreSQL; on the filesystem store a batch that fails part-way can leave earlier keys written.
+- `conditional`: the bound object commits first (with its hook, event and stamp), then the verb's shared
+  scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
+  committed at its call. A retry can therefore re-apply writes that already landed.
+- Composed frames commit per frame in both modes.
+- Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
+  call answers as it would without them.
+
 ## Data plane (the noun)
 
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
@@ -88,7 +103,7 @@ curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
 `GET` returns the properties the caller may read; `PUT` merges its members, each stored typed (feature `typed-values`: a string, number, boolean, array or object, returned as sent), and a top-level `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`). Numbers follow I-JSON: finite, and a whole-number value within ±(2^53−1), so `1e21` is `400` `invalid-input` (an integral double folds to an integer and `-0` to `0`; send a larger value as a string). Nesting deeper than 64 levels is `400`. `$` members keep their shapes: `$policy` may be a JSON object (stored and served as a JSON string via `?meta=policy`), a non-string `$owner` or any other `$` member is `400`. The `ETag` is over the RFC 8785 canonical form of the readable map, so it is unchanged for an all-string object (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
-per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. A `PUT` that creates the object answers `201 Created` and one that replaces or merges into an existing object answers `204 No Content`; neither carries a body. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
+per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. A `PUT` that creates the object answers `201 Created` and one that replaces or merges into an existing object answers `204 No Content`; neither carries a body. `DELETE` removes the object (`204`); with events enabled it is refused `503` when the event log cannot record the deletion (PostgreSQL), and nothing is deleted. A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -221,7 +236,7 @@ PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`tex
 index, and path order is byte order, the same as on the in-memory and file stores.
 
 The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
-`key=value` is `400 invalid-filter`); `GET /v1` itself
+`key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
 `verb-object-query`), or by composing a native query verb the platform exposes (e.g.
@@ -241,7 +256,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
-  `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
+  `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
+  last deleted. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
@@ -291,6 +307,8 @@ preserve the currently-registered one. The KEY is matched literally — a percen
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
 
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
+
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
 input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
 8192 bytes after decoding. They are documentation for clients and models: the host never validates
@@ -310,7 +328,7 @@ of JavaScript, depending on the source) can exhaust the default and answer `429`
 deployed with a higher `fuel`.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type
+response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type of at most 256 bytes, parameters included
 (optional parameters allowed, no comma list): anything else is `400 invalid-input`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability; `llm` is
@@ -528,7 +546,7 @@ book-API demo's data plane).
 `kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
 **UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
 catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
-is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
+is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
 the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).
@@ -568,8 +586,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
-| `429` | quota / rate / fuel budget exhausted |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
 | `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
@@ -694,8 +712,7 @@ DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
-absent from the listing). The listing is unpaginated by design — the table is bounded and
-owner-filtered (feature token `operations-listing`). A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 

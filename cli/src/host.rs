@@ -95,6 +95,24 @@ pub fn http_client_for(
             RedirectDecision::Error(e) => attempt.error(e),
         }
     });
+    client_with_policy(target, timeout, policy)
+}
+
+/// [`http_client_for`] that follows no redirect. A verb can choose a 3xx and its `Location`, so
+/// a request carrying the caller's bearer or a body must not be replayed there; the 3xx reaches
+/// the caller as the answer.
+pub fn http_client_no_redirect(
+    target: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
+    client_with_policy(target, timeout, reqwest::redirect::Policy::none())
+}
+
+fn client_with_policy(
+    target: Option<&str>,
+    timeout: Duration,
+    policy: reqwest::redirect::Policy,
+) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -174,11 +192,45 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
+/// The most body bytes `DiscoveryHttpFailure` keeps: enough for any real problem document,
+/// small enough that a proxy's error page cannot balloon an error.
+const DISCOVERY_FAILURE_BODY_CAP: usize = 64 * 1024;
+
+/// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
+/// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
+/// a problem tool error. `body` is the raw response, capped at `DISCOVERY_FAILURE_BODY_CAP`
+/// bytes so a problem document can be parsed whole; only the display text is cut to
+/// `SYNTHESIZED_DETAIL_LIMIT` characters.
+#[derive(Debug)]
+pub struct DiscoveryHttpFailure {
+    pub status: reqwest::StatusCode,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl DiscoveryHttpFailure {
+    /// The body as text, cut to `SYNTHESIZED_DETAIL_LIMIT` characters for a message.
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect()
+    }
+}
+
+impl std::fmt::Display for DiscoveryHttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery failed: HTTP {} body={}", self.status, self.body_text())
+    }
+}
+
+impl std::error::Error for DiscoveryHttpFailure {}
+
 #[derive(Clone)]
 pub struct HostClient {
     base_url: String,
     bearer: Option<String>,
+    /// Follows no redirect: every request that can carry the bearer or a body.
     client: reqwest::Client,
+    /// Follows [`redirect_decision`]: only a discovery request that carries no bearer.
+    redirecting: reqwest::Client,
     timeout: Duration,
 }
 
@@ -266,7 +318,8 @@ impl HostClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
-        let client = http_client_for(Some(url), timeout)?;
+        let client = http_client_no_redirect(Some(url), timeout)?;
+        let redirecting = http_client_for(Some(url), timeout)?;
         // The base is the parsed (canonical) spelling when the text parses, so the URL requests
         // go to is the one the proxy decision was made on.
         let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
@@ -274,6 +327,7 @@ impl HostClient {
             base_url: base.trim_end_matches('/').to_string(),
             bearer,
             client,
+            redirecting,
             timeout,
         })
     }
@@ -292,26 +346,59 @@ impl HostClient {
     /// directly rather than reading `self.bearer`.
     async fn discover(&self, bearer: Option<&str>) -> anyhow::Result<DiscoveryDoc> {
         let url = format!("{}/.well-known/restact", self.base_url);
-        let mut request = self.client.get(&url);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
+        // Only a request without the bearer may follow a redirect.
+        let request = match bearer {
+            Some(token) => self.client.get(&url).bearer_auth(token),
+            None => self.redirecting.get(&url),
+        };
         let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        if status.is_redirection() {
+            let body = self.redirect_note(location.as_deref()).into_bytes();
+            return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
+        }
         if !status.is_success() {
-            // Truncated to the same limit `problem::Problem::synthesize` uses for a
-            // non-problem+json error body — a misbehaving/non-conformant host
-            // returning a huge error page (some proxy's default 500 HTML, say)
-            // shouldn't get relayed whole into this `anyhow::Error`'s message.
-            let body: String = String::from_utf8_lossy(&bytes)
-                .chars()
-                .take(SYNTHESIZED_DETAIL_LIMIT)
-                .collect();
-            anyhow::bail!("discovery failed: HTTP {status} body={body}");
+            // The raw body, size-capped: a problem document must parse whole (a long
+            // `detail` must not cost it its `restact_code`); only the message text is cut.
+            let body = bytes[..bytes.len().min(DISCOVERY_FAILURE_BODY_CAP)].to_vec();
+            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
+    }
+
+    /// The text for a redirect that was not followed. An `https` target from an `http` base keeps
+    /// the "configure the https URL" advice, since an `http` client trusts no certificates.
+    fn redirect_note(&self, location: Option<&str>) -> String {
+        let Some(location) = location else {
+            return "the host sent a redirect without a Location; it was not followed".into();
+        };
+        let to_https = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .zip(reqwest::Url::parse(location).ok())
+            .filter(|(from, to)| from.scheme() == "http" && to.scheme() == "https");
+        match to_https {
+            Some((_, to)) => format!(
+                "the host redirects to {}; configure the https URL (an http target trusts no \
+                 certificates)",
+                to.origin().ascii_serialization()
+            ),
+            None => {
+                let l: String = location.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+                format!("the host redirected to Location: {l}; the redirect was not followed")
+            }
+        }
     }
 
     /// Invoke one verb, following the normative REST:ACT method mapping (draft
@@ -611,12 +698,24 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
             bytes.extend_from_slice(&chunk);
             if status.is_success() && bytes.len() > max_bytes {
                 return Ok(CodeReply::TooLarge { etag });
             }
+        }
+        if status.is_redirection() {
+            return Ok(CodeReply::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(CodeReply::Problem(Problem::from_http(
@@ -708,6 +807,11 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
 
         if status.is_success() {
@@ -726,6 +830,12 @@ impl HostClient {
                 is_json,
                 etag,
             })
+        } else if status.is_redirection() {
+            Ok(Invocation::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )))
         } else {
             Ok(Invocation::Problem(Problem::from_http(
                 status.as_u16(),
@@ -1073,6 +1183,7 @@ impl HostCall<'_> {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
+        let location = header(reqwest::header::LOCATION);
         if status.is_success()
             && response
                 .content_length()
@@ -1091,6 +1202,13 @@ impl HostCall<'_> {
                 return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if status.is_redirection() {
+            return Ok(BlobFetch::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(BlobFetch::Problem(Problem::from_http(
@@ -1247,6 +1365,44 @@ mod tests {
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
+        // Over the cap: the kept bytes stop at the cap and the message stays short.
+        let huge = "x".repeat(DISCOVERY_FAILURE_BODY_CAP + 6 * 1024);
+        let (url, _handle) = mock_once(
+            500,
+            "content-type: text/plain\r\n",
+            Box::leak(huge.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.body.len(), DISCOVERY_FAILURE_BODY_CAP);
+        assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+
+        // Past the display limit but under the cap: parsed whole, code kept.
+        let problem = format!(
+            r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#,
+            "y".repeat(10 * 1024)
+        );
+        let (url, _handle) = mock_once(
+            401,
+            "content-type: application/problem+json\r\n",
+            Box::leak(problem.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().unwrap();
+        let parsed = crate::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        );
+        assert_eq!(parsed.restact_code.as_deref(), Some("unauthenticated"));
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
     }
 
     #[tokio::test]

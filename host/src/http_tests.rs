@@ -174,6 +174,7 @@ pub(crate) fn mk_state_bound(
         // router (the `with_mcp_enabled` idiom).
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -616,6 +617,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -1199,6 +1201,96 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(delete(&st, &format!("/v1/{route}/code")).await, StatusCode::NO_CONTENT);
+}
+
+/// #917: the verb is absent from discovery and from `GET :verb/meta` after a refusal.
+async fn assert_verb_not_deployed(st: &Arc<AppState>, route: &str) {
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    assert!(!disc.contains(route), "a refused deploy must not reach discovery: {route}");
+    let (s, b) = get(st, &format!("/v1/{route}/meta")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a refused deploy must not be readable: {b}");
+}
+
+/// #917: each declared `calls` entry is bounded by `max_route_bytes` (UTF-8 bytes, as
+/// decoded), refused 400 invalid-input, never truncated, before any side effect.
+#[tokio::test]
+async fn calls_entry_bound_is_max_route_bytes() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 32);
+    let at = "é".repeat(16); // 32 bytes, 16 chars
+    let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let over = format!("{}a", "é".repeat(16)); // 33 bytes
+    assert_eq!(over.len(), 33);
+    // second entry over: the first (short) entry must not mask it
+    let (s, body) = upload(
+        &st,
+        &format!("verb=bad:v&kind=action&calls=x:y,%20{}%20", pct_encode_bytes(&over)),
+        Some("application/wasm"),
+        &component,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("calls entry exceeds 32 bytes (got 33)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
+}
+
+/// #917: at most `MAX_DECLARED_CALLS` (256) entries as supplied (before de-duplication).
+#[tokio::test]
+async fn calls_count_bound_is_256_before_dedup() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    let n = |k: usize| (0..k).map(|i| format!("c{i}:v")).collect::<Vec<_>>().join(",");
+    let (s, body) = upload(&st, &format!("verb=ok:v&kind=action&calls={}", n(256)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "256 entries: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let (s, body) = upload(&st, &format!("verb=bad:v&kind=action&calls={}", n(257)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "257 entries: {body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
+
+    // Counted as supplied: 257 copies of one name is still 257 entries.
+    let dup = vec!["same:v"; 257].join(",");
+    let (s, body) = upload(&st, &format!("verb=dup:v&kind=action&calls={dup}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "257 duplicates: {body}");
+    assert!(body.contains("calls exceeds 256 entries (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "dup:v").await;
+
+    // Empty entries (after trim) do not count.
+    let padded = format!("{},,%20,", n(256));
+    let (s, body) = upload(&st, &format!("verb=pad:v&kind=action&calls={padded}"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "empty entries are not counted: {body}");
+}
+
+/// #917: `produces` is bounded at `MAX_PRODUCES_BYTES` (256).
+#[tokio::test]
+async fn produces_bound_is_256_bytes() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    let pad = |total: usize| {
+        let base = "text/plain; x=";
+        format!("{base}{}", "a".repeat(total - base.len()))
+    };
+    let at = pad(256);
+    assert_eq!(at.len(), 256);
+    let (s, body) = upload(&st, &format!("verb=ok:v&produces={}", pct_encode_bytes(&at)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "at bound: {body}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("ok:v"), "the at-bound deploy must reach discovery");
+
+    let over = pad(257);
+    let (s, body) = upload(&st, &format!("verb=bad:v&produces={}", pct_encode_bytes(&over)), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
+    assert_verb_not_deployed(&st, "bad:v").await;
 }
 
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
@@ -4286,6 +4378,273 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     );
 }
 
+/// HS256 state whose `AppState` shares the executor's event bus, as `lib.rs` wires it: `mk_state` gives
+/// `AppState` a separate bus, so the data plane's lifecycle auto-publish would never reach the SSE ring.
+fn auth_state_shared_bus() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+    st
+}
+
+/// restact#983 helper: open an SSE stream on `uri` as `token` (optionally with a cursor header or `?after=`),
+/// read until `want` arrives, then drain what is already queued. Returns the text read.
+async fn sse_replay_as(st: &Arc<AppState>, uri: &str, token: &str, last_event_id: Option<&str>, want: &str) -> String {
+    use tokio_stream::StreamExt;
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(id) = last_event_id {
+        b = b.header("last-event-id", id);
+    }
+    let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the subscriber passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = read_until(&mut stream, want).await;
+    assert!(text.contains(want), "stream never delivered {want:?}: {text:?}");
+    // Replay is a single batch ahead of the live arm; drain whatever else is immediately ready.
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// restact#983: alice's private object is deleted and mallory re-creates the path. Mallory's replay (no cursor,
+/// `Last-Event-ID: 0`, `?after=0`) must start at HER object's `onCreate`: nothing alice published, no `onDelete`.
+#[tokio::test]
+async fn sse_replay_does_not_cross_an_objects_deletion() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/r1", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/r1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    // Precondition that makes the test meaningful: the bus still retains alice's history.
+    let (retained, _rx) = st.event_bus.subscribe("rooms/r1", 0);
+    assert!(
+        retained.iter().any(|e| e.name == "secret-note"),
+        "setup: alice's events are retained on the topic: {:?}",
+        retained.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/r1", &mallory, br#"{"k":"mine"}"#).await,
+        StatusCode::CREATED,
+        "mallory re-creates the path and owns it"
+    );
+
+    for (label, uri, cursor) in [
+        ("no cursor", "/v1/rooms/r1", None),
+        ("Last-Event-ID: 0", "/v1/rooms/r1", Some("0")),
+        ("?after=0", "/v1/rooms/r1?after=0", None),
+    ] {
+        let text = sse_replay_as(&st, uri, &mallory, cursor, "onCreate").await;
+        assert!(text.contains("event: onCreate"), "{label}: mallory sees her own onCreate: {text:?}");
+        assert!(!text.contains("alice"), "{label}: alice's subject crossed the deletion: {text:?}");
+        assert!(!text.contains("alice-private-payload"), "{label}: a verb-published event crossed: {text:?}");
+        assert!(!text.contains("secret-note"), "{label}: a retained event crossed: {text:?}");
+        assert!(!text.contains("event: onDelete"), "{label}: alice's onDelete crossed: {text:?}");
+        assert!(!text.contains("event: onChange"), "{label}: alice's onChange crossed: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): a BINARY re-create publishes no `onCreate` (data plane, non-JSON PUT), so the only
+/// thing separating mallory's object from alice's history is alice's `onDelete` boundary. Her replay must show
+/// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
+#[tokio::test]
+async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
+    use tokio_stream::StreamExt;
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bin", &alice, br#"{"k":"v2","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/bin", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/bin")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    let (code, _, _) = send(&st, bin).await;
+    assert!(code.is_success(), "mallory re-creates the path with a binary body: {code}");
+
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/bin")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "mallory (the new owner) passes the open gate");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "replay after a binary re-create carried {bad:?}: {text:?}");
+    }
+    // Control: the stream is live. A JSON write by mallory arrives as an onChange.
+    assert_eq!(put_json_as(&st, "/v1/rooms/bin", &mallory, br#"{"k":"live"}"#).await, StatusCode::NO_CONTENT);
+    let live = read_until(&mut stream, "event: onChange").await;
+    assert!(live.contains("event: onChange"), "control: the stream delivers live events: {live:?}");
+}
+
+/// restact#983 (round 2): a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
+/// nothing of alice and no `onDelete`; mallory sees her own `onCreate`.
+#[tokio::test]
+async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    for (i, body) in [
+        &br#"{"k":"v","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v2","$policy":{"read":["owner"]}}"#[..],
+        &br#"{"k":"v3","$policy":{"read":["owner"]}}"#[..],
+    ].into_iter().enumerate() {
+        assert_eq!(put_json_as(&st, "/v1/rooms/cur", &alice, body).await, if i == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
+    }
+    st.event_bus.publish("rooms/cur", "secret-note", "{\"msg\":\"alice-private-payload\"}");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/cur", 0);
+    let inside = hist.iter().find(|e| e.name == "onChange").expect("alice's first onChange").seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/cur")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/cur", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let text = sse_replay_as(&st, "/v1/rooms/cur", &mallory, Some(&inside.to_string()), "onCreate").await;
+    assert!(text.contains("event: onCreate"), "mallory sees her own onCreate: {text:?}");
+    for bad in ["alice", "alice-private-payload", "secret-note", "event: onDelete", "event: onChange"] {
+        assert!(!text.contains(bad), "a cursor inside the old incarnation replayed {bad:?}: {text:?}");
+    }
+}
+
+/// restact#983 (round 2): when the replay holds a boundary, every event the ring evicted predates it, so the
+/// stream sends no `gap` frame. The control topic (same eviction, no boundary) still gets one, so the setup
+/// provably evicts.
+#[tokio::test]
+async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    // Control: 300 events overflow the 256-event ring; a resume from seq 1 is told what was evicted.
+    assert_eq!(put_json_as(&st, "/v1/rooms/ctl", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    for i in 0..300 {
+        st.event_bus.publish("rooms/ctl", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let ctl = sse_replay_as(&st, "/v1/rooms/ctl", &alice, Some("1"), "event: n").await;
+    assert!(ctl.contains("event: gap"), "control: eviction without a boundary reports a gap: {ctl:?}");
+
+    // Same eviction on alice's old incarnation, then delete + mallory re-creates.
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/gp", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::CREATED
+    );
+    let first = st.event_bus.publish("rooms/gp", "n", "{\"i\":-1}");
+    for i in 0..300 {
+        st.event_bus.publish("rooms/gp", "n", &format!("{{\"i\":{i}}}"));
+    }
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(put_json_as(&st, "/v1/rooms/gp", &mallory, br#"{"k":"mine"}"#).await, StatusCode::CREATED);
+    let first_cursor = first.seq.to_string();
+    for cursor in [first_cursor.as_str(), "1"] {
+        let text = sse_replay_as(&st, "/v1/rooms/gp", &mallory, Some(cursor), "onCreate").await;
+        assert!(text.contains("event: onCreate"), "cursor {cursor}: mallory sees her onCreate: {text:?}");
+        assert!(
+            !text.contains("event: gap"),
+            "cursor {cursor}: evicted events predate the boundary, so no gap frame: {text:?}"
+        );
+    }
+}
+
+/// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
+/// incarnation's `onCreate` still resumes normally.
+#[tokio::test]
+async fn sse_replay_guards_undeleted_history_and_cursor_resume() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"v2"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("rooms/keep", "note", "{\"n\":1}");
+    let text = sse_replay_as(&st, "/v1/rooms/keep", &alice, None, "event: note").await;
+    assert!(text.contains("event: onCreate"), "undeleted: onCreate replays: {text:?}");
+    assert!(text.contains("event: onChange"), "undeleted: onChange replays: {text:?}");
+    assert!(text.contains("event: note"), "undeleted: the published event replays: {text:?}");
+
+    // Delete and re-create (as the same owner), then resume from a cursor past the new onCreate.
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/keep")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success());
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"new"}"#).await,
+        StatusCode::CREATED
+    );
+    let (all, _rx) = st.event_bus.subscribe("rooms/keep", 0);
+    let create_seq = all.iter().rev().find(|e| e.name == "onCreate").expect("new onCreate").seq;
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/keep", &alice, br#"{"k":"newer"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let resumed = sse_replay_as(&st, "/v1/rooms/keep", &alice, Some(&create_seq.to_string()), "event: onChange").await;
+    assert!(resumed.contains("event: onChange"), "a cursor past the new onCreate resumes: {resumed:?}");
+    assert!(!resumed.contains("event: onCreate"), "the acked onCreate is not replayed: {resumed:?}");
+}
+
 /// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
 /// A topic whose object is not publicly readable answers an anonymous subscriber
 /// 404 (indistinguishable from absent — the same no-oracle contract as the
@@ -6508,7 +6867,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
         .object_put_blob("media/logo", &anon, "image/png", png.clone(), None)
         .expect("put blob");
     assert!(created, "first write creates the object");
-    let (ct, back) = exec.object_get_blob("media/logo", &anon).expect("get blob");
+    let (ct, back) = exec.object_get_blob_checked("media/logo", &anon).unwrap().expect("get blob");
     assert_eq!(ct, "image/png");
     assert_eq!(back, png);
 
@@ -7785,8 +8144,8 @@ fn binary_object_value_honors_read_and_write_policy() {
     let png = b"\x89PNGdata".to_vec();
     exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None)
         .expect("owner write ok");
-    assert!(exec.object_get_blob("media/x", &subj("alice")).is_some());
-    assert!(exec.object_get_blob("media/x", &subj("bob")).is_none(), "read-denied");
+    assert!(exec.object_get_blob_checked("media/x", &subj("alice")).unwrap().is_some());
+    assert!(exec.object_get_blob_checked("media/x", &subj("bob")).unwrap().is_none(), "read-denied");
     assert!(
         matches!(
             exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
@@ -9438,6 +9797,88 @@ async fn wasm_proposal_surface_is_pinned() {
             "{proposal} refusal should be a parse/compile failure: {body}"
         );
     }
+}
+
+/// restact#1067: the cap the `invalid-component` detail's wasmtime error chain is held to
+/// (characters of the whole `detail`, prefix included). The implementation mirrors it.
+const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
+
+/// The `detail` member of an RFC 9457 problem body.
+fn refusal_detail(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    assert_eq!(v["restact_code"], "invalid-component", "{body}");
+    v["detail"].as_str().unwrap_or_else(|| panic!("no detail: {body}")).to_string()
+}
+
+/// No absolute filesystem path of this test's environment may leak into a detail.
+fn assert_no_host_paths(detail: &str, ctx: &str) {
+    let mut leaks = vec![env!("CARGO_MANIFEST_DIR").to_string(), std::env::temp_dir().display().to_string()];
+    for var in ["HOME", "CARGO_TARGET_DIR", "PWD"] {
+        if let Ok(v) = std::env::var(var) {
+            leaks.push(v);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        leaks.push(cwd.display().to_string());
+    }
+    for l in leaks.into_iter().filter(|l| l.len() > 1) {
+        assert!(!detail.contains(&l), "{ctx}: the detail leaks the host path {l}: {detail}");
+    }
+    assert!(!detail.contains("/home/") && !detail.contains("/tmp/"), "{ctx}: path-like text in the detail: {detail}");
+}
+
+/// restact#1067: a refusal for a rejected wasm feature names the feature, on every route that can
+/// produce `invalid-component` from a bad upload (POST /v1/modules, PUT /v1/<verb>/code). The
+/// rollback route replays bytes the host already accepted, so it cannot meet a refused feature.
+#[tokio::test]
+async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
+    let st = fresh_state();
+    // (probe, a substring wasmtime's validator chain carries for that proposal)
+    let probes: [(&str, &str, &str); 2] = [
+        ("exception-handling", "(core module (tag (param i32)))", "exception"),
+        ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+    ];
+    let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::link_at_deploy_tests::verb_component("")).await;
+    assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
+    for (name, extra, needle) in probes {
+        let bytes = crate::link_at_deploy_tests::verb_component(extra);
+        let (s, body) = upload(&st, "verb=dp:new&kind=function", Some("application/wasm"), &bytes).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} deploy: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "deploy/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "deploy/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("deploy/{name}"));
+
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/dp:ok/code")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(bytes.clone()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} PUT code: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "put-code/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "put-code/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("put-code/{name}"));
+    }
+}
+
+/// restact#1067: the detail is capped even when the error chain is long (wasmtime echoes an
+/// attacker-chosen 4 KiB import name into the chain: ~4.3 KB uncapped).
+#[tokio::test]
+async fn invalid_component_detail_is_capped() {
+    let st = fresh_state();
+    let label = "a".repeat(4096);
+    let extra = format!(r#"(import "[get]{label}" (func (result u32)))"#);
+    let bytes = crate::link_at_deploy_tests::verb_component(&extra);
+    let (s, body) = upload(&st, "verb=dp:cap&kind=function", Some("application/wasm"), &bytes).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let d = refusal_detail(&body);
+    assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "detail is {} chars", d.chars().count());
+    assert!(d.contains("failed to parse"), "a capped detail keeps the head of the chain: {d}");
+    assert_no_host_paths(&d, "cap");
 }
 
 #[tokio::test]
@@ -12074,6 +12515,7 @@ fn oidc_state() -> Arc<AppState> {
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
+        principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
 }
 
@@ -13186,19 +13628,23 @@ async fn schedules_and_subscriptions_register_and_fire() {
         crate::registrations::fire_due_schedules(&st, t0 + 5).await,
         0
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 10).await,
         1
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 10).await,
         0,
         "no double-fire"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::fire_due_schedules(&st, t0 + 20).await,
         1
     );
+    st.regs.firings_idle().await;
     // The target ran under ALICE's (registrant) authority and wrote its object.
     let (s, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert_eq!(s, StatusCode::OK, "{repr}");
@@ -13246,22 +13692,26 @@ async fn schedules_and_subscriptions_register_and_fire() {
         0,
         "filtered by event name"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_other_topic).await,
         0,
         "different topic"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_say).await,
         1,
         "matching event fires"
     );
+    st.regs.firings_idle().await;
     // The min-gap rate limit drops an immediate re-fire (the loop bound).
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev_say).await,
         0,
         "inside the min gap"
     );
+    st.regs.firings_idle().await;
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert!(
         repr.contains(r#""count":"3""#),
@@ -13300,6 +13750,7 @@ async fn schedules_and_subscriptions_register_and_fire() {
         0,
         "deleted -> inert"
     );
+    st.regs.firings_idle().await;
 }
 
 #[tokio::test]
@@ -14375,11 +14826,13 @@ async fn host_topic_subscription_registers_and_fires() {
         0,
         "event filter"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &fin).await,
         1,
         "finished fires"
     );
+    st.regs.firings_idle().await;
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert!(
         repr.contains(r#""count":"1""#),
@@ -14622,13 +15075,73 @@ async fn anonymous_respond_async_is_ignored_when_auth_is_configured() {
     // …and nothing was created: the store holds no operation owned by anyone.
     // (The HTTP list is itself gated, so inspect the store through the seam.)
     assert!(
-        st.shared.op_list("anonymous").is_empty(),
+        st.shared.op_list("anonymous").unwrap().is_empty(),
         "respond-async created an anonymous-owned operation"
     );
     assert!(
-        st.shared.op_list("alice").is_empty(),
+        st.shared.op_list("alice").unwrap().is_empty(),
         "respond-async created an operation for alice"
     );
+}
+
+/// A `SharedState` over the in-process one whose `op_list` fails, as the PostgreSQL
+/// impl does on a store error (#1097). Everything else delegates.
+struct ListFailsShared(crate::shared_state::InProcessSharedState);
+
+impl crate::shared_state::SharedState for ListFailsShared {
+    fn idem_claim(&self, ck: &str) -> crate::shared_state::IdemOutcome {
+        self.0.idem_claim(ck)
+    }
+    fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        self.0.idem_commit(ck, result)
+    }
+    fn idem_release(&self, ck: &str) {
+        self.0.idem_release(ck)
+    }
+    fn op_create(&self, owner: &str) -> crate::shared_state::OpCreate {
+        self.0.op_create(owner)
+    }
+    fn op_get(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {
+        self.0.op_get(id, owner)
+    }
+    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+        self.0.op_settle(id, outcome)
+    }
+    fn op_cancel(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {
+        self.0.op_cancel(id, owner)
+    }
+    fn op_list(&self, _owner: &str) -> std::io::Result<Vec<(String, crate::shared_state::OperationView)>> {
+        Err(std::io::Error::other("operations store down"))
+    }
+    fn reset(&self) {
+        self.0.reset()
+    }
+}
+
+/// #1097: a store error while listing is `503 unavailable`, never `200` with an
+/// empty list (which the spec reads as "the caller has no operations"). The
+/// anonymous-under-auth shortcut (empty list, store not consulted) is unchanged.
+#[tokio::test]
+async fn list_operations_store_error_is_503_unavailable_not_an_empty_list() {
+    let mut st = auth_state();
+    Arc::get_mut(&mut st).expect("sole owner").shared =
+        Arc::new(ListFailsShared(crate::shared_state::InProcessSharedState::new()));
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    let (s, body) = op_request(&st, "GET", "/operations", Some(&alice)).await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failing operation store must not read as an empty list: {body}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+    assert_eq!(v["restact_code"], "unavailable", "{body}");
+    assert!(v.get("operations").is_none(), "no list is served on a store error: {body}");
+
+    // Anonymous under configured auth owns nothing and never reaches the store.
+    let (s, body) = op_request(&st, "GET", "/operations", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.replace(' ', ""), r#"{"operations":[]}"#, "{body}");
 }
 
 #[tokio::test]
@@ -15120,8 +15633,11 @@ fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
     let backend = TestSecretsBackend::new();
     exec.set_secrets_backend(backend.clone());
+    // Share the executor's bus, so a test can read what the host published on a mount topic.
+    let bus = exec.event_bus();
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
     (st, backend)
 }
 
@@ -18503,6 +19019,7 @@ async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
     let keys_before = keys(&before);
 
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
     assert!(st.regs.live.read().unwrap().contains_key("sub-pre-1"), "skipped, not deleted");
@@ -18539,6 +19056,7 @@ async fn skip_leaves_the_subscription_list_shape_unchanged() {
     let (top0, items0) = shape(&before);
     assert!(!items0.is_empty(), "control: the record is listed: {before}");
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "the read gate skips the delivery");
     let (s, after) = get_as(&st, "/v1/subscriptions", &bob).await;
     assert_eq!(s, StatusCode::OK, "{after}");
@@ -18564,10 +19082,12 @@ async fn skipped_delivery_charges_no_quota() {
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     for seq in 1..=3 {
         crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", seq)).await;
+        st.regs.firings_idle().await;
     }
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "three events while revoked: never invoked");
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 4)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 1, "the one remaining call is spent on the real delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "a skip charged the quota if this stays 0");
 }
@@ -18584,12 +19104,15 @@ async fn delivery_tracks_revocation_and_regrant() {
 
     let ev = |seq| rg_event("alice/shared", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(2)).await, 0, "revoked");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "not invoked while revoked");
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "re-granted");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 2);
 }
 
@@ -18649,6 +19172,7 @@ async fn subscription_skip_takes_the_claim() {
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert!(rec.claims.lock().unwrap().is_empty(), "control: nothing has claimed yet");
     let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 41)).await;
+    st.regs.firings_idle().await;
     assert_eq!(fired, 0, "the read gate skips the delivery");
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
     assert_eq!(
@@ -18677,18 +19201,21 @@ async fn delivery_tracks_anchor_policy_changes() {
 
     let ev = |seq| rg_event("alicews/doc", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    st.regs.firings_idle().await;
     rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         0,
         "the anchor's read narrowed"
     );
+    st.regs.firings_idle().await;
     rg_put(&st, "alicews/doc", &alice, "d", Some(RG_OWNER_BOB)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(3)).await,
         1,
         "the descendant's own policy admits bob again"
     );
+    st.regs.firings_idle().await;
 }
 
 /// Subscribe bob to `alice/gone` (readable, or readable-then-revoked) for
@@ -18723,6 +19250,7 @@ async fn on_delete_delivered_to_a_reader_at_delete_time() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let ev = rg_delete_and_tap(&st, &alice, false).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -18737,6 +19265,7 @@ async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let ev = rg_delete_and_tap(&st, &alice, true).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 0);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
 }
 
@@ -18755,11 +19284,13 @@ async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
         1,
         "control: a readable topic delivers"
     );
+    st.regs.firings_idle().await;
     let forged = crate::events::Event {
         delete_pre_attrs: None,
         ..rg_event("alice/shared", "onDelete", 2)
     };
     assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the forged onDelete invoked nothing");
 }
 
@@ -18777,14 +19308,17 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
 
     let ev = |seq| rg_event("alice/re", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         0,
         "re-created under a policy that denies bob"
     );
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "admits bob again");
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -18814,6 +19348,7 @@ async fn gate_uses_registrant_not_runs_as_owner_target() {
     assert_eq!(s, StatusCode::NOT_FOUND, "(a) bob cannot read alice/c: {b}");
     rg_insert_pre_gate(&st, "sub-pre-8", "bob", "carolr:fwd", "alice/c", None);
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/c", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 0, "(b) a pre-gate record is skipped on the registrant's authority");
     assert_eq!(rg_n(&st, "carolr", &carol).await, 0, "carol's relay never ran");
 }
@@ -18829,6 +19364,7 @@ async fn gate_does_not_require_the_runs_as_owner_to_read() {
     let (s, b) = rg_subscribe(&st, &bob, "alice/b", "carolr:fwd", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let n = crate::registrations::deliver_event(&st, &rg_event("alice/b", "onChange", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(n, 1);
     assert_eq!(rg_n(&st, "carolr", &carol).await, 1);
 }
@@ -18847,17 +19383,20 @@ async fn skip_does_not_consume_the_min_gap() {
 
     let ev = |seq| rg_event("alice/shared", "onChange", seq);
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
+    st.regs.firings_idle().await;
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(2)).await,
         1,
         "the skip left no gap behind"
     );
+    st.regs.firings_idle().await;
     assert_eq!(
         crate::registrations::deliver_event(&st, &ev(3)).await,
         0,
         "control: the gap is still enforced after a real firing"
     );
+    st.regs.firings_idle().await;
 }
 
 /// D11: under auth, an anonymous registrant on a host topic is skipped.
@@ -18874,6 +19413,7 @@ async fn host_topic_delivery_skips_anonymous_registrant_under_auth() {
         1,
         "only bob's record delivers"
     );
+    st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
 }
 
@@ -19651,6 +20191,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     // Firing while a member: the target runs under bob's registrant authority.
     let t0 = crate::store::now_unix();
     assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
     let ev = |topic: &str, seq: u64| crate::events::Event {
         seq,
@@ -19660,12 +20201,15 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
         ..Default::default()
     };
     crate::registrations::deliver_event(&st, &ev("rdr/t1", 1)).await;
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "2", "member's subscription firing landed");
 
     // Revoke bob's read: the next firings are denied at the execute gate.
     rd_put_object(&st, "rdr/ws", &alice, &["owner"]).await;
     crate::registrations::fire_due_schedules(&st, t0 + 20).await;
+    st.regs.firings_idle().await;
     crate::registrations::deliver_event(&st, &ev("rdr/t2", 2)).await;
+    st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "2", "revoked: neither registration fires");
     let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "revoked: a new registration is refused: {b}");
@@ -24874,8 +25418,44 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
             "{name}: {}: a refused DELETE must not purge the secret",
             String::from_utf8_lossy(val)
         );
+        // restact#983: the onDelete boundary is recorded only for a delete that is not refused.
+        let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+        assert!(
+            replay.iter().all(|e| e.name != "onDelete"),
+            "{name}: {}: a refused DELETE must not publish an onDelete: {:?}",
+            String::from_utf8_lossy(val),
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
     }
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
+}
+
+/// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
+/// and the object survives.
+#[tokio::test]
+async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
+    struct Failing;
+    impl crate::events::EventTransport for Failing {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    let (alice, _bob) = alice_bob();
+    let uri = "/v1/rooms/r983";
+    assert_eq!(put_json_as(&st, uri, &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+    bus.set_transport(Arc::new(Failing));
+    let r = send(&st, raw_req("DELETE", uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::SERVICE_UNAVAILABLE, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
+    assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
 }
 
 /// Guard: an unconditional mount DELETE by the owner still purges.
@@ -24885,6 +25465,9 @@ async fn secrets_mount_delete_without_a_header_still_204s() {
     let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
     assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
     assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+    // Positive control for the refusal test above: a real delete does record its boundary.
+    let (replay, _rx) = st.event_bus.subscribe(MOUNT_PATH, 0);
+    assert_eq!(replay.iter().filter(|e| e.name == "onDelete").count(), 1, "one onDelete boundary");
 }
 
 /// Negative: a caller with no delete authority gets 403 for a malformed header, and
@@ -27546,7 +28129,7 @@ async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_ran
     }
     let r = re.object_put("t815/route2", &anon, std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(9007199254740992i64))]));
     match r {
-        Err(crate::wasm_exec::InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input"),
+        Err(e) => assert_eq!(e.code, "invalid-input"),
         other => panic!("expected invalid-input, got {other:?}"),
     }
     assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
@@ -28199,14 +28782,14 @@ async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
 }
 
 /// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
-/// (`object_get_blob`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+/// (`object_get_blob_checked`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
 /// path, for the owner too.
 #[tokio::test]
 async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
     use crate::executors::{Executor, ObjectRepr};
     let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice).is_none(), "get-bytes served the blob");
+    assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice).unwrap().is_none(), "get-bytes served the blob");
     assert!(
         !matches!(Executor::object_get_repr(&*exec, MOUNT_PATH, &alice), ObjectRepr::Binary { .. }),
         "the data plane's representation read is still binary"
@@ -28227,7 +28810,7 @@ async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
         assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");
     }
     let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert!(Executor::object_get_blob(&*exec, MOUNT_PATH, &alice_p).is_none());
+    assert!(Executor::object_get_blob_checked(&*exec, MOUNT_PATH, &alice_p).unwrap().is_none());
     let (s, out) = get_as(&st, &uri, &alice).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
@@ -28251,7 +28834,7 @@ async fn blob_outside_the_mount_is_still_served() {
     assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
     assert_eq!(body, PRE_MOUNT_BLOB);
     let alice_p = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    assert_eq!(Executor::object_get_blob(&*exec, path, &alice_p).map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
+    assert_eq!(Executor::object_get_blob_checked(&*exec, path, &alice_p).unwrap().map(|(_, b)| b), Some(PRE_MOUNT_BLOB.to_vec()));
 }
 
 /// The `If-Match`/`If-None-Match` answers on a slot are those of a mount object with no blob: the
@@ -28314,7 +28897,7 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
     let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
     assert!(
-        matches!(&r, Err(crate::wasm_exec::InvokeError::Remote { status: 400, code, .. }) if code == "invalid-input"),
+        matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
         "{r:?}"
     );
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());

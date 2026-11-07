@@ -288,6 +288,10 @@ impl HostProc {
                 panic!("restactd exited ({status}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -510,6 +514,13 @@ fn js_runner() -> Option<PathBuf> {
     }
     eprintln!("SKIP: {msg}");
     None
+}
+
+/// A verb whose commit-time store access fails answers 503 `unavailable` (restact#947); the
+/// failure is still logged, and these cells assert the log lines.
+fn assert_unavailable((status, body): (u16, String)) {
+    assert_eq!(status, 503, "a store failure at commit fails the call: {body}");
+    assert!(body.contains("unavailable"), "the problem code is `unavailable`: {body}");
 }
 
 fn has_line(stderr: &str, expected: &str) -> bool {
@@ -912,10 +923,7 @@ fn sec_p1_persist_failed_is_one_escaped_record() {
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     block_the_object_index(&host.data_dir);
-    assert_eq!(
-        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
-        (200, "ok".to_string())
-    );
+    assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
         "warning: object-data persist failed for 'things/x",
     ));
@@ -935,7 +943,7 @@ fn sec_p1_persist_failed_ordinary_path_byte_identical() {
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     block_the_object_index(&host.data_dir);
-    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    assert_unavailable(host.post("things/plain:touch", ""));
     let expected = format!(
         "warning: object-data persist failed for 'things/plain': {}",
         blocked_index_fault(&host.data_dir)
@@ -969,10 +977,7 @@ fn sec_p1_persist_skipped_reload_failed_is_one_escaped_record() {
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
-    assert_eq!(
-        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
-        (200, "ok".to_string())
-    );
+    assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
         "warning: object-data persist skipped for 'things/x",
     ));
@@ -991,7 +996,7 @@ fn sec_p1_persist_skipped_ordinary_path_byte_identical() {
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
-    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    assert_unavailable(host.post("things/plain:touch", ""));
     let expected = "warning: object-data persist skipped for 'things/plain' (reload failed: expected value at line 1 column 1)";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
@@ -1011,10 +1016,7 @@ fn sec_p1_atomic_commit_discarded_is_one_escaped_record() {
     ]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
-    assert_eq!(
-        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
-        (200, "ok".to_string())
-    );
+    assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
         "warning: atomic-invocation commit DISCARDED (reload of 'things/x",
     ));
@@ -1036,7 +1038,7 @@ fn sec_p1_atomic_commit_discarded_ordinary_path_byte_identical() {
     ]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
-    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    assert_unavailable(host.post("things/plain:touch", ""));
     let expected =
         "warning: atomic-invocation commit DISCARDED (reload of 'things/plain' failed: expected value at line 1 column 1)";
     let stderr = host.stderr_when(|s| has_line(s, expected));
@@ -2809,7 +2811,7 @@ fn verb_write_reload_failed(content: &[u8], sentinel: &str, atomic: bool, json: 
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/f2", content);
     let (status, body) = host.post("things/f2:touch", "");
-    assert_eq!(status, 200, "the invocation itself succeeds: {body}");
+    assert_eq!(status, 503, "a store failure at commit fails the call: {body}");
     assert!(
         !body.contains(sentinel),
         "the HTTP body never carries the stored value: {body}"
@@ -2929,4 +2931,34 @@ fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
         .filter(|l| l.contains("object store ") && l.contains(" failed for 'vault/1'"))
         .count();
     assert_eq!(n, 1, "fixture must produce one store-fault record; full stderr:\n{stderr}");
+}
+
+/// restact#947 under process isolation: the worker's commit-time store failure reaches the caller
+/// as 503 `unavailable` across the worker reply, for a write the store refuses and for a reload
+/// it cannot parse.
+#[test]
+fn sec_947_isolation_commit_store_failure_answers_unavailable() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_ISOLATION", "process"),
+    ]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, "things/plain", NOT_JSON);
+    assert_unavailable(host.post("things/plain:touch", ""));
+    block_the_object_index(&host.data_dir);
+    assert_unavailable(host.post("things/other:touch", ""));
+}
+
+#[test]
+fn sec_947_isolation_atomic_commit_store_failure_answers_unavailable() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_ISOLATION", "process"),
+        ("RESTACT_CONSISTENCY", "atomic-invocation"),
+    ]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, "things/plain", NOT_JSON);
+    assert_unavailable(host.post("things/plain:touch", ""));
 }

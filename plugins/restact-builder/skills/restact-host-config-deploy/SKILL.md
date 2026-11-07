@@ -46,8 +46,10 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
 ```
 
 **4. Behind an authenticating reverse proxy** — trust the identity the proxy forwards. **Only
-safe when restact is reachable *solely* through that proxy and the proxy strips client-supplied
-copies of the header** (no signature check — a direct client could otherwise spoof any identity).
+safe when restact is reachable *solely* through that proxy and the proxy removes the client's
+copies of every trusted header (identity, roles, groups, scopes) before setting its own** (no
+signature check — a direct client could otherwise spoof any identity; appending is not enough,
+since restact reads the first copy).
 ```sh
 RESTACT_ALLOWED_HOSTS=restact.example.com \
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
@@ -104,7 +106,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   name behind a proxy — ADR-0117) ·
   `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
   no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
-  `POST`/`PUT`/`PATCH`/`DELETE` and `/mcp`, and a cross-site form or `text/plain` POST is refused
+  `POST`/`PUT`/`PATCH`/`DELETE` and, while the facet is mounted, `/mcp`; a cross-site form or `text/plain` POST is refused
   even under `*`).
 - **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
   *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
@@ -144,7 +146,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `RESTACT_ALLOWED_HOSTS`, or the host refuses to start. With no auth configured it refuses a
   non-loopback bind too, unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set (never in production).
 - **Trusted-header mode has a hard precondition** — restact reachable *only* via the proxy, which
-  strips client copies of the header. Prefer OIDC where you can (no such assumption).
+  removes the client's copies of every trusted header (identity, roles, groups, scopes). Prefer
+  OIDC where you can (no such assumption).
 - **`RESTACT_ADMIN_RESET=public` on an exposed host is a wipe-the-world button** — gate it on a
   role/subject in any multi-tenant deployment.
 

@@ -133,7 +133,14 @@ say "Starting host"
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
 test_host_preflight
-LOG="${TMPDIR:-/tmp}/restact-spike.log"
+# The delegation section's second host binds RESTACT_TEST_PORT+1 (or RESTACT_SPIKE_DELEG_PORT);
+# check that port now too, so a foreign holder fails the run here rather than minutes in (restact#596).
+DPORT="${RESTACT_SPIKE_DELEG_PORT:-$((RESTACT_TEST_PORT + 1))}"
+DPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_DELEG_PORT:-}" ] && DPORT_KNOB=RESTACT_SPIKE_DELEG_PORT
+test_host_kill_port "$DPORT"
+test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"
+# Temp files carry the port, so runs on different RESTACT_TEST_PORTs never share one (restact#596).
+LOG="${TMPDIR:-/tmp}/restact-spike-$RESTACT_TEST_PORT.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
 # /openapi.json alongside the live generated parts — exercised below.
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
@@ -275,6 +282,16 @@ check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' 
 # `?input=` carries it; a present body still wins (a non-browser GET-with-body).
 check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
 check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+# Hook names (#1092): `on` + an ASCII uppercase letter names a hook, and a verb under such a name is
+# accepted only as an ACTION (`onCreate`/`onChange`/`onDelete` are the defined hooks; `onFoo` is a hook
+# name this server defines no behaviour for). `on`, `online`, `onboardUser` are ordinary names.
+check_code "hook name onFoo as a function -> 400"      400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_body "onFoo function refusal says action"        "action" -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+check_code "hook name onCreate as a function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onCreate&kind=function&$WALL"
+check_code "hook name onFoo as an action -> 201"       201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk1092:onFoo&kind=action&$WALL"
+check_code "online as a function -> 201"               201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:online&kind=function&$WALL"
+check_code "onboardUser as a function -> 201"          201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onboardUser&kind=function&$WALL"
+check_code "on as a function -> 201"                   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:on&kind=function&$WALL"
 # Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
 check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function&$WALL"
 check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/v1/docs/42:wc"
@@ -334,6 +351,10 @@ LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
 check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}:v&$WALL"
 check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}x:v&$WALL"
 check_code "DELETE :code on the 1024-byte verb -> 204 (a stored verb is removable; DELETE is not length-checked)" 204 -X DELETE "$B/v1/${LONG_OBJ}:v/code"
+CALLS257=$(for i in $(seq 1 257); do printf 'c%s:v,' "$i"; done)
+check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:calls&$WALL&calls=${CALLS257%,}"
+PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
+check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:prod&$WALL&produces=$PROD257"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
@@ -438,6 +459,20 @@ if [ -f "$RUNNER" ]; then
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
   check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  # Hook names on the JS source path (#1092): an `on[A-Z]...` name is a hook name, an action only.
+  check_code "js onFoo as a function -> 400" 400 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:onFoo&kind=function&lang=text/javascript&$WALL"
+  check_code "js onFoo as an action -> 201"  201 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:onFoo&kind=action&lang=text/javascript&$WALL"
+  check_code "js online as a function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "x";}' "$B/v1/modules?verb=jhk1092:online&kind=function&lang=text/javascript&$WALL"
+  # Restact-Read-Set only where `targeted-invalidation` is advertised (#1092). The ui+json view reads a
+  # seeded object, so the header is real here; the same assertion holds on a host that withdraws the token.
+  check_code "seed rs1092/data"        201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  check_code "deploy rs1092:view (ui+json, reads rs1092/data)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }' "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+  RS_HDRS="$(curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z')"
+  case "$RS_HDRS" in *"content-type: application/vnd.restact.ui+json"*) ok "rs1092:view answers ui+json (the probe ran)" ;; *) bad "rs1092:view did not answer ui+json: $RS_HDRS" ;; esac
+  if curl -gs "$B/.well-known/restact" | grep -q '"targeted-invalidation"'; then RS_ADV=1; else RS_ADV=0; fi
+  case "$RS_HDRS" in *"restact-read-set"*) RS_HAS=1 ;; *) RS_HAS=0 ;; esac
+  if [ "$RS_ADV" = "$RS_HAS" ]; then ok "Restact-Read-Set emitted iff targeted-invalidation is advertised (advertised=$RS_ADV)"; else bad "Restact-Read-Set emitted=$RS_HAS but targeted-invalidation advertised=$RS_ADV (#1092)"; fi
+  [ "$RS_ADV" = 1 ] && case "$RS_HDRS" in *"restact-read-set: rs1092/data"*) ok "the exact read-set names the object read" ;; *) bad "advertised, but no exact Restact-Read-Set for rs1092/data: $RS_HDRS" ;; esac
   # Typed property values (ADR-0136, #816). Also the D8 redeploy cell: a JS verb deployed on THIS host
   # runs on the current runner. obj.set(k, 5) stores a typed number (it threw before), obj.get returns the number.
   check_code "deploy js typed round trip (ADR-0136)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("n", 5); var v = obj.get("n"); return JSON.stringify([typeof v, v]); }' "$B/v1/modules?verb=jtv/{id}:rt&kind=action&lang=text/javascript&$WALL"
@@ -557,7 +592,7 @@ if [ -f "$RUNNER" ]; then
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGJS="${TMPDIR:-/tmp}/restact-big.js"
+  BIGJS="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
   check_code "js oversized source -> 422"            422 -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big&kind=function&lang=text/javascript"
   check_body "js oversized source -> invalid-source" "invalid-source" -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big2&kind=function&lang=text/javascript"
@@ -644,7 +679,7 @@ if [ -f "$PYRUNNER" ]; then
   check_code_any "py deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGPY="${TMPDIR:-/tmp}/restact-big.py"
+  BIGPY="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.py"
   python3 -c "print('def invoke(i): return i  #' + 'x'*270000)" > "$BIGPY"
   check_code "py oversized source -> 422"            422 -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big&kind=function&lang=text/x-python"
   check_body "py oversized source -> invalid-source" "invalid-source" -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big2&kind=function&lang=text/x-python"
@@ -799,8 +834,8 @@ check_body "shared visible on other instance" "G" -gX POST --data-binary 'get gl
 # Review: data-plane GET applies per-property read ACL (greeting public, secret hidden).
 check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1"
 # Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
-python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big.json"
-check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big.json" "$B/v1/things/big"
+python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json"
+check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
@@ -1063,13 +1098,13 @@ check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/v1/no:such"
 # The ADR's four spike assertions (exchange, revocation, read-only, stamp). Delegation
 # needs a signing secret, which the anonymous host above does not have, so this section
 # starts a SECOND host with RESTACT_JWT_SECRET on its own port (RESTACT_SPIKE_DELEG_PORT,
-# default 8087, never :8080) and stops it by PID. Skips without openssl or python3.
+# default RESTACT_TEST_PORT+1, so one RESTACT_TEST_PORT per session keeps parallel runs apart;
+# restact#596) and stops it by PID. Skips without openssl or python3.
 echo
 say "Delegated tokens (ADR-0109)"
 if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
   echo "  (skip) delegated tokens — openssl and python3 are required"
 else
-  DPORT="${RESTACT_SPIKE_DELEG_PORT:-8087}"
   DB="http://127.0.0.1:$DPORT"
   DSECRET="spike-deleg-secret-$$-padding-to-32-bytes"
   d_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -1082,8 +1117,9 @@ else
     printf '%s.%s.%s' "$h" "$p" "$sig"
   }
   DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
-  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg.log"
+  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg-$DPORT.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
+  test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
   RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

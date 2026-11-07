@@ -174,10 +174,13 @@ secs() { # secs <desc> <min-seconds> <curl-args...>: the call took at least that
 timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at its time limit is still charged
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" Ca="Authorization: Bearer $(mint carol)"
-  # The fuel ceiling is lifted far above anything 20s of wall clock can burn (the default 100G is
+  # The fuel ceiling is lifted far above anything 8s of wall clock can burn (the default 100G is
   # ~11s of QuickJS on a fast CPU), so the wall clock, not the instruction budget, ends the spin.
-  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=20000 RESTACT_WORKER_TIMEOUT_MS=20000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
-  local TW='wall_ms=20000&fuel=100000000000000'
+  # Measured (restact#877): 8s of the spin burns over 16x the 2G quota cap at half a CPU and over
+  # 4x at a quarter, so the debit trips the cap with a wide margin on a shared runner. The floor
+  # is 7s, not 8s: process isolation stops the wasm 5% (400ms) before the worker timeout.
+  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=8000 RESTACT_WORKER_TIMEOUT_MS=8000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
+  local TW='wall_ms=8000&fuel=100000000000000'
   local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
   local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
@@ -189,11 +192,11 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
 
-  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 18 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
+  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 7 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
   code "[$p] a hook cut off at its time limit is charged to its registrant: bob's next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
   code "[$p] ... and alice, who only wrote, is not charged for it" 200 -X POST -H "$A" --data-binary two "$B/v1/poke:go"
 
-  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 18 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
+  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 7 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
   code "[$p] an invocation cut off at its time limit is charged to its caller: carol's next call is 429" 429 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
   rm -rf "$HQ_DATA"
 }
@@ -390,6 +393,174 @@ say "WASI sleeps end at the wall limit: in-process backend"
 wasi_wall_matrix "wasi-wall-inproc"
 say "WASI sleeps end at the wall limit: process isolation"
 wasi_wall_matrix "wasi-wall-iso" RESTACT_ISOLATION=process
+
+# --- Per-principal in-flight wasm cap (restact#1026) -------------------------------------
+# One principal cannot hold every RESTACT_MAX_WASM_INFLIGHT permit. A sleeper (clock-probe
+# `sleep:<ms>`, no fuel burned) holds its slot for a known wall time. With a global cap of 4,
+# a per-principal cap of 2 and an anonymous cap of 3 under HS256:
+#   - alice's 4 parallel sleepers: 2 run, 2 are refused 429 quota (Retry-After: 1) at once;
+#   - meanwhile bob's call answers promptly (the issue's own test);
+#   - anonymous callers (a public sleeper) get their OWN cap, 3, not the per-principal 2;
+#   - a junk value of either variable stops the host, naming it.
+# A refusal that never fires would let the 2 extra sleepers run, so each cell asserts the 429s.
+pi_start() { # pi_start <label> <KEY=VAL env...>
+  local p="$1"; shift
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  PI_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-cap.XXXXXX")"
+  env RESTACT_DATA_DIR="$PI_DATA" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_WORKER_TIMEOUT_MS=60000 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$PI_DATA"; return 1; }
+}
+pi_fire() { # pi_fire <outdir> <n> <token|-> <ms>: n parallel sleepers; one "<code> <secs>" file each
+  local out="$1" n="$2" tok="$3" ms="$4" i
+  PI_PIDS=()
+  for i in $(seq 1 "$n"); do
+    ( if [ "$tok" = - ]; then
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+      else
+        curl -gs -m 30 -o "$out/$i.body" -D "$out/$i.hdr" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $tok" -X POST --data-binary "sleep:$ms" "$B/v1/pi:sleep" >"$out/$i.res"
+      fi ) &
+    PI_PIDS+=($!)
+  done
+}
+pi_count() { # pi_count <outdir> <http-code> <max-secs|-> : files with that code (and, if given, answered within max-secs)
+  local f c t n=0
+  for f in "$1"/*.res; do
+    read -r c t <"$f"
+    [ "$c" = "$2" ] || continue
+    if [ "$3" != - ]; then awk -v t="$t" -v m="$3" 'BEGIN{exit !(t+0<m+0)}' || continue; fi
+    n=$((n+1))
+  done
+  echo "$n"
+}
+pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  pi_start "$p" RESTACT_MAX_WASM_INFLIGHT=4 RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=2 RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS=3 "$@" || return 1
+  local A; A="$(mint alice)"; local Bo; Bo="$(mint bob)"
+  code "[$p] alice deploys the public sleeper (wall_ms=10000)" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=pi:sleep&kind=action&exec=public&wall_ms=10000"
+
+  local out; out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 4 "$A" 5000
+  sleep 1
+  # bob, while alice holds her two slots and has two refusals: prompt, successful.
+  local bt
+  bt="$(curl -gs -m 10 -o "$out/bob.body" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $Bo" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep")"
+  wait "${PI_PIDS[@]}"
+  [ "$(pi_count "$out" 200 -)" = 2 ] && ok "[$p] alice: exactly 2 of 4 parallel sleepers ran (200)" || bad "[$p] alice: wanted 2 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] alice: the other 2 were refused 429 in under 1 s" || bad "[$p] alice: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  grep -il '"restact_code":"quota"' "$out"/*.body >/dev/null 2>&1 && ok "[$p] the refusals carry restact_code=quota" || bad "[$p] no refusal carried restact_code=quota"
+  grep -il '^retry-after: 1' "$out"/*.hdr >/dev/null 2>&1 && ok "[$p] ... and Retry-After: 1" || bad "[$p] no refusal carried Retry-After: 1"
+  case "$bt" in "200 "*) ok "[$p] bob answered 200 while alice was at her cap (${bt#* }s)";; *) bad "[$p] bob wanted 200, got '$bt'";; esac
+  awk -v t="${bt#* }" 'BEGIN{exit !(t+0<2.5)}' && ok "[$p] ... in under 2.5 s" || bad "[$p] bob took ${bt#* }s"
+  grep -q 'slept:10' "$out/bob.body" && ok "[$p] ... with slept:10" || bad "[$p] bob's body: $(cat "$out/bob.body")"
+  code "[$p] alice is served again once her sleepers finished" 200 -m 10 -H "Authorization: Bearer $A" -X POST --data-binary 'sleep:10' "$B/v1/pi:sleep"
+  rm -rf "$out"
+
+  # Anonymous callers share their OWN bucket (3), not the per-principal cap (2).
+  out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 5 - 2500
+  wait "${PI_PIDS[@]}"
+  [ "$(pi_count "$out" 200 -)" = 3 ] && ok "[$p] anonymous: exactly 3 of 5 parallel sleepers ran (the anonymous cap)" || bad "[$p] anonymous: wanted 3 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
+  [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] anonymous: the other 2 were refused 429 in under 1 s" || bad "[$p] anonymous: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1)"
+  rm -rf "$out"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$PI_DATA"
+}
+pi_junk() { # pi_junk <var> <value>: the host refuses to start and names the variable
+  local var="$1" val="$2"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-junk.XXXXXX")"
+  env RESTACT_DATA_DIR="$data" RESTACT_JWT_SECRET="$SECRET" "$var=$val" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local waited=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
+  if kill -0 "$HOST" 2>/dev/null; then bad "$var=$val must stop the host"; else ok "$var=$val stops the host"; fi
+  grep -q "$var" "$LOG" && ok "... and names $var" || bad "the refusal does not name $var"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$data"
+}
+
+say "Per-principal in-flight cap: in-process backend"
+pi_matrix "pi-inproc"
+say "Per-principal in-flight cap: process isolation"
+pi_matrix "pi-iso" RESTACT_ISOLATION=process
+say "Per-principal in-flight cap: junk values refuse boot"
+pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
+pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
+
+# --- Per-owner deployed-verb cap (restactd#988) -------------------------------------------
+# RESTACT_QUOTA_VERBS=2 caps the verbs one owner has deployed. A deploy that CREATES a route past
+# the cap is 429 quota (a detail naming verbs, no Retry-After) and stores nothing; a replace, a
+# rollback, a policy write and a delete are never refused; bob has his own count; a junk value
+# stops the host and names the variable. Deploys run in the parent, so both backends are proven.
+# Every refusal cell also asserts the route stayed absent (404), so a refusal that never fires
+# cannot pass as a vacuous no-op.
+vq_refused() { # vq_refused <desc> <curl-args...>: 429, code quota, verbs in the detail, no Retry-After
+  local d="$1"; shift
+  local r; r="$(curl -gsi "$@" | tr -d '\r')"
+  case "$r" in HTTP/*" 429"*) ok "$d (HTTP 429)" ;; *) bad "$d - wanted 429, got: $(printf '%s' "$r" | head -1)"; return ;; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "$d: code quota" ;; *) bad "$d: no quota code in: $(printf '%s' "$r" | tail -1)" ;; esac
+  case "$r" in *verb*) ok "$d: the detail names verbs" ;; *) bad "$d: detail does not name verbs" ;; esac
+  printf '%s' "$r" | grep -qi '^retry-after:' && bad "$d: must carry no Retry-After" || ok "$d: no Retry-After"
+}
+
+verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" JSJ='Content-Type: text/javascript'
+  local SRC1='function invoke(i){ return "one"; }' SRC2='function invoke(i){ return "two"; }'
+  local M='kind=action&exec=public&lang=text/javascript'
+  VQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-verbs.XXXXXX")"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$VQ_DATA"; return 1; }
+  grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
+
+  code "[$p] alice deploys vq:a1 (script)" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] alice deploys vq:a2 (wasm)" 201 -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a2&kind=action&exec=public"
+  vq_refused "[$p] alice's third create (script)" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
+  code "[$p] the refused create stored nothing" 404 -H "$A" "$B/v1/vq:a3/code"
+  vq_refused "[$p] alice's third create (wasm)" -X POST -H "$A" -H 'Content-Type: application/wasm' --data-binary "@$DEMO" "$B/v1/modules?verb=vq:a4&kind=action&exec=public"
+  code "[$p] ... nor the wasm one" 404 -H "$A" "$B/v1/vq:a4/code"
+  vq_refused "[$p] a create-only deploy at the cap" -X POST -H "$A" -H "$JSJ" -H 'If-None-Match: *' --data-binary "$SRC1" "$B/v1/modules?verb=vq:a5&$M&$WALL"
+
+  code "[$p] a redeploy of an existing route at the cap -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC2" "$B/v1/modules?verb=vq:a1&$M&$WALL"
+  code "[$p] PUT :verb/code replace at the cap -> 204" 204 -X PUT -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/vq:a1/code"
+  local pol; pol="$(curl -gs -H "$A" "$B/v1/vq:a1/policy")"
+  code "[$p] a policy write at the cap -> 204" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d "$pol" "$B/v1/vq:a1/policy"
+  code "[$p] control: the replaced verb answers" 200 -X POST -H "$A" --data-binary x "$B/v1/vq:a1"
+
+  code "[$p] bob has his own count: first create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b1&$M&$WALL"
+  code "[$p] bob's second create -> 201" 201 -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b2&$M&$WALL"
+  vq_refused "[$p] bob's third create" -X POST -H "$Bo" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:b3&$M&$WALL"
+
+  code "[$p] alice deletes vq:a1" 204 -X DELETE -H "$A" "$B/v1/vq:a1/code"
+  code "[$p] a create after the delete -> 201" 201 -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a3&$M&$WALL"
+  vq_refused "[$p] and back at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a6&$M&$WALL"
+
+  # The count is rebuilt from the stored records: still at the cap after a restart.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  env RESTACT_DATA_DIR="$VQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_VERBS=2 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  vq_refused "[$p] after a restart alice is still at the cap" -X POST -H "$A" -H "$JSJ" --data-binary "$SRC1" "$B/v1/modules?verb=vq:a7&$M&$WALL"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$VQ_DATA"
+}
+
+say "Per-owner verb cap: in-process backend"
+verbs_matrix "verbs-inproc"
+say "Per-owner verb cap: process isolation"
+verbs_matrix "verbs-iso" RESTACT_ISOLATION=process
+say "Per-owner verb cap: junk values refuse boot"
+pi_junk RESTACT_QUOTA_VERBS junk
+pi_junk RESTACT_QUOTA_VERBS -1
+pi_junk RESTACT_QUOTA_VERBS 10k
 
 echo
 say "Results: $PASS passed, $FAIL failed"

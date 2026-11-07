@@ -41,11 +41,10 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
             )));
         }
     }
-    // Lifecycle hooks (ADR-0035) are side-effecting → must be actions, so the
-    // host can invoke `onCreate`/`onChange`/`onDelete` as the action they are.
-    if is_lifecycle_hook(verb) && kind != VerbKind::Action {
+    // Hook names (ADR-0035; every `on` + uppercase name) are side-effecting → must be actions.
+    if is_hook_name(verb) && kind != VerbKind::Action {
         return Err(DeployError::InvalidAccessor(format!(
-            "lifecycle hook '{verb}' must be an action (got {})",
+            "'{verb}' is a lifecycle hook name and must be an action (got {})",
             kind.as_str()
         )));
     }
@@ -458,7 +457,7 @@ impl WasmtimeExecutor {
             DeployError::DisallowedImport(unlinked_import(&text))
         })?;
         let pre = PluginObjectComposeEventLlmPre::new(ip)
-            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+            .map_err(|e| DeployError::invalid_component("the component does not implement the verb world: ", &e))?;
         Ok(Some(Arc::new(pre)))
     }
 
@@ -642,6 +641,7 @@ impl WasmtimeExecutor {
             // Throwaway (single validate-only call, never shared) — ADR-0095's
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            tree_deadline: Arc::new(super::TreeDeadline::new(std::time::Duration::from_millis(limits.wall_clock_ms))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
