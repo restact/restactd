@@ -311,6 +311,7 @@ impl WasmtimeExecutor {
             // computed value; an isolation worker sets the one its parent handed it
             // (`run_worker`). The constructor reads no environment variable for it.
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
+            verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
             // worker — mirrors `governed_creation` above. The backend handle
@@ -721,7 +722,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
         let component = self
             .compile(bytes)
-            .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+            .map_err(|e| DeployError::invalid_component("", &e))?;
         let imports = self.import_names(&component);
         Ok((component, imports))
     }

@@ -1000,14 +1000,19 @@ async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
 }
 
 /// A store that fails exactly one `put_attrs`: the `n`-th since [`FailStore::arm`].
-struct FailStore {
+pub(crate) struct FailStore {
     inner: Arc<dyn Store>,
     countdown: AtomicI64,
+    /// While set, every read of the deployment table fails.
+    fail_deployments: std::sync::atomic::AtomicBool,
 }
 
 impl FailStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, countdown: AtomicI64::new(0) })
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, countdown: AtomicI64::new(0), fail_deployments: Default::default() })
+    }
+    pub(crate) fn fail_deployments(&self, on: bool) {
+        self.fail_deployments.store(on, Ordering::SeqCst);
     }
     fn arm(&self, n: i64) {
         self.countdown.store(n, Ordering::SeqCst);
@@ -1018,7 +1023,12 @@ impl Store for FailStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        if self.fail_deployments.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected deployments read failure"));
+        }
+        self.inner.deployments()
+    }
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
@@ -1420,6 +1430,7 @@ struct ConflictExec {
 }
 
 impl Executor for ConflictExec {
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
     fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
