@@ -1474,7 +1474,8 @@ impl Executor for ConflictExec {
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
     fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
-    fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()> { self.inner.refresh_route(route, pattern) }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
     fn reload_all(&self) { self.inner.reload_all() }
     fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }

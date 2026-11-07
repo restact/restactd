@@ -601,46 +601,33 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// How [`verb_section`] re-reads the route on a multi-node coordinator before its body decides.
-#[derive(Clone, Copy)]
-pub(crate) enum Refresh<'a> {
-    /// The body reads the store itself (`reown`'s `move_verb`), so no registry refresh is needed.
-    Skip,
-    /// Re-read the exact key (a deploy's checks only look at the exact key).
-    Exact(&'a dyn crate::executors::Executor),
-    /// Re-read the exact key and the pattern defining it (a property op may resolve an instance path).
-    WithPattern(&'a dyn crate::executors::Executor),
-}
-
 /// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
-/// store per `refresh` so `f` decides on the latest commit (restact#204). Any failure to lock or
-/// re-read is `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
+/// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
+/// (the coupled anchor; never nested). Anything that may wait on the reconcile mutex (the
+/// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
+/// `InvokeError::Unavailable` (callers answer 503, nothing written).
 /// Mem/Fs: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
-    refresh: Refresh<'_>,
-    anchor: Option<&str>,
+    refresh: Option<&dyn crate::executors::Executor>,
+    held: &[&str],
     route: &str,
     f: impl FnOnce() -> R,
 ) -> Result<R, InvokeError> {
     let multi = coord.spans_nodes();
     let vkey = multi.then(|| format!("verb:{}", canonical_verb_key(route)));
-    let keys: Vec<&str> = anchor.into_iter().chain(vkey.as_deref()).collect();
+    let keys: Vec<&str> = held.iter().copied().chain(vkey.as_deref()).collect();
     if keys.is_empty() {
         return Ok(with_verb_key(route, f));
     }
     let body = move || -> Result<R, InvokeError> {
         if multi {
-            let (exec, pattern) = match refresh {
-                Refresh::Skip => (None, false),
-                Refresh::Exact(e) => (Some(e), false),
-                Refresh::WithPattern(e) => (Some(e), true),
-            };
-            if let Some(e) = exec {
-                e.refresh_route(route, pattern).map_err(|e| {
+            if let Some(e) = refresh {
+                e.refresh_held(route).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
                     InvokeError::Unavailable("the verb registry could not be refreshed from the store; retry".to_string())
                 })?;
@@ -1391,8 +1378,8 @@ async fn upload_module_inner(
             }
         }
         };
-        let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
-        let deployed = verb_section(&*coordinator, Refresh::Exact(&*exec), anchor.as_deref(), &verb, run)
+        let anchor: Vec<String> = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled()).into_iter().collect();
+        let deployed = verb_section(&*coordinator, Some(&*exec), &anchor.iter().map(String::as_str).collect::<Vec<_>>(), &verb, run)
             .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
         let (info, created, req_actor) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
@@ -1583,7 +1570,15 @@ fn property_op_inner(
     // connection). The locked half uses it only if the registration is unchanged.
     let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
     let run = || property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint);
-    match verb_section(&*state.coordinator, Refresh::WithPattern(&*state.exec), anchor.as_deref(), route, run) {
+    // The definition refresh may wait on the reconcile mutex, so it runs before every cluster lock.
+    if state.coordinator.spans_nodes() {
+        if let Err(e) = state.exec.refresh_definitions(route) {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
+            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb registry could not be refreshed from the store; retry".to_string(), route);
+        }
+    }
+    let held: Vec<&str> = anchor.as_deref().into_iter().collect();
+    match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
     }

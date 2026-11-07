@@ -408,7 +408,7 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
-        if let Err(e) = self.refresh_route(route, false) {
+        if let Err(e) = self.refresh_route(route) {
             // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
             let route = crate::egress::escape_field(route);
             tracing::warn!(
@@ -418,31 +418,59 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// [`reload_route`](Self::reload_route) returning the store error (restact#204).
-    pub fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()> {
+    /// [`reload_route`](Self::reload_route) returning the store error (restact#204): re-read ONE
+    /// route under the reconcile mutex, with a floor. For a caller holding no cluster lock.
+    pub fn refresh_route(&self, route: &str) -> std::io::Result<()> {
         // Reconciles run one at a time; the floor is taken before the store read, so anything
         // this node writes or removes after it is newer than the read.
-        // The guard is held across both reads below and `begin_reconcile` is not reentrant, so the
-        // pattern refresh goes through `refresh_one`, never back through here.
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
-        self.refresh_one(route, floor)?;
-        if pattern {
-            let (object_path, verb) = split_route(route);
-            if let Some((_, _, def)) = self.ctx.registry.resolve_def_route(object_path, verb) {
-                if crate::registry::canonical_route(&def) != crate::registry::canonical_route(route) {
-                    self.refresh_one(&def, floor)?;
+        self.refresh_one(route, floor)
+    }
+
+    /// Re-read ONE route the caller holds the cluster lock on (`verb:K`, plus the anchor under a
+    /// coupled binding), WITHOUT the reconcile mutex or a floor (restact#1177). Sound because no
+    /// writer can change K's row while the caller holds the lock, so this read is the newest value
+    /// any concurrent reconcile can read: the stored row is applied unconditionally (a fresh
+    /// stamp), and a removal tombstones while a reconcile runs, so an older snapshot cannot undo
+    /// either. A floor here would be unsafe: a reconcile could insert K's stale record after our
+    /// mark and our insert would then skip.
+    pub fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        match self.store.deployment(&crate::registry::canonical_route(route))? {
+            Some(rec) => {
+                let mut blobs = BlobMemo::new();
+                if !self.index_one(&rec, &mut blobs) {
+                    return Err(Self::unloadable(&rec, &blobs));
                 }
+            }
+            None => {
+                let (object_path, verb) = split_route(route);
+                self.ctx.registry.remove_exact(object_path, verb);
             }
         }
         Ok(())
     }
 
-    /// Re-read ONE route a caller holds the cluster lock on, WITHOUT the reconcile mutex
-    /// (restact#1177). STUB: today it is `refresh_route(route, false)`, which still takes the
-    /// mutex; the fix applies the stored row unconditionally (no floor, no `begin_reconcile`).
-    #[allow(dead_code)] // remove when verb_section calls it (#1177)
-    pub fn refresh_held(&self, route: &str) -> std::io::Result<()> {
-        self.refresh_route(route, false)
+    /// Refresh the definition an INSTANCE path resolves to (e.g. `wild/{id}:go` for `wild/7:go`),
+    /// for a caller that holds NO cluster lock (restact#1177: it may wait behind `reload_all`).
+    /// A no-op when the defining route is the request route itself (that one is
+    /// [`refresh_held`](Self::refresh_held)'s), so an exact-key write never takes the mutex.
+    pub fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        let (object_path, verb) = split_route(route);
+        let Some((_, _, def)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return Ok(()) };
+        if crate::registry::canonical_route(&def) == crate::registry::canonical_route(route) {
+            return Ok(());
+        }
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        self.refresh_one(&def, floor)
+    }
+
+    /// The error for a present record this node could not turn into a registry entry.
+    fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
+        let why = match blobs.0.get(&rec.sha256) {
+            Some(Err(e)) => format!("blob read failed: {e}"),
+            _ => "the stored deployment could not be loaded on this node".to_string(),
+        };
+        std::io::Error::other(why)
     }
 
     /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
@@ -466,11 +494,7 @@ impl WasmtimeExecutor {
                 // principal own it. Fail closed (restact#204). `index_one` answers true on a
                 // legitimate floor skip (a newer local write), so that is not a failure.
                 if !indexed {
-                    let why = match blobs.0.get(&rec.sha256) {
-                        Some(Err(e)) => format!("blob read failed: {e}"),
-                        _ => "the stored deployment could not be loaded on this node".to_string(),
-                    };
-                    return Err(std::io::Error::other(why));
+                    return Err(Self::unloadable(&rec, &blobs));
                 }
             }
             None => {

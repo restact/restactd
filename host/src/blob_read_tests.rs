@@ -373,11 +373,11 @@ fn refresh_route_reports_a_blob_read_error() {
     let a = WasmtimeExecutor::new(store).unwrap();
     let info = a.deploy("blob:peer", &component(0), opts("application/wasm")).unwrap();
     faulty.fail_get_blob(&info.sha256);
-    assert!(b.refresh_route("blob:peer", false).is_err(), "a failed blob read must not read as a clean refresh");
+    assert!(b.refresh_held("blob:peer").is_err(), "a failed blob read must not read as a clean refresh");
     assert!(b.verb_info("blob:peer").is_none());
     b.reload_route("blob:peer"); // log-and-ignore, never panics
     faulty.heal();
-    b.refresh_route("blob:peer", false).unwrap();
+    b.refresh_held("blob:peer").unwrap();
     assert!(b.verb_info("blob:peer").is_some());
 }
 
@@ -391,10 +391,10 @@ fn refresh_route_refuses_a_stored_record_it_cannot_load() {
     let a = WasmtimeExecutor::new(store).unwrap();
     let info = a.deploy("blob:hidden", &component(1), opts("application/wasm")).unwrap();
     faulty.hide_blob(&info.sha256);
-    assert!(b.refresh_route("blob:hidden", false).is_err(), "a present but unloadable record must fail closed");
+    assert!(b.refresh_held("blob:hidden").is_err(), "a present but unloadable record must fail closed");
     assert!(b.verb_registration_at("blob:hidden").is_none());
     faulty.heal();
-    b.refresh_route("blob:hidden", false).unwrap();
+    b.refresh_held("blob:hidden").unwrap();
     assert!(b.verb_registration_at("blob:hidden").is_some());
 }
 
@@ -406,19 +406,19 @@ fn refresh_route_with_pattern_does_not_self_deadlock() {
     let b = Arc::new(WasmtimeExecutor::new(store.clone()).unwrap()); // B starts empty and stale
     let a = WasmtimeExecutor::new(store).unwrap();
     a.deploy("wild/{id}:go", &component(2), opts("application/wasm")).unwrap();
-    b.refresh_route("wild/{id}:go", false).unwrap(); // B now knows the pattern, so the instance path resolves to it
+    b.refresh_held("wild/{id}:go").unwrap(); // B now knows the pattern, so the instance path resolves to it
     let (tx, rx) = std::sync::mpsc::channel();
     let bb = b.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(bb.refresh_route("wild/7:go", true));
+        let _ = tx.send(bb.refresh_definitions("wild/7:go"));
     });
     let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_route hung (reconcile guard re-entered)");
     r.unwrap();
     // A peer redeploys the pattern; only a pattern-refreshing re-read of the INSTANCE path sees it.
     a.deploy("wild/{id}:go", &component(3), opts("application/wasm")).unwrap();
-    b.refresh_route("wild/7:go", false).unwrap();
+    b.refresh_held("wild/7:go").unwrap();
     assert_ne!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "an exact-only refresh must not touch the pattern");
-    b.refresh_route("wild/7:go", true).unwrap();
+    b.refresh_definitions("wild/7:go").unwrap();
     assert_eq!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "the defining pattern was refreshed");
 }
 
@@ -431,12 +431,12 @@ fn refresh_route_refuses_to_keep_a_stale_entry_over_an_unloadable_record() {
     let b = WasmtimeExecutor::new(faulty.clone()).unwrap();
     let a = WasmtimeExecutor::new(store).unwrap();
     a.deploy("blob:stale", &component(1), opts("application/wasm")).unwrap();
-    b.refresh_route("blob:stale", false).unwrap();
+    b.refresh_held("blob:stale").unwrap();
     let newer = a.deploy("blob:stale", &component(2), opts("application/wasm")).unwrap();
     faulty.hide_blob(&newer.sha256);
-    assert!(b.refresh_route("blob:stale", false).is_err(), "a stale entry must not stand in for an unloadable newer record");
+    assert!(b.refresh_held("blob:stale").is_err(), "a stale entry must not stand in for an unloadable newer record");
     faulty.heal();
-    b.refresh_route("blob:stale", false).unwrap();
+    b.refresh_held("blob:stale").unwrap();
     assert_eq!(b.verb_code("blob:stale").unwrap().1, newer.sha256);
 }
 
@@ -486,7 +486,7 @@ fn refresh_held_does_not_wait_for_a_running_reconcile() {
 #[test]
 fn refresh_held_wins_over_an_older_reconcile_snapshot() {
     let (a, b, store) = held_pair("held:wins", 21);
-    b.refresh_route("held:wins", false).unwrap();
+    b.refresh_held("held:wins").unwrap();
     // R: a reconcile that began (floor taken) and read v1.
     let (_r, floor) = b.registry().begin_reconcile();
     let v1 = store.deployment("held:wins").unwrap().unwrap();
@@ -500,7 +500,7 @@ fn refresh_held_wins_over_an_older_reconcile_snapshot() {
 #[test]
 fn refresh_held_removal_survives_a_running_reconcile() {
     let (_a, b, store) = held_pair("held:gone", 23);
-    b.refresh_route("held:gone", false).unwrap();
+    b.refresh_held("held:gone").unwrap();
     let (_r, floor) = b.registry().begin_reconcile();
     let old = store.deployment("held:gone").unwrap().unwrap();
     store.delete_deployment("held:gone").unwrap();
