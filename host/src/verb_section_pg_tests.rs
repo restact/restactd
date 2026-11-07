@@ -280,3 +280,48 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
     assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
     assert!(b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(), "a refused write must store nothing");
 }
+
+// ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
+
+async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    (s, b)
+}
+
+/// `o:a` and `o:b` deployed through A, both loaded on B (no declaration yet).
+async fn two_verbs(a: &Node, b: &Node, o: &str, tok: &str) {
+    for v in ["a", "b"] {
+        let r = format!("{o}:{v}");
+        assert_eq!(deploy(a, &r, tok, false, v1()).await.0, StatusCode::CREATED);
+        b.st.exec.reload_route(&r);
+    }
+}
+
+fn declared(n: &Node, o: &str) -> usize {
+    ["a", "b"].iter().map(|v| stored(n, &format!("{o}:{v}")).data_properties.len()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_props_conflict_across_nodes() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    // Sequential: B's registry is stale (no LISTEN loop), the store holds A's declaration.
+    let o = obj();
+    two_verbs(&a, &b, &o, &alice).await;
+    let (s, body) = props_put(&a, &format!("{o}:a"), &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (s, body) = props_put(&b, &format!("{o}:b"), &alice).await;
+    assert_eq!(s, StatusCode::CONFLICT, "node B checked its stale registry, not the stored declarations: {body}");
+    assert_eq!(declared(&a, &o), 1, "the refused declaration must store nothing");
+    // Concurrent: exactly one of two simultaneous declarations commits.
+    for i in 0..8 {
+        let o = format!("{}p{i}", obj());
+        two_verbs(&a, &b, &o, &alice).await;
+        let (ra, rb) = (format!("{o}:a"), format!("{o}:b"));
+        let ((sa, ba), (sb, bb)) = tokio::join!(props_put(&a, &ra, &alice), props_put(&b, &rb, &alice));
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
+        assert_eq!(declared(&a, &o), 1, "object {o}: the store declares count once");
+    }
+}

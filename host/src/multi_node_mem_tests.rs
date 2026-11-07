@@ -299,3 +299,113 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided on its stale copy of the wildcard policy: {body}");
     assert!(a.st.store.deployment("mnf/7:go").expect("store read").is_none(), "a refused write stores nothing");
 }
+
+// ---- restact#1168: property declarations are checked against the store under a per-pattern lock ----
+
+const COUNT: &str = r#"[{"name":"count"}]"#;
+
+fn props_uri(route: &str) -> String {
+    format!("/v1/{route}/props")
+}
+
+fn put_props(n: &Node, route: &str, body: &str) -> Reply {
+    send(&n.st, "PUT", &props_uri(route), "application/json", body.as_bytes().to_vec())
+}
+
+fn stored_props(n: &Node, route: &str) -> usize {
+    n.st.store.deployment(route).expect("store read").expect("stored").data_properties.len()
+}
+
+/// `o:a` and `o:b` deployed on A, both loaded on B (neither declares anything yet).
+fn two_verbs(a: &Node, b: &Node, o: &str) {
+    for v in ["a", "b"] {
+        deploy(a, &format!("{o}:{v}"));
+        b.exec.reload_route(&format!("{o}:{v}"));
+        assert!(b.exec.verb_registration_at(&format!("{o}:{v}")).is_some(), "control: B holds {o}:{v}");
+    }
+}
+
+#[test]
+fn mn_props_conflict_with_peer_declaration_is_409() {
+    let (a, b) = pair();
+    two_verbs(&a, &b, "mpc");
+    let (s, body) = put_props(&a, "mpc:a", COUNT);
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (s, body) = put_props(&b, "mpc:b", COUNT);
+    assert_eq!(s, StatusCode::CONFLICT, "B checked its stale registry, not the stored declarations: {body}");
+    assert_eq!(stored_props(&a, "mpc:a"), 1, "control: the store declares count on o:a");
+    assert_eq!(stored_props(&a, "mpc:b"), 0, "the refused declaration stores nothing");
+}
+
+#[test]
+fn mn_props_no_false_conflict_after_peer_removed_it() {
+    let (a, b) = pair();
+    two_verbs(&a, &b, "mpr");
+    assert_eq!(put_props(&a, "mpr:a", COUNT).0, StatusCode::NO_CONTENT);
+    b.exec.reload_route("mpr:a");
+    assert_eq!(b.exec.verb_props("mpr:a").map(|p| p.len()), Some(1), "control: B's registry holds the declaration");
+    assert_eq!(put_props(&a, "mpr:a", "[]").0, StatusCode::NO_CONTENT, "A drops it");
+    let (s, body) = put_props(&b, "mpr:b", COUNT);
+    assert_eq!(s, StatusCode::NO_CONTENT, "B refused on a declaration the store no longer holds: {body}");
+    assert_eq!(stored_props(&a, "mpr:b"), 1);
+}
+
+#[test]
+fn mn_props_concurrent_declarations_one_wins() {
+    let (a, b) = pair();
+    for i in 0..8 {
+        let o = format!("mpw{i}");
+        two_verbs(&a, &b, &o);
+        let ra = send_bg(&a.st, "PUT", props_uri(&format!("{o}:a")), "application/json", COUNT.into());
+        let rb = send_bg(&b.st, "PUT", props_uri(&format!("{o}:b")), "application/json", COUNT.into());
+        let (sa, ba) = ra.recv_timeout(Duration::from_secs(20)).expect("A's declaration answers");
+        let (sb, bb) = rb.recv_timeout(Duration::from_secs(20)).expect("B's declaration answers");
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
+        assert_eq!(stored_props(&a, &format!("{o}:a")) + stored_props(&a, &format!("{o}:b")), 1, "object {o}: the store declares count once");
+    }
+}
+
+#[test]
+fn mn_props_conflict_store_error_is_503() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
+    two_verbs(&a, &b, "mpe");
+    assert_eq!(put_props(&a, "mpe:a", COUNT).0, StatusCode::NO_CONTENT);
+    fs.fail_deployment_routes();
+    let (s, body) = put_props(&b, "mpe:b", COUNT);
+    assert!(fs.injected() > 0, "the stored-declaration read never ran (intercept did not fire)");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "an unreadable store must not admit a declaration: {body}");
+    fs.heal();
+    assert_eq!(stored_props(&a, "mpe:b"), 0, "nothing was written");
+}
+
+/// Maintainer ruling (2026-11-07): the props: lock is taken on EVERY backend. One in-memory node, no
+/// peers: A's declaration is parked between its check and its save; B's declaration of the same
+/// name on the sibling verb must wait for the lock and then be refused.
+#[test]
+fn props_declarations_on_one_object_serialize_on_a_single_node() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let n = node(&store, &coord);
+    deploy(&n, "mps:a");
+    deploy(&n, "mps:b");
+    let park = fs.park_next_put_deployment();
+    let ra = send_bg(&n.st, "PUT", props_uri("mps:a"), "application/json", COUNT.into());
+    if !park.wait_reached(Duration::from_secs(10)) {
+        park.release();
+        panic!("A's declaration never reached its save (intercept did not fire)");
+    }
+    let rb = send_bg(&n.st, "PUT", props_uri("mps:b"), "application/json", COUNT.into());
+    let early = rb.recv_timeout(Duration::from_millis(700));
+    park.release();
+    assert!(early.is_err(), "B decided while A's declaration was between its check and its save: {early:?}");
+    let (sa, ba) = ra.recv_timeout(Duration::from_secs(10)).expect("A answers once released");
+    let (sb, bb) = rb.recv_timeout(Duration::from_secs(10)).expect("B answers once A is done");
+    assert_eq!((sa, sb), (StatusCode::NO_CONTENT, StatusCode::CONFLICT), "{ba} / {bb}");
+    assert_eq!(n.st.store.deployment("mps:b").unwrap().unwrap().data_properties.len(), 0);
+}

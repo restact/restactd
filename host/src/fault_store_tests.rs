@@ -58,11 +58,16 @@ pub(crate) struct FaultStore {
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
+    fail_routes: std::sync::atomic::AtomicBool,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false) })
+    }
+    /// Arm (restact#1168): `deployment_routes` now returns `Err` (counted by `injected()`).
+    pub(crate) fn fail_deployment_routes(&self) {
+        self.fail_routes.store(true, Ordering::SeqCst);
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -114,6 +119,7 @@ impl FaultStore {
         self.fail.lock().unwrap().clear();
         self.fail_query.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
+        self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
@@ -198,6 +204,13 @@ impl Store for FaultStore {
             f();
         }
         Ok(snap)
+    }
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if self.fail_routes.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected deployment_routes failure"));
+        }
+        self.inner.deployment_routes(prefix, verb)
     }
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }

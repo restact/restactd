@@ -581,6 +581,29 @@ for i in $(seq 1 5); do
 done
 [ "$pol_bad" = 0 ] && ok "policy PUT on B racing a re-upload on A: neither write lost, on both nodes" \
   || bad "policy/re-upload race lost a write ($pol_bad finding(s))"
+
+# restact#1168: two verbs on one object (`propsN:a` via A, `propsN:b` via B) declaring the same data
+# property at once: the per-object-pattern props: lock plus the store-backed check admit exactly one.
+props_bad=0
+for i in $(seq 1 10); do
+  for v in a b; do
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "p";}' "$A/v1/modules?verb=props$i:$v&kind=function&lang=text/javascript&$WALL"
+    setup_ok "Phase D props setup: deploy props$i:$v" || { props_bad=$((props_bad+1)); continue 2; }
+  done
+  for v in a b; do
+    poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
+  done
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
+  wait
+  pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
+  case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac
+done
+[ "$props_bad" = 0 ] && ok "D/props: 10 concurrent same-name property declarations across two nodes: exactly one 204 and one 409 per object" \
+  || bad "D/props: $props_bad of 10 objects did not get exactly one 204 and one 409"
 rm -rf "$RACE_DIR"
 
 # ============================================================================
