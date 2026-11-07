@@ -1283,6 +1283,14 @@ pub trait Store: Send + Sync {
         self.deployments_where(&|route| route.starts_with(&colon) || route.starts_with(&slash))
     }
 
+    /// restact#1167 STUB (RED scaffolding): stored routes beginning with `prefix` (bytewise),
+    /// optionally only those ending `:<verb>`; routes only, sorted. The implementer writes the
+    /// real default and the PostgreSQL override.
+    #[allow(dead_code)] // scaffolding: no production caller until #1167 lands
+    fn deployment_routes(&self, _prefix: &str, _verb: Option<&str>) -> io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The registrants of every stored lifecycle hook (`onCreate`/`onChange`/`onDelete`): the
     /// same source the hooks themselves load from, so a hook a peer node stored counts before
     /// this node's registry has it. PostgreSQL reads a partial index of the hook routes.

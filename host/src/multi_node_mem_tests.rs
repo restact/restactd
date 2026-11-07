@@ -78,12 +78,16 @@ fn pair() -> (Node, Node) {
 type Reply = (StatusCode, String);
 
 fn send(st: &Arc<AppState>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
+    send_as(st, "alice", method, uri, ctype, body)
+}
+
+fn send_as(st: &Arc<AppState>, who: &str, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {
         let req = Request::builder()
             .method(method)
             .uri(uri)
-            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
             .header(header::CONTENT_TYPE, ctype)
             .body(Body::from(body))
             .expect("request");
@@ -187,4 +191,93 @@ fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
     hold.release();
     let (sb, bb) = rx_b.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the reconcile ends");
     assert!(sb.is_success(), "{sb}: {bb}");
+}
+
+// ---- restact#1167: instance-path writes authorize against the store-resolved definition ----
+
+const BOB_WRITES: &str = r#"{"write":["sub:bob"]}"#;
+
+/// A: the generic definition `<o>/{id}:go` that bob may write; B loads it (and nothing else).
+fn generic_for_bob(a: &Node, b: &Node, o: &str) {
+    let generic = format!("{o}/{{id}}:go");
+    deploy(a, &generic);
+    assert_eq!(send(&a.st, "PUT", &policy_uri(&generic), "application/json", BOB_WRITES.into()).0, StatusCode::NO_CONTENT);
+    b.exec.reload_route(&generic);
+}
+
+fn bob_puts_code(b: &Node, o: &str) -> Reply {
+    send_as(&b.st, "bob", "PUT", &format!("/v1/{o}/x/b/y:go/code"), "application/wasm", verb_component(""))
+}
+
+fn instance_stored(a: &Node, o: &str) -> bool {
+    a.st.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_some()
+}
+
+/// Control (green before and after): no specific definition anywhere, bob's write on the instance path lands.
+#[test]
+fn mn_instance_write_control() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnk");
+    let (s, body) = bob_puts_code(&b, "mnk");
+    assert_eq!(s, StatusCode::NO_CONTENT, "control: bob may shadow-create under the generic definition: {body}");
+    assert!(instance_stored(&a, "mnk"));
+}
+
+#[test]
+fn mn_instance_write_sees_peer_specific_definition() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mns");
+    deploy(&a, "mns/{id}/b/{id}:go"); // owner-only, stored by a peer; B has not loaded it
+    assert!(b.exec.verb_registration_at("mns/{id}/b/{id}:go").is_none(), "control: B has not loaded the specific definition");
+    let (s, body) = bob_puts_code(&b, "mns");
+    assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition, not the stored specific one: {body}");
+    assert!(!instance_stored(&a, "mns"), "a refused write must store nothing");
+}
+
+/// Two specific definitions sit between the generic one and the path (`o/{id}/b/{id}` and
+/// `o/{id}/b`, both owner-only); a peer deletes both. Refreshing only the most specific one this
+/// node resolves leaves the second stale and still refuses bob.
+#[test]
+fn mn_instance_write_sees_peer_removed_specific_definition() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnr");
+    for specific in ["mnr/{id}/b/{id}:go", "mnr/{id}/b:go"] {
+        deploy(&a, specific);
+        b.exec.reload_route(specific);
+        assert!(b.exec.verb_registration_at(specific).is_some(), "control: B holds {specific}");
+    }
+    for specific in ["mnr/{id}/b/{id}:go", "mnr/{id}/b:go"] {
+        let (s, body) = send(&a.st, "DELETE", &format!("/v1/{specific}/code"), "application/json", vec![]);
+        assert!(s.is_success(), "A removes {specific}: {s} {body}");
+        assert!(a.st.store.deployment(specific).expect("store read").is_none(), "control: the {specific} row is gone");
+    }
+    let (s, body) = bob_puts_code(&b, "mnr");
+    assert_eq!(s, StatusCode::NO_CONTENT, "B still enforced a removed specific definition: {body}");
+}
+
+/// A peer deletes the exact key while B's write waits for the cluster lock: B answers 503 and writes nothing.
+#[test]
+fn mn_exact_key_deleted_during_wait_is_503() {
+    let (a, b) = pair();
+    deploy(&a, "mnw:go");
+    b.exec.reload_route("mnw:go");
+    let (held_tx, held_rx) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let co = a.st.coordinator.clone();
+    std::thread::spawn(move || {
+        let _ = co.with_locks(&["verb:mnw:go"], &mut || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        });
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mnw:go was taken (intercept fired)");
+    let rx = send_bg(&b.st, "PUT", policy_uri("mnw:go"), "application/json", PUBLIC.into());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(rx.try_recv().is_err(), "B's write answered although the cluster lock is held (intercept did not fire)");
+    a.st.store.delete_deployment("mnw:go").expect("a peer deletes the row");
+    drop(release);
+    let (s, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the verb changed while the write waited: {body}");
+    assert!(a.st.store.deployment("mnw:go").expect("store read").is_none(), "nothing was written");
 }

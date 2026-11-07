@@ -830,6 +830,13 @@ fn parse_pattern(path: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// restact#1167 STUB (RED scaffolding): could the definition `route` (`pattern:verb`) resolve
+/// for some ancestor prefix of the concrete `object_path`? Always false until implemented.
+#[allow(dead_code)]
+pub(crate) fn route_could_resolve(_route: &str, _object_path: &str) -> bool {
+    false
+}
+
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
     pattern.len() == concrete.len()
         && pattern.iter().zip(concrete).all(|(p, c)| match p {
@@ -986,6 +993,18 @@ mod tests {
         assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
+    }
+
+    /// restact#1167: a definition could resolve for the path when its pattern matches a prefix of
+    /// the path at ANY level (root included), the verb name aside.
+    #[test]
+    fn route_could_resolve_covers_every_level() {
+        for r in [":go", "o:go", "o/{id}:go", "o/x/b/{id}:go", "{id}/{id}:go", "o/x/b/y:go", "{id}:go"] {
+            assert!(route_could_resolve(r, "o/x/b/y"), "{r} could resolve for o/x/b/y");
+        }
+        for r in ["ox:go", "o/y:go", "o/x/b/y/z:go", "p/{id}:go"] {
+            assert!(!route_could_resolve(r, "o/x/b/y"), "{r} cannot resolve for o/x/b/y");
+        }
     }
 
     #[test]

@@ -265,3 +265,18 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     mover_thread.join().expect("reown finishes after the release");
     assert_eq!(stored(&a, &route).owner, "alice");
 }
+
+/// #1167: an instance-path write authorizes against the definition the STORE resolves, not this node's stale registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_instance_write_sees_peer_specific_definition() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (o, alice, bob) = (obj(), token("alice"), token("bob"));
+    let generic = format!("{o}/{{id}}:go");
+    assert_eq!(deploy(&a, &generic, &alice, false, v1()).await.0, StatusCode::CREATED);
+    assert_eq!(policy_put(&a, &generic, &alice, None, json!({"write": ["sub:bob"]})).await, StatusCode::NO_CONTENT);
+    b.st.exec.reload_route(&generic); // B holds the generic definition and nothing more
+    assert_eq!(deploy(&a, &format!("{o}/{{id}}/b/{{id}}:go"), &alice, false, v1()).await.0, StatusCode::CREATED); // owner-only
+    let (s, _, body) = send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
+    assert!(b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(), "a refused write must store nothing");
+}
