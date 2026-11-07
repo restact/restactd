@@ -472,7 +472,7 @@ facet cannot both succeed and a policy write is never lost to a concurrent re-up
 holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
 if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. A write to an
 instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
-exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. `PUT …/props` takes a
+exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes a
 per-object-pattern lock on every backend, and on PostgreSQL a name that another verb of the same object already declares, on any
 node, is `409` (`503` when the stored declarations cannot be read); this check assumes every node registers the same native
 verbs. In-process and filesystem hosts serialize within the

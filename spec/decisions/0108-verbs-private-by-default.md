@@ -266,7 +266,10 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
     first reads its exact key. If the key is absent it refreshes every stored definition that could
     resolve the path (`Store::deployment_routes`: an index-only range scan by first segment, `{id}`
     and `:`), so a definition a peer deployed or removed decides the authorization. If the exact key
-    vanished while the write waited for the section, the answer is `503` and nothing is written. The
+    vanished while the write waited for the section, the answer is `503` and nothing is written. A
+    stored definition this node cannot load fails the write only if it could be the one that resolves
+    (at least as specific as the definition resolved after the refresh); then the `503` says an operator
+    must repair it, without "retry", since a retry cannot clear it. A blob read error keeps "retry". The
     scan runs before the caller is authorized, so an authenticated caller can trigger it; its cost
     grows with the routes under the first segment.
   - **`PUT …:verb/props` takes a `props:<object pattern>` lock on every backend**, in the same

@@ -500,17 +500,19 @@ impl WasmtimeExecutor {
         if failed.is_empty() || !self.ctx.registry.failed_could_outrank(object_path, verb, failed.iter().map(|(r, _)| r.as_str())) {
             return Ok(());
         }
-        Err(failed.remove(0).1)
+        // The error of a candidate that could be the resolved one, not merely the first in set order.
+        let at = failed.iter().position(|(r, _)| self.ctx.registry.failed_could_outrank(object_path, verb, std::iter::once(r.as_str())));
+        Err(failed.swap_remove(at.unwrap_or(0)).1)
     }
 
-    /// The error for a present record this node could not turn into a registry entry
-    /// ([`UnloadableRecord`]: permanent until an operator repairs it, unlike a store read error).
+    /// The error for a present record this node could not turn into a registry entry. A blob READ
+    /// error is a plain error (a retry can heal it, like any store read); an absent blob or a record
+    /// that fails to index is [`UnloadableRecord`], permanent until an operator repairs it.
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
-        let why = match blobs.0.get(&rec.sha256) {
-            Some(Err(e)) => format!("blob read failed: {e}"),
-            _ => "the stored deployment could not be loaded on this node".to_string(),
-        };
-        std::io::Error::other(UnloadableRecord(why))
+        match blobs.0.get(&rec.sha256) {
+            Some(Err(e)) => std::io::Error::other(format!("blob read failed: {e}")),
+            _ => std::io::Error::other(UnloadableRecord("the stored deployment could not be loaded on this node".to_string())),
+        }
     }
 
     /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
@@ -843,14 +845,8 @@ impl WasmtimeExecutor {
     }
 }
 
-/// Per-load memo of stored blobs: each distinct `sha256` is read from the store at most
-/// once per load (startup, `reload_all`, a single-route reload) and its component verdict
-/// computed once, so every route sharing a blob gets the same result and a load's cost
-/// follows the number of distinct blobs rather than the number of verbs. Only the verdict
-/// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
-/// stale.
-/// A refresh failure caused by a PRESENT record this node cannot load (a missing or unreadable
-/// code blob, a retired component): permanent until an operator repairs it, unlike a store read error.
+/// A refresh failure caused by a PRESENT record this node cannot load (an absent code blob, a retired
+/// component): permanent until an operator repairs it, unlike a store read error.
 #[derive(Debug)]
 pub(crate) struct UnloadableRecord(pub String);
 
@@ -875,6 +871,12 @@ pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
     }
 }
 
+/// Per-load memo of stored blobs: each distinct `sha256` is read from the store at most
+/// once per load (startup, `reload_all`, a single-route reload) and its component verdict
+/// computed once, so every route sharing a blob gets the same result and a load's cost
+/// follows the number of distinct blobs rather than the number of verbs. Only the verdict
+/// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
+/// stale.
 struct BlobMemo(std::collections::HashMap<String, BlobRead>);
 
 /// A blob read's outcome: whether it is a component, absent, or the read error text.

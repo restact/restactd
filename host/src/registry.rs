@@ -987,6 +987,23 @@ mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
 
+    /// `failed_could_outrank`: longer pattern first, then rank; a tie (or nothing resolving) counts.
+    #[test]
+    fn failed_could_outrank_cases() {
+        let r = Registry::new();
+        r.insert("a/{id}", "go", dv(VerbKind::Function));
+        // Same length, failed ranked higher (literal) -> true; lower (the resolved is `a/{id}` itself, wildcard) .
+        assert!(r.failed_could_outrank("a/x", "go", ["a/x:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", ["{id}/{id}:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", [":go"].into_iter()), "shorter never outranks");
+        assert!(r.failed_could_outrank("a/x", "go", ["a/{id}:go"].into_iter()), "the same pattern ties");
+        assert!(r.failed_could_outrank("a/x/y", "other", ["a:other"].into_iter()), "nothing resolves");
+        let mut native = dv(VerbKind::Function);
+        native.native = Some(Arc::new(|_| Ok(Vec::new())));
+        r.insert("n/{id}", "go", native);
+        assert!(r.failed_could_outrank("n/x", "go", ["n/{id}:go"].into_iter()), "a native that resolves ties with the same pattern");
+    }
+
     /// `canonical_route` collapses exactly the spellings the registry treats as one route
     /// (a wildcard's name, empty segments) and nothing else.
     #[test]

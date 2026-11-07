@@ -552,3 +552,19 @@ fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
     });
     assert!(rx.recv_timeout(Duration::from_secs(3)).expect("reown waited on the reconcile mutex while holding the lock"));
 }
+
+/// A blob READ fault (not an absent blob) is transient: the 503 keeps the retry text.
+#[test]
+fn mn_blob_read_fault_on_a_candidate_says_retry() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
+    generic_for_bob(&a, &b, "mnb");
+    deploy(&a, "mnb/{id}/b/{id}:go");
+    let sha = a.st.store.deployment("mnb/{id}/b/{id}:go").expect("store read").expect("stored").sha256;
+    fs.fail_get_blob(&sha);
+    let (s, body) = bob_puts_code(&b, "mnb");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("retry") && !body.contains("operator"), "a transient blob read fault must say retry: {body}");
+}
