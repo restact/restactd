@@ -7,6 +7,9 @@
 //! lock itself; the lock's cross-process exclusion is `scripts/postgres-test.sh` Phase D.
 //! Components are runner-free WAT, so this runs before the JS runner is built.
 //! Skips without `RESTACT_DATABASE_URL`; fails under `RESTACT_TEST_REQUIRE_PG`.
+// The feature gate lives here so lib.rs can declare the module with the exact `#[cfg(test)]` the
+// ADR-0100 B.6 print-allowlist guard recognizes as test code.
+#![cfg(feature = "postgres")]
 
 // The PG_SHARED read guard is held across awaits on purpose (it only excludes the exclusive
 // off-switch test), as in object_count_tests.
