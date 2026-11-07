@@ -1378,8 +1378,8 @@ async fn upload_module_inner(
             }
         }
         };
-        let anchor: Vec<String> = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled()).into_iter().collect();
-        let deployed = verb_section(&*coordinator, Some(&*exec), &anchor.iter().map(String::as_str).collect::<Vec<_>>(), &verb, run)
+        let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
+        let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
             .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
         let (info, created, req_actor) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
@@ -1569,14 +1569,32 @@ fn property_op_inner(
     // uploaded bytes and the registration, and must not hold the object lock (or a pooled
     // connection). The locked half uses it only if the registration is unchanged.
     let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
-    let run = || property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint);
-    // The definition refresh may wait on the reconcile mutex, so it runs before every cluster lock.
+    // Multi-node: the exact key, when stored, is the most specific definition (nothing else is
+    // consulted); otherwise every definition that could resolve is re-read from the store. The
+    // refresh may wait on the reconcile mutex, so it runs before every cluster lock (restact#1167).
+    let mut exact_stored = false;
     if state.coordinator.spans_nodes() {
-        if let Err(e) = state.exec.refresh_definitions(route) {
+        let unavailable = |e: std::io::Error| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
-            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb registry could not be refreshed from the store; retry".to_string(), route);
+            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb registry could not be refreshed from the store; retry".to_string(), route)
+        };
+        match state.store.deployment(&crate::registry::canonical_route(route)) {
+            Err(e) => return unavailable(e),
+            Ok(Some(_)) => exact_stored = true,
+            Ok(None) => {
+                if let Err(e) = state.exec.refresh_definitions(route) {
+                    return unavailable(e);
+                }
+            }
         }
     }
+    let run = || {
+        // A peer deleted the exact key while this write waited for the lock: decide nothing on a gone verb.
+        if exact_stored && state.exec.verb_registration_at(route).is_none() {
+            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb changed while the write waited; retry".to_string(), route);
+        }
+        property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
+    };
     let held: Vec<&str> = anchor.as_deref().into_iter().collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,

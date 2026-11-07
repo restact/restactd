@@ -363,7 +363,7 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
     assert_eq!(totals[0], totals[1], "blob reads per load must not grow with the script verb count: {totals:?}");
 }
 
-/// restact#204: `refresh_route` (the multi-node verb section's re-read) reports a blob READ error
+/// restact#204: `refresh_held` (the multi-node verb section's re-read) reports a blob READ error
 /// instead of leaving the route unregistered and answering Ok; `reload_route` stays best-effort.
 #[test]
 fn refresh_route_reports_a_blob_read_error() {
@@ -382,7 +382,7 @@ fn refresh_route_reports_a_blob_read_error() {
 }
 
 /// restact#204: a stored record this node cannot load (here: its blob is absent) is an error from
-/// `refresh_route`, never "no such route", so a create-only or a first-deployer POST cannot win.
+/// `refresh_held`, never "no such route", so a create-only or a first-deployer POST cannot win.
 #[test]
 fn refresh_route_refuses_a_stored_record_it_cannot_load() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -398,8 +398,8 @@ fn refresh_route_refuses_a_stored_record_it_cannot_load() {
     assert!(b.verb_registration_at("blob:hidden").is_some());
 }
 
-/// restact#204: `refresh_route(instance_path, true)` refreshes the defining wildcard pattern too,
-/// under the one reconcile guard (a second `begin_reconcile` on this thread would self-deadlock).
+/// restact#204: `refresh_definitions(instance_path)` refreshes the defining wildcard pattern too,
+/// under one reconcile guard (a second `begin_reconcile` on this thread would self-deadlock).
 #[test]
 fn refresh_route_with_pattern_does_not_self_deadlock() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -412,7 +412,7 @@ fn refresh_route_with_pattern_does_not_self_deadlock() {
     std::thread::spawn(move || {
         let _ = tx.send(bb.refresh_definitions("wild/7:go"));
     });
-    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_route hung (reconcile guard re-entered)");
+    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_definitions hung (reconcile guard re-entered)");
     r.unwrap();
     // A peer redeploys the pattern; only a pattern-refreshing re-read of the INSTANCE path sees it.
     a.deploy("wild/{id}:go", &component(3), opts("application/wasm")).unwrap();

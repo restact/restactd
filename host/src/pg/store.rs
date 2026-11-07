@@ -499,6 +499,32 @@ impl Store for PgStore {
         })
     }
 
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() || has_nul(prefix) || verb.is_some_and(has_nul) {
+            return Ok(Vec::new());
+        }
+        let Some(hi) = prefix_upper_bound(prefix) else { return Ok(Vec::new()) };
+        // Index-only: the bytewise range over `deployments_route_pattern` (migration 0008) yields
+        // the routes without touching a record.
+        let pool = self.backend.pool();
+        let prefix = prefix.to_string();
+        let verb = verb.map(str::to_string);
+        self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT route FROM deployments \
+                 WHERE route ~>=~ $1 AND route ~<~ $2 \
+                 AND ($3::text IS NULL OR right(route, char_length($3) + 1) = ':' || $3) \
+                 ORDER BY route COLLATE \"C\"",
+            )
+            .bind(&prefix)
+            .bind(&hi)
+            .bind(&verb)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)
+        })
+    }
+
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
         // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
         let pool = self.backend.pool();

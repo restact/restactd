@@ -450,18 +450,27 @@ impl WasmtimeExecutor {
         Ok(())
     }
 
-    /// Refresh the definition an INSTANCE path resolves to (e.g. `wild/{id}:go` for `wild/7:go`),
-    /// for a caller that holds NO cluster lock (restact#1177: it may wait behind `reload_all`).
-    /// A no-op when the defining route is the request route itself (that one is
-    /// [`refresh_held`](Self::refresh_held)'s), so an exact-key write never takes the mutex.
+    /// Re-read from the store EVERY definition of `route`'s verb that could resolve for the path
+    /// (the route itself, wildcard and root definitions), and drop each local match the store no
+    /// longer has, so an instance-path write decides against the definition the STORE resolves,
+    /// not this node's stale registry (restact#1167). For a caller holding NO cluster lock (it may
+    /// wait on the reconcile mutex behind `reload_all`, #1177). The caller skips it when the exact
+    /// key is stored, since that is the most specific definition.
     pub fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         let (object_path, verb) = split_route(route);
-        let Some((_, _, def)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return Ok(()) };
-        if crate::registry::canonical_route(&def) == crate::registry::canonical_route(route) {
-            return Ok(());
-        }
+        let first = crate::registry::split_segments(object_path).first().copied();
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
-        self.refresh_one(&def, floor)
+        let mut routes: std::collections::BTreeSet<String> = self.ctx.registry.matching_routes(object_path, verb).into_iter().collect();
+        // The first segment covers `c1:` and `c1/`, `{id}` the leading-wildcard definitions, `:` the root verbs.
+        for prefix in first.into_iter().chain(["{id}", ":"]) {
+            routes.extend(
+                self.store
+                    .deployment_routes(prefix, Some(verb))?
+                    .into_iter()
+                    .filter(|r| crate::registry::route_could_resolve(r, object_path)),
+            );
+        }
+        routes.iter().try_for_each(|r| self.refresh_one(r, floor))
     }
 
     /// The error for a present record this node could not turn into a registry entry.

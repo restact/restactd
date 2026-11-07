@@ -315,15 +315,15 @@ pub(crate) trait Executor: Send + Sync {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     fn reload_route(&self, route: &str);
 
-    /// [`reload_route`](Self::reload_route) that returns the store error, for the multi-node verb
+    /// Like [`reload_route`](Self::reload_route) but returns the store error, for the multi-node verb
     /// critical section (restact#204, #1177): re-read the route the caller holds the cluster lock
-    /// on, without the reconcile mutex. A failed re-read must refuse the write, not decide on
+    /// on, taking neither the reconcile mutex nor a floor. A failed re-read must refuse the write, not decide on
     /// stale local state. It also fails when a record IS stored but this node cannot build its
     /// registry entry from it. No default: a silent no-op would fail open.
     fn refresh_held(&self, route: &str) -> std::io::Result<()>;
 
-    /// Refresh the definition an instance path resolves to, for a caller holding no cluster lock
-    /// (restact#1177). No default: a silent no-op would fail open.
+    /// Re-read every stored definition that could resolve for the instance path (and drop local
+    /// ones the store lacks), for a caller holding no cluster lock (restact#1167, #1177). No default: a silent no-op would fail open.
     fn refresh_definitions(&self, route: &str) -> std::io::Result<()>;
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every

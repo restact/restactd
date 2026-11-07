@@ -219,7 +219,7 @@ pub struct Registry {
     /// floor skips a key removed after it, so a read older than the removal cannot re-add the
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
     tombs: std::sync::Mutex<Vec<Tombstone>>,
-    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
+    /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
     /// the store only while holding it, so a read is never older than an earlier reconcile's write.
     reconcile: std::sync::Mutex<()>,
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
@@ -299,8 +299,9 @@ impl Registry {
     /// resolves 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
-    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
-    /// could still re-add a cleared verb.
+    /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
+    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
+    /// next resync heals that.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -656,6 +657,17 @@ impl Registry {
         r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
     }
 
+    /// The canonical routes of every UPLOADED entry of `verb` that could resolve for a prefix of
+    /// `object_path` (restact#1167), so a caller can re-read each from the store.
+    pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        r.iter()
+            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern). Removes only the
@@ -830,11 +842,14 @@ fn parse_pattern(path: &str) -> Vec<Seg> {
         .collect()
 }
 
-/// restact#1167 STUB (RED scaffolding): could the definition `route` (`pattern:verb`) resolve
-/// for some ancestor prefix of the concrete `object_path`? Always false until implemented.
-#[allow(dead_code)]
-pub(crate) fn route_could_resolve(_route: &str, _object_path: &str) -> bool {
-    false
+/// Could the definition `route` (`pattern:verb`) resolve for some ancestor prefix of the concrete
+/// `object_path` (root included)? The verb name is not compared. Same rule `resolve` walks.
+pub(crate) fn route_could_resolve(route: &str, object_path: &str) -> bool {
+    pattern_could_resolve(&parse_pattern(crate::wasm_exec::split_route(route).0), &split_segments(object_path))
+}
+
+fn pattern_could_resolve(pattern: &[Seg], concrete: &[&str]) -> bool {
+    pattern.len() <= concrete.len() && pattern_matches(pattern, &concrete[..pattern.len()])
 }
 
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
