@@ -457,7 +457,7 @@ impl WasmtimeExecutor {
             DeployError::DisallowedImport(unlinked_import(&text))
         })?;
         let pre = PluginObjectComposeEventLlmPre::new(ip)
-            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+            .map_err(|e| DeployError::invalid_component("the component does not implement the verb world: ", &e))?;
         Ok(Some(Arc::new(pre)))
     }
 

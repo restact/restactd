@@ -690,6 +690,8 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
+On the four registration paths (`/v1/schedules`, `/v1/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
+
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
 need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
 [Deploy a verb](#deploy-a-verb)).

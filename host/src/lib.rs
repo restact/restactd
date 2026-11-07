@@ -2574,19 +2574,31 @@ pub(crate) fn build_router_rooted(
         // `modules` precedent).
         .route(
             "/v1/schedules",
-            post(registrations::create_schedule).get(registrations::list_schedules),
+            post(registrations::create_schedule)
+                .get(registrations::list_schedules)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/schedules/{id}",
-            get(registrations::schedule_item).delete(registrations::schedule_item),
+            get(registrations::schedule_item)
+                .delete(registrations::schedule_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         )
         .route(
             "/v1/subscriptions",
-            post(registrations::create_subscription).get(registrations::list_subscriptions),
+            post(registrations::create_subscription)
+                .get(registrations::list_subscriptions)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/subscriptions/{id}",
-            get(registrations::subscription_item).delete(registrations::subscription_item),
+            get(registrations::subscription_item)
+                .delete(registrations::subscription_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
     // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
