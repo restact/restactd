@@ -75,7 +75,7 @@ pub fn parse_restact_warnings<'a>(
     if joined.len() > MAX_HEADER_BYTES {
         return found;
     }
-    let Some(members) = split_members(&joined) else {
+    let Some(members) = split_unquoted(&joined, ',') else {
         return found;
     };
     for member in members {
@@ -88,8 +88,8 @@ pub fn parse_restact_warnings<'a>(
     found
 }
 
-/// Split on commas outside quoted strings; `None` when a quote is left open.
-fn split_members(s: &str) -> Option<Vec<&str>> {
+/// Split on `delim` outside quoted strings; `None` when a quote is left open.
+fn split_unquoted(s: &str, delim: char) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (i, c) in s.char_indices() {
@@ -97,9 +97,9 @@ fn split_members(s: &str) -> Option<Vec<&str>> {
             _ if escaped => escaped = false,
             '\\' if quoted => escaped = true,
             '"' => quoted = !quoted,
-            ',' if !quoted => {
+            c if c == delim && !quoted => {
                 out.push(&s[start..i]);
-                start = i + 1;
+                start = i + delim.len_utf8();
             }
             _ => {}
         }
@@ -112,13 +112,15 @@ fn split_members(s: &str) -> Option<Vec<&str>> {
 }
 
 fn parse_member(member: &str) -> Option<AccessorReadBoundary> {
-    let mut parts = member.split(';');
+    let mut parts = split_unquoted(member, ';')?.into_iter();
     if parts.next()?.trim() != ACCESSOR_READ_BOUNDARY {
         return None;
     }
     let (mut verb, mut target) = (None, None);
     for param in parts {
-        let (k, v) = param.split_once('=')?;
+        // A parameter with no `=` is a Boolean, which a later host may add. Only `verb` and
+        // `target` are this client's, so any other key must not cost it the warning.
+        let (k, v) = param.split_once('=').unwrap_or((param, ""));
         match (k.trim(), v.trim()) {
             ("verb", "get") => verb = Some(AccessorVerb::Get),
             ("verb", "list") => verb = Some(AccessorVerb::List),
@@ -164,6 +166,20 @@ mod tests {
         }
         let long = format!("accessor-read-boundary;verb=get;target={}", "A".repeat(5000));
         assert!(one(&long).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_parameter_never_silences_the_warning() {
+        for v in [
+            "accessor-read-boundary;verb=get;target=object;flag",
+            "accessor-read-boundary;flag;verb=get;target=object",
+            "accessor-read-boundary;verb=get;target=object;note=\"a;b\"",
+            "accessor-read-boundary;verb=get;note=\"a;target=instance\";target=object",
+        ] {
+            let w = one(v);
+            assert_eq!(w.len(), 1, "{v}");
+            assert_eq!(w[0].json()["target"], "object", "{v}");
+        }
     }
 
     #[test]

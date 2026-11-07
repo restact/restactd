@@ -177,6 +177,16 @@ async fn only_the_known_member_of_a_list_is_reported() {
     );
 }
 
+/// A later host may add parameters; a released client keeps showing what it knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_parameter_keeps_the_warning() {
+    let w = Work::new("param");
+    let value = "accessor-read-boundary;verb=get;target=object;flag;note=\"a;b\"".to_string();
+    let out = deploy(&w, &host(Some(value)).await.url, &[]);
+    ok(&out);
+    assert_eq!(warning_lines(&out).len(), 1);
+}
+
 /// Hostile or unknown values print nothing the server chose: no raw text, no unbounded line.
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_header_values_are_never_echoed() {
