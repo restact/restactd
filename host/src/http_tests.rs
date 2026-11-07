@@ -13618,6 +13618,8 @@ async fn schedules_and_subscriptions_register_and_fire() {
     );
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = op_request(&st, "HEAD", &format!("/v1/schedules/{sched_id}"), Some(&bob)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "HEAD as a non-owner is as absent as GET");
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &alice).await;
     assert_eq!(s, StatusCode::OK);
 
@@ -15273,6 +15275,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
         let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}/{id}"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item GET: {body}");
+        let (s, body) = op_request(&st, "HEAD", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item HEAD: {body}");
         let (s, _) = op_request(&st, "GET", &format!("/v1/{noun}/no-such"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} made-up id");
         let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
@@ -15287,6 +15291,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
     assert!(body.contains("sch-anon"), "{body}");
     let (s, _) = op_request(&open, "GET", "/v1/schedules/sch-anon", None).await;
     assert_eq!(s, StatusCode::OK);
+    let (s, body) = op_request(&open, "HEAD", "/v1/schedules/sch-anon", None).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, ""), "HEAD behaves as GET, no body");
 }
 
 // =========================================================================
