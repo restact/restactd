@@ -311,16 +311,19 @@ impl Registry {
     /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
     /// reject ambiguous declarations so property resolution (hence the ACL it
     /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
+    /// `natives_only` restricts the scan to host-registered verbs (identical on every node, never
+    /// stored): a multi-node host checks uploads against the store instead (restact#1168).
     pub fn property_conflict(
         &self,
         object_path: &str,
         verb: &str,
         names: &[String],
+        natives_only: bool,
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
         for e in r.iter() {
-            if e.path == pattern && e.verb != verb {
+            if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
                         return Some((p.name.clone(), e.verb.clone()));
@@ -940,8 +943,10 @@ pub(crate) fn stored_property_conflict(
 ) -> std::io::Result<Option<(String, String)>> {
     let own = canonical_route(route);
     let (object_path, _) = crate::wasm_exec::split_route(route);
-    for r in store.deployment_routes(&format!("{}:", render_path(&parse_pattern(object_path))), None)? {
-        if r == own {
+    let path = render_path(&parse_pattern(object_path));
+    for r in store.deployment_routes(&format!("{path}:"), None)? {
+        // A `:` inside the object path lists under the same prefix; compare paths as `property_conflict` does.
+        if r == own || crate::wasm_exec::split_route(&r).0 != path {
             continue;
         }
         if let Some(rec) = store.deployment(&r)? {

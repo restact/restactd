@@ -607,10 +607,10 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
 /// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
 /// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
-/// (the coupled anchor; never nested). Anything that may wait on the reconcile mutex (the
+/// (the coupled anchor, and `props:<pattern>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
 /// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
 /// `InvokeError::Unavailable` (callers answer 503, nothing written).
-/// Mem/Fs: no extra lock, no extra read, exactly the per-process section.
+/// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
     refresh: Option<&dyn crate::executors::Executor>,
@@ -2192,7 +2192,9 @@ fn property_op_locked(
                 );
             }
             // Multi-node: the registry may lag a peer's declaration, so check the store, under `props:`.
-            if state.coordinator.spans_nodes() {
+            // An absent record is `set_properties`' 404, as on Mem/Fs, so it is checked first.
+            let stored = state.store.deployment(&crate::registry::canonical_route(route)).map_or(true, |r| r.is_some());
+            if state.coordinator.spans_nodes() && stored {
                 let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
                 match crate::registry::stored_property_conflict(&*state.store, route, &names) {
                     Err(e) => {

@@ -383,6 +383,7 @@ fn mn_props_conflict_store_error_is_503() {
     let (s, body) = put_props(&b, "mpe:b", COUNT);
     assert!(fs.injected() > 0, "the stored-declaration read never ran (intercept did not fire)");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "an unreadable store must not admit a declaration: {body}");
+    assert!(body.contains("declarations could not be read"), "the 503 is the #1168 store check's, not the #1167 refresh's: {body}");
     fs.heal();
     assert_eq!(stored_props(&a, "mpe:b"), 0, "nothing was written");
 }
@@ -463,4 +464,41 @@ fn mn_instance_write_store_scan_error_is_503() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "an unreadable store must not admit the write: {body}");
     fs.heal();
     assert!(!instance_stored(&a, "mnq"), "nothing was written");
+}
+
+/// restact#1168 review: a native verb's declaration is never stored, so the store check cannot see
+/// it; the registry (identical on every node for natives) must still refuse a clashing upload.
+#[test]
+fn mn_props_conflict_with_native_declaration_is_409() {
+    let (a, b) = pair();
+    for n in [&a, &b] {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Function, crate::policy::Policy::default_for("anonymous"));
+        spec.data_properties = vec![crate::policy::PropertyDef {
+            name: "count".to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: crate::policy::PropAcl::default_acl(),
+        }];
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(|_| Ok(Vec::new()));
+        n.exec.register_native_verb("mnn:nat", spec, handler);
+    }
+    deploy(&a, "mnn:a");
+    let (s, body) = put_props(&a, "mnn:a", COUNT);
+    assert_eq!(s, StatusCode::CONFLICT, "the native's declaration was not checked on a multi-node host: {body}");
+    assert_eq!(stored_props(&a, "mnn:a"), 0, "the refused declaration stores nothing");
+}
+
+/// restact#1168 review: an instance-path props write with no stored record at the concrete key is
+/// 404 on every backend, before any store check.
+#[test]
+fn mn_props_absent_instance_record_is_404_not_a_conflict() {
+    let (a, _b) = pair();
+    deploy(&a, "mn3/{id}:b");
+    deploy(&a, "mn3/7:x");
+    assert_eq!(put_props(&a, "mn3/7:x", COUNT).0, StatusCode::NO_CONTENT);
+    let (s, body) = put_props(&a, "mn3/7:b", COUNT);
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
 }
