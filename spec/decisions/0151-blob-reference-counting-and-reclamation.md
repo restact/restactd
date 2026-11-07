@@ -51,7 +51,7 @@ There is no periodic sweep in the normal path.
 A write's net change per blob is computed once for the whole write (a batch may repeat a path): gains apply
 first, then drops, and a drop that leaves a blob unheld reclaims it in the same critical section. A drop
 below zero is clamped, logged as a drift warning, and the blob is kept (the count is known wrong; the next
-boot rebuild repairs Fs, and on PostgreSQL an operator can inspect `blob_refs` and run the recount).
+boot rebuild repairs Fs, and on PostgreSQL the row stays until an operator inspects `blob_refs`; no recount ships).
 
 ### D2. Rules C, D and P
 
@@ -107,7 +107,7 @@ missing blob the reader re-reads the attributes: an unchanged `$blob` is a genui
 `BLOB_READ_ATTEMPTS` (3) misses it answers `503`. The data-plane `GET` builds the bytes, `$blob-type` and
 the ETag from one attributes read. Reads against caller-held attributes (an invocation's staged `set-bytes`
 view) do not re-resolve: this invocation's tree pins those blobs, and re-reading the store would serve a
-value the invocation has not committed. A miss there can only be a pin that expired, so it answers `503`, not the damaged-value `500`. A pin per snapshot read was rejected: a store write per read.
+value the invocation has not committed. The tree staged that value itself, so a miss there is bytes lost after the staging, normally an expired pin; a retry rewrites them, so it answers `503`, not the damaged-value `500`. A pin per snapshot read was rejected: a store write per read.
 
 ### D5. PostgreSQL: triggers, a lock order, and the mixed-version case
 
@@ -147,7 +147,7 @@ or migration path rewrites it).
 
 **`reclaim_unreferenced_blobs` is a no-op on PostgreSQL.** The triggers reclaim as the last reference goes,
 and a scan cannot be made safe: a code blob stored by an older node has no mark yet, so it cannot be told
-from an orphan. The PostgreSQL recount (`recount_blob_refs`) only ever adds code marks and never deletes, and nothing in production runs it: it is a repair path for an operator or a test. Pin expiry is therefore the
+from an orphan. The PostgreSQL recount (`recount_blob_refs`) only ever adds code marks and never deletes, and nothing in production runs it: no route or command reaches it, so today only tests call it. Pin expiry is therefore the
 only cleanup for a crashed `put_data_blob`, which is enough: a crash leaves bytes and a pin, and the pin
 expires.
 
@@ -236,8 +236,8 @@ change. The `/mcp` facet is invoke-only and unaffected.
 
 - A PostgreSQL pin older than the retention age loses its protection while its invocation still runs; its
   write then fails `503` instead of dangling (accepted).
-- A drifted count (clamped at zero) keeps its blob until the next Fs rebuild; PostgreSQL's recount fixes
-  counts but never deletes.
+- A drifted count (clamped at zero) keeps its blob until the next Fs rebuild; PostgreSQL has no
+  production repair path yet, so such a blob stays until an operator corrects the row.
 - PostgreSQL has no boot orphan pass, so blobs leaked before the migration stay until something writes the
   same hash.
 - The PostgreSQL trigger path is invisible in the metrics.
