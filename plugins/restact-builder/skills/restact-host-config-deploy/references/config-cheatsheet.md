@@ -57,6 +57,7 @@ tokens `401`).
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage and object caps are never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. Counted per `$owner`, cluster-wide on PG. An over-cap creation → `429` `quota`, no `Retry-After`; updates, deletes and reowns are never refused. With no auth every caller is anonymous and shares one count. |
+| `RESTACT_QUOTA_VERBS` | *(unset)* | Per-owner cap on deployed verbs (stored deployment records, wasm and script together). Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. A write that creates a new record for an owner at the cap (`POST /v1/modules` on a route with no stored record, `:code`/`:policy` at a new `{id}` instance path, charged to the definition's owner) → `429` `quota`, no `Retry-After`, nothing stored; replace, rollback, policy/props on an existing record and delete are never refused. Boot deploys and native verbs are never refused but boot verbs count toward `anonymous` (so do the example verbs with `RESTACT_EXAMPLES=1`). Soft cap: concurrent creates can overshoot. With no auth every caller is anonymous and shares one count. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_ROUTE_BYTES` | `1024` | Max verb route length (decoded bytes) on deploy and `PUT :code`/`:policy`, and max length of each `calls` entry on deploy; `400` over either. Bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
@@ -65,7 +66,7 @@ tokens `401`).
 | `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` | `128` | Same for all anonymous callers together, only when auth is configured. `0`/`off` disables. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
 | `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to (`mem_mb` bounds the total across a verb's linear memories); overflow → `400`. Also sizes the memory pool's per-slot reservation (virtual, not resident); an unreservable ceiling falls back to on-demand allocation with a warning. |
-| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real per-frame CPU bound. |
+| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real CPU bound; the root verb's limit bounds its whole call tree. |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; over → `413`. |
 
 ## Eventing, lifecycle & object features
@@ -187,6 +188,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a
       long-running host (lifetime caps eventually trip every active tenant permanently).
 - [ ] `RESTACT_QUOTA_OBJECTS` (for example `10000`) when untrusted principals can write; needs auth to be per-user.
+- [ ] `RESTACT_QUOTA_VERBS` (for example `200`) when untrusted principals or agents can deploy verbs.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
 - [ ] `RESTACT_BIND` deliberate, behind TLS termination.
 - [ ] Management plane reachable only by trusted principals.
