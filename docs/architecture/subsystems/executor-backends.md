@@ -41,6 +41,12 @@ per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks ar
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
 verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
 
+Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
+(no reconcile mutex, no floor), and resolves wildcard definitions before the section with
+`Executor::refresh_definitions`; neither has a default, so a custom executor implements both. The
+definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
+method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
+
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
