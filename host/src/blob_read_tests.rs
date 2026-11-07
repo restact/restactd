@@ -439,3 +439,74 @@ fn refresh_route_refuses_to_keep_a_stale_entry_over_an_unloadable_record() {
     b.refresh_route("blob:stale", false).unwrap();
     assert_eq!(b.verb_code("blob:stale").unwrap().1, newer.sha256);
 }
+
+// ---- restact#1177: `refresh_held` re-reads a route under the caller's cluster lock WITHOUT the
+// registry-wide reconcile mutex. Every wait is bounded, so a red run fails cleanly instead of
+// hanging; a thread still blocked is freed when the unwinding test drops its reconcile guard.
+
+/// Run `refresh_held` on its own thread and wait at most `within` for it.
+fn refresh_held_within(b: &Arc<WasmtimeExecutor>, route: &str, within: std::time::Duration) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (bb, r) = (b.clone(), route.to_string());
+    std::thread::spawn(move || {
+        let _ = tx.send(bb.refresh_held(&r));
+    });
+    rx.recv_timeout(within).expect("refresh_held waited on the reconcile mutex held by a running reconcile (restact#1177)")
+}
+
+/// A peer node's registry (`b`) starts stale; `a` deploys `route` as `component(i)`.
+fn held_pair(route: &str, i: usize) -> (WasmtimeExecutor, Arc<WasmtimeExecutor>, Arc<dyn Store>) {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let b = Arc::new(WasmtimeExecutor::new(store.clone()).unwrap());
+    let a = WasmtimeExecutor::new(store.clone()).unwrap();
+    a.deploy(route, &component(i), opts("application/wasm")).unwrap();
+    (a, b, store)
+}
+
+#[test]
+fn refresh_held_does_not_wait_for_a_running_reconcile() {
+    let (_a, b, _store) = held_pair("held:nowait", 20);
+    // A helper thread plays `reload_all`: it owns the reconcile mutex until released (or until the
+    // test unwinds and drops `release`).
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let bb = b.clone();
+    let holder = std::thread::spawn(move || {
+        let (_g, _floor) = bb.registry().begin_reconcile();
+        ready_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    ready_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the reconcile guard was taken (intercept fired)");
+    refresh_held_within(&b, "held:nowait", std::time::Duration::from_secs(2)).unwrap();
+    assert!(b.verb_registration_at("held:nowait").is_some(), "the held refresh indexed the stored row");
+    drop(release);
+    holder.join().unwrap();
+}
+
+#[test]
+fn refresh_held_wins_over_an_older_reconcile_snapshot() {
+    let (a, b, store) = held_pair("held:wins", 21);
+    b.refresh_route("held:wins", false).unwrap();
+    // R: a reconcile that began (floor taken) and read v1.
+    let (_r, floor) = b.registry().begin_reconcile();
+    let v1 = store.deployment("held:wins").unwrap().unwrap();
+    a.deploy("held:wins", &component(22), opts("application/wasm")).unwrap();
+    refresh_held_within(&b, "held:wins", std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(b.verb_code("held:wins").unwrap().0, component(22), "the held refresh applied the newer stored row");
+    b.reconcile_insert_at_floor(&v1, floor); // R finishes with its stale v1 snapshot
+    assert_eq!(b.verb_code("held:wins").unwrap().0, component(22), "R's older snapshot must not undo the held refresh");
+}
+
+#[test]
+fn refresh_held_removal_survives_a_running_reconcile() {
+    let (_a, b, store) = held_pair("held:gone", 23);
+    b.refresh_route("held:gone", false).unwrap();
+    let (_r, floor) = b.registry().begin_reconcile();
+    let old = store.deployment("held:gone").unwrap().unwrap();
+    store.delete_deployment("held:gone").unwrap();
+    refresh_held_within(&b, "held:gone", std::time::Duration::from_secs(2)).unwrap();
+    assert!(b.verb_registration_at("held:gone").is_none(), "the held refresh dropped the removed route");
+    assert_eq!(b.registry().tombstone_count(), 1, "the removal is tombstoned while a reconcile runs");
+    b.reconcile_insert_at_floor(&old, floor); // R finishes with its stale snapshot
+    assert!(b.verb_registration_at("held:gone").is_none(), "R's older snapshot must not resurrect the removed route");
+}

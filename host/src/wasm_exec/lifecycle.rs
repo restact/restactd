@@ -437,6 +437,20 @@ impl WasmtimeExecutor {
         Ok(())
     }
 
+    /// Re-read ONE route a caller holds the cluster lock on, WITHOUT the reconcile mutex
+    /// (restact#1177). STUB: today it is `refresh_route(route, false)`, which still takes the
+    /// mutex; the fix applies the stored row unconditionally (no floor, no `begin_reconcile`).
+    #[allow(dead_code)] // remove when verb_section calls it (#1177)
+    pub fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.refresh_route(route, false)
+    }
+
+    /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
+    #[cfg(test)]
+    pub(crate) fn reconcile_insert_at_floor(&self, rec: &DeploymentRecord, floor: u64) -> bool {
+        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new()))
+    }
+
     /// Read, index and verify ONE route under an already-held reconcile guard and its `floor`.
     fn refresh_one(&self, route: &str, floor: u64) -> std::io::Result<()> {
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
