@@ -592,7 +592,7 @@ async fn list_registrations(
     axum::Json(serde_json::json!({ noun: items })).into_response()
 }
 
-/// GET/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
+/// GET/HEAD/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
 /// (and a missing id) gets 404 (absent-indistinguishable, no enumeration oracle).
 async fn registration_item(
     state: Arc<AppState>,
@@ -644,7 +644,7 @@ async fn registration_item(
         );
     };
     match method {
-        Method::GET => axum::Json(record_json(&rec)).into_response(),
+        Method::GET | Method::HEAD => axum::Json(record_json(&rec)).into_response(),
         Method::DELETE => {
             // The store row and the live entry go under one live write lock, so a schedule
             // sweep's claim (which holds it too) cannot write the row back after this.
@@ -672,8 +672,41 @@ async fn registration_item(
             );
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, DELETE")]).into_response(),
+        _ => not_allowed(ITEM_METHODS),
     }
+}
+
+// One method list per route shape: OPTIONS and the 405 `Allow` both read it, so they cannot differ.
+const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "POST", "OPTIONS"];
+const ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
+
+fn not_allowed(methods: &[&str]) -> Response {
+    let mut r = problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method-not-allowed",
+        format!("this path supports {}", methods.join(", ")),
+        "registrations",
+    );
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
+        r.headers_mut().insert(header::ALLOW, hv);
+    }
+    r
+}
+
+pub(crate) async fn options_collection() -> Response {
+    crate::http_util::options_response(COLLECTION_METHODS)
+}
+
+pub(crate) async fn options_item() -> Response {
+    crate::http_util::options_response(ITEM_METHODS)
+}
+
+pub(crate) async fn collection_not_allowed() -> Response {
+    not_allowed(COLLECTION_METHODS)
+}
+
+pub(crate) async fn item_not_allowed() -> Response {
+    not_allowed(ITEM_METHODS)
 }
 
 // ---- axum route adapters ---------------------------------------------------

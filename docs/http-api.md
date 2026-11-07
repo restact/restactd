@@ -587,7 +587,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | oversized module or input |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
 | `500` | the guest trapped (`trap`), the store failed (`store-error`), the script runner failed or a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
@@ -688,6 +688,8 @@ deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PU
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
+
+On the four registration paths (`/v1/schedules`, `/v1/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
 
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
 need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and

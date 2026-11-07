@@ -35,7 +35,7 @@ Once any authentication is configured, anonymous callers can read and invoke pub
 
 ### Request admission
 
-Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. `/healthz` and `/readyz` are exempt, so probes that address the container by IP work. A non-loopback bind without that list refuses to start. Browser-origin writes and every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
+Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. `/healthz` and `/readyz` are exempt, so probes that address the container by IP work. A non-loopback bind without that list refuses to start. Browser-origin writes and, while the MCP facet is mounted, every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
 
 ### Authentication
 
