@@ -111,6 +111,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
 ./scripts/remove-test.sh        # property removal: a null PUT member (feature put-null-removes) and the verb tier's remove/remove-at (feature object-remove) in Wasm, JS and Python: authority, final, $policy, restart, both backends (ADR-0127)
+./scripts/attested-codes-test.sh # only the host attests host codes: a verb that returns (Wasm) or forges (JS, Python) a reserved error code (unauthorized, quota, cpu-budget, ...) gets no host status or header and answers 422 invalid-input naming it; the host's own 401/408/429 and a runner-minted cpu-budget keep theirs, both backends (ADR-0147)
 ./scripts/object-parity-test.sh # object-capability parity: a verb's bound set/get decide against stored state like the data plane and the commit, inherited bound get, read-set holder, both backends and both consistency levels
 ./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
@@ -162,6 +163,7 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
+- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
 - **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
   configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
   restactd is reachable solely through a proxy that removes the client's copy of every one of those

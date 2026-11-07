@@ -94,6 +94,44 @@ fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
     (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
 }
 
+/// The most `calls` entries one upload may declare, counted as supplied (non-empty after trim,
+/// before de-duplication). Each entry is also bounded by `RESTACT_MAX_ROUTE_BYTES`.
+const MAX_DECLARED_CALLS: usize = 256;
+
+/// The longest `produces` value, in bytes as received (query-decoded).
+const MAX_PRODUCES_BYTES: usize = 256;
+
+/// Bound the deploy-time `calls` entries and `produces` value; never truncates.
+fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
+    let max = state.max_route_bytes;
+    let mut count = 0usize;
+    for e in p.calls.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        count += 1;
+        if e.len() > max {
+            return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
+        }
+    }
+    if count > MAX_DECLARED_CALLS {
+        return Some(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"),
+            &p.verb,
+        ));
+    }
+    if let Some(pr) = &p.produces {
+        if pr.len() > MAX_PRODUCES_BYTES {
+            return Some(problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()),
+                &p.verb,
+            ));
+        }
+    }
+    None
+}
+
 /// The bound on each declared verb schema (`input_schema`/`output_schema`, ADR-0137 D1).
 const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 
@@ -510,6 +548,8 @@ enum GateOrDeploy {
     Deploy(DeployError),
     /// A refusal by the engine (the auto-create materialization), rendered by its own code.
     Invoke(InvokeError),
+    /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
+    CountFailed(String),
 }
 
 /// ADR-0108 D11: the per-verb critical section. One lock per canonical
@@ -746,6 +786,9 @@ async fn upload_module_inner(
     if let Some(resp) = route_too_long(&state, &p.verb) {
         return resp;
     }
+    if let Some(resp) = declared_bounds_problem(&state, &p) {
+        return resp;
+    }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -974,6 +1017,10 @@ async fn upload_module_inner(
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(&p.verb, InvokeError::Quota(hit));
     }
+    let slot = match state.principal_inflight.try_acquire(&state, &principal, &p.verb) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
     // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
     // decision (no I/O on the reactor); a `strict`/wildcard/ownership rejection
@@ -1004,6 +1051,7 @@ async fn upload_module_inner(
     // The ancestor-creation guard's origin: a direct operator request may be exempt.
     let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // MOD-D1 / restact#541: every deploy that ran validation is charged, whatever its outcome.
@@ -1192,6 +1240,15 @@ async fn upload_module_inner(
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
         }
+        // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
+        // cap is refused before anything is written. A replace is never counted.
+        match exec.verb_creation_gate(&verb, &opts.policy.owner) {
+            Ok(()) => {}
+            Err(crate::quota::VerbCapRefusal::AtCap) => {
+                return Err(GateOrDeploy::Invoke(InvokeError::Quota(crate::quota::QuotaHit::verbs())));
+            }
+            Err(crate::quota::VerbCapRefusal::Store(d)) => return Err(GateOrDeploy::CountFailed(d)),
+        }
         // Minting a NEW backing object (auto-create) must respect quota too, so an
         // object can't be squatted unbounded even via valid components (review
         // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
@@ -1332,10 +1389,11 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
+        Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
-            format!("not a valid WebAssembly component: {e}"),
+            format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
             &p.verb,
         ),
         Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
@@ -1556,6 +1614,21 @@ fn replace_hint(
             target.source_sha256.as_deref(),
             target.source_media_type.as_deref(),
         )
+    }
+}
+
+/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/code` or `PUT :verb/policy` at a
+/// concrete instance path of a wildcard definition shadow-writes a NEW record (ADR-0108 D11), owned
+/// by the definition's owner. Refused `429 quota` when that owner is at the cap. Whether the write
+/// creates is decided from the STORED record, never the registry. A write to a stored record is not
+/// counted; a failing count answers the store-error response.
+fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Option<Response> {
+    match state.exec.verb_creation_gate(route, &policy.owner) {
+        Ok(()) => None,
+        Err(crate::quota::VerbCapRefusal::AtCap) => {
+            Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
+        }
+        Err(crate::quota::VerbCapRefusal::Store(d)) => Some(store_error_problem("count the owner's verbs", &d, route)),
     }
 }
 
@@ -1802,6 +1875,10 @@ fn property_op_locked(
             let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
             let media = ct.split(';').next().unwrap_or(ct).trim();
             let is_wasm = media.is_empty() || media == "application/wasm";
+            // RESTACT_QUOTA_VERBS: after every 403 above, so a refused caller sees the authorization answer.
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+                return r;
+            }
             // The over-quota refusal comes before the `If-Match` answer: a replacement the
             // caller is already charged for must not be answerable as a free 412 probe.
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -1853,7 +1930,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidComponent(e))) => problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-component",
-                    format!("not a valid WebAssembly component: {e}"),
+                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
                     route,
                 ),
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
@@ -1972,6 +2049,9 @@ fn property_op_locked(
                     )
                 }
             };
+            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+                return r;
+            }
             // A policy write re-validates the stored code or source, so it is metered like a
             // deploy: refused before that work when the tenant is over quota (restact#541).
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -2175,7 +2255,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidComponent(e))) => problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-component",
-                    format!("not a valid WebAssembly component: {e}"),
+                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
                     route,
                 ),
                 Some(Err(DeployError::DisallowedImport(b))) => problem(

@@ -819,7 +819,9 @@ fn setup(c: &Client) -> Option<String> {
             }
         }
     };
-    deploy("conf:run&calls=conf:other", &demo);
+    // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
+    // limit ends in 408 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
+    deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);
@@ -1195,7 +1197,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"grow 100"))?;
         status(&r, 507).and_then(|_| contains(&r.body, "memory-limit"))
     });
-    r.run("CORE/LIM-02", Must, |c| {
+    // The core makes a compute limit in a deterministic unit a SHOULD (wall-clock and memory limits
+    // are MUST), so a server without one warns here rather than failing.
+    r.run("CORE/LIM-02", Should, |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"loop"))?;
         status(&r, 429).and_then(|_| contains(&r.body, "cpu-budget"))
     });
@@ -1604,9 +1608,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/conf:loop", &[], Some(b"call conf:loop echo x"))?;
         status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
     });
+    // A runaway callee ends the whole tree: `429 cpu-budget` where the server enforces a compute
+    // limit, else `408 timeout` at the tree's wall-clock deadline (draft §Composition).
     r.run("OPT/COMP-04", Optional("composition"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other loop"))?;
-        status(&r, 429).and_then(|_| contains(&r.body, "cpu-budget"))
+        match r.status {
+            429 => contains(&r.body, "cpu-budget"),
+            408 => contains(&r.body, "timeout"),
+            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 408 timeout, got {s}: {}", truncate(&r.body))),
+        }
     });
 
     r.run("OPT/CAP-01", Optional("code-management"), |c| {
@@ -5908,8 +5918,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             wait();
             let forged = hit(c, bh, "dgbf:forge")?;
             status(&forged, 422)?;
-            if forged.body.contains("delegation-bound") {
-                return Err(format!("a forged delegation-bound kept its code: {}", truncate(&forged.body)));
+            let detail = serde_json::from_str::<serde_json::Value>(&forged.body)
+                .ok()
+                .and_then(|v| v["detail"].as_str().map(String::from))
+                .unwrap_or_default();
+            if problem_code(&forged) != "invalid-input" || !detail.contains("delegation-bound") {
+                return Err(format!("a forged delegation-bound must be invalid-input naming it: {}", truncate(&forged.body)));
             }
             is_delegation_bound(&hit(c, bh, "dgbf:hop")?)?;
             let rewritten = hit(c, bh, "dgbf:rew")?;
@@ -7135,6 +7149,17 @@ mod tests {
             Some((head, _)) => head.to_string(),
             None => panic!("the test module marker moved; update runner_source"),
         }
+    }
+
+    /// The core recommends a compute limit and requires only the wall-clock and memory limits, so
+    /// the compute check warns and a composed runaway may end at either limit.
+    #[test]
+    fn a_compute_limit_is_not_required() {
+        let src = runner_source();
+        assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
+        let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
+        let comp = &comp[..comp.find("});").expect("the check ends")];
+        assert!(comp.contains("408 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 408 timeout and 429 cpu-budget");
     }
 
     /// restact#582: no two checks share an id.
