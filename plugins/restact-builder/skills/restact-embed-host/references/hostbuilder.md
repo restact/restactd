@@ -61,7 +61,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -119,7 +119,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default; a federation route verifies its own signatures and picks the principal.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal.
 
 A `(path, method)` collision with a built-in route panics at startup. On a default
 `HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they

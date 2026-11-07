@@ -229,6 +229,38 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 # is honored exactly as a fresh deploy.
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# restactd#577: the registration routes (ADR-0045) take Allow from one list: OPTIONS answers 204, a
+# method-mismatch 405 carries the same string, and HEAD behaves as GET (200 empty / 404).
+_REGJ='Content-Type: application/json'
+check_code "reg topic PUT (setup for #577)" 201 -X PUT -H "$_REGJ" --data '{"v":1}' "$B/v1/reg577topic"
+_SCHED="$(curl -gs -X POST -H "$_REGJ" --data '{"target":"text:wc","intervalSeconds":3600}' "$B/v1/schedules")"
+_SCHED_ID="$(printf '%s' "$_SCHED" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+_SUB="$(curl -gs -X POST -H "$_REGJ" --data '{"topic":"reg577topic","target":"text:wc"}' "$B/v1/subscriptions")"
+_SUB_ID="$(printf '%s' "$_SUB" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$_SCHED_ID" ] && ok "#577 setup: schedule registered ($_SCHED_ID)" || bad "#577 setup: schedule not registered: $_SCHED"
+[ -n "$_SUB_ID" ] && ok "#577 setup: subscription registered ($_SUB_ID)" || bad "#577 setup: subscription not registered: $_SUB"
+for _R in "schedules::$_SCHED_ID" "subscriptions::$_SUB_ID"; do
+  _KIND="${_R%%::*}"; _RID="${_R##*::}"
+  for _P in "/v1/$_KIND" "/v1/$_KIND/$_RID"; do
+    check_code "#577 OPTIONS $_P -> 204" 204 -X OPTIONS "$B$_P"
+    _AO="$(_allow_of -X OPTIONS "$B$_P")"
+    for _M in PUT PATCH; do
+      _A4="$(_allow_of -X $_M --data-binary x "$B$_P")"
+      check_code "#577 $_M $_P -> 405" 405 -X $_M --data-binary x "$B$_P"
+      if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#577 $_M $_P 405 Allow matches OPTIONS ($_AO)"; else bad "#577 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
+    done
+    _AF="$(_allow_of -X FOO "$B$_P")"
+    check_code "#577 FOO $_P -> 405" 405 -X FOO "$B$_P"
+    if [ "$_AF" = "$_AO" ]; then ok "#577 FOO $_P 405 Allow matches OPTIONS"; else bad "#577 FOO $_P 405 Allow '$_AF' != OPTIONS '$_AO'"; fi
+    # axum's own 405 Allow omits OPTIONS, so this check keeps the equality above from passing vacuously.
+    case "$_AO" in *HEAD*OPTIONS*|*OPTIONS*HEAD*) ok "#577 $_P Allow lists HEAD and OPTIONS ($_AO)";; *) bad "#577 $_P Allow lacks HEAD/OPTIONS ('$_AO')";; esac
+  done
+  check_code "#577 HEAD /v1/$_KIND -> 200" 200 -I "$B/v1/$_KIND"
+  check_code "#577 HEAD /v1/$_KIND/<owned id> -> 200" 200 -I "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<missing id> -> 404" 404 -I "$B/v1/$_KIND/no-such-id-577"
+  check_code "#577 DELETE /v1/$_KIND/<owned id> -> 204" 204 -X DELETE "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<deleted id> -> 404" 404 -I "$B/v1/$_KIND/$_RID"
+done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
 check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus&$WALL"
@@ -359,6 +391,10 @@ LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
 check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}:v&$WALL"
 check_code "upload a 1025-byte route -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=${LONG_OBJ}x:v&$WALL"
 check_code "DELETE :code on the 1024-byte verb -> 204 (a stored verb is removable; DELETE is not length-checked)" 204 -X DELETE "$B/v1/${LONG_OBJ}:v/code"
+CALLS257=$(for i in $(seq 1 257); do printf 'c%s:v,' "$i"; done)
+check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:calls&$WALL&calls=${CALLS257%,}"
+PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
+check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:prod&$WALL&produces=$PROD257"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
