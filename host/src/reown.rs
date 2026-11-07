@@ -217,7 +217,6 @@ pub(crate) struct Env<'a> {
     /// Who the object provenance names: the HTTP operator, or `restactd:reown` (ADR-0131 D6).
     pub(crate) updated_by: &'a str,
     /// Take the coupled anchor object's lock around each verb move (coupled binding; #1169).
-    #[allow(dead_code)] // scaffolding for #1169: the implementer reads it in `run` and drops this attribute
     pub(crate) lock_anchors: bool,
 }
 
@@ -297,8 +296,9 @@ pub(crate) fn run(
             ReownVerbOutcome::for_record(&rec)
         } else {
             // The same per-verb critical section as `POST /v1/modules` and every verb-management
-            // write (ADR-0108 D11).
-            let moved = crate::management::verb_section(env.coordinator, crate::management::Refresh::Skip, None, &rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to))
+            // write (ADR-0108 D11): the coupled anchor object's lock first (as deploy does), then the verb key (#1169).
+            let anchor = if env.lock_anchors { crate::registry::concrete_ancestor(&rec.route) } else { None };
+            let moved = crate::management::verb_section(env.coordinator, crate::management::Refresh::Skip, anchor.as_deref(), &rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to))
                 .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
             match moved {
                 None => continue,
