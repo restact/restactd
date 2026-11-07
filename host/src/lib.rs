@@ -283,7 +283,7 @@ mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
-#[cfg(all(test, feature = "postgres"))]
+#[cfg(test)]
 mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
