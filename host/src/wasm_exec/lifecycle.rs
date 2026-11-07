@@ -408,13 +408,24 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
-        if let Err(e) = self.refresh_route(route) {
-            // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
-            let route = crate::egress::escape_field(route);
-            tracing::warn!(
+        let result = self.refresh_route(route);
+        // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
+        let route = crate::egress::escape_field(route);
+        match result {
+            Ok(()) => self.ctx.registry.warned_clear(&format!("reload:{route}")),
+            Err(e) if is_unloadable(&e) => {
+                // Permanent until repaired, so say it once per route (as `index_one` does), not on every NOTIFY.
+                if self.ctx.registry.warn_first(format!("reload:{route}")) {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: registry reload of '{route}': the stored record could not be loaded: {e}"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "warning: registry reload of '{route}' failed to read store: {e}"
-            );
+            ),
         }
     }
 
@@ -465,25 +476,41 @@ impl WasmtimeExecutor {
         let first = crate::registry::split_segments(object_path).first().copied();
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         let mut routes: std::collections::BTreeSet<String> = self.ctx.registry.matching_routes(object_path, verb).into_iter().collect();
-        // The first segment covers `c1:` and `c1/`, `{id}` the leading-wildcard definitions, `:` the root verbs.
-        for prefix in first.into_iter().chain(["{id}", ":"]) {
+        // Exact prefixes only (`c1/`, `c1:`, never the bare `c1`, which would list `c10:go`): the first
+        // segment, `{id}` for the leading-wildcard definitions, and `:` for the root verbs.
+        let mut prefixes = vec![":".to_string()];
+        for seg in first.into_iter().chain(first.map(|_| "{id}")) {
+            prefixes.extend([format!("{seg}/"), format!("{seg}:")]);
+        }
+        for prefix in prefixes {
             routes.extend(
                 self.store
-                    .deployment_routes(prefix, Some(verb))?
+                    .deployment_routes(&prefix, Some(verb))?
                     .into_iter()
                     .filter(|r| crate::registry::route_could_resolve(r, object_path)),
             );
         }
-        routes.iter().try_for_each(|r| self.refresh_one(r, floor))
+        // Refresh every candidate; a failure only matters if that candidate could be the one that resolves.
+        let mut failed: Vec<(&String, std::io::Error)> = Vec::new();
+        for r in &routes {
+            if let Err(e) = self.refresh_one(r, floor) {
+                failed.push((r, e));
+            }
+        }
+        if failed.is_empty() || !self.ctx.registry.failed_could_outrank(object_path, verb, failed.iter().map(|(r, _)| r.as_str())) {
+            return Ok(());
+        }
+        Err(failed.remove(0).1)
     }
 
-    /// The error for a present record this node could not turn into a registry entry.
+    /// The error for a present record this node could not turn into a registry entry
+    /// ([`UnloadableRecord`]: permanent until an operator repairs it, unlike a store read error).
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
         let why = match blobs.0.get(&rec.sha256) {
             Some(Err(e)) => format!("blob read failed: {e}"),
             _ => "the stored deployment could not be loaded on this node".to_string(),
         };
-        std::io::Error::other(why)
+        std::io::Error::other(UnloadableRecord(why))
     }
 
     /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
@@ -822,6 +849,32 @@ impl WasmtimeExecutor {
 /// follows the number of distinct blobs rather than the number of verbs. Only the verdict
 /// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
 /// stale.
+/// A refresh failure caused by a PRESENT record this node cannot load (a missing or unreadable
+/// code blob, a retired component): permanent until an operator repairs it, unlike a store read error.
+#[derive(Debug)]
+pub(crate) struct UnloadableRecord(pub String);
+
+impl std::fmt::Display for UnloadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnloadableRecord {}
+
+pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
+}
+
+/// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
+pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
+    if is_unloadable(e) {
+        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+    } else {
+        "the verb registry could not be refreshed from the store; retry".to_string()
+    }
+}
+
 struct BlobMemo(std::collections::HashMap<String, BlobRead>);
 
 /// A blob read's outcome: whether it is a component, absent, or the read error text.

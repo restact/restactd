@@ -671,6 +671,17 @@ impl Registry {
             .collect()
     }
 
+    /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
+    /// resolves for `object_path`'s `verb`, or does nothing resolve? A candidate ranks like
+    /// `resolve_def_route` walks: a longer pattern first, then `rank`; ties count as outranking.
+    pub(crate) fn failed_could_outrank<'a>(&self, object_path: &str, verb: &str, failed: impl Iterator<Item = &'a str>) -> bool {
+        let key = |p: &[Seg]| (p.len(), rank(p));
+        let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
+        let resolved = key(&parse_pattern(&resolved));
+        let mut failed = failed;
+        failed.any(|r| key(&parse_pattern(crate::wasm_exec::split_route(r).0)) >= resolved)
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern). Removes only the

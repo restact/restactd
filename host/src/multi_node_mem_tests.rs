@@ -462,6 +462,7 @@ fn mn_instance_write_store_scan_error_is_503() {
     let (s, body) = bob_puts_code(&b, "mnq");
     assert!(fs.injected() > 0, "the definition scan never ran (intercept did not fire)");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "an unreadable store must not admit the write: {body}");
+    assert!(body.contains("retry"), "a transient store error keeps the retry text: {body}");
     fs.heal();
     assert!(!instance_stored(&a, "mnq"), "nothing was written");
 }
@@ -501,4 +502,53 @@ fn mn_props_absent_instance_record_is_404_not_a_conflict() {
     assert_eq!(put_props(&a, "mn3/7:x", COUNT).0, StatusCode::NO_CONTENT);
     let (s, body) = put_props(&a, "mn3/7:b", COUNT);
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+}
+
+// ---- review fixes ----
+
+/// A candidate that cannot be loaded and could never be chosen (the root `:go`, whose blob is gone)
+/// must not fail a write that the healthy `o/{id}:go` decides.
+#[test]
+fn mn_unloadable_less_specific_candidate_does_not_fail_the_write() {
+    let (a, b) = pair();
+    store_root_scope(&a, ":go", vec!["owner".into()]);
+    let mut rec = a.st.store.deployment(":go").expect("store read").expect("stored");
+    rec.sha256 = "ff".repeat(32); // the code blob is absent
+    a.st.store.put_deployment(&rec).expect("store write");
+    generic_for_bob(&a, &b, "mnu");
+    let (s, body) = bob_puts_code(&b, "mnu");
+    assert_eq!(s, StatusCode::NO_CONTENT, "an unloadable root definition failed a write the generic one decides: {body}");
+}
+
+/// The unloadable candidate IS the more specific one: the write must still fail closed (503).
+#[test]
+fn mn_unloadable_more_specific_candidate_still_fails_the_write() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnv");
+    deploy(&a, "mnv/{id}/b/{id}:go");
+    let mut rec = a.st.store.deployment("mnv/{id}/b/{id}:go").expect("store read").expect("stored");
+    rec.sha256 = "ff".repeat(32);
+    a.st.store.put_deployment(&rec).expect("store write");
+    let (s, body) = bob_puts_code(&b, "mnv");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("operator must repair") && !body.contains("retry"), "a permanent fault must not say retry: {body}");
+}
+
+/// The reown error paths hold the cluster lock, so they must not wait on a running reconcile (#1177).
+#[test]
+fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
+    deploy(&a, "mnz:go");
+    b.exec.reload_route("mnz:go");
+    fs.fail_put_deployment(); // the record write is attempted and fails: Uncertain
+    let _held = HeldReconcile::on(&b);
+    let exec = b.exec.clone();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(exec.reown("mnz:go", "alice", "bob").is_some());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(3)).expect("reown waited on the reconcile mutex while holding the lock"));
 }
