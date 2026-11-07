@@ -104,6 +104,24 @@ async fn c1153_misspelt_known_parameter_is_refused() {
     }
 }
 
+/// Names are compared after percent-decoding, so an encoded unknown key is refused by its decoded
+/// name and an encoded known key still reaches its reader. Dropping that value would deploy the
+/// verb without its declaration, the fail-open this check closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_an_encoded_key_is_judged_by_its_decoded_name() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&%66robnicate=1")).await;
+    assert_refused_naming(&r, "?%66robnicate=1", &["frobnicate"]);
+    assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "nothing was deployed");
+
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&%64escription=encoded1153")).await;
+    assert!(r.status.is_success(), "an encoded known key is accepted: {} {}", r.status, r.text);
+    let m = meta(&st, &alice, &route).await;
+    assert!(m.text.contains("encoded1153"), "an encoded known key reaches its reader: {}", m.text);
+}
+
 /// An unknown name is refused whatever its value shape: empty, valueless, encoded.
 #[tokio::test(flavor = "multi_thread")]
 async fn c1153_unknown_parameter_is_refused_with_any_value_shape() {
