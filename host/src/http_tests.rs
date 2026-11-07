@@ -29708,12 +29708,11 @@ mod issue_999_blob_read_fault {
         assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
     }
 
-    /// A script verb whose runner raises `internal` itself (a dangling blob reached through
-    /// `getBytesAt`) answers 500 `internal`, while a script that types the same tag is refused
-    /// `invalid-input` naming it. Process isolation is covered by `attested-codes-test.sh`: the
-    /// fault store lives in this process only.
+    /// A dangling blob reached through `getBytesAt` traps and answers 500 `internal`, while a
+    /// script that types the same tag is refused `invalid-input` naming it. The fault store lives
+    /// in this process only, so this runs in-process.
     #[tokio::test]
-    async fn a_script_verb_gets_internal_from_its_runner_but_cannot_forge_it() {
+    async fn a_script_verb_traps_to_internal_but_cannot_forge_it() {
         if !artifact(JS_RUNNER).exists() {
             require_js_or_skip("js-runner unavailable (ADR-0137)");
             return;
@@ -29732,7 +29731,7 @@ mod issue_999_blob_read_fault {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "true"), "control: the blob reads before the fault");
         fs.hide_blob(&sha);
         let (s, b) = post_as(&st, "/v1/peek999:read", &alice, b"").await;
-        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a runner-raised internal is the host's: {b}");
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a trapped blob read is the host's internal: {b}");
         assert!(b.contains("\"restact_code\":\"internal\""), "{b}");
         let (s, b) = post_as(&st, "/v1/peek999:forge", &alice, b"").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
