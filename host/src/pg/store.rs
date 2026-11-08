@@ -236,7 +236,17 @@ pub struct PgStore {
     backend: Arc<PgBackend>,
     /// The per-owner creation cap, fixed at construction (`None`: no cap).
     object_cap: Option<u64>,
+    /// The per-owner stored-bytes cap, fixed at construction (`None`: no cap).
+    storage_cap: Option<u64>,
 }
+
+/// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
+/// (design 4.1; migration 0015 seeds with the same text). S1 runs both over one vector table.
+#[allow(dead_code)] // T4 uses it in write_rows; the S1 test reads it now
+pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' \
+      AND jsonb_typeof(attrs->'$blob') = 'string' \
+      AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
+     THEN (attrs->>'$blob-size')::bigint ELSE 0 END";
 
 /// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
 fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
@@ -253,7 +263,12 @@ impl PgStore {
     /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
     /// store's life (`None`: no cap).
     pub(crate) fn from_backend_with_object_cap(backend: Arc<PgBackend>, object_cap: Option<u64>) -> Self {
-        Self { backend, object_cap }
+        Self::from_backend_with_caps(backend, object_cap, None)
+    }
+
+    /// [`Self::from_backend_with_object_cap`] with the per-owner stored-bytes cap too.
+    pub(crate) fn from_backend_with_caps(backend: Arc<PgBackend>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Self {
+        Self { backend, object_cap, storage_cap }
     }
 
     /// One write set in one transaction, the counts moving with the rows. The old owners are read
@@ -858,6 +873,24 @@ impl Store for PgStore {
 
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.storage_cap
+    }
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> {
+        if has_nul(owner) {
+            return Ok(0);
+        }
+        let pool = self.backend.pool();
+        let owner = owner.to_string();
+        self.backend.block(async move {
+            let b: Option<i64> = sqlx::query_scalar("SELECT bytes FROM object_counts WHERE owner = $1")
+                .bind(&owner)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(b.unwrap_or(0).max(0) as u64)
+        })
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
         if has_nul(owner) {
@@ -2697,7 +2730,7 @@ mod tests {
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "sql"))
             .map(|p| std::fs::read_to_string(p).unwrap())
-            .find(|sql| sql.contains("object_counts"))
+            .find(|sql| sql.contains("CREATE TABLE IF NOT EXISTS object_counts"))
             .expect("a migration under src/pg/migrations creates and seeds object_counts");
         let schema = format!("oc9_{}", ancestry_tag("s"));
         let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
@@ -2815,6 +2848,7 @@ mod tests {
         let path = format!("{tag}/p");
         let s = ob_store(&url, None, None);
         async fn xmin(url: &str, owner: &str) -> String {
+            use sqlx::Connection;
             let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
             sqlx::query_scalar::<_, String>("SELECT xmin::text FROM object_counts WHERE owner = $1")
                 .bind(owner)
@@ -2917,9 +2951,23 @@ mod tests {
                 h2 = h2.sha,
             );
             conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(seed))).await.map_err(|e| format!("seeding: {e}"))?;
+            // Alice already has a counts row (the ON CONFLICT branch); bob has none (the INSERT branch).
+            conn.execute(sqlx::raw_sql("INSERT INTO object_counts (owner, n) VALUES ('alice', 9)"))
+                .await
+                .map_err(|e| format!("pre-seeding alice: {e}"))?;
             conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(target.clone())))
                 .await
                 .map_err(|e| format!("the 0015 migration: {e}"))?;
+            let ns: Vec<(String, i64)> = sqlx::query("SELECT owner, n FROM object_counts ORDER BY owner")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(|e| format!("reading object_counts.n: {e}"))?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+            if ns != [("alice".to_string(), 9), ("bob".to_string(), 1)] {
+                return Err(format!("the seed must keep alice's n and insert bob: {ns:?}"));
+            }
             let rows = sqlx::query("SELECT owner, bytes FROM object_counts ORDER BY owner")
                 .fetch_all(&mut conn)
                 .await
@@ -2956,5 +3004,92 @@ mod tests {
         assert_eq!(seeded(&after, "alice"), Some(150), "the older node's upsert does not disturb bytes: {after:?}");
         assert_eq!(seeded(&after, "carol"), Some(0), "a new owner from an older node starts at 0 bytes: {after:?}");
         assert!(negative_refused, "object_counts refuses a negative bytes");
+    }
+
+    /// Migration 0015 must not deadlock with an older node's `write_rows` (it locks `object_attrs`
+    /// rows `FOR UPDATE`, upserts `object_counts`, then upserts `object_attrs`). The writer holds
+    /// its locks until the migration is seen waiting on a lock; both must then finish.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s11b_migration_0015_does_not_deadlock_with_an_older_nodes_write() {
+        use sqlx::{Connection, Executor, Row};
+        let Some(url) = oc_url("pg_ob_s11b_migration_0015_does_not_deadlock_with_an_older_nodes_write") else { return };
+        let schema = format!("ob15_{}", ancestry_tag("r").to_lowercase());
+        async fn on(c: &mut sqlx::PgConnection, sql: String) -> Result<(), String> {
+            c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql))).await.map(|_| ()).map_err(|e| e.to_string())
+        }
+        let mut w = sqlx::PgConnection::connect(&url).await.expect("connect writer");
+        on(
+            &mut w,
+            format!(
+                "CREATE SCHEMA {schema}; SET search_path TO {schema};
+                 CREATE TABLE object_attrs (object_path text PRIMARY KEY, attrs jsonb NOT NULL);
+                 CREATE TABLE object_counts (owner text PRIMARY KEY, n bigint NOT NULL CHECK (n >= 0));
+                 INSERT INTO object_attrs VALUES ('a', '{{\"$owner\":\"alice\",\"$blob\":\"h\",\"$blob-size\":5}}');
+                 INSERT INTO object_counts VALUES ('alice', 1);"
+            ),
+        )
+        .await
+        .expect("scratch schema");
+        let outcome = async {
+            on(
+                &mut w,
+                "BEGIN;
+                 SELECT object_path FROM object_attrs WHERE object_path = 'b' FOR UPDATE;
+                 INSERT INTO object_counts (owner, n) VALUES ('alice', 1)
+                   ON CONFLICT (owner) DO UPDATE SET n = object_counts.n + 1;"
+                    .to_string(),
+            )
+            .await?;
+            let (murl, mschema) = (url.clone(), schema.clone());
+            let m = tokio::spawn(async move {
+                let mut c = sqlx::PgConnection::connect(&murl).await.map_err(|e| e.to_string())?;
+                c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET search_path TO {mschema}"))))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                c.execute(sqlx::raw_sql(include_str!("migrations/0015_owner_bytes.sql")))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("the 0015 migration: {e}"))
+            });
+            let mut p = sqlx::PgConnection::connect(&url).await.map_err(|e| e.to_string())?;
+            on(&mut p, format!("SET search_path TO {schema}")).await?;
+            let mut waiting = false;
+            for _ in 0..200 {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '-- 0015:%'",
+                )
+                .fetch_one(&mut p)
+                .await
+                .map_err(|e| e.to_string())?;
+                if n > 0 {
+                    waiting = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if !waiting {
+                return Err("the migration never waited on a lock".to_string());
+            }
+            on(
+                &mut w,
+                "INSERT INTO object_attrs VALUES ('b', '{\"$owner\":\"alice\"}')
+                   ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs;
+                 COMMIT;"
+                    .to_string(),
+            )
+            .await
+            .map_err(|e| format!("the older node's write: {e}"))?;
+            m.await.map_err(|e| e.to_string())??;
+            let r = sqlx::query("SELECT n, bytes FROM object_counts WHERE owner = 'alice'")
+                .fetch_one(&mut p)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((r.get::<i64, _>(0), r.get::<i64, _>(1)))
+        }
+        .await;
+        let _ = on(&mut w, "ROLLBACK".to_string()).await;
+        let _ = on(&mut w, format!("DROP SCHEMA {schema} CASCADE")).await;
+        let (n, bytes) = outcome.expect("both the migration and the older node's write finish");
+        assert_eq!((n, bytes), (2, 5), "the write's count and the seeded bytes both landed");
     }
 }

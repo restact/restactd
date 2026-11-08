@@ -1137,11 +1137,16 @@ pub enum Probe {
 #[derive(Debug)]
 pub struct ObjectQuotaRefusal {
     pub owner: String,
+    /// Which cap was hit: `"objects"` or `"storage"`.
+    pub dimension: &'static str,
 }
 
 impl std::fmt::Display for ObjectQuotaRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "object count cap reached for {}", self.owner)
+        match self.dimension {
+            "storage" => write!(f, "stored bytes cap reached for {}", self.owner),
+            _ => write!(f, "object count cap reached for {}", self.owner),
+        }
     }
 }
 
@@ -1153,7 +1158,97 @@ pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
 }
 
 pub(crate) fn object_quota_error(owner: &str) -> io::Error {
-    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string() })
+    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: "objects" })
+}
+
+pub(crate) fn storage_quota_error(owner: &str) -> io::Error {
+    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: "storage" })
+}
+
+/// The bytes a row charges its owner (design 4.1, ADR-0152): N when `$owner` and `$blob` are JSON
+/// strings and the text of `$blob-size` (a string's contents or a number's literal) is 1 to 18
+/// decimal digits, else 0. `pg/store.rs` `ROW_CHARGE_SQL` is the same rule for PostgreSQL.
+pub(crate) fn row_charge(attrs: &Attrs) -> u64 {
+    if row_owner(attrs).is_none() || row_blob(attrs).is_none() {
+        return 0;
+    }
+    let digits = match attrs.get("$blob-size") {
+        Some(serde_json::Value::String(t)) => t.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => return 0,
+    };
+    if digits.is_empty() || digits.len() > 18 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    digits.parse().unwrap_or(0)
+}
+
+/// An owner and the bytes a row charges it.
+type Charged<'a> = Option<(&'a str, u64)>;
+/// A row's owner and charge, and its blob, as a batch holds them.
+type HeldRow = (Option<(String, u64)>, Option<String>);
+
+/// A per-owner (rows, bytes) net change.
+type OwnerDeltas = BTreeMap<String, (i64, i128)>;
+
+/// The net per-owner (rows, bytes) change of row writes, each given as (the old row's owner and
+/// charge, the new row's). Owners ascend, so every store judges the same owner first.
+fn owner_charge_deltas<'a>(
+    moves: impl IntoIterator<Item = (Charged<'a>, Charged<'a>)>,
+) -> OwnerDeltas {
+    let mut out = OwnerDeltas::new();
+    for (old, new) in moves {
+        if let Some((o, b)) = old {
+            let e = out.entry(o.to_string()).or_default();
+            e.0 -= 1;
+            e.1 -= b as i128;
+        }
+        if let Some((o, b)) = new {
+            let e = out.entry(o.to_string()).or_default();
+            e.0 += 1;
+            e.1 += b as i128;
+        }
+    }
+    out.retain(|_, d| *d != (0, 0));
+    out
+}
+
+/// Refuse when an owner's net rise carries its rows past `object_cap` or its bytes past
+/// `storage_cap` (`None`: no cap). Owners ascend and rows are judged before bytes.
+fn check_owner_caps(
+    object_cap: Option<u64>,
+    storage_cap: Option<u64>,
+    deltas: &OwnerDeltas,
+    current: impl Fn(&str) -> (u64, u64),
+) -> io::Result<()> {
+    for (owner, (dn, db)) in deltas {
+        let (n, b) = current(owner);
+        if let (Some(cap), true) = (object_cap, *dn > 0) {
+            if n.saturating_add(*dn as u64) > cap {
+                return Err(object_quota_error(owner));
+            }
+        }
+        if let (Some(cap), true) = (storage_cap, *db > 0) {
+            if b as i128 + *db > cap as i128 {
+                return Err(storage_quota_error(owner));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply `deltas` to Mem's owner map; an owner that reaches (0, 0) is dropped.
+fn apply_owner_deltas(counts: &mut HashMap<String, (u64, u64)>, deltas: &OwnerDeltas) {
+    let add = |v: u64, d: i128| (v as i128).saturating_add(d).clamp(0, u64::MAX as i128) as u64;
+    for (owner, (dn, db)) in deltas {
+        let (n, b) = counts.get(owner).copied().unwrap_or((0, 0));
+        let next = (add(n, *dn as i128), add(b, *db));
+        if next == (0, 0) {
+            counts.remove(owner);
+        } else {
+            counts.insert(owner.clone(), next);
+        }
+    }
 }
 
 /// The owner a stored row is charged to: its `$owner` attribute. A row without one is not counted.
@@ -1207,23 +1302,10 @@ fn apply_deltas<M: CountMap>(counts: &mut M, deltas: &BTreeMap<String, i64>) {
     }
 }
 
-/// The two owner-to-count maps: `HashMap` for Mem, `BTreeMap` for the Fs file image.
+/// The owner-to-count map of the Fs file image.
 trait CountMap {
     fn get_count(&self, owner: &str) -> u64;
     fn set_count(&mut self, owner: &str, n: u64);
-}
-
-impl CountMap for HashMap<String, u64> {
-    fn get_count(&self, owner: &str) -> u64 {
-        self.get(owner).copied().unwrap_or(0)
-    }
-    fn set_count(&mut self, owner: &str, n: u64) {
-        if n == 0 {
-            self.remove(owner);
-        } else {
-            self.insert(owner.to_string(), n);
-        }
-    }
 }
 
 impl CountMap for BTreeMap<String, u64> {
@@ -1379,7 +1461,7 @@ fn row_blob(attrs: &Attrs) -> Option<&str> {
 }
 
 /// What the Fs write path needs of a stored row, read once: its owner, its blob and the owner's charge
-/// for it (`$blob-size` as a `u64` when `$owner` is a string, else 0).
+/// for it ([`row_charge`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RowKey {
     owner: Option<String>,
@@ -1390,8 +1472,7 @@ struct RowKey {
 impl RowKey {
     fn of(attrs: &Attrs) -> Self {
         let owner = row_owner(attrs).map(str::to_string);
-        let charge = if owner.is_some() { attrs.get("$blob-size").and_then(|v| v.as_u64()).unwrap_or(0) } else { 0 };
-        Self { owner, blob: row_blob(attrs).map(str::to_string), charge }
+        Self { owner, blob: row_blob(attrs).map(str::to_string), charge: row_charge(attrs) }
     }
 }
 
@@ -1599,6 +1680,12 @@ pub trait Store: Send + Sync {
     /// host reads it to refuse a creation early and to hand a worker the same value. No trait
     /// default: every store and wrapper decides.
     fn object_cap(&self) -> Option<u64>;
+    /// The per-owner stored-bytes cap, fixed at open (`None`: no cap; ADR-0152).
+    #[allow(dead_code)] // read by the host wiring (T6) and the tests
+    fn storage_cap(&self) -> Option<u64>;
+    /// The bytes `owner`'s rows charge ([`row_charge`]); 0 for an owner with none.
+    #[allow(dead_code)] // read by the host wiring (T6) and the tests
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64>;
     /// The advisory object count charged to `owner`: rows whose attrs carry `$owner == owner`.
     /// No trait default: every store and wrapper decides.
     fn owner_object_count(&self, owner: &str) -> io::Result<u64>;
@@ -2159,9 +2246,12 @@ pub struct MemStore {
     attrs: Mutex<HashMap<String, Attrs>>,
     /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
     /// to it is made, so a count and the rows it tallies move together.
-    counts: Mutex<HashMap<String, u64>>,
+    /// Per owner (rows, charged bytes) under the same lock rule.
+    counts: Mutex<HashMap<String, (u64, u64)>>,
     /// The per-owner creation cap, fixed at construction (`None`: no cap).
     object_cap: Option<u64>,
+    /// The per-owner stored-bytes cap, fixed at construction (`None`: no cap).
+    storage_cap: Option<u64>,
     registrations: Mutex<HashMap<String, RegistrationRecord>>,
     grants: Mutex<HashMap<String, GrantRecord>>,
     /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
@@ -2198,7 +2288,12 @@ impl MemStore {
 
     /// A store that refuses a creation past `cap` objects per owner (`None`: no cap).
     pub fn with_object_cap(cap: Option<u64>) -> Self {
-        Self { object_cap: cap, ..Self::default() }
+        Self::with_caps(cap, None)
+    }
+
+    /// A store with both per-owner caps (`None`: no cap).
+    pub fn with_caps(objects: Option<u64>, storage: Option<u64>) -> Self {
+        Self { object_cap: objects, storage_cap: storage, ..Self::default() }
     }
 
     /// Delete `sha256`'s bytes and meta if nothing holds it. The caller holds `blob_meta` (the per-blob
@@ -2252,13 +2347,16 @@ impl MemStore {
     fn put_counted(&self, object_path: &str, attrs: &Attrs, enforce: bool) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
         let old_row = rows.get(object_path);
-        let old = old_row.and_then(|a| row_owner(a)).map(str::to_string);
+        let old = old_row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a))));
         let old_blob = old_row.and_then(row_blob).map(str::to_string);
         let new_blob = row_blob(attrs);
-        let deltas = owner_deltas([(old.as_deref(), row_owner(attrs))]);
+        let deltas = owner_charge_deltas([(
+            old.as_ref().map(|(o, c)| (o.as_str(), *c)),
+            row_owner(attrs).map(|o| (o, row_charge(attrs))),
+        )]);
         let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
         if let (Some(counts), true) = (counts.as_mut(), enforce) {
-            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.get(o).copied().unwrap_or((0, 0)))?;
         }
         let net = blob_deltas([(old_blob.as_deref(), new_blob)]);
         let mut meta = (!net.is_empty()).then(|| self.blob_meta.lock_safe());
@@ -2266,7 +2364,7 @@ impl MemStore {
             self.require_blob_bytes([h])?;
         }
         if let Some(counts) = counts.as_mut() {
-            apply_deltas(&mut **counts, &deltas);
+            apply_owner_deltas(counts, &deltas);
         }
         rows.insert(object_path.to_string(), attrs.clone());
         // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
@@ -2476,28 +2574,31 @@ impl Store for MemStore {
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
         // The owner and blob each path holds as the batch is applied (a path may repeat).
-        let mut seen: HashMap<&str, (Option<String>, Option<String>)> = HashMap::new();
+        let mut seen: HashMap<&str, HeldRow> = HashMap::new();
         let mut first_blob: HashMap<&str, Option<String>> = HashMap::new();
-        let mut moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
+        let mut moves: Vec<(Option<(String, u64)>, Charged)> = Vec::with_capacity(writes.len());
         let mut blob_moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
         for (key, attrs) in writes {
             let (old, old_blob) = match seen.get(key.as_str()) {
                 Some(o) => o.clone(),
                 None => {
                     let row = rows.get(key);
-                    (row.and_then(|a| row_owner(a)).map(str::to_string), row.and_then(row_blob).map(str::to_string))
+                    (
+                        row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a)))),
+                        row.and_then(row_blob).map(str::to_string),
+                    )
                 }
             };
             first_blob.entry(key.as_str()).or_insert_with(|| old_blob.clone());
-            let (new, new_blob) = (row_owner(attrs), row_blob(attrs));
-            seen.insert(key.as_str(), (new.map(str::to_string), new_blob.map(str::to_string)));
+            let (new, new_blob) = (row_owner(attrs).map(|o| (o, row_charge(attrs))), row_blob(attrs));
+            seen.insert(key.as_str(), (new.map(|(o, c)| (o.to_string(), c)), new_blob.map(str::to_string)));
             moves.push((old, new));
             blob_moves.push((old_blob, new_blob));
         }
-        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.as_ref().map(|(o, c)| (o.as_str(), *c)), *n)));
         let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
         if let Some(counts) = counts.as_mut() {
-            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.get(o).copied().unwrap_or((0, 0)))?;
         }
         let net = blob_deltas(blob_moves.iter().map(|(o, n)| (o.as_deref(), *n)));
         // A blob a path ends the batch with, and did not hold before it, must have its bytes.
@@ -2513,7 +2614,7 @@ impl Store for MemStore {
             self.require_blob_bytes(gains)?;
         }
         if let Some(counts) = counts.as_mut() {
-            apply_deltas(&mut **counts, &deltas);
+            apply_owner_deltas(counts, &deltas);
         }
         let mut index = self.index.lock_safe();
         for (key, attrs) in writes {
@@ -2531,8 +2632,8 @@ impl Store for MemStore {
         let mut rows = self.attrs.lock_safe();
         if let Some(gone) = rows.remove(object_path) {
             if let Some(owner) = row_owner(&gone) {
-                let deltas = owner_deltas([(Some(owner), None)]);
-                apply_deltas(&mut *self.counts.lock_safe(), &deltas);
+                let deltas = owner_charge_deltas([(Some((owner, row_charge(&gone))), None)]);
+                apply_owner_deltas(&mut self.counts.lock_safe(), &deltas);
             }
             if let Some(h) = row_blob(&gone) {
                 let net = blob_deltas([(Some(h), None)]);
@@ -2546,7 +2647,13 @@ impl Store for MemStore {
         self.object_cap
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
-        Ok(self.counts.lock_safe().get_count(owner))
+        Ok(self.counts.lock_safe().get(owner).map_or(0, |c| c.0))
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.storage_cap
+    }
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> {
+        Ok(self.counts.lock_safe().get(owner).map_or(0, |c| c.1))
     }
     fn recount_owner_objects(&self) -> io::Result<()> {
         Ok(())
@@ -2674,6 +2781,9 @@ pub struct FsStore {
     index_lock_path: PathBuf,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
+    /// The per-owner stored-bytes cap, fixed at open (`None`: no cap). Enforced from T3.
+    #[allow(dead_code)]
+    storage_cap: Option<u64>,
     /// Per-blob metadata (`blob-refs/<sha>.json`: [`BlobMeta`]). Derived state, outside the store
     /// artifacts: the boot rebuild recreates it from the rows and the deployments. Read and written only
     /// under the index flock, which is the per-blob lock across processes, and never cached.
@@ -2901,18 +3011,23 @@ impl FsStore {
 
     /// `open`, with a per-owner object cap fixed for the store's life (`None`: no cap).
     pub fn open_with_object_cap(root: impl Into<PathBuf>, object_cap: Option<u64>) -> io::Result<Self> {
-        Self::open_inner(root.into(), object_cap, false)
+        Self::open_with_caps(root, object_cap, None)
+    }
+
+    /// `open`, with both per-owner caps fixed for the store's life (`None`: no cap).
+    pub fn open_with_caps(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
+        Self::open_inner(root.into(), objects, storage, false)
     }
 
     /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.json`
     /// belongs to the server alone: a worker logs it once to stderr and starts with an empty write-path
     /// hint. The hint only gates the lock-free fast path, so every write then takes the slow path, which
     /// reads the index fresh under the lock and refuses; list and query read it fresh too and error.
-    pub fn open_for_worker(root: impl Into<PathBuf>, object_cap: Option<u64>) -> io::Result<Self> {
-        Self::open_inner(root.into(), object_cap, true)
+    pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
+        Self::open_inner(root.into(), objects, storage, true)
     }
 
-    fn open_inner(root: PathBuf, object_cap: Option<u64>, tolerate_damaged_index: bool) -> io::Result<Self> {
+    fn open_inner(root: PathBuf, object_cap: Option<u64>, storage_cap: Option<u64>, tolerate_damaged_index: bool) -> io::Result<Self> {
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
@@ -3034,6 +3149,7 @@ impl FsStore {
             counts_path,
             index_lock_path,
             object_cap,
+            storage_cap,
             blob_refs_dir,
             blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
@@ -4215,6 +4331,13 @@ impl Store for FsStore {
     }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.storage_cap
+    }
+    fn owner_stored_bytes(&self, _owner: &str) -> io::Result<u64> {
+        // T3 (ADR-0152): the counts file's `bytes` is not maintained yet.
+        Err(io::Error::new(io::ErrorKind::Unsupported, "FsStore does not tally stored bytes yet"))
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
         match self.read_counts() {
@@ -8296,6 +8419,7 @@ mod ownerbytes_tests {
         move |o, b| Arc::new(FsStore::open_with_caps(dir, o, b).unwrap())
     }
 
+    #[allow(clippy::type_complexity)]
     fn fs_pair(dir: &Path) -> impl Fn(Option<u64>, Option<u64>) -> (Arc<dyn Store>, Arc<dyn Store>) + '_ {
         move |o, b| {
             (Arc::new(FsStore::open_with_caps(dir, o, b).unwrap()), Arc::new(FsStore::open_with_caps(dir, o, b).unwrap()))

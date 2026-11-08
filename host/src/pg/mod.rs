@@ -281,16 +281,21 @@ pub fn connect(url: &str) -> io::Result<PgBackends> {
 /// [`connect`], with the per-owner object cap the store enforces (`None`: no cap). The event log's
 /// bounds come from the environment; a bad value is an error, so the host does not start.
 pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
-    connect_inner(url, object_cap, event_log_bounds_from_env()?)
+    connect_with_caps(url, object_cap, None)
+}
+
+/// [`connect_with_object_cap`] with the per-owner stored-bytes cap too.
+pub fn connect_with_caps(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>) -> io::Result<PgBackends> {
+    connect_inner(url, object_cap, storage_cap, event_log_bounds_from_env()?)
 }
 
 /// [`connect`] with explicit event-log bounds (the test seam: several calls on one URL are several nodes).
 #[cfg(test)]
 pub(crate) fn connect_with_event_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_inner(url, None, bounds)
+    connect_inner(url, None, None, bounds)
 }
 
-fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> io::Result<PgBackends> {
+fn connect_inner(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>, bounds: EventLogBounds) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
@@ -306,7 +311,7 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> 
         })?
     };
     Ok(PgBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
+        store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())),
         shared: Arc::new(PgSharedState::new(backend.clone())),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(

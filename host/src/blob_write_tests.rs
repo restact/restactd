@@ -184,6 +184,8 @@ impl Store for CountingStore {
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
     fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         self.bump(p);
         self.inner.put_attrs_owner_move(p, a)
