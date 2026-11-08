@@ -2038,6 +2038,62 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
+/// #1134: each declared `name` and `type` is bounded at 256 bytes and the declaration count at
+/// 256; over a bound is `400 invalid-input`, never truncated, and nothing is stored.
+#[tokio::test]
+async fn management_props_bounds_name_type_and_count() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound&kind=function", &demo).await;
+    let uri = "/v1/propz:bound/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    let a = |n: usize| "a".repeat(n);
+
+    // name: 256 accepted, 257 refused (and the prior declarations survive; each leg asserts it).
+    let (s, _) = put(format!(r#"[{{"name":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "name at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("name exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused name must leave the prior declarations");
+
+    // The bound is in BYTES: 128 two-byte chars are 256 (accepted), 129 are 258 (refused).
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(128))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "multi-byte name at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(129))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused multi-byte name must leave the prior declarations");
+
+    // type: likewise.
+    let (s, _) = put(format!(r#"[{{"name":"t","type":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "type at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"t","type":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("type exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused type must leave the prior declarations");
+
+    // count: 256 accepted, 257 refused.
+    let many = |n: usize| format!("[{}]", (0..n).map(|i| format!(r#"{{"name":"p{i}"}}"#)).collect::<Vec<_>>().join(","));
+    let (s, b) = put(many(256)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "count at cap: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(many(257)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("exceed 256 declarations (got 257)"), "{b}");
+    // Nothing written on refusal: the 256-declaration set is intact.
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused PUT must not change the stored declarations");
+}
+
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
 #[tokio::test]
 async fn management_props_refuses_a_default_nested_past_the_bound() {
