@@ -2658,13 +2658,12 @@ impl ExecCtx {
                         .get_attrs(&format!("@shared/{p_def_path}"))
                         .ok()?
                         .get(name)
-                        .cloned()
-                        .or_else(|| p.default.clone());
+                        .cloned();
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACL,
-                // scope routing, and declared-default fallback are the same decision
-                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's `$owner` for
-                // instance scope, the declaring owner for `shared`, as resolved above).
+                // scope routing and the `inherit`-only default are the same decision
+                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's
+                // `$owner` for instance scope, the declaring owner for `shared`).
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
                 // restact#451: `inherited` also carries members only ANOTHER verb
@@ -4885,6 +4884,35 @@ mod tests {
             , false),
             Ok(false)
         ));
+    }
+
+    /// A shared member another verb declares, with a default and no stored `@shared`
+    /// value, reads absent through the bound `get`; the default never applies to
+    /// shared state (ADR-0040).
+    #[test]
+    fn buffered_read_foreign_shared_default_is_absent() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut d = acl_pdef("tally", PropScope::Shared, Subject::Public, Subject::Public);
+        d.default = Some(serde_json::json!(0));
+        exec.ctx.registry.insert("doc/1", "edit", verb_owned_by("alice", d));
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
+        let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
+        // def_path names a different verb, so the foreign-shared arm runs.
+        assert_eq!(
+            exec.ctx.buffered_prop_read("doc/1", &instance, &BTreeMap::new(), &BTreeMap::new(), "other/1", &alice(), "tally", false),
+            None
+        );
+        // control: a stored foreign value is still returned
+        let mut sh = BTreeMap::new();
+        sh.insert("tally".to_string(), serde_json::json!(3));
+        exec.ctx.store.put_attrs("@shared/doc/1", &sh).expect("seed shared");
+        assert_eq!(
+            exec.ctx.buffered_prop_read("doc/1", &instance, &BTreeMap::new(), &BTreeMap::new(), "other/1", &alice(), "tally", false),
+            Some(serde_json::json!(3))
+        );
     }
 
     /// ADR-0042 (`prop:` per-instance matcher) on the CAPABILITY path: a property
