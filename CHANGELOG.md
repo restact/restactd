@@ -29,7 +29,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
-- A verb's `wasi:random` call returns at most 64 KiB and traps on a larger request, a verb holds at most 10,000 live component handles, and a stream write above the stream's 64 KiB permit or a `wasi:io/poll` list of more than 10,000 pollables traps.
+- A verb's `wasi:random` call returns at most 64 KiB and traps on a larger request, a verb holds at most 10,000 live component handles, and a stream write above the stream's 64 KiB permit or a `wasi:io/poll` list of more than 10,000 pollables traps ([ADR-0154](spec/decisions/0154-bound-guest-driven-wasi-allocations.md)).
 - A deploy refuses a `calls` list of more than 256 entries, a `calls` entry longer than `RESTACT_MAX_ROUTE_BYTES`, and a `produces` value longer than 256 bytes with `400 invalid-input`, before anything is stored.
 - A composed call tree runs within the root verb's wall-clock limit; a composed verb no longer gets a fresh one.
 - A lifecycle hook runs the definition its owner, pause state, delegation, read check, quota and fuel were checked against, and an invocation runs the definition whose kind and fuel limit were checked. A definition deployed after that lookup takes effect on the next call or write (a hook then runs under its own owner).
