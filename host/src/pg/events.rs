@@ -1504,7 +1504,9 @@ mod tests {
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
             let text = layer.all_text();
             assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
-            assert!(started.elapsed() < Duration::from_secs(25), "took {:?}", started.elapsed());
+            // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
+            // failed" line above. Generous because CI runs the `pg_` tests in parallel.
+            assert!(started.elapsed() < Duration::from_secs(90), "took {:?}", started.elapsed());
         })
         .await;
     }

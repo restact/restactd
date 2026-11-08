@@ -386,6 +386,29 @@ async fn room_a_lost_claim_frees_goes_to_the_next_match() {
     assert_eq!(ran, 1, "exactly one of the room-b subscriptions ran");
 }
 
+/// restact#691: at a queue room of one with a peer winning every claim, each round frees the slot
+/// it lost; the retry stops at `MAX_CLAIM_ROUNDS` claim calls instead of one per subscription.
+/// Kills: unbounded retry rounds (five calls, one per subscription).
+#[tokio::test]
+async fn claim_rounds_per_event_are_capped() {
+    let (mut fx, rec) = Fx::with_recorder();
+    let held = fx.target("held", 0, true);
+    fx.subscription("alice", &held, "@host/fair-cap-a");
+    for seq in 1..=64u64 {
+        assert_eq!(fx.deliver("@host/fair-cap-a", seq).await.unwrap(), 1);
+    }
+    for i in 0..5 {
+        let t = fx.target(&format!("c{i}"), 0, false);
+        fx.subscription("alice", &t, "@host/fair-cap-b");
+    }
+    rec.batches.lock().unwrap().clear();
+    *rec.lose_batches.lock().unwrap() = 100;
+    assert_eq!(fx.deliver("@host/fair-cap-b", 100).await.unwrap(), 0, "every claim was lost");
+    assert_eq!(rec.batches.lock().unwrap().len(), super::MAX_CLAIM_ROUNDS, "claim calls for the event");
+    fx.probe.gate_open.store(true, Ordering::SeqCst);
+    fx.st.regs.firings_idle().await;
+}
+
 /// A firing queued behind a held one whose registration is deleted before its turn does not
 /// run. The claim (the min-gap record) is taken at enqueue, so the delete lands between the
 /// claim and the run.

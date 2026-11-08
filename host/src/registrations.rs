@@ -1293,7 +1293,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         todo.push(rec);
     }
     let mut fired = 0;
-    loop {
+    for round in 1..=MAX_CLAIM_ROUNDS {
         // Room first, like the min-gap gate: a full queue skips the event with no claim spent
         // and no min-gap recorded, so a peer node with room can still take it. A match that
         // finds the queue full waits for the next round, which the losers' dropped
@@ -1308,7 +1308,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         }
         let reserved_any = pending.iter().any(|(_, d)| d.is_ok());
         fired += claim_and_submit(state, ev, std::mem::take(&mut pending));
-        if full.is_empty() || !reserved_any {
+        if full.is_empty() || !reserved_any || round == MAX_CLAIM_ROUNDS {
             full.iter().for_each(warn_queue_full);
             break;
         }
@@ -1316,6 +1316,12 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     }
     fired
 }
+
+/// Claim calls per event at most. One retry round hands the room a node's lost claims free to
+/// the matches that found the queue full, a second covers two nodes colliding on that room. No
+/// more: at a queue room of one with a peer winning every match, each round frees the one slot
+/// it lost, so unbounded rounds would cost a claim per subscription again (restact#691).
+const MAX_CLAIM_ROUNDS: usize = 3;
 
 /// One round of [`deliver_event`]: claim every pending (subscription, event) in one call, log
 /// the won read-gate skips, submit the won deliveries. Returns how many it submitted.
