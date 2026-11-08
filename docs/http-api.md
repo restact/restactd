@@ -794,7 +794,7 @@ Only delegated and path-scoped tokens are refused.
 the shared store, while the other nodes keep serving and writing. A management write on ANY node
 (including the resetting one, through the held refresh) can land between the two steps, and the next
 resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
-as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md), amended 2026-11-07).
+as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 
