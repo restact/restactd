@@ -470,14 +470,14 @@ impl WasmtimeExecutor {
     /// wait on the reconcile mutex behind `reload_all`, #1177). The caller skips it when the exact
     /// key is stored, since that is the most specific definition.
     ///
-    /// Cost: any authenticated caller can reach this before authorization, and it holds this node's
-    /// reconcile mutex across the range scans. The first-segment scan grows with that subtree's
-    /// route count, and LISTEN reloads queue behind it.
+    /// Cost: any authenticated caller can reach this before authorization. The range scans run
+    /// BEFORE this node's reconcile mutex is taken, so a slow scan never blocks LISTEN reloads; the
+    /// mutex is held only for the per-candidate single-row reads and applies. The first-segment scan
+    /// grows with that subtree's route count.
     pub fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
         let (object_path, verb) = split_route(route);
         let first = crate::registry::split_segments(object_path).first().copied();
-        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
-        let mut routes: std::collections::BTreeSet<String> = self.ctx.registry.matching_routes(object_path, verb).into_iter().collect();
+        let mut routes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         // Exact prefixes only (`c1/`, `c1:`, never the bare `c1`, which would list `c10:go`): the first
         // segment, `{id}` for the leading-wildcard definitions, and `:` for the root verbs.
         let mut prefixes = vec![":".to_string()];
@@ -492,6 +492,14 @@ impl WasmtimeExecutor {
                     .filter(|r| crate::registry::route_could_resolve(r, object_path)),
             );
         }
+        // The store scans above ran WITHOUT the reconcile mutex (restact#1197). Routes are only a
+        // candidate list; take the mutex and floor now, before the per-candidate store reads, so each
+        // applied record is still ordered against `reload_all`. The LOCAL candidates are sampled only
+        // after the mutex: a reconcile can insert a peer's definition that the peer has since deleted
+        // (absent from the scan), and it must be re-read here to be dropped. Only a route a peer ADDS
+        // between the scan and the mutex is missed, like a definition created during the lock wait (#1196).
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        routes.extend(self.ctx.registry.matching_routes(object_path, verb));
         // Refresh every candidate; a failure only matters if that candidate could be the one that resolves.
         let mut failed: Vec<(&String, std::io::Error)> = Vec::new();
         for r in &routes {

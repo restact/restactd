@@ -262,6 +262,10 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
     definitions a write could resolve against) runs outside every cluster lock, under the mutex, so a
     wait behind a resync costs only that request's latency. A definition row is not held by the
     section, so reading it before or after the locks gives the same guarantee.
+    Amended 2026-11-08 (Nathan): the store route scans run outside the registry reconcile mutex, so a
+    write that waits cannot stall resyncs (#1197). The per-record re-reads and applies, and the local
+    candidate list, run under it. A route a peer adds between the scan and the mutex is missed, like a
+    definition created during the lock wait (#1196).
   - **An instance-path write resolves its definition from the store.** On PostgreSQL such a write
     first reads its exact key. If the key is absent it refreshes every stored definition that could
     resolve the path (`Store::deployment_routes`: an index-only range scan by first segment, `{id}`
