@@ -79,7 +79,9 @@ pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
 pub fn body_to_read_result(uri: &str, bytes: &[u8], content_type: Option<&str>) -> ReadResourceResult {
     use crate::mcp::tools::{classify_body, Body};
     let contents = match classify_body(bytes, content_type) {
-        Body::Json { text, .. } => ResourceContents::text(text, uri).with_mime_type("application/json"),
+        Body::Json { text, mime, .. } => {
+            ResourceContents::text(text, uri).with_mime_type(mime.unwrap_or("application/json"))
+        }
         Body::Text { text, mime: Some(mime) } => ResourceContents::text(text, uri).with_mime_type(mime),
         Body::Text { text, mime: None } => ResourceContents::text(text, uri),
         Body::Binary { mime, .. } => {
@@ -185,6 +187,21 @@ mod tests {
             resource.description.as_deref(),
             Some("REST:ACT object (2 caller-readable properties)")
         );
+    }
+
+    #[test]
+    fn body_to_read_result_json_keeps_a_declared_json_type_and_names_undeclared_json() {
+        let mime_of = |ct: Option<&str>| match &body_to_read_result("u", br#"{"a":1}"#, ct).contents[0] {
+            ResourceContents::TextResourceContents { mime_type, .. } => mime_type.clone(),
+            other => panic!("expected text contents, got {other:?}"),
+        };
+        assert_eq!(
+            mime_of(Some("application/geo+json; charset=utf-8")).as_deref(),
+            Some("application/geo+json; charset=utf-8")
+        );
+        assert_eq!(mime_of(Some("application/json")).as_deref(), Some("application/json"));
+        assert_eq!(mime_of(None).as_deref(), Some("application/json"));
+        assert_eq!(mime_of(Some("application/octet-stream")).as_deref(), Some("application/json"));
     }
 
     #[test]

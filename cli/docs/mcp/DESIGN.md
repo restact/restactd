@@ -1850,6 +1850,8 @@ tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`too
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
 - An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
   typed `application/octet-stream`); see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
+  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, are unchanged.

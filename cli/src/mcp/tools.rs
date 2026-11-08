@@ -1362,8 +1362,8 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 /// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
 /// one, so both are classified by content (SPEC-GAPS (l)).
 pub(crate) enum Body<'a> {
-    /// Parsed JSON; `text` is the body exactly as received.
-    Json { text: &'a str, value: Value },
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
+    Json { text: &'a str, value: Value, mime: Option<&'a str> },
     /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
     Text { text: &'a str, mime: Option<&'a str> },
     /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
@@ -1389,7 +1389,7 @@ pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) 
         if let Ok(text) = std::str::from_utf8(bytes) {
             if is_json {
                 if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
-                    return Body::Json { text, value };
+                    return Body::Json { text, value, mime };
                 }
             }
             return Body::Text { text, mime };
@@ -1409,7 +1409,7 @@ fn json_result(text: &str, value: Value) -> CallToolResult {
 /// received (`structuredContent` for a JSON object), anything else base64 of the exact bytes.
 pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -> CallToolResult {
     let (essence, mime) = match classify_body(bytes, content_type) {
-        Body::Json { text, value } => return json_result(text, value),
+        Body::Json { text, value, .. } => return json_result(text, value),
         Body::Text { text, .. } => return CallToolResult::success(vec![ContentBlock::text(text)]),
         Body::Binary { essence, mime } => (essence, mime),
     };
@@ -1475,7 +1475,7 @@ fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
 /// kept for debugging. An object body passes through unvalidated.
 pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, route: &str) -> CallToolResult {
     // The same classification as `body_result`, so a body with a repeated member name is not an object.
-    if let Body::Json { text, value } = classify_body(bytes, content_type) {
+    if let Body::Json { text, value, .. } = classify_body(bytes, content_type) {
         if value.is_object() {
             return json_result(text, value);
         }
