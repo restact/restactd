@@ -149,6 +149,8 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 ## PostgreSQL cluster tunables (`--features postgres`)
 
+Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster takes different locks for one write) and register the same native verbs on every node.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Boolean (`1`/`true`/`on`/`yes` allow; `0`/`false`/`off`/`no` or unset refuse; anything else refuses boot). Permits a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |

@@ -457,7 +457,13 @@ impl WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let canon = crate::registry::canonical_route(route);
-        let mut rec = self.store.deployment(&canon).ok().flatten()?;
+        let mut rec = match self.store.deployment(&canon) {
+            Ok(r) => r?,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb could not be read: {e}");
+                return Some(Err(DeployError::Unavailable("the verb could not be read from the store; retry".into())));
+            }
+        };
         // Reject a property name already declared by a DIFFERENT verb on the same
         // object — otherwise resolution (and the ACL it drives) would depend on
         // registry order (review M-sec1).

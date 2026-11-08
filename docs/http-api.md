@@ -790,6 +790,12 @@ one that is used for nothing else. The gate matches the caller's subject, so any
 under that subject carries the same power, for example a user bearer that a plugin minted for it.
 Only delegated and path-scoped tokens are refused.
 
+**On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
+the shared store, while the other nodes keep serving and writing. A management write on ANY node
+(including the resetting one, through the held refresh) can land between the two steps, and the next
+resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
+as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
+
 ### Operator ownership recovery (`POST /admin/reown`)
 
 Ownership is fixed, so

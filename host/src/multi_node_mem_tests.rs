@@ -568,3 +568,112 @@ fn mn_blob_read_fault_on_a_candidate_says_retry() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("retry") && !body.contains("operator"), "a transient blob read fault must say retry: {body}");
 }
+
+// ---- restact#1197 / #1202: the pre-authorization scan, and a store read error on a props write ----
+
+fn fault_pair() -> (Arc<crate::fault_store_tests::FaultStore>, Node, Node) {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let (a, b) = (node(&store, &coord), node(&store, &coord));
+    (fs, a, b)
+}
+
+/// An instance write whose exact key is absent scans the store for definitions; the scan must not run under
+/// this node's reconcile mutex (a LISTEN reload would queue behind it).
+#[test]
+fn mn_scan_does_not_hold_the_reconcile_mutex() {
+    let (fs, a, b) = fault_pair();
+    generic_for_bob(&a, &b, "mns");
+    let park = fs.park_next_deployment_routes();
+    let rx = send_bg(&b.st, "PUT", "/v1/mns/x/b/y:go/code".into(), "application/wasm", verb_component(""));
+    assert!(park.wait_reached(Duration::from_secs(10)), "the deployment_routes scan never ran (intercept did not fire)");
+    let reg = b.exec.registry().clone();
+    let (tx, got) = channel();
+    std::thread::spawn(move || {
+        let _g = reg.begin_reconcile();
+        let _ = tx.send(());
+    });
+    let free = got.recv_timeout(Duration::from_secs(3)).is_ok();
+    park.release();
+    let _ = rx.recv_timeout(Duration::from_secs(30));
+    assert!(free, "the reconcile mutex was held across the store scan");
+}
+
+/// The local candidates are sampled AFTER the mutex: a definition a reconcile inserts during the scan and
+/// the peer then deletes is absent from the scan, and must still be re-read and dropped.
+#[test]
+fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
+    let (fs, a, b) = fault_pair();
+    generic_for_bob(&a, &b, "mnt");
+    let park = fs.park_next_deployment_routes();
+    let rx = send_bg(&b.st, "PUT", "/v1/mnt/x/b/y:go/code".into(), "application/wasm", verb_component(""));
+    assert!(park.wait_reached(Duration::from_secs(10)), "the deployment_routes scan never ran");
+    let k = "mnt/{id}/b/{id}:go";
+    deploy(&a, k);
+    b.exec.reload_route(k); // a reconcile inserts the peer's definition after the scan started
+    a.st.store.delete_deployment(k).expect("peer delete");
+    park.release();
+    let _ = rx.recv_timeout(Duration::from_secs(30));
+    assert!(!b.exec.registry().matching_routes("mnt/x/b/y", "go").iter().any(|r| r == k), "the stale local entry survived");
+}
+
+fn send_with(st: &Arc<AppState>, bearer: Option<&str>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let mut req = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, ctype);
+        if let Some(t) = bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let resp = crate::grants::test_router(st).oneshot(req.body(Body::from(body)).expect("request")).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    })
+}
+
+/// M3: an anonymous mutation under auth is 401 before any store read or scan.
+#[test]
+fn mn_anonymous_mutation_under_auth_never_scans() {
+    let (fs, a, b) = fault_pair();
+    generic_for_bob(&a, &b, "mna");
+    let (scans, reads) = (fs.route_scans(), fs.deployment_reads());
+    let (s, body) = send_with(&b.st, None, "PUT", "/v1/mna/x/b/y:go/policy", "application/json", PUBLIC.into());
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!((fs.route_scans() - scans, fs.deployment_reads() - reads), (0, 0), "the refused anonymous write touched the store");
+    assert!(!instance_stored(&a, "mna"), "nothing was written");
+}
+
+/// A path-scoped sub-token that excludes the route is refused before any store read or scan.
+#[test]
+fn mn_out_of_scope_delegation_never_scans() {
+    let (fs, a, b) = fault_pair();
+    generic_for_bob(&a, &b, "mnd");
+    let (s, body) = send(&a.st, "PUT", "/v1/elsewhere", "application/json", br#"{"name":"x"}"#.to_vec());
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, body) = send(&a.st, "POST", "/v1/tokens/sub", "application/json", br#"{"prefix":"elsewhere"}"#.to_vec());
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let sub = serde_json::from_str::<serde_json::Value>(&body).expect("json")["token"].as_str().expect("token").to_string();
+    let (scans, reads) = (fs.route_scans(), fs.deployment_reads());
+    let (s, body) = send_with(&b.st, Some(&sub), "PUT", "/v1/mnd/x/b/y:go/policy", "application/json", PUBLIC.into());
+    assert!(s.is_client_error(), "an out-of-scope sub-token must be refused: {s} {body}");
+    assert_eq!((fs.route_scans() - scans, fs.deployment_reads() - reads), (0, 0), "the refused write touched the store (status {s})");
+    assert!(!instance_stored(&a, "mnd"), "nothing was written");
+}
+
+/// restact#1202: a store read error while resolving the verb of a props write is 503, not 404.
+#[test]
+fn props_store_read_error_is_503_not_404() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let n = node(&store, &coord);
+    deploy(&n, "pe:go");
+    fs.fail_deployment_read("pe:go");
+    let before = fs.injected();
+    let (s, body) = put_props(&n, "pe:go", COUNT);
+    assert!(fs.injected() > before, "the deployment read never failed (intercept did not fire)");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a store read error is not an absent verb: {body}");
+    fs.heal();
+    assert_eq!(stored_props(&n, "pe:go"), 0, "nothing was written");
+}
