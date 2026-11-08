@@ -530,6 +530,82 @@ done
 [ -n "$gone" ] && ok "verb removed on A becomes unresolvable on B after propagation (HTTP $c)" \
   || bad "cross-node remove: B still resolved xnode:echo (HTTP $c)"
 
+# restact#204: create-only deploy and verb policy writes are atomic ACROSS nodes. The per-node
+# serialization used to decide on each node's own (stale) registry, so two nodes both answered 201.
+# Both nodes are live and unsynchronised here (no sleep between the two requests).
+say "Phase D: create-only deploy and policy write are cluster-wide atomic (restact#204)"
+RACE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-race.XXXXXX")
+for i in $(seq 1 10); do
+  for n in A B; do
+    base=$A; [ "$n" = B ] && base=$B
+    ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
+        -H 'If-None-Match: *' -H 'Content-Type: text/javascript' --data-binary "function invoke(i){return \"co$n\";}" \
+        "$base/v1/modules?verb=cohort$i:go&kind=function&lang=text/javascript&$WALL" >"$RACE_DIR/code-$i-$n" ) &
+  done
+  wait
+done
+co_bad=0
+for i in $(seq 1 10); do
+  ca=$(cat "$RACE_DIR/code-$i-A" 2>/dev/null); cb=$(cat "$RACE_DIR/code-$i-B" 2>/dev/null)
+  case "$ca $cb" in "201 412"|"412 201") ;; *) co_bad=$((co_bad+1)); echo "    route cohort$i:go -> A=$ca B=$cb (want one 201 and one 412)";; esac
+done
+[ "$co_bad" = 0 ] && ok "10 concurrent create-only deploys over two nodes: exactly one 201 and one 412 per route" \
+  || bad "create-only: $co_bad of 10 routes did not get exactly one 201 and one 412"
+
+# Policy write on B racing an owner re-upload on A: neither write may be lost.
+pol_bad=0
+for i in $(seq 1 5); do
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "v1";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL"
+  setup_ok "Phase D policy setup: deploy polrace$i:go" || { pol_bad=$((pol_bad+1)); continue; }
+  poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/polrace$i:go/code" || { bad "polrace$i:go did not propagate to B"; pol_bad=$((pol_bad+1)); continue; }
+  ( curl -s -m 20 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "v2";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL" ) &
+  ( curl -s -m 20 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '{"execute":"public"}' "$B/v1/polrace$i:go/policy" ) &
+  wait
+  # Each node's registry converges on the committed record through the LISTEN loop, so poll (up to
+  # POLL_CAP) until the code is v2 and the policy is public before judging a lost write.
+  for node in "$A" "$B"; do
+    end=$((SECONDS + POLL_CAP))
+    while :; do
+      code=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/code")
+      pol=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/policy")
+      case "$code" in *v2*) case "$pol" in *public*) break;; esac;; esac
+      [ "$SECONDS" -ge "$end" ] && break
+      sleep 0.2
+    done
+    case "$code" in *v2*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: re-upload lost (code='$code')";; esac
+    case "$pol" in *public*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: policy write lost (policy='$pol')";; esac
+  done
+done
+[ "$pol_bad" = 0 ] && ok "policy PUT on B racing a re-upload on A: neither write lost, on both nodes" \
+  || bad "policy/re-upload race lost a write ($pol_bad finding(s))"
+
+# restact#1168: two verbs on one object (`propsN:a` via A, `propsN:b` via B) declaring the same data
+# property at once: the per-object-pattern props: lock plus the store-backed check admit exactly one.
+props_bad=0
+for i in $(seq 1 10); do
+  for v in a b; do
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "p";}' "$A/v1/modules?verb=props$i:$v&kind=function&lang=text/javascript&$WALL"
+    setup_ok "Phase D props setup: deploy props$i:$v" || { props_bad=$((props_bad+1)); continue 2; }
+  done
+  for v in a b; do
+    poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
+  done
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
+  wait
+  pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
+  case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac
+done
+[ "$props_bad" = 0 ] && ok "D/props: 10 concurrent same-name property declarations across two nodes: exactly one 204 and one 409 per object" \
+  || bad "D/props: $props_bad of 10 objects did not get exactly one 204 and one 409"
+rm -rf "$RACE_DIR"
+
 # ============================================================================
 # Phase E: atomic-invocation over PG (review TEST-C1 — the C1 fix's only coverage).
 # Under RESTACT_CONSISTENCY=atomic-invocation a verb's whole write set (its bound object
@@ -1231,8 +1307,8 @@ else
   start_two || exit 2
   CAP=6291456
   ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
-  head -c "$CAP" /dev/zero | tr '\0' '\253' > "$ncap"
-  head -c $((CAP + 1)) /dev/zero | tr '\0' '\253' > "$nover"
+  head -c "$CAP" /dev/zero | LC_ALL=C tr '\0' '\253' > "$ncap"
+  head -c $((CAP + 1)) /dev/zero | LC_ALL=C tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
   [ "$c" = 201 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 201)"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$nover" "$A/v1/media/over")
@@ -1308,7 +1384,7 @@ not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase P needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
   # own LISTEN connection was re-established can heal it.
   for sub in reconnect periodic; do
@@ -1363,7 +1439,7 @@ say "Phase Q: nodes converge on the stored registrations after a lost notificati
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase Q needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   for sub in reconnect periodic; do
     truncate_all
     if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi

@@ -189,6 +189,8 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod multi_node_mem_tests;
+#[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
 mod same_level_precedence_tests;
@@ -265,6 +267,9 @@ mod custom_route_credential_tests;
 // names, `?input=`). Written FIRST (TDD).
 #[cfg(test)]
 mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+mod strict_deploy_params_1153_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -280,6 +285,9 @@ mod blob_read_tests;
 mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
@@ -346,7 +354,7 @@ use wasm_exec::{
 use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
-    octet_response, options_response, problem, problem_value,
+    not_allowed, octet_response, options_response, problem, problem_value,
 };
 use site::healthz;
 
@@ -2495,7 +2503,9 @@ pub(crate) fn build_router_rooted(
     if state.sub_tokens_enabled {
         router = router.route(
             "/v1/tokens/sub",
-            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
+            post(sub_tokens::mint_sub_token)
+                .options(sub_tokens::options_mint_sub_token)
+                .fallback(sub_tokens::mint_not_allowed),
         );
     } else {
         // Off: the path stays reserved. Every method answers 404 here instead of
@@ -2515,9 +2525,16 @@ pub(crate) fn build_router_rooted(
         // so there's no route overlap.
         .route(
             "/v1",
-            get(list_objects_handler).options(options_object_collection),
+            get(list_objects_handler)
+                .options(|| async { options_response(COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(COLLECTION_METHODS) }),
         )
-        .route("/v1/modules", post(upload_module))
+        .route(
+            "/v1/modules",
+            post(upload_module)
+                .options(|| async { options_response(MODULES_METHODS) })
+                .fallback(|| async { not_allowed(MODULES_METHODS) }),
+        )
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
@@ -2533,20 +2550,30 @@ pub(crate) fn build_router_rooted(
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
-        .route("/operations", get(invoke::list_operations))
+        .route(
+            "/operations",
+            get(invoke::list_operations)
+                .options(|| async { options_response(OPS_COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(OPS_COLLECTION_METHODS) }),
+        )
         .route(
             "/operations/{id}",
-            get(get_operation).delete(cancel_operation),
+            get(get_operation)
+                .delete(cancel_operation)
+                .options(|| async { options_response(OPS_ITEM_METHODS) })
+                .fallback(|| async { not_allowed(OPS_ITEM_METHODS) }),
         )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
-        // handler 404s when unconfigured (deny-by-default — indistinguishable
-        // from no route, OPTIONS included).
+        // `off_gate` layer 404s every method when unconfigured (deny-by-default —
+        // indistinguishable from no route, OPTIONS included).
         .route(
             "/admin/reset",
-            post(admin::admin_reset).options(admin::options_admin_reset),
+            post(admin::admin_reset)
+                .options(admin::options_admin_reset)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), admin::off_gate)),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
-        // (OPTIONS included) when unconfigured.
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the `off_gate` layer
+        // 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/reown",
             post(admin_reown::admin_reown)
@@ -2560,10 +2587,12 @@ pub(crate) fn build_router_rooted(
                 )),
         )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the handler 404s (OPTIONS included) when unconfigured.
+        // the `off_gate` layer 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+            post(checkpoint::admin_checkpoint)
+                .options(checkpoint::options_admin_checkpoint)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate)),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
@@ -4014,17 +4043,11 @@ async fn list_objects_handler_inner(
     resp
 }
 
-/// `OPTIONS /v1`: advertise the object-collection methods (read-only — the
-/// collection is enumerated with GET; objects are created/updated via the data
-/// plane `PUT /v1/<obj>`). Parity with the data plane's `OPTIONS` (review F5).
-async fn options_object_collection() -> Response {
-    let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut().insert(
-        axum::http::header::ALLOW,
-        HeaderValue::from_static("GET, OPTIONS"),
-    );
-    resp
-}
+// One method list per fixed route: OPTIONS and the 405 `Allow` both read it.
+const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const MODULES_METHODS: &[&str] = &["POST", "OPTIONS"];
+const OPS_COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const OPS_ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
 
 /// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
 /// read once. Off by default to avoid log volume.
@@ -4991,6 +5014,12 @@ async fn handle_v1_inner(
             // gated, so a public action may still be invoked anonymously.
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
+            }
+            // `PUT :verb/code` takes no query parameter, so any is unknown.
+            if prop == "code" && method == Method::PUT {
+                if let Some(name) = params.keys().min() {
+                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
+                }
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the

@@ -27,6 +27,21 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
     resp
 }
 
+/// The 405 for a fixed route: `Allow` reads the same slice the route's OPTIONS does, so they agree.
+pub(crate) fn not_allowed(methods: &[&str]) -> Response {
+    let list = methods.join(", ");
+    let mut r = problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method-not-allowed",
+        format!("this path supports {list}"),
+        "",
+    );
+    if let Ok(hv) = HeaderValue::from_str(&list) {
+        r.headers_mut().insert(ALLOW, hv);
+    }
+    r
+}
+
 /// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
 /// `not-found` instead (the bare-path accessor arm, ADR-0138 A3) reads a typed marker, never the
 /// rendered body.
@@ -199,7 +214,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("invalid-filter", 422, false),
     ("invalid-source", 422, false),
     ("object-binding", 422, false),
-    ("payload-too-large", 422, false),
+    ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("module-too-large", 422, false),
     ("quota-exceeded", 422, false),
@@ -302,6 +317,23 @@ pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("2"));
     resp
+}
+
+/// A source validation that failed inside the runner (restact#1150): 500 `internal`. The detail
+/// (which can carry store error text) goes to the operator's log only, never the body.
+pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response {
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "source validation failed inside the runner for '{}': {}",
+        crate::egress::escape_field(verb),
+        crate::egress::escape_for_audit(detail)
+    );
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "source validation failed (see server log)".to_string(),
+        verb,
+    )
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {

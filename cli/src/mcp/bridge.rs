@@ -9104,4 +9104,23 @@ mod discovery_http_failure_tests {
             assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
         }
     }
+
+    /// A discovery document over the client's cap is not an HTTP answer to render: inside a tool
+    /// call it stays a protocol error, like a document that does not parse.
+    #[tokio::test]
+    async fn a_too_large_discovery_document_stays_a_protocol_error() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(restact::host::DISCOVERY_BODY_CAP + 1, b'a');
+        let host = host_with_discovery((
+            200,
+            "content-type: application/json\r\n".to_string(),
+            body,
+        ))
+        .await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("exceeds"), "{label}: {}", err.message);
+        }
+    }
 }
