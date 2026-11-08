@@ -445,7 +445,10 @@ impl WasmtimeExecutor {
 
     /// Replace a verb's declared data properties (the `props` property), keeping
     /// its code/policy/etc. Re-persists the record and re-indexes. None if the
-    /// verb does not exist.
+    /// verb does not exist. The sibling-declaration check lives here, inside the caller's `props:`
+    /// lock: over the whole registry on a single-node coordinator; on a multi-node one over the
+    /// native verbs (identical on every node, never stored) plus the siblings the shared store holds,
+    /// since the registry may lag a peer (`registry::stored_property_conflict`).
     pub fn set_properties(
         &self,
         route: &str,
@@ -460,7 +463,18 @@ impl WasmtimeExecutor {
         // registry order (review M-sec1).
         let (op, v) = split_route(route);
         let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
-        if let Some((name, other)) = self.ctx.registry.property_conflict(op, v, &names) {
+        let multi = self.ctx.coordinator.spans_nodes();
+        let mut conflict = self.ctx.registry.property_conflict(op, v, &names, multi);
+        if conflict.is_none() && multi {
+            match crate::registry::stored_property_conflict(&*self.store, route, &names) {
+                Ok(c) => conflict = c,
+                Err(e) => {
+                    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
+                    return Some(Err(DeployError::Unavailable("the verb declarations could not be read from the store; retry".into())));
+                }
+            }
+        }
+        if let Some((name, other)) = conflict {
             return Some(Err(DeployError::Conflict(format!(
                 "property '{name}' is already declared by verb '{other}' on this object"
             ))));
@@ -508,16 +522,17 @@ impl WasmtimeExecutor {
             RecordMove::NotSelected => None,
             RecordMove::Refused(e) => Some(Err(e)),
             // The write was attempted: reload this node's registry from the store and tell peers,
-            // so the registry and the store agree and a retry moves the verb. (`reload_route` is
-            // best-effort: it keeps the old entry if the store read fails.)
+            // so the registry and the store agree and a retry moves the verb. The caller holds the
+            // cluster lock, so this is the held-key refresh: `reload_route` would wait on the
+            // reconcile mutex under it (restact#1177). Best-effort: a failed read keeps the old entry.
             RecordMove::Uncertain(e) => {
-                self.reload_route(route);
+                self.refresh_held_best_effort(route);
                 self.ctx.coordinator.notify_registry_change(route);
                 Some(Err(e))
             }
             RecordMove::Moved { record, blob, outcome } => {
                 if let Err(e) = self.index_record(&record, &blob) {
-                    self.reload_route(route);
+                    self.refresh_held_best_effort(route);
                     self.ctx.coordinator.notify_registry_change(route);
                     return Some(Err(e));
                 }
@@ -525,6 +540,13 @@ impl WasmtimeExecutor {
                 self.ctx.coordinator.notify_registry_change(route);
                 Some(Ok(outcome))
             }
+        }
+    }
+
+    fn refresh_held_best_effort(&self, route: &str) {
+        if let Err(e) = self.refresh_held(route) {
+            let route = crate::egress::escape_field(route);
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "warning: reload of '{route}' after a failed reown: {e}");
         }
     }
 

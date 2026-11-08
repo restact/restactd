@@ -1026,8 +1026,11 @@ impl Executor for ProcessExecutor {
         // invocation), so cross-node reload targets `inner` (ADR-0050).
         self.inner.reload_route(route)
     }
-    fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()> {
-        self.inner.refresh_route(route, pattern)
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
     }
     fn reload_all(&self) {
         self.inner.reload_all()

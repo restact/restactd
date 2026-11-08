@@ -244,7 +244,9 @@ open to a real owner.
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
-`verb_key_locks` key that `POST /v1/modules` and every verb-management write take):
+`verb_key_locks` key that `POST /v1/modules` and every verb-management write take; under a coupled
+object binding it also takes the anchor object's lock, on every backend, so a reown serializes with
+a cascade `DELETE` of the anchor; amended 2026-11-07, below):
 
 - `owner := to`;
 - `runs_as_owner := false`;

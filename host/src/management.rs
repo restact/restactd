@@ -601,48 +601,35 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// How [`verb_section`] re-reads the route on a multi-node coordinator before its body decides.
-#[derive(Clone, Copy)]
-pub(crate) enum Refresh<'a> {
-    /// The body reads the store itself (`reown`'s `move_verb`), so no registry refresh is needed.
-    Skip,
-    /// Re-read the exact key (a deploy's checks only look at the exact key).
-    Exact(&'a dyn crate::executors::Executor),
-    /// Re-read the exact key and the pattern defining it (a property op may resolve an instance path).
-    WithPattern(&'a dyn crate::executors::Executor),
-}
-
 /// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
-/// store per `refresh` so `f` decides on the latest commit (restact#204). Any failure to lock or
-/// re-read is `InvokeError::Unavailable` (callers answer 503, nothing written).
-/// Mem/Fs: no extra lock, no extra read, exactly the per-process section.
+/// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
+/// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
+/// (the coupled anchor, and `props:<pattern>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
+/// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
+/// `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
-    refresh: Refresh<'_>,
-    anchor: Option<&str>,
+    refresh: Option<&dyn crate::executors::Executor>,
+    held: &[&str],
     route: &str,
     f: impl FnOnce() -> R,
 ) -> Result<R, InvokeError> {
     let multi = coord.spans_nodes();
     let vkey = multi.then(|| format!("verb:{}", canonical_verb_key(route)));
-    let keys: Vec<&str> = anchor.into_iter().chain(vkey.as_deref()).collect();
+    let keys: Vec<&str> = held.iter().copied().chain(vkey.as_deref()).collect();
     if keys.is_empty() {
         return Ok(with_verb_key(route, f));
     }
     let body = move || -> Result<R, InvokeError> {
         if multi {
-            let (exec, pattern) = match refresh {
-                Refresh::Skip => (None, false),
-                Refresh::Exact(e) => (Some(e), false),
-                Refresh::WithPattern(e) => (Some(e), true),
-            };
-            if let Some(e) = exec {
-                e.refresh_route(route, pattern).map_err(|e| {
+            if let Some(e) = refresh {
+                e.refresh_held(route).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
-                    InvokeError::Unavailable("the verb registry could not be refreshed from the store; retry".to_string())
+                    InvokeError::Unavailable(crate::wasm_exec::refresh_failure_detail(&e))
                 })?;
             }
         }
@@ -1392,7 +1379,7 @@ async fn upload_module_inner(
         }
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
-        let deployed = verb_section(&*coordinator, Refresh::Exact(&*exec), anchor.as_deref(), &verb, run)
+        let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
             .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
         let (info, created, req_actor) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
@@ -1468,6 +1455,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
             crate::http_util::validation_timeout_problem(&p.verb)
         }
+        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(&p.verb, &m),
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
@@ -1577,14 +1565,52 @@ fn property_op_inner(
     // the object holds while it removes the definitions anchored there), then the verb
     // key: the same order as a deploy, so the two cannot deadlock. The verb is resolved
     // inside both, so a write that loses to the DELETE finds the verb gone and is
-    // answered as for an absent one.
+    // answered as for an absent one. (On a multi-node host a peer's deletion of the exact key
+    // during the wait is a 503 instead, see `run` below.)
     let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
-    // The compile of a code replacement runs here, before any lock: it depends only on the
-    // uploaded bytes and the registration, and must not hold the object lock (or a pooled
-    // connection). The locked half uses it only if the registration is unchanged.
+    // Multi-node: the exact key, when stored, is the most specific definition (nothing else is
+    // consulted); otherwise every definition that could resolve is re-read from the store. The
+    // refresh may wait on the reconcile mutex, so it runs before every cluster lock (restact#1167).
+    let mut exact_stored = false;
+    if state.coordinator.spans_nodes() {
+        let unavailable = |e: std::io::Error| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
+            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", crate::wasm_exec::refresh_failure_detail(&e), route)
+        };
+        match state.store.deployment(&crate::registry::canonical_route(route)) {
+            Err(e) => return unavailable(e),
+            Ok(Some(_)) => exact_stored = true,
+            Ok(None) => {
+                if let Err(e) = state.exec.refresh_definitions(route) {
+                    return unavailable(e);
+                }
+            }
+        }
+    }
+    // The compile of a code replacement runs here, before any lock but AFTER the refresh above (its
+    // write gate reads the refreshed registry): it depends only on the uploaded bytes and the
+    // registration, and must not hold the object lock (or a pooled connection). The locked half
+    // uses it only if the registration is unchanged.
     let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
-    let run = || property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint);
-    match verb_section(&*state.coordinator, Refresh::WithPattern(&*state.exec), anchor.as_deref(), route, run) {
+    // A definition a peer creates or changes during the lock wait is not seen (single-node parity;
+    // only the exact key's deletion is, by the check below).
+    let run = || {
+        // A peer deleted the exact key while this write waited for the lock. The fallback definition
+        // (an ancestor or wildcard) was not re-read under the lock, so deciding on it could use a stale
+        // copy: fail closed with a 503 rather than answer as for an absent verb.
+        if exact_stored && state.exec.verb_registration_at(route).is_none() {
+            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), route);
+        }
+        property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
+    };
+    // restact#1168: a props declaration is checked against every sibling verb's, so declarations on one
+    // object serialize on `props:<object pattern>`, on every backend (one `with_locks` call, never nested).
+    let props_key = matches!((prop, method), ("props", &Method::PUT)).then(|| {
+        let k = canonical_verb_key(route);
+        format!("props:{}", k.rsplit_once(':').map_or(k.as_str(), |(p, _)| p))
+    });
+    let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
+    match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
     }
@@ -1976,6 +2002,7 @@ fn property_op_locked(
                 Some(Err(DeployError::ValidationTimeout)) => {
                     crate::http_util::validation_timeout_problem(route)
                 }
+                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
@@ -2092,6 +2119,7 @@ fn property_op_locked(
                 Some(Err(DeployError::ValidationTimeout)) => {
                     crate::http_util::validation_timeout_problem(route)
                 }
+                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -2186,6 +2214,7 @@ fn property_op_locked(
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
+                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
                 Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
@@ -2301,6 +2330,7 @@ fn property_op_locked(
                 Some(Err(DeployError::ValidationTimeout)) => {
                     crate::http_util::validation_timeout_problem(route)
                 }
+                Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
