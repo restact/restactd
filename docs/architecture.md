@@ -173,7 +173,7 @@ Two data-plane enablers sit on this store:
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
-  back with the stored `Content-Type` + a content-hash `ETag`; read by verbs via `get-bytes`.
+  back with the stored `Content-Type` + an opaque `ETag` (ADR-0148); read by verbs via `get-bytes`.
 
 The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the

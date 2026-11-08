@@ -497,8 +497,6 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
         assert_eq!(fx.put_bin(&fx.alice, &reference, "image/png", text.as_bytes()).await.status, StatusCode::CREATED, "[{n}] control PUT");
         let (psha, pct_, psize) = fx.blob_ref(&reference).expect("[control] a binary PUT stores a reference");
         assert_eq!(psha, sha256(text.as_bytes()), "[{n}] control: the reference is the content hash");
-        let pget = fx.get("alice", &reference).await;
-        let petag = pget.headers.get(header::ETAG).cloned().unwrap_or_else(|| panic!("[control] ETag: {} {:?} {}", pget.status, pget.headers, String::from_utf8_lossy(&pget.body)));
 
         fx.seed(&existing, json!({"a":"1"}), OPEN).await;
         let owner_before = fx.attrs(&existing).get("$owner").cloned();
@@ -511,7 +509,12 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
             assert_eq!(r.status, StatusCode::OK, "[{n}]");
             assert_eq!(r.body, text.as_bytes(), "[{n}] {path}: the GET serves the bytes");
             assert_eq!(r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()), Some("image/png"), "[{n}] {path}");
-            assert_eq!(r.headers.get(header::ETAG), Some(&petag), "[{n}] {path}: the ETag is the content hash's");
+            // ADR-0148 (restactd#252): a tag is keyed and bound to its path, so it is no longer the
+            // content hash and cannot be compared across paths. At ONE path, a verb write and a
+            // binary PUT of the same bytes and type (same owner, same policy) leave one tag.
+            let verb_tag = r.headers.get(header::ETAG).cloned().unwrap_or_else(|| panic!("[{n}] {path}: no ETag"));
+            assert_eq!(fx.put_bin(&fx.bob, path, "image/png", text.as_bytes()).await.status.as_u16() / 100, 2, "[{n}] {path}: control PUT");
+            assert_eq!(fx.get("alice", path).await.headers.get(header::ETAG), Some(&verb_tag), "[{n}] {path}: the verb's write and a PUT of the same bytes and type leave one tag");
         }
         assert_eq!(fx.blob_ref(&empty).expect("empty-type write").1, "application/octet-stream", "[{n}] the empty type is stored as octet-stream");
         // JSON properties survive; ownership is recorded on create only.

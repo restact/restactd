@@ -29151,6 +29151,47 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
+/// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
+/// conditional rules. Its `GET` tag is not the blob hash and (the new part, red today) not the
+/// bare sha256 of the readable map either; `If-Match` on the slot's mediated `PUT` and on `DELETE`
+/// is `400`; `If-None-Match: *` is `412` while the slot exists.
+#[tokio::test]
+async fn adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag() {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let (s, h, body) = send(&st, Request::builder().method("GET").uri(&uri).header(header::AUTHORIZATION, format!("Bearer {alice}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a slot GET carries an ETag").to_string();
+    assert_ne!(tag, format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB)), "not the blob hash");
+    let readable: crate::store::Attrs = serde_json::from_slice(&body).expect("the slot's readable map");
+    assert_ne!(
+        tag,
+        format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&readable))),
+        "ADR-0148 D2: the slot's tag is keyed, not a bare hash of its readable map"
+    );
+    let with = |method: &str, hdr: (&str, &str), body: &'static [u8]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(hdr.0, hdr.1.to_string());
+        if !body.is_empty() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        b.body(Body::from(body)).unwrap()
+    };
+    for (what, req) in [
+        ("PUT If-Match", with("PUT", ("if-match", &tag), br#"{"value":"rotated"}"#)),
+        ("DELETE If-Match", with("DELETE", ("if-match", &tag), b"")),
+    ] {
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: a slot has no ETag to match: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, b) = send(&st, with("PUT", ("if-none-match", "*"), br#"{"value":"rotated"}"#)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "If-None-Match: * on an existing slot: {}", String::from_utf8_lossy(&b));
+}
+
 // =========================================================================
 // restact#816 (ADR-0136 D2, D4-D7): typed property values on the data plane, feature `typed-values`.
 // Every cell here fails on a host that still refuses a non-string member with 400.
@@ -29261,32 +29302,31 @@ async fn issue_816_dollar_members() {
     }
 }
 
-/// Cell 4 (D2): the ETag is sha256 of the JCS of the readable map; an all-string object's ETag is
-/// the legacy serde_json encoding.
+/// Cell 4 (D2), rewritten for ADR-0148 (restactd#252): the tag is keyed and path-bound, so it can
+/// no longer be recomputed from the readable map. What D2 still pins is that the tag is over the
+/// CANONICAL map: two writes at one path that normalize to the same canonical map keep one tag.
+/// The hand-written JCS check stays, on `canonical_json_map`.
 #[tokio::test]
 async fn issue_816_etag_is_over_the_canonical_map() {
     let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
-    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5.0}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let t1 = t816_get(&st, "/v1/t816/etag").await.headers.get(header::ETAG).cloned().expect("ETag");
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5}"#).await;
     assert!(r.status.is_success(), "{} {}", r.status, r.text);
     let g = t816_get(&st, "/v1/t816/etag").await;
+    assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
+    assert_eq!(g.headers.get(header::ETAG), Some(&t1), "`5.0` and `5` normalize to one canonical map, so one tag");
+
+    // Hand-written JCS for typed members.
+    let r = t816_put(&st, "/v1/t816/etag-h", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/etag-h").await;
     let m: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(g.json.clone()).unwrap();
-    assert_eq!(m["n"], serde_json::json!(5), "{}", g.text);
-    let want = format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&m)));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want.as_str()), "{}", g.text);
-    // Hand-written JCS for the typed members only (the read view also carries `$owner`).
-    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     let sub: std::collections::BTreeMap<String, serde_json::Value> =
         m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
-
-    // All-string: unchanged from the legacy encoding. (Written after the typed PUT so this test is
-    // red on the typed half; the legacy half pins that nothing regresses.)
-    let r = t816_put(&st, "/v1/t816/etag-s", r#"{"a":"x","b":"y"}"#).await;
-    assert!(r.status.is_success(), "{}", r.text);
-    let g = t816_get(&st, "/v1/t816/etag-s").await;
-    let sm: std::collections::BTreeMap<String, String> = serde_json::from_value(g.json.clone()).unwrap();
-    let legacy = format!("\"{}\"", crate::store::sha256_hex(&serde_json::to_vec(&sm).unwrap()));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(legacy.as_str()));
 }
 
 /// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
