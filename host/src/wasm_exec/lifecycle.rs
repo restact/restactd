@@ -408,24 +408,26 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
-        let result = self.refresh_route(route);
-        // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
-        let route = crate::egress::escape_field(route);
-        match result {
+        // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so every log site escapes it.
+        match self.refresh_route(route) {
             Ok(()) => self.ctx.registry.warned_clear(&format!("reload:{route}")),
             Err(e) if is_unloadable(&e) => {
                 // Permanent until repaired, so say it once per route (as `index_one` does), not on every NOTIFY.
                 if self.ctx.registry.warn_first(format!("reload:{route}")) {
+                    let route = crate::egress::escape_field(route);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: registry reload of '{route}': the stored record could not be loaded: {e}"
+                        "warning: registry reload: the stored record for '{route}' could not be loaded: {e}"
                     );
                 }
             }
-            Err(e) => tracing::warn!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "warning: registry reload of '{route}' failed to read store: {e}"
-            ),
+            Err(e) => {
+                let route = crate::egress::escape_field(route);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: registry reload of '{route}' failed to read store: {e}"
+                );
+            }
         }
     }
 

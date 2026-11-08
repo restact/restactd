@@ -214,7 +214,8 @@ impl Store for FaultStore {
         Ok(snap)
     }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
-        let r = self.inner.deployment(route);
+        // Same path as the trait default (filter `deployments()`), so the snapshot hook still fires on a single-route read.
+        let r = self.deployments().map(|v| v.into_iter().find(|d| d.route == route));
         let mut armed = self.on_deployment_read.lock().unwrap();
         if armed.as_ref().is_some_and(|(k, _)| k == route) {
             if let Some((_, tx)) = armed.take() {
