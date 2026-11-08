@@ -359,16 +359,27 @@ pub(crate) fn tools_for(
                     "dataProperties",
                     json!({
                         "type": "array",
-                        "description": "The complete list of declarations; an empty array removes them all.",
+                        "maxItems": 256,
+                        "description": "The complete list of declarations (at most 256); an empty array removes them all. The host refuses any member not listed here.",
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
-                                "name": {"type": "string"},
+                                "name": {"type": "string", "description": "At most 256 bytes; names starting '$' or '@' are reserved."},
                                 "scope": {"type": "string", "enum": ["instance", "shared"]},
                                 "final": {"type": "boolean"},
-                                "type": {"type": "string"},
-                                "default": {"type": "string"},
-                                "inherit": {"type": "boolean"},
+                                "type": {"type": "string", "description": "At most 256 bytes."},
+                                "default": {"not": {"type": "null"}, "description": "Any JSON value except null, at most 64 KiB."},
+                                "inherit": {"type": "boolean", "description": "Inherit the value up the object's ancestry; instance scope only."},
+                                "acl": {
+                                    "type": "object",
+                                    "description": "Who may read and write the property; an action you leave out keeps the host default (read: public, write: owner).",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "read": prop_acl_action(),
+                                        "write": prop_acl_action(),
+                                    },
+                                },
                             },
                             "required": ["name"],
                         },
@@ -534,6 +545,16 @@ fn policy_action(description: &str) -> Value {
             {"type": "string"},
             {"type": "array", "items": {"type": "string"}},
         ],
+    })
+}
+
+/// The host's per-action matcher bounds (management.rs MAX_MATCHERS_PER_ACTION / MAX_MATCHER_LEN).
+fn prop_acl_action() -> Value {
+    json!({
+        "type": "array",
+        "description": "Matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"), at most 64 of at most 512 bytes each.",
+        "maxItems": 64,
+        "items": {"type": "string"},
     })
 }
 
