@@ -672,26 +672,13 @@ async fn registration_item(
             );
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => not_allowed(ITEM_METHODS),
+        _ => crate::http_util::not_allowed(ITEM_METHODS),
     }
 }
 
 // One method list per route shape: OPTIONS and the 405 `Allow` both read it, so they cannot differ.
 const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "POST", "OPTIONS"];
 const ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
-
-fn not_allowed(methods: &[&str]) -> Response {
-    let mut r = problem(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "method-not-allowed",
-        format!("this path supports {}", methods.join(", ")),
-        "registrations",
-    );
-    if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
-        r.headers_mut().insert(header::ALLOW, hv);
-    }
-    r
-}
 
 pub(crate) async fn options_collection() -> Response {
     crate::http_util::options_response(COLLECTION_METHODS)
@@ -702,11 +689,11 @@ pub(crate) async fn options_item() -> Response {
 }
 
 pub(crate) async fn collection_not_allowed() -> Response {
-    not_allowed(COLLECTION_METHODS)
+    crate::http_util::not_allowed(COLLECTION_METHODS)
 }
 
 pub(crate) async fn item_not_allowed() -> Response {
-    not_allowed(ITEM_METHODS)
+    crate::http_util::not_allowed(ITEM_METHODS)
 }
 
 // ---- axum route adapters ---------------------------------------------------

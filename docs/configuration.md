@@ -38,6 +38,8 @@ advertised in discovery.
 unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev opt-out — a throwaway `postgres:16`
 has no TLS). Use `sslmode=verify-full` (with a CA) for MITM protection in production.
 
+Every connection the host opens runs at `READ COMMITTED`, whatever the database or role defaults to; the per-owner operation cap relies on it.
+
 **Degradation on a DB error.** The idempotency claim **fails closed** (`409`), and the cross-node
 quota read **fails open** (logged as `restact.pg.quota read_failed fail_open=true`). The prune is
 leader-elected: one node per tick, via `pg_try_advisory_lock`.
@@ -63,7 +65,7 @@ the connection pools. Set the event log bounds to the same values on every node.
 | `RESTACT_PG_CONNECT_ATTEMPTS` | `5` | Bounded retry on a **transient** startup connect (a slow/restarting/failing-over DB), so a node doesn't crash-loop. A bad URL / disallowed TLS mode is still fatal immediately. |
 | `RESTACT_PG_CONNECT_TIMEOUT_SECS` | `180` | Overall connect budget across the retry schedule. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` | `300` | How often the leader node prunes idempotency keys and settled operations. The event log is not pruned here; it is bounded on insert, and subscription claim state is one row per subscription, so it needs no pruning. |
-| `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. |
+| `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. The prune and that deletion skip rows the other holds. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` (64 MiB) | Most bytes the shared `event_log` holds, counted as `RESTACT_EVENT_RING_MAX_BYTES` counts. Every publish deletes the oldest events until the new one fits, so the log never exceeds the larger of this value and the newest event. A positive whole number of bytes no larger than `i64::MAX` and no smaller than the largest event a verb can publish; any other value refuses to start, naming the variable. Not `RESTACT_EVENT_TOTAL_MAX_BYTES`, which sizes each node's memory. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most `event_log` rows kept for SSE replay, a **global** window across all topics: a hard cap checked at every insert alongside the byte bound, whichever binds first (a high-volume topic can evict a quiet topic's backlog, which the quiet topic's next resume reports as a `gap`). It also caps the per-topic bookkeeping that tells a resume what was trimmed. A positive whole number no larger than `i64::MAX`; `0`, junk or a larger value refuses to start, naming the variable. |
 
