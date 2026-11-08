@@ -78,8 +78,9 @@ that both see a key as absent.
 - ADR-0108 D11's section spans nodes; `verb-conditional-requests` stays advertised and create-only is
   atomic cluster-wide. ADR-0060's replacement race grants no privilege on any backend. ADR-0111's peer
   `set_policy` undo is closed and its concurrent-deploy exclusion spans nodes.
-- Each PostgreSQL management write holds one lock-pool connection and costs one indexed read under the lock; an
-  instance-path `:verb/*` write adds the exact-key read and, if that is absent, the definition scan (which an authenticated caller can trigger before authorization).
+- Each PostgreSQL management write holds one lock-pool connection and costs one indexed read under the lock. A
+  mutating `:verb/*` write adds the exact-key read before the lock and, when that key is absent, the definition scan
+  (which an authenticated caller can trigger before authorization).
   `RESTACT_PG_LOCK_POOL_SIZE` bounds object and management writes together.
 - Mem, Fs and the file-lock coordinator keep their code path; their `spans_nodes` is false.
 - Every node of a cluster must run the same `RESTACT_OBJECT_BINDING`, native verb set and binary, since
