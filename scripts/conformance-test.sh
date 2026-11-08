@@ -127,7 +127,7 @@ conf() {
 assert_core_profile() {
   local out n bad
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-profile.XXXXXX")"
-  conf --profile core >"$out" 2>&1 || { echo "FAIL ($1): --profile core exited non-zero"; bad=1; }
+  conf --profile core >"$out" 2>&1 || { echo "FAIL ($1): --profile core exited non-zero"; cat "$out"; }
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"   # -i.bak: BSD sed (macOS) reads a bare -i's next word as the suffix
   n="$(grep -cE '^ +(PASS|FAIL|SKIP|WARN) ' "$out")"
   bad="$(grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -v ' core §' || true)"
@@ -209,8 +209,8 @@ core_minimal() {
   disc="$(curl -sf "localhost:$PORT/.well-known/restact" || true)"
   case "$disc" in *'"targeted-invalidation"'*|*'"delegated-tokens"'*) echo "FAIL ($label core-minimal): discovery still advertises targeted-invalidation or delegated-tokens"; RC=1; bad=1 ;; esac
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-coremin.XXXXXX")"
-  # RESTACT_REQUIRE_JS=0 drops only the delegation-era tokens this host withdraws from the REQUIRE list.
-  RESTACT_REQUIRE_JS=0 conf --profile core >"$out" 2>&1 || { echo "FAIL ($label core-minimal): --profile core exited non-zero"; cat "$out"; }
+  # RESTACT_REQUIRE_JS=0 drops the delegation-era tokens from the REQUIRE list (this host withdraws some of them).
+  RESTACT_REQUIRE_JS=0 conf --profile core >"$out" 2>&1 || { echo "FAIL ($label core-minimal): --profile core exited non-zero"; bad=1; }
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   for id in CORE/RESERVED-READSET-01 CORE/RESERVED-DELEG-AUD-01; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label core-minimal): $id did not PASS:"; grep "$id" "$out"; RC=1; bad=1; }
