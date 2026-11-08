@@ -2738,4 +2738,223 @@ mod tests {
         );
         assert!(negative_refused, "object_counts refuses a negative count");
     }
+
+    // ---- restactd#183: the per-owner storage quota on PostgreSQL ----
+    //
+    // The scenarios are shared with the Mem and Fs tests (`store::ownerbytes_scenarios`), namespaced by
+    // a unique tag like the `pg_oc_*` cells. There is no `wipe_all` cell (S14 here): a reset truncates
+    // every table and would race the other tests; the Mem and Fs cells and the black-box suites cover it.
+
+    use crate::store::ownerbytes_scenarios as ob;
+
+    fn ob_store(url: &str, objects: Option<u64>, storage: Option<u64>) -> Arc<dyn crate::store::Store> {
+        let backend = {
+            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+            super::PgBackend::connect(url).expect("connect postgres")
+        };
+        Arc::new(super::PgStore::from_backend_with_caps(backend, objects, storage))
+    }
+
+    macro_rules! pg_ob_cells {
+        ($($name:ident => $scenario:ident($tag:literal)),* $(,)?) => {$(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                let Some(url) = oc_url(stringify!($name)) else { return };
+                ob::$scenario(&|o, b| ob_store(&url, o, b), &ancestry_tag($tag));
+            }
+        )*};
+    }
+
+    pg_ob_cells! {
+        pg_ob_s2_what_is_charged => s2_what_is_charged("ob2"),
+        pg_ob_s3_overwrite_moves_the_delta => s3_overwrite_moves_the_delta("ob3"),
+        pg_ob_s4_delete_credits => s4_delete_credits("ob4"),
+        pg_ob_s5_dedup_does_not_hide_bytes => s5_dedup_does_not_hide_bytes("ob5"),
+        pg_ob_s6_cap => s6_cap("ob6"),
+        pg_ob_s7_batch => s7_batch("ob7"),
+        pg_ob_s8_owner_move => s8_owner_move("ob8"),
+        pg_ob_s10_string_sizes => s10_string_sizes("ob10"),
+    }
+
+    /// S1: the SQL expression gives the Rust rule's answer on every vector.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s1_row_charge_sql_matches_the_vectors() {
+        use sqlx::{Connection, Row};
+        let Some(url) = oc_url("pg_ob_s1_row_charge_sql_matches_the_vectors") else { return };
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let sql = format!("SELECT ({})::bigint FROM (SELECT $1::jsonb AS attrs) t", super::ROW_CHARGE_SQL);
+        for (attrs, want) in ob::charge_vectors() {
+            let got: i64 = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(&attrs)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("evaluating ROW_CHARGE_SQL over {attrs}: {e}"))
+                .get(0);
+            assert_eq!(got as u64, want, "ROW_CHARGE_SQL over {attrs}");
+        }
+    }
+
+    /// S9: two nodes, two paths, one owner, room for one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s9_race_two_nodes() {
+        let Some(url) = oc_url("pg_ob_s9_race_two_nodes") else { return };
+        ob::s9_race(&|o, b| (ob_store(&url, o, b), ob_store(&url, o, b)), 30, &ancestry_tag("ob9"));
+    }
+
+    /// S12: a same-owner write that keeps the charge (a JSON edit of a binary object) never touches the
+    /// owner's `object_counts` row (its `xmin` is unchanged: the single-statement fast path); a
+    /// same-owner binary overwrite that changes the size does, and moves the bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s12_fast_path_leaves_the_counts_row_alone_until_the_charge_moves() {
+        let Some(url) = oc_url("pg_ob_s12_fast_path_leaves_the_counts_row_alone_until_the_charge_moves") else {
+            return;
+        };
+        let tag = ancestry_tag("ob12");
+        let alice = format!("{tag}-alice");
+        let path = format!("{tag}/p");
+        let s = ob_store(&url, None, None);
+        async fn xmin(url: &str, owner: &str) -> String {
+            let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
+            sqlx::query_scalar::<_, String>("SELECT xmin::text FROM object_counts WHERE owner = $1")
+                .bind(owner)
+                .fetch_one(&mut c)
+                .await
+                .expect("the owner has a counts row")
+        }
+        ob::put(&*s, &tag, &path, "b1", &alice, 10).unwrap();
+        let before = xmin(&url, &alice).await;
+        let mut edit = ob::brow(&tag, "b1", Some(&alice), 10.into());
+        edit.insert("k".to_string(), "v".into());
+        s.put_attrs(&path, &edit).unwrap();
+        assert_eq!(xmin(&url, &alice).await, before, "a same-owner, same-charge write must not update object_counts");
+        ob::assert_bytes(&*s, &alice, 10, "after the JSON edit");
+        ob::put(&*s, &tag, &path, "b2", &alice, 25).unwrap();
+        assert_ne!(xmin(&url, &alice).await, before, "a size change must update the counts row");
+        ob::assert_bytes(&*s, &alice, 25, "after the binary overwrite");
+        crate::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+        ob::assert_bytes(&*s, &alice, 0, "credited back");
+    }
+
+    /// S13: the ADR-0151 R4 shape (two nodes on separate pools, concurrent loops) with size-changing
+    /// writes, batches in opposite orders and deletes: no deadlock victim, an exact tally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s13_two_nodes_size_changing_writes_never_deadlock_and_keep_exact_bytes() {
+        let Some(url) = oc_url("pg_ob_s13_two_nodes_size_changing_writes_never_deadlock_and_keep_exact_bytes") else {
+            return;
+        };
+        ob::s13_stress(vec![ob_store(&url, None, None), ob_store(&url, None, None)], 4, 150, &ancestry_tag("ob13"));
+    }
+
+    /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_recount_repairs_bytes_drift() {
+        use sqlx::{Connection, Executor};
+        let Some(url) = oc_url("pg_ob_recount_repairs_bytes_drift") else { return };
+        let tag = ancestry_tag("ob14");
+        let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
+        let s = ob_store(&url, None, None);
+        let path = format!("{tag}/a1");
+        ob::put(&*s, &tag, &path, "b1", &alice, 60).unwrap();
+        ob::assert_bytes(&*s, &alice, 60, "as written");
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::query("UPDATE object_counts SET bytes = 999 WHERE owner = $1").bind(&alice)).await.unwrap();
+        conn.execute(sqlx::query("INSERT INTO object_counts (owner, n, bytes) VALUES ($1, 1, 500)").bind(&ghost))
+            .await
+            .unwrap();
+        s.recount_owner_objects().unwrap();
+        ob::assert_bytes(&*s, &alice, 60, "an inflated tally is rebuilt from the rows");
+        ob::assert_bytes(&*s, &ghost, 0, "an owner with no rows ends at zero");
+        crate::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+    }
+
+    /// S11: migration 0015 seeds `bytes` from the rows already present (the 4.1 rule: string and number
+    /// sizes, ownerless and non-decimal rows excluded), refuses a negative `bytes`, and leaves an older
+    /// node's `INSERT INTO object_counts (owner, n) ... ON CONFLICT` working during a rolling upgrade.
+    /// Run in a scratch schema over the schema every earlier migration builds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ob_s11_migration_0015_seeds_bytes_and_keeps_old_nodes_working() {
+        use sqlx::{Connection, Executor, Row};
+        let Some(url) = oc_url("pg_ob_s11_migration_0015_seeds_bytes_and_keeps_old_nodes_working") else { return };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
+        let mut files: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .map(|p| (p.file_name().unwrap().to_str().unwrap().split('_').next().unwrap().parse::<u32>().unwrap(), p))
+            .collect();
+        files.sort();
+        let target = files
+            .iter()
+            .find(|(n, _)| *n == 15)
+            .map(|(_, p)| std::fs::read_to_string(p).unwrap())
+            .expect("migration 0015_owner_bytes.sql exists");
+        let earlier: Vec<String> =
+            files.iter().filter(|(n, _)| *n < 15).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
+        let t = ancestry_tag("ob11");
+        let (h1, h2) = (crate::blob_gc_tests::sc::blob(&t, "h1"), crate::blob_gc_tests::sc::blob(&t, "h2"));
+        let schema = format!("ob11_{}", t.to_lowercase());
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
+            .await
+            .unwrap();
+        let outcome = async {
+            for (i, sql) in earlier.iter().enumerate() {
+                conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone())))
+                    .await
+                    .map_err(|e| format!("earlier migration #{i}: {e}"))?;
+            }
+            let seed = format!(
+                "INSERT INTO blobs (sha256, bytes) VALUES ('{h1}', 'a'), ('{h2}', 'b');
+                 INSERT INTO object_attrs (object_path, attrs) VALUES
+                   ('a', '{{\"$owner\":\"alice\",\"$blob\":\"{h1}\",\"$blob-size\":100}}'),
+                   ('b', '{{\"$owner\":\"alice\",\"$blob\":\"{h1}\",\"$blob-size\":\"50\"}}'),
+                   ('c', '{{\"$owner\":\"alice\",\"k\":\"v\"}}'),
+                   ('d', '{{\"$blob\":\"{h1}\",\"$blob-size\":70}}'),
+                   ('e', '{{\"$owner\":\"alice\",\"$blob\":\"{h1}\",\"$blob-size\":\"1e3\"}}'),
+                   ('f', '{{\"$owner\":\"bob\",\"$blob\":\"{h2}\",\"$blob-size\":7}}');",
+                h1 = h1.sha,
+                h2 = h2.sha,
+            );
+            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(seed))).await.map_err(|e| format!("seeding: {e}"))?;
+            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(target.clone())))
+                .await
+                .map_err(|e| format!("the 0015 migration: {e}"))?;
+            let rows = sqlx::query("SELECT owner, bytes FROM object_counts ORDER BY owner")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(|e| format!("reading object_counts.bytes: {e}"))?;
+            let got: Vec<(String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            // An older node still runs the pre-0015 statement.
+            let old_node = conn
+                .execute(sqlx::raw_sql(
+                    "INSERT INTO object_counts (owner, n) VALUES ('alice', 1)
+                       ON CONFLICT (owner) DO UPDATE SET n = object_counts.n + 1;
+                     INSERT INTO object_counts (owner, n) VALUES ('carol', 1)
+                       ON CONFLICT (owner) DO UPDATE SET n = object_counts.n + 1;",
+                ))
+                .await
+                .map_err(|e| format!("an older node's counts upsert: {e}"));
+            let after = sqlx::query("SELECT owner, bytes FROM object_counts ORDER BY owner")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(|e| format!("reading after the old-node upsert: {e}"))?;
+            let after: Vec<(String, i64)> = after.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let negative = conn
+                .execute(sqlx::raw_sql("INSERT INTO object_counts (owner, n, bytes) VALUES ('neg', 0, -1)"))
+                .await;
+            Ok::<_, String>((got, old_node, after, negative.is_err()))
+        }
+        .await;
+        let _ = conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))).await;
+        let (got, old_node, after, negative_refused) = outcome.expect("migration run");
+        let seeded = |v: &[(String, i64)], o: &str| v.iter().find(|(k, _)| k == o).map(|(_, b)| *b);
+        assert_eq!(seeded(&got, "alice"), Some(150), "alice: 100 + \"50\"; \"1e3\" and the JSON row charge nothing: {got:?}");
+        assert_eq!(seeded(&got, "bob"), Some(7), "bob: {got:?}");
+        assert_eq!(got.len(), 2, "an ownerless row seeds no owner: {got:?}");
+        old_node.expect("an older node's INSERT (owner, n) ON CONFLICT must keep working after 0015");
+        assert_eq!(seeded(&after, "alice"), Some(150), "the older node's upsert does not disturb bytes: {after:?}");
+        assert_eq!(seeded(&after, "carol"), Some(0), "a new owner from an older node starts at 0 bytes: {after:?}");
+        assert!(negative_refused, "object_counts refuses a negative bytes");
+    }
 }

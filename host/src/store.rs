@@ -7843,3 +7843,599 @@ mod objcount_tests {
         assert_eq!(s.owner_object_count("alice").unwrap(), 3);
     }
 }
+
+/// Shared scenarios for the per-owner storage quota (restactd#183, ADR-0152), run against every store
+/// (Mem and Fs here, PostgreSQL from `pg::store`'s tests). Rows are written the way the host writes a
+/// binary object: stage the blob (`put_data_blob`), then the row naming it. Paths, owners and blobs are
+/// namespaced by `tag`, and each scenario deletes what it wrote. The ids (S1..S14) name the cells of
+/// the design's test matrix (design 7).
+#[cfg(test)]
+pub(crate) mod ownerbytes_scenarios {
+    use super::*;
+    use crate::blob_gc_tests::sc as gc;
+    use std::sync::Arc;
+
+    /// Opens a store with the given (object cap, storage cap).
+    pub(crate) type Open<'a> = &'a dyn Fn(Option<u64>, Option<u64>) -> Arc<dyn Store>;
+    /// Two handles on ONE underlying store (the parent and a worker, or two nodes).
+    pub(crate) type Pair<'a> = &'a dyn Fn(Option<u64>, Option<u64>) -> (Arc<dyn Store>, Arc<dyn Store>);
+
+    pub(crate) fn p(tag: &str, name: &str) -> String {
+        format!("{tag}/{name}")
+    }
+
+    /// A binary row naming blob `blob` with an explicit `$blob-size` (a JSON value, so a test can
+    /// store a string size) and an optional `$owner`.
+    pub(crate) fn brow(tag: &str, blob: &str, owner: Option<&str>, size: serde_json::Value) -> Attrs {
+        let mut a = gc::row(&gc::blob(tag, blob));
+        a.insert("$blob-size".to_string(), size);
+        if let Some(o) = owner {
+            a.insert("$owner".to_string(), o.into());
+        }
+        a
+    }
+
+    /// Stage the blob `name` (pinned), as the data plane does before it commits a row.
+    pub(crate) fn stage(s: &dyn Store, tag: &str, name: &str) {
+        let b = gc::blob(tag, name);
+        s.put_data_blob(&b.sha, &b.bytes, &gc::pin(tag, "t")).unwrap();
+    }
+
+    /// Stage `blob`, then write `path` as an owned binary row of `size` bytes.
+    pub(crate) fn put(s: &dyn Store, tag: &str, path: &str, blob: &str, owner: &str, size: u64) -> io::Result<()> {
+        stage(s, tag, blob);
+        s.put_attrs(path, &brow(tag, blob, Some(owner), size.into()))
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_bytes(s: &dyn Store, owner: &str, want: u64, what: &str) {
+        assert_eq!(s.owner_stored_bytes(owner).unwrap(), want, "{what}: stored bytes of {owner}");
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_storage_refusal(r: io::Result<()>, owner: &str, what: &str) {
+        let e = r.expect_err(what);
+        let refusal = object_quota_refusal(&e).unwrap_or_else(|| panic!("{what}: expected the typed refusal, got {e:?}"));
+        assert_eq!(refusal.dimension, "storage", "{what}: the dimension");
+        assert_eq!(refusal.owner, owner, "{what}: the owner named");
+    }
+
+    /// S1: the charge rule as data. `(attrs, expected charge)`; the PostgreSQL expression must agree
+    /// on every row, so the vectors avoid JSON floats (a literal is stored differently by `jsonb`).
+    pub(crate) fn charge_vectors() -> Vec<(serde_json::Value, u64)> {
+        use serde_json::json;
+        let ok = |size: serde_json::Value| json!({"$owner": "o", "$blob": "h", "$blob-size": size});
+        vec![
+            (ok(json!(100)), 100),
+            (ok(json!("100")), 100),
+            (ok(json!(0)), 0),
+            (ok(json!("010")), 10),
+            (ok(json!(" 10")), 0),
+            (ok(json!("10 ")), 0),
+            (ok(json!("-1")), 0),
+            (ok(json!(-1)), 0),
+            (ok(json!("1e3")), 0),
+            (ok(json!("")), 0),
+            (ok(json!(true)), 0),
+            (ok(json!(null)), 0),
+            (ok(json!("999999999999999999")), 999_999_999_999_999_999),
+            (ok(json!(999_999_999_999_999_999u64)), 999_999_999_999_999_999),
+            (ok(json!("1234567890123456789")), 0),
+            (ok(json!(1_234_567_890_123_456_789u64)), 0),
+            (json!({"$owner": "o", "$blob-size": 100}), 0),
+            (json!({"$owner": "o", "$blob": 5, "$blob-size": 100}), 0),
+            (json!({"$owner": "o", "$blob": "h"}), 0),
+            (json!({"$blob": "h", "$blob-size": 100}), 0),
+            (json!({"$owner": 7, "$blob": "h", "$blob-size": 100}), 0),
+            (json!({"$owner": null, "$blob": "h", "$blob-size": 100}), 0),
+            (json!({"k": "v"}), 0),
+        ]
+    }
+
+    /// S2: a binary row charges `$blob-size` to its owner; a JSON row, an ownerless blob row, and a
+    /// row whose size is not a plain decimal charge nothing, and none of them is ever refused.
+    pub(crate) fn s2_what_is_charged(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        let alice = format!("{tag}-alice");
+        let paths: Vec<String> = (1..=5).map(|i| p(tag, &format!("p{i}"))).collect();
+        put(&*s, tag, &paths[0], "b1", &alice, 100).unwrap();
+        assert_bytes(&*s, &alice, 100, "a binary create charges its size (exactly the cap is admitted)");
+        s.put_attrs(&paths[1], &Attrs::from([("$owner".to_string(), alice.clone().into()), ("k".to_string(), "v".into())]))
+            .unwrap();
+        assert_bytes(&*s, &alice, 100, "a JSON row charges no bytes");
+        stage(&*s, tag, "b3");
+        s.put_attrs(&paths[2], &brow(tag, "b3", None, 500.into())).expect("an ownerless blob row is never refused");
+        assert_bytes(&*s, &alice, 100, "an ownerless blob row charges nobody");
+        stage(&*s, tag, "b4");
+        s.put_attrs(&paths[3], &brow(tag, "b4", Some(&alice), "abc".into())).expect("a non-numeric size is not refused");
+        assert_bytes(&*s, &alice, 100, "a size that is not a decimal charges nothing");
+        let mut no_blob = brow(tag, "b4", Some(&alice), 90.into());
+        no_blob.remove("$blob");
+        s.put_attrs(&paths[4], &no_blob).expect("a row naming no blob is not refused");
+        assert_bytes(&*s, &alice, 100, "a size without a blob charges nothing");
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 4, "the object count is independent of the bytes");
+        gc::finish(&*s, tag, &paths);
+        assert_bytes(&*s, &alice, 0, "everything credited back");
+    }
+
+    /// S3: an overwrite moves the delta, the same size moves nothing, a write that keeps the blob
+    /// fields keeps the charge, and one that drops them credits it. The tallies are kept with no cap.
+    pub(crate) fn s3_overwrite_moves_the_delta(open: Open, tag: &str) {
+        let s = open(None, None);
+        let alice = format!("{tag}-alice");
+        let path = p(tag, "p");
+        put(&*s, tag, &path, "b1", &alice, 100).unwrap();
+        assert_bytes(&*s, &alice, 100, "create (no cap set: the tally is kept anyway)");
+        put(&*s, tag, &path, "b2", &alice, 130).unwrap();
+        assert_bytes(&*s, &alice, 130, "a larger overwrite adds the difference, not the new size");
+        put(&*s, tag, &path, "b3", &alice, 130).unwrap();
+        assert_bytes(&*s, &alice, 130, "a same-size overwrite moves nothing");
+        put(&*s, tag, &path, "b4", &alice, 20).unwrap();
+        assert_bytes(&*s, &alice, 20, "a smaller overwrite credits the difference");
+        let mut json_write = brow(tag, "b4", Some(&alice), 20.into());
+        json_write.insert("k".to_string(), "v".into());
+        s.put_attrs(&path, &json_write).unwrap();
+        assert_bytes(&*s, &alice, 20, "a JSON write that keeps the blob fields keeps the charge");
+        s.put_attrs(&path, &Attrs::from([("$owner".to_string(), alice.clone().into())])).unwrap();
+        assert_bytes(&*s, &alice, 0, "a row that no longer names a blob credits its bytes");
+        gc::finish(&*s, tag, &[path]);
+    }
+
+    /// S4: a delete credits the row's owner and nobody else; an absent path is a no-op.
+    pub(crate) fn s4_delete_credits(open: Open, tag: &str) {
+        let s = open(None, None);
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (a1, b1) = (p(tag, "a1"), p(tag, "b1"));
+        put(&*s, tag, &a1, "b1", &alice, 70).unwrap();
+        put(&*s, tag, &b1, "b2", &bob, 30).unwrap();
+        s.delete_attrs(&b1).unwrap();
+        assert_bytes(&*s, &bob, 0, "a delete credits the row's owner");
+        assert_bytes(&*s, &alice, 70, "and nobody else");
+        s.delete_attrs(&b1).unwrap();
+        s.delete_attrs(&p(tag, "never-written")).unwrap();
+        assert_bytes(&*s, &bob, 0, "an absent path is a no-op");
+        assert_bytes(&*s, &alice, 70, "an absent path is a no-op");
+        gc::finish(&*s, tag, &[a1, b1]);
+        assert_bytes(&*s, &alice, 0, "credited back");
+    }
+
+    /// S5: a blob named by several rows counts once per row, against each row's owner.
+    pub(crate) fn s5_dedup_does_not_hide_bytes(open: Open, tag: &str) {
+        let s = open(None, None);
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (a1, a2, b1) = (p(tag, "a1"), p(tag, "a2"), p(tag, "b1"));
+        put(&*s, tag, &a1, "shared", &alice, 40).unwrap();
+        put(&*s, tag, &b1, "shared", &bob, 40).unwrap();
+        assert_bytes(&*s, &alice, 40, "two owners naming one blob");
+        assert_bytes(&*s, &bob, 40, "each pay for it");
+        put(&*s, tag, &a2, "shared", &alice, 40).unwrap();
+        assert_bytes(&*s, &alice, 80, "one owner naming one blob at two paths pays twice");
+        s.delete_attrs(&a1).unwrap();
+        assert_bytes(&*s, &alice, 40, "a delete credits one row's worth");
+        assert_bytes(&*s, &bob, 40, "and not the other owner's");
+        gc::finish(&*s, tag, &[a1, a2, b1]);
+    }
+
+    /// S6: past the cap the write is refused with the typed `storage` refusal and nothing moves (the
+    /// row, the blob's reference, both tallies); exactly at the cap is admitted; an owner over its cap
+    /// may always shrink, rewrite at the same size, and delete, but not grow.
+    pub(crate) fn s6_cap(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        assert_eq!(s.storage_cap(), Some(100), "the store reports the cap it enforces");
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (p1, p2, p3) = (p(tag, "p1"), p(tag, "p2"), p(tag, "p3"));
+        put(&*s, tag, &p1, "b1", &alice, 60).unwrap();
+        assert_storage_refusal(put(&*s, tag, &p2, "b2", &alice, 60), &alice, "60 + 60 > 100");
+        assert!(s.get_attrs(&p2).unwrap().is_empty(), "a refused write leaves no row");
+        assert_bytes(&*s, &alice, 60, "or a charge");
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 1, "or a count");
+        gc::release(&*s, tag, None);
+        gc::assert_gone(&*s, &gc::blob(tag, "b2"), "a refused row holds no reference on its blob");
+        gc::assert_kept(&*s, &gc::blob(tag, "b1"), "the admitted row's blob");
+        put(&*s, tag, &p2, "b3", &alice, 40).expect("exactly at the cap is admitted");
+        assert_bytes(&*s, &alice, 100, "at the cap");
+        assert_storage_refusal(put(&*s, tag, &p1, "b5", &alice, 61), &alice, "a one-byte rise past the cap");
+        assert_eq!(s.get_attrs(&p1).unwrap().get("$blob-size"), Some(&60.into()), "the refused overwrite changed nothing");
+        assert_bytes(&*s, &alice, 100, "still at the cap");
+        put(&*s, tag, &p1, "b6", &alice, 60).expect("a same-size overwrite at the cap is admitted");
+        // Bring alice over her cap by reown, then she may shrink and delete but not grow.
+        put(&*s, tag, &p3, "b4", &bob, 80).unwrap();
+        s.put_attrs_owner_move(&p3, &brow(tag, "b4", Some(&alice), 80.into())).unwrap();
+        assert_bytes(&*s, &alice, 180, "over the cap by reown");
+        put(&*s, tag, &p3, "b7", &alice, 50).expect("a shrinking write by an owner over its cap is admitted");
+        assert_bytes(&*s, &alice, 150, "still over the cap");
+        put(&*s, tag, &p3, "b8", &alice, 50).expect("a same-size write by an owner over its cap is admitted");
+        assert_storage_refusal(put(&*s, tag, &p3, "b9", &alice, 51), &alice, "growing while over the cap");
+        assert_bytes(&*s, &alice, 150, "the refused growth changed nothing");
+        s.delete_attrs(&p3).unwrap();
+        assert_bytes(&*s, &alice, 100, "a delete is never refused");
+        gc::finish(&*s, tag, &[p1, p2, p3]);
+        assert_bytes(&*s, &alice, 0, "credited back");
+    }
+
+    /// S7: a batch nets each owner's change (a path may repeat, signs mix), is refused whole, and
+    /// names owners in ascending order with `objects` before `storage` for one owner.
+    pub(crate) fn s7_batch(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (a1, a2, b1) = (p(tag, "a1"), p(tag, "a2"), p(tag, "b1"));
+        for b in ["x1", "x2", "x3", "x4"] {
+            stage(&*s, tag, b);
+        }
+        let two = [
+            (a1.clone(), brow(tag, "x1", Some(&alice), 60.into())),
+            (a2.clone(), brow(tag, "x2", Some(&alice), 60.into())),
+        ];
+        assert_storage_refusal(s.put_attrs_batch(&two), &alice, "the batch sums per owner: 120 > 100");
+        assert!(s.get_attrs(&a1).unwrap().is_empty() && s.get_attrs(&a2).unwrap().is_empty(), "nothing was written");
+        assert_bytes(&*s, &alice, 0, "and nothing charged");
+        // A repeated path counts its last write only.
+        s.put_attrs_batch(&[
+            (a1.clone(), brow(tag, "x1", Some(&alice), 60.into())),
+            (a1.clone(), brow(tag, "x3", Some(&alice), 90.into())),
+        ])
+        .expect("the repeated path nets to 90");
+        assert_bytes(&*s, &alice, 90, "the last write of a path decides its charge");
+        // Mixed signs: shrink one path, grow another; only the net counts.
+        s.put_attrs_batch(&[
+            (a1.clone(), brow(tag, "x1", Some(&alice), 20.into())),
+            (a2.clone(), brow(tag, "x2", Some(&alice), 78.into())),
+        ])
+        .expect("-70 + 78 nets to +8: 98 <= 100");
+        assert_bytes(&*s, &alice, 98, "mixed signs net");
+        assert_storage_refusal(
+            s.put_attrs_batch(&[
+                (a1.clone(), brow(tag, "x1", Some(&alice), 10.into())),
+                (b1.clone(), brow(tag, "x4", Some(&bob), 50.into())),
+                (a2.clone(), brow(tag, "x2", Some(&alice), 91.into())),
+            ]),
+            &alice,
+            "alice nets +3 past the cap",
+        );
+        assert!(s.get_attrs(&b1).unwrap().is_empty(), "bob's row, which alone fits, was not written either");
+        assert_bytes(&*s, &bob, 0, "the whole batch is refused");
+        assert_bytes(&*s, &alice, 98, "and alice is unchanged");
+        gc::finish(&*s, tag, &[a1.clone(), a2.clone(), b1.clone()]);
+
+        // One owner over both caps is told `objects`; of two owners the lower name is told first.
+        let s = open(Some(1), Some(10));
+        let (oa, ob) = (format!("{tag}-a"), format!("{tag}-b"));
+        let (q1, q2, q3) = (p(tag, "q1"), p(tag, "q2"), p(tag, "q3"));
+        put(&*s, tag, &q1, "y1", &ob, 1).unwrap();
+        stage(&*s, tag, "y2");
+        stage(&*s, tag, "y3");
+        let e = s
+            .put_attrs_batch(&[(q2.clone(), brow(tag, "y2", Some(&ob), 20.into()))])
+            .expect_err("both caps are exceeded");
+        let r = object_quota_refusal(&e).expect("typed");
+        assert_eq!((r.owner.as_str(), r.dimension), (ob.as_str(), "objects"), "objects is judged before storage");
+        let e = s
+            .put_attrs_batch(&[
+                (q3.clone(), brow(tag, "y3", Some(&oa), 20.into())),
+                (q2.clone(), brow(tag, "y2", Some(&ob), 1.into())),
+            ])
+            .expect_err("a is over the byte cap, b over the object cap");
+        let r = object_quota_refusal(&e).expect("typed");
+        assert_eq!((r.owner.as_str(), r.dimension), (oa.as_str(), "storage"), "owners are judged in ascending order");
+        gc::finish(&*s, tag, &[q1, q2, q3]);
+    }
+
+    /// S8: reown moves the bytes with the row and is never refused.
+    pub(crate) fn s8_owner_move(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (a1, b1) = (p(tag, "a1"), p(tag, "b1"));
+        put(&*s, tag, &a1, "b1", &alice, 100).unwrap();
+        put(&*s, tag, &b1, "b2", &bob, 50).unwrap();
+        s.put_attrs_owner_move(&b1, &brow(tag, "b2", Some(&alice), 50.into())).expect("reown ignores the cap");
+        assert_bytes(&*s, &alice, 150, "the bytes follow the row to its new owner");
+        assert_bytes(&*s, &bob, 0, "and leave the old one");
+        gc::finish(&*s, tag, &[a1, b1]);
+    }
+
+    /// S9: two writers on separate handles, two paths, one owner, room for one: exactly one is
+    /// admitted and the tally is exact, round after round.
+    pub(crate) fn s9_race(pair: Pair, rounds: usize, tag: &str) {
+        let (h1, h2) = pair(None, Some(100));
+        for i in 0..rounds {
+            let owner = format!("{tag}-r{i}");
+            let (pre, x, y) = (p(tag, &format!("r{i}/pre")), p(tag, &format!("r{i}/x")), p(tag, &format!("r{i}/y")));
+            put(&*h1, tag, &pre, &format!("r{i}pre"), &owner, 50).unwrap();
+            stage(&*h1, tag, &format!("r{i}x"));
+            stage(&*h2, tag, &format!("r{i}y"));
+            let barrier = std::sync::Barrier::new(2);
+            let (rx, ry) = std::thread::scope(|sc| {
+                let tx = sc.spawn(|| {
+                    barrier.wait();
+                    h1.put_attrs(&x, &brow(tag, &format!("r{i}x"), Some(&owner), 40.into()))
+                });
+                let ty = sc.spawn(|| {
+                    barrier.wait();
+                    h2.put_attrs(&y, &brow(tag, &format!("r{i}y"), Some(&owner), 40.into()))
+                });
+                (tx.join().unwrap(), ty.join().unwrap())
+            });
+            let oks = [&rx, &ry].iter().filter(|r| r.is_ok()).count();
+            assert_eq!(oks, 1, "round {i}: exactly one of two 40-byte writes fits ({rx:?} / {ry:?})");
+            for r in [rx, ry] {
+                if let Err(e) = r {
+                    assert_eq!(object_quota_refusal(&e).map(|r| r.dimension), Some("storage"), "round {i}: {e:?}");
+                }
+            }
+            assert_bytes(&*h2, &owner, 90, &format!("round {i}"));
+            gc::finish(&*h1, tag, &[pre, x, y]);
+            assert_bytes(&*h1, &owner, 0, &format!("round {i}: credited back"));
+        }
+    }
+
+    /// S10 (all stores): a `$blob-size` stored as a decimal STRING is charged, and rewriting it moves
+    /// the bytes. The Fs `RowKey` once read the size with `as_u64`, charged a string 0, and so let a
+    /// string-sized overwrite take the shared-lock fast path without moving a byte.
+    pub(crate) fn s10_string_sizes(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        let alice = format!("{tag}-alice");
+        let path = p(tag, "p");
+        stage(&*s, tag, "b1");
+        s.put_attrs(&path, &brow(tag, "b1", Some(&alice), "5".into())).unwrap();
+        assert_bytes(&*s, &alice, 5, "a string size is charged");
+        stage(&*s, tag, "b2");
+        s.put_attrs(&path, &brow(tag, "b2", Some(&alice), "9".into())).unwrap();
+        assert_bytes(&*s, &alice, 9, "a string-sized overwrite moves the bytes");
+        stage(&*s, tag, "b3");
+        s.put_attrs(&path, &brow(tag, "b3", Some(&alice), 4.into())).unwrap();
+        assert_bytes(&*s, &alice, 4, "string to number, same row");
+        stage(&*s, tag, "b4");
+        s.put_attrs(&path, &brow(tag, "b4", Some(&alice), "010".into())).unwrap();
+        assert_bytes(&*s, &alice, 10, "the rule is the text: a leading zero is a decimal");
+        stage(&*s, tag, "b5");
+        assert_storage_refusal(
+            s.put_attrs(&path, &brow(tag, "b5", Some(&alice), "101".into())),
+            &alice,
+            "a string size counts against the cap",
+        );
+        gc::finish(&*s, tag, &[path]);
+    }
+
+    /// S13: concurrent writers over shared paths and two owners, with size-changing overwrites
+    /// (the same-owner binary overwrite included), batches in opposite orders, owner changes by
+    /// overwrite and deletes. No writer fails (no deadlock victim), and each owner's tally ends
+    /// equal to the charge of the rows left.
+    pub(crate) fn s13_stress(handles: Vec<Arc<dyn Store>>, threads: usize, iters: usize, tag: &str) {
+        let owners = [format!("{tag}-alice"), format!("{tag}-bob")];
+        let paths: Arc<Vec<String>> = Arc::new((0..4).map(|i| p(tag, &format!("o{i}"))).collect());
+        stage(&*handles[0], tag, "shared");
+        let failures = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        std::thread::scope(|sc| {
+            for t in 0..threads {
+                let (s, paths, failures, owners) =
+                    (handles[t % handles.len()].clone(), paths.clone(), failures.clone(), &owners);
+                sc.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ ((t as u64 + 1) * 0x1_0000_0001);
+                    let mut next = move || {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    };
+                    for _ in 0..iters {
+                        let row = |n: &mut dyn FnMut() -> u64| {
+                            brow(tag, "shared", Some(&owners[(n() % 2) as usize]), (1 + n() % 64).into())
+                        };
+                        let r = match next() % 10 {
+                            0..=5 => {
+                                let path = &paths[(next() % 4) as usize];
+                                s.put_attrs(path, &row(&mut next))
+                            }
+                            6..=7 => {
+                                let i = (next() % 4) as usize;
+                                let (a, b) = (&paths[i], &paths[(i + 1) % 4]);
+                                let (ra, rb) = (row(&mut next), row(&mut next));
+                                if next() % 2 == 0 {
+                                    s.put_attrs_batch(&[(a.clone(), ra), (b.clone(), rb)])
+                                } else {
+                                    s.put_attrs_batch(&[(b.clone(), rb), (a.clone(), ra)])
+                                }
+                            }
+                            _ => s.delete_attrs(&paths[(next() % 4) as usize]),
+                        };
+                        if let Err(e) = r {
+                            let mut f = failures.lock().unwrap();
+                            if f.len() < 10 {
+                                f.push(format!("{e}"));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.lock().unwrap().clone();
+        assert!(failures.is_empty(), "stress failures (a deadlock victim is one): {failures:#?}");
+        let s = &handles[0];
+        for o in &owners {
+            let rows: Vec<Attrs> = paths.iter().map(|path| s.get_attrs(path).unwrap()).collect();
+            let want: u64 =
+                rows.iter().filter(|a| a.get("$owner").is_some_and(|v| v == o.as_str())).map(row_charge).sum();
+            assert_bytes(&**s, o, want, "the tally equals a recount of the rows");
+        }
+        gc::finish(&**s, tag, &paths);
+        for o in &owners {
+            assert_bytes(&**s, o, 0, "everything credited back");
+        }
+    }
+
+    /// S14: a reset clears the bytes and gives the cap's room back.
+    pub(crate) fn s14_wipe(open: Open, tag: &str) {
+        let s = open(None, Some(100));
+        let alice = format!("{tag}-alice");
+        let (a1, a2) = (p(tag, "a1"), p(tag, "a2"));
+        put(&*s, tag, &a1, "b1", &alice, 100).unwrap();
+        assert_bytes(&*s, &alice, 100, "before the reset");
+        s.wipe_all().unwrap();
+        assert_bytes(&*s, &alice, 0, "a reset clears the bytes");
+        put(&*s, tag, &a2, "b2", &alice, 100).expect("and the cap's room is whole again");
+        gc::finish(&*s, tag, &[a1, a2]);
+    }
+}
+
+#[cfg(test)]
+mod ownerbytes_tests {
+    use super::ownerbytes_scenarios as sc;
+    use super::*;
+    use std::sync::Arc;
+
+    fn mem_open(objects: Option<u64>, storage: Option<u64>) -> Arc<dyn Store> {
+        Arc::new(MemStore::with_caps(objects, storage))
+    }
+
+    fn mem_pair(objects: Option<u64>, storage: Option<u64>) -> (Arc<dyn Store>, Arc<dyn Store>) {
+        let s = mem_open(objects, storage);
+        (s.clone(), s)
+    }
+
+    fn fs_open(dir: &Path) -> impl Fn(Option<u64>, Option<u64>) -> Arc<dyn Store> + '_ {
+        move |o, b| Arc::new(FsStore::open_with_caps(dir, o, b).unwrap())
+    }
+
+    fn fs_pair(dir: &Path) -> impl Fn(Option<u64>, Option<u64>) -> (Arc<dyn Store>, Arc<dyn Store>) + '_ {
+        move |o, b| {
+            (Arc::new(FsStore::open_with_caps(dir, o, b).unwrap()), Arc::new(FsStore::open_with_caps(dir, o, b).unwrap()))
+        }
+    }
+
+    macro_rules! on_both {
+        ($mem:ident, $fs:ident, $scenario:ident, $tag:literal) => {
+            #[test]
+            fn $mem() {
+                sc::$scenario(&mem_open, $tag);
+            }
+            #[test]
+            fn $fs() {
+                let tmp = tempfile::tempdir().unwrap();
+                sc::$scenario(&fs_open(tmp.path()), $tag);
+            }
+        };
+    }
+
+    #[test]
+    fn ownerbytes_s1_row_charge_vectors() {
+        for (attrs, want) in sc::charge_vectors() {
+            let a: Attrs = serde_json::from_value(attrs.clone()).unwrap();
+            assert_eq!(row_charge(&a), want, "row_charge of {attrs}");
+        }
+    }
+
+    on_both!(ownerbytes_s2_what_is_charged_mem, ownerbytes_s2_what_is_charged_fs, s2_what_is_charged, "ob2");
+    on_both!(ownerbytes_s3_overwrite_mem, ownerbytes_s3_overwrite_fs, s3_overwrite_moves_the_delta, "ob3");
+    on_both!(ownerbytes_s4_delete_mem, ownerbytes_s4_delete_fs, s4_delete_credits, "ob4");
+    on_both!(ownerbytes_s5_dedup_mem, ownerbytes_s5_dedup_fs, s5_dedup_does_not_hide_bytes, "ob5");
+    on_both!(ownerbytes_s6_cap_mem, ownerbytes_s6_cap_fs, s6_cap, "ob6");
+    on_both!(ownerbytes_s7_batch_mem, ownerbytes_s7_batch_fs, s7_batch, "ob7");
+    on_both!(ownerbytes_s8_owner_move_mem, ownerbytes_s8_owner_move_fs, s8_owner_move, "ob8");
+    on_both!(ownerbytes_s10_string_sizes_mem, ownerbytes_s10_string_sizes_fs, s10_string_sizes, "ob10");
+    on_both!(ownerbytes_s14_wipe_mem, ownerbytes_s14_wipe_fs, s14_wipe, "ob14");
+
+    #[test]
+    fn ownerbytes_s9_race_mem() {
+        sc::s9_race(&mem_pair, 50, "ob9");
+    }
+    #[test]
+    fn ownerbytes_s9_race_fs_two_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        sc::s9_race(&fs_pair(tmp.path()), 50, "ob9");
+    }
+
+    #[test]
+    fn ownerbytes_s13_stress_mem() {
+        let (a, b) = mem_pair(None, None);
+        sc::s13_stress(vec![a, b], 4, 200, "ob13");
+    }
+    #[test]
+    fn ownerbytes_s13_stress_fs_two_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = fs_pair(tmp.path())(None, None);
+        sc::s13_stress(vec![a, b], 4, 200, "ob13");
+    }
+
+    // ---- S10 (Fs): the counts file ----
+
+    fn fs_with_rows(dir: &Path) -> FsStore {
+        let s = FsStore::open_with_caps(dir, None, Some(1000)).unwrap();
+        sc::put(&s, "ob10f", "ob10f/a1", "b1", "alice", 60).unwrap();
+        sc::put(&s, "ob10f", "ob10f/b1", "b2", "bob", 7).unwrap();
+        s.put_attrs("ob10f/plain", &Attrs::from([("$owner".to_string(), "alice".into())])).unwrap();
+        assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60, "the rows were charged as written");
+        s
+    }
+
+    fn assert_rebuilt(s: &FsStore) {
+        assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60);
+        assert_eq!(s.owner_stored_bytes("bob").unwrap(), 7);
+        assert_eq!(s.owner_stored_bytes("ghost").unwrap(), 0, "an owner with no rows ends at zero");
+        assert_eq!(s.owner_object_count("alice").unwrap(), 2, "the object count is rebuilt with it");
+        assert_eq!(s.owner_object_count("bob").unwrap(), 1);
+    }
+
+    #[test]
+    fn ownerbytes_s10_a_missing_counts_file_is_rebuilt_with_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(fs_with_rows(tmp.path()));
+        std::fs::remove_file(tmp.path().join(OBJECT_COUNTS_FILE)).expect("the counts file exists after writes");
+        assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
+    }
+
+    /// The pre-#183 file is `{owner: n}`. Reading it must rebuild, not charge zero bytes.
+    #[test]
+    fn ownerbytes_s10_an_old_format_counts_file_is_rebuilt_with_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(fs_with_rows(tmp.path()));
+        std::fs::write(tmp.path().join(OBJECT_COUNTS_FILE), br#"{"alice":2,"bob":1}"#).unwrap();
+        assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
+    }
+
+    #[test]
+    fn ownerbytes_s10_a_tampered_counts_file_is_repaired_by_a_recount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = fs_with_rows(tmp.path());
+        std::fs::write(
+            tmp.path().join(OBJECT_COUNTS_FILE),
+            br#"{"alice":{"n":99,"bytes":9999},"ghost":{"n":3,"bytes":500}}"#,
+        )
+        .unwrap();
+        s.recount_owner_objects().unwrap();
+        assert_rebuilt(&s);
+        assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
+    }
+
+    /// A state-file write that fails after the tallies rose restores them: nothing was stored.
+    #[test]
+    fn ownerbytes_s10_a_failed_state_write_restores_the_tallies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = fs_with_rows(tmp.path());
+        s.set_fail_state_write(true);
+        let e = sc::put(&s, "ob10f", "ob10f/a2", "b3", "alice", 40).expect_err("the injected failure surfaces");
+        assert!(object_quota_refusal(&e).is_none(), "an I/O failure is not a quota refusal: {e:?}");
+        s.set_fail_state_write(false);
+        assert!(s.get_attrs("ob10f/a2").unwrap().is_empty(), "nothing was stored");
+        assert_eq!(s.owner_stored_bytes("alice").unwrap(), 60, "the bytes are restored");
+        assert_eq!(s.owner_object_count("alice").unwrap(), 2, "and the count");
+        assert_eq!(
+            FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap().owner_stored_bytes("alice").unwrap(),
+            60,
+            "and the file on disk agrees"
+        );
+        sc::put(&s, "ob10f", "ob10f/a2", "b3", "alice", 40).unwrap();
+        assert_eq!(s.owner_stored_bytes("alice").unwrap(), 100, "the retry charges once");
+    }
+
+    /// S14: a restart under a lowered cap keeps the holdings, which can still be deleted.
+    #[test]
+    fn ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(fs_with_rows(tmp.path()));
+        let lowered = FsStore::open_with_caps(tmp.path(), None, Some(10)).unwrap();
+        assert_eq!(lowered.storage_cap(), Some(10));
+        assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 60, "holdings survive a lowered cap");
+        lowered.delete_attrs("ob10f/a1").unwrap();
+        assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
+    }
+}
