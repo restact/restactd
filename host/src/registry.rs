@@ -220,7 +220,8 @@ pub struct Registry {
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
     tombs: std::sync::Mutex<Vec<Tombstone>>,
     /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
-    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    /// the RECORDS it applies only while holding it, so a read is never older than an earlier reconcile's
+    /// write. (`refresh_definitions` lists routes outside it, as candidates only, and re-reads each record under it.)
     reconcile: std::sync::Mutex<()>,
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.

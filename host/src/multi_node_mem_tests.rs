@@ -600,6 +600,24 @@ fn mn_scan_does_not_hold_the_reconcile_mutex() {
     assert!(free, "the reconcile mutex was held across the store scan");
 }
 
+/// The local candidates are sampled AFTER the mutex: a definition a reconcile inserts during the scan and
+/// the peer then deletes is absent from the scan, and must still be re-read and dropped.
+#[test]
+fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
+    let (fs, a, b) = fault_pair();
+    generic_for_bob(&a, &b, "mnt");
+    let park = fs.park_next_deployment_routes();
+    let rx = send_bg(&b.st, "PUT", "/v1/mnt/x/b/y:go/code".into(), "application/wasm", verb_component(""));
+    assert!(park.wait_reached(Duration::from_secs(10)), "the deployment_routes scan never ran");
+    let k = "mnt/{id}/b/{id}:go";
+    deploy(&a, k);
+    b.exec.reload_route(k); // a reconcile inserts the peer's definition after the scan started
+    a.st.store.delete_deployment(k).expect("peer delete");
+    park.release();
+    let _ = rx.recv_timeout(Duration::from_secs(30));
+    assert!(!b.exec.registry().matching_routes("mnt/x/b/y", "go").iter().any(|r| r == k), "the stale local entry survived");
+}
+
 fn send_with(st: &Arc<AppState>, bearer: Option<&str>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {
