@@ -27,6 +27,21 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
     resp
 }
 
+/// The 405 for a fixed route: `Allow` reads the same slice the route's OPTIONS does, so they agree.
+pub(crate) fn not_allowed(methods: &[&str]) -> Response {
+    let list = methods.join(", ");
+    let mut r = problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method-not-allowed",
+        format!("this path supports {list}"),
+        "",
+    );
+    if let Ok(hv) = HeaderValue::from_str(&list) {
+        r.headers_mut().insert(ALLOW, hv);
+    }
+    r
+}
+
 /// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
 /// `not-found` instead (the bare-path accessor arm, ADR-0138 A3) reads a typed marker, never the
 /// rendered body.
