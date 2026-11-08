@@ -233,8 +233,15 @@ impl Coordinator for PgCoordinator {
         let ids: Vec<String> = sub_ids.iter().map(|s| s.to_string()).collect();
         let seq = ev_seq as i64;
         let (won, err): (HashSet<String>, Option<io::Error>) = self.backend.block(async move {
+            // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+            // their row locks in the same order and cannot deadlock. A plain multi-row UPDATE locks
+            // in scan order. Under READ COMMITTED a row a peer moved meanwhile is re-checked
+            // against `seq < $2` after its lock frees, and drops out.
             let updated: Vec<String> = match sqlx::query_scalar(
-                "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = ANY($1) AND seq < $2 RETURNING sub_id",
+                "WITH locked AS (SELECT sub_id FROM subscription_cursors \
+                   WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE) \
+                 UPDATE subscription_cursors c SET seq = $2 FROM locked \
+                 WHERE c.sub_id = locked.sub_id AND c.seq < $2 RETURNING c.sub_id",
             )
             .bind(&ids)
             .bind(seq)
@@ -273,7 +280,7 @@ impl Coordinator for PgCoordinator {
                     .map_err(to_io)?;
                 let inserted: Vec<String> = sqlx::query_scalar(
                     "INSERT INTO subscription_cursors (sub_id, seq) \
-                     SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' \
+                     SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' ORDER BY r.id \
                      ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
                      WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
                 )
@@ -299,9 +306,9 @@ impl Coordinator for PgCoordinator {
             // Fail CLOSED for the undecided ids: a missed delivery beats a duplicate across nodes.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
-                "warning: subscription-fire claim failed for {} of {} subscription(s): {e}",
-                sub_ids.len() - won.len(),
-                sub_ids.len()
+                "warning: subscription-fire claim failed for a batch of {} subscription(s), {} already won: {e}",
+                sub_ids.len(),
+                won.len()
             );
         }
         sub_ids.iter().map(|id| won.contains(*id)).collect()

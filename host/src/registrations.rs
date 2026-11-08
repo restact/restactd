@@ -1308,8 +1308,19 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         }
         let reserved_any = pending.iter().any(|(_, d)| d.is_ok());
         fired += claim_and_submit(state, ev, std::mem::take(&mut pending));
-        if full.is_empty() || !reserved_any || round == MAX_CLAIM_ROUNDS {
+        if full.is_empty() || !reserved_any {
             full.iter().for_each(warn_queue_full);
+            break;
+        }
+        if round == MAX_CLAIM_ROUNDS {
+            // Room may have freed this round; the cut is the round limit, not a full queue.
+            for rec in &full {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "[subscription {}] skipped a firing: event seq={} reached the {MAX_CLAIM_ROUNDS}-round claim limit",
+                    rec.id, ev.seq
+                );
+            }
             break;
         }
         todo = full;
