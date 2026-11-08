@@ -104,6 +104,8 @@ start_host || exit 1
 nbody "discovery omits admin-reset when unconfigured" 'admin-reset' "$B/.well-known/restact"
 code "POST /admin/reset is 404 when unconfigured" 404 -X POST "$B/admin/reset"
 code "OPTIONS /admin/reset is 404 when unconfigured" 404 -X OPTIONS "$B/admin/reset"
+code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/admin/reset"
+code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 say "(2)+(3) open host, public matcher: the wipe matrix (in-process backend)"
 start_host RESTACT_ADMIN_RESET=public || exit 1

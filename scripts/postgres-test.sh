@@ -1307,8 +1307,8 @@ else
   start_two || exit 2
   CAP=6291456
   ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
-  head -c "$CAP" /dev/zero | tr '\0' '\253' > "$ncap"
-  head -c $((CAP + 1)) /dev/zero | tr '\0' '\253' > "$nover"
+  head -c "$CAP" /dev/zero | LC_ALL=C tr '\0' '\253' > "$ncap"
+  head -c $((CAP + 1)) /dev/zero | LC_ALL=C tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
   [ "$c" = 201 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 201)"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$nover" "$A/v1/media/over")
@@ -1384,7 +1384,7 @@ not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase P needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
   # own LISTEN connection was re-established can heal it.
   for sub in reconnect periodic; do
@@ -1439,7 +1439,7 @@ say "Phase Q: nodes converge on the stored registrations after a lost notificati
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase Q needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   for sub in reconnect periodic; do
     truncate_all
     if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi

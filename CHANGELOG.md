@@ -29,6 +29,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.
+- `/admin/reset` and `/admin/checkpoint` answer `404` to every method, `OPTIONS` included, when `RESTACT_ADMIN_RESET` or `RESTACT_ADMIN_CHECKPOINT` is off.
+- A runner fault while validating a script upload answers `500 internal`, not `422 invalid-source`; only a syntax error, or the parse exhausting its limits, is the source's fault.
+- A published event whose data is over the caps answers `413 payload-too-large`, not `object-too-large`.
 - A deploy refuses a `calls` list of more than 256 entries, a `calls` entry longer than `RESTACT_MAX_ROUTE_BYTES`, and a `produces` value longer than 256 bytes with `400 invalid-input`, before anything is stored.
 - A composed call tree runs within the root verb's wall-clock limit; a composed verb no longer gets a fresh one.
 - On PostgreSQL, verb management writes (deploys including create-only `If-None-Match: *`, policy and other verb property writes, reown) are serialized cluster-wide, so concurrent create-only deploys on different nodes can no longer both succeed (#204). Each such write holds one `RESTACT_PG_LOCK_POOL_SIZE` connection, and a failed re-read of the route answers `503` and writes nothing.
