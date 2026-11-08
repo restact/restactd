@@ -2153,6 +2153,50 @@ async fn management_props_bounds_scope_acl_and_default() {
     refused(&st, uri, &stored, r, "default").await;
 }
 
+/// #1206: an unknown member in a declaration, its `acl` or the wrapper object is refused, never dropped.
+#[tokio::test]
+async fn management_props_refuses_unknown_members() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:unk&kind=function", &demo).await;
+    let uri = "/v1/propz:unk/props";
+    let put = |body: &str| {
+        let st = st.clone();
+        let body = body.to_string();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Every known member together, then a GET -> PUT round trip of the exact served body.
+    let all = r#"[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]"#;
+    let (s, b) = put(all).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(&stored).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "GET->PUT round trip: {b}");
+    let (_, stored) = get(&st, uri).await;
+
+    let cases: [(&str, &str); 7] = [
+        (r#"[{"name":"x","scop":"shared"}]"#, "unknown member 'scop'"),
+        (r#"[{"name":"x","Final":true}]"#, "unknown member 'Final'"),
+        (r#"[{"name":"x","acl":{"manage":["owner"]}}]"#, "unknown acl member 'manage'"),
+        (r#"[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]"#, "unknown acl member 'Write'"),
+        (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
+        (r#"[{"name":"x","bad\u0001":1}]"#, "unknown member 'bad\\\\u{1}'"),
+        (r#"[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]"#, "unknown acl member 'delete'"),
+    ];
+    for (body, needle) in cases {
+        let (s, b) = put(body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert!(b.contains("invalid-input") && b.contains(needle), "{body}: {b}");
+        assert!(b.contains("property 'x'") || body.contains("extra"), "{b}");
+        let (_, after) = get(&st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+    // Non-object declaration / acl stay 400.
+    for body in [r#"["x"]"#, r#"[{"name":"x","acl":["public"]}]"#] {
+        assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
 #[tokio::test]
 async fn management_props_refuses_a_default_nested_past_the_bound() {
