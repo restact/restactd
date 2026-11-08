@@ -249,6 +249,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
+#[cfg(test)]
+mod storage_quota_tests;
 /// restactd#722: reclaiming data blobs that no object references any more (store level).
 #[cfg(test)]
 mod blob_gc_tests;

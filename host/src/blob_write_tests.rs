@@ -16,10 +16,10 @@
 //! test that needs a working write fails on that code. A test that already holds today is marked
 //! "already holds - pins it".
 //!
-//! Left to later dispatches: the process-isolation storage-quota plumbing (b), the JS/Python
-//! runners, conformance and the spec registry (c). The one isolation test here is black-box
-//! (`scripts/binary-test.sh`): until (b) lands, a set-bytes under process isolation with a storage
-//! cap must fail closed.
+//! Storage quota: since restactd#183 (ADR-0152) the cap is the store's residency cap (charged to
+//! the row's `$owner`), not an in-memory write meter; a worker enforces it through its own store
+//! handle, so there is no fail-closed `unavailable` any more. The JS/Python runners, conformance
+//! and the process-isolation black-box run are elsewhere.
 //!
 //! Run with `cargo test -p restactd blob_write` (needs `scripts/build-examples.sh` for obj-probe).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -235,12 +235,8 @@ struct Opts {
     connector: bool,
     /// ADR-0087 secrets mount pattern `ws/{ws}/secrets/{name}`.
     secrets_mount: bool,
-    /// `RESTACT_QUOTA_STORAGE_BYTES`, without the process-global env.
-    storage_cap: Option<u64>,
     /// Policy inheritance + the ancestor-creation guard.
     ancestry: bool,
-    /// Worker quotas (`Quotas::for_worker`) holding this storage cap: a process-isolation worker.
-    worker_storage_cap: Option<u64>,
     /// `alice` is the host operator (a root-scope verb deploys only for the operator).
     operator: bool,
 }
@@ -274,12 +270,6 @@ impl Fx {
         }
         if o.secrets_mount {
             exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
-        }
-        if let Some(c) = o.storage_cap {
-            exec.set_storage_quota(Some(c));
-        }
-        if let Some(c) = o.worker_storage_cap {
-            exec.set_worker_storage_quota(Some(c));
         }
         if o.ancestry {
             exec.set_policy_inheritance(true);
@@ -518,12 +508,14 @@ async fn sb1_exactly_the_cap_is_stored() {
     assert!(r.body == want, "the GET serves exactly the bytes the verb wrote ({} bytes)", r.body.len());
 }
 
-/// The storage quota refuses before the write (`quota`, no put_blob).
+/// The residency storage quota (ADR-0152, the store's cap) refuses before the write (`quota`, no
+/// put_blob). Was: the in-memory write meter. Now the cap is the store's, so the same refusal
+/// holds, and the bytes a refused write would have added are never charged.
 #[tokio::test]
 async fn sb1_the_storage_quota_refuses_before_put_blob() {
     let Some(wasm) = have_probe() else { return };
-    let b = backends().into_iter().next().unwrap();
-    let fx = Fx::new(&wasm, b.store.clone(), Opts { storage_cap: Some(100), ..Opts::default() }).await;
+    let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
+    let fx = Fx::new(&wasm, store, Opts::default()).await;
     let (home, other) = (fx.p("q1"), fx.p("q1-other"));
     fx.seed(&home, json!({"a":"1"}), OPEN).await;
     fx.seed(&other, json!({"a":"1"}), OPEN).await;
@@ -531,11 +523,17 @@ async fn sb1_the_storage_quota_refuses_before_put_blob() {
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {sixty}"));
     assert_eq!(out, ["ok"], "control: the first 60 bytes fit under the 100-byte cap");
     let puts = fx.store.blob_puts();
-    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(41), "c".repeat(41)));
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)));
     assert_eq!(code(&out[0]), "quota", "bound: {out:?}");
     assert_eq!(code(&out[1]), "quota", "at: {out:?}");
     assert_eq!(fx.store.blob_puts(), puts, "a quota refusal must not reach put_blob");
     assert!(fx.blob_ref(&other).is_none(), "nothing was written to the other object");
+    assert_eq!(fx.st.store.owner_stored_bytes("alice").unwrap(), 60, "residency: the 60 held bytes are the row owner's, refused writes add nothing");
+    // Residency, not a lifetime meter: rewriting the same object never trips, however often.
+    for i in 0..5u8 {
+        let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", char::from(b'a' + i).to_string().repeat(60)));
+        assert_eq!(out, ["ok"], "overwrite {i} of a 60-byte object under a 100-byte cap");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -728,23 +726,26 @@ async fn sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry() {
     }
 }
 
-/// Fail closed: a worker's quotas holding a storage cap cannot meter a binary write, so `set-bytes`
-/// and `set-bytes-at` answer `unavailable` and never reach `put_blob`.
+/// A process-isolation worker (its store opened `open_for_worker` with the cap handed over)
+/// enforces the residency cap itself: `set-bytes` and `set-bytes-at` answer `quota` past the cap and
+/// never `unavailable` (the #227 fail-closed 503 is gone), and a write under the cap is stored.
 #[tokio::test]
-async fn sb1_a_worker_under_a_storage_cap_fails_closed() {
+async fn sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503() {
     let Some(wasm) = have_probe() else { return };
-    let b = backends().into_iter().next().unwrap();
-    let fx = Fx::new(&wasm, b.store.clone(), Opts { worker_storage_cap: Some(1 << 20), ..Opts::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_for_worker(dir.path(), None, Some(100)).unwrap());
+    let fx = Fx::new(&wasm, store, Opts::default()).await;
     let (home, other) = (fx.p("w-home"), fx.p("w-other"));
     fx.seed(&home, json!({"a":"1"}), OPEN).await;
     fx.seed(&other, json!({"a":"1"}), OPEN).await;
-    let before = (fx.attrs(&home), fx.attrs(&other));
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(60)));
+    assert_eq!(out, ["ok"], "under the cap a worker's write is stored, not refused as unavailable");
     let puts = fx.store.blob_puts();
-    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain x\nsetbytesat {other} text/plain x"));
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)));
     assert_eq!(out.len(), 2, "{out:?}");
-    assert!(out.iter().all(|l| code(l) == "unavailable"), "both entries fail closed: {out:?}");
-    assert_eq!(fx.store.blob_puts(), puts, "no put_blob call");
-    assert_eq!((fx.attrs(&home), fx.attrs(&other)), before, "nothing was written");
+    assert!(out.iter().all(|l| code(l) == "quota"), "both entries are refused with quota, not unavailable: {out:?}");
+    assert_eq!(fx.store.blob_puts(), puts, "a refusal does not reach put_blob");
+    assert!(fx.blob_ref(&other).is_none(), "nothing was written to the other object");
 }
 
 /// Governed creation: an ownerless legacy object, and a free path under no governing anchor, are
@@ -1077,29 +1078,35 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
 // 6. Storage quota (the in-process half)
 // ---------------------------------------------------------------------------------------------
 
-/// The debit is exactly the length written, charged to the frame principal; a `runs_as=owner`
-/// verb charges its owner, not its caller.
+/// Residency (ADR-0152): the bytes a verb stores are charged to the row's `$owner`, never to the
+/// caller as such. A verb run by bob on alice's object charges alice; a `runs_as=owner` verb
+/// creating a new object charges the verb owner (alice) and not its caller (bob). Was: the write
+/// meter's debit of the frame principal.
 #[tokio::test]
-async fn sb6_the_debit_equals_the_length_and_a_runs_as_owner_verb_charges_its_owner() {
+async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner() {
     let Some(wasm) = have_probe() else { return };
-    let b = backends().into_iter().next().unwrap();
-    let fx = Fx::new(&wasm, b.store.clone(), Opts { storage_cap: Some(100), ..Opts::default() }).await;
-    let (home, owned) = (fx.p("d-home"), fx.p("d-owned"));
+    let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
+    let fx = Fx::new(&wasm, store, Opts::default()).await;
+    let (home, owned, made) = (fx.p("d-home"), fx.p("d-owned"), fx.p("d-made"));
     fx.seed(&home, json!({"a":"1"}), OPEN).await;
     fx.seed(&owned, json!({"a":"1"}), OPEN).await;
-    // Bob writes 60 bytes as himself.
+    let held = |who: &str| fx.st.store.owner_stored_bytes(who).unwrap();
+    // Bob writes 60 bytes into alice's object: alice holds them.
     assert_eq!(fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(60))), ["ok"]);
-    assert!(fx.exec.quota_storage_exceeded("bob", 40).is_none(), "bob was debited 60, so 40 more still fit");
-    assert!(fx.exec.quota_storage_exceeded("bob", 41).is_some(), "and 41 more do not: the debit is exactly 60");
-    assert!(fx.exec.quota_storage_exceeded("alice", 100).is_none(), "alice was not charged for bob's own write");
-    // Bob invokes the runs_as=owner verb: the owner (alice) pays.
-    assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytes text/plain {}", "b".repeat(70))), ["ok"]);
-    assert!(fx.exec.quota_storage_exceeded("alice", 30).is_none(), "alice was debited 70");
-    assert!(fx.exec.quota_storage_exceeded("alice", 31).is_some(), "the runs-as-owner write is charged to the owner");
-    assert!(fx.exec.quota_storage_exceeded("bob", 40).is_none(), "and not to the caller: bob is still at 60");
-    // A dedup'd write is still charged (as on the data plane).
-    assert_eq!(fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(40))), ["ok"]);
-    assert!(fx.exec.quota_storage_exceeded("bob", 1).is_some(), "bob is now at 100");
+    assert_eq!((held("alice"), held("bob")), (60, 0), "the row's owner is charged, the caller is not");
+    // Bob's runs_as=owner verb creates a NEW object: the verb owner (alice) owns and pays for it.
+    assert!(fx.attrs(&made).is_empty(), "control: the target does not exist yet");
+    assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "b".repeat(30))), ["ok"]);
+    assert_eq!(fx.attrs(&made).get("$owner").and_then(|v| v.as_str()), Some("alice"), "created under the verb owner's authority");
+    assert_eq!((held("alice"), held("bob")), (90, 0), "the runs-as-owner create is charged to the owner, not the caller");
+    // Alice is at 90: 41 more bytes (30 -> 71 total on that row) is refused, charged to her though bob invoked it.
+    let out = fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "c".repeat(71)));
+    assert_eq!(code(&out[0]), "quota", "alice's residency cap refuses the write: {out:?}");
+    assert_eq!((held("alice"), held("bob")), (90, 0), "a refusal charges nothing");
+    // Shrinking frees room: replacing 30 with 5 leaves 65 held, so a 40-byte row fits (100 = the cap).
+    assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "d".repeat(5))), ["ok"]);
+    assert_eq!(held("alice"), 65);
+    assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "e".repeat(40))), ["ok"], "60 + 40 is exactly the cap");
 }
 
 // ---------------------------------------------------------------------------------------------

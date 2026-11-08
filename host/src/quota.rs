@@ -713,18 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_with_a_storage_cap_is_unmetered_and_one_without_is_not() {
-        let mut q = Quotas::for_worker(None);
-        q.set_storage_cap(None);
-        assert!(!q.worker_storage_unmetered(), "no cap: nothing to meter");
-        q.set_storage_cap(Some(1));
-        assert!(q.worker_storage_unmetered(), "a worker under a cap cannot meter it: fail closed");
-        let mut parent = Quotas::for_test(None, None);
-        parent.set_storage_cap(Some(1));
-        assert!(!parent.worker_storage_unmetered(), "the parent owns the tally: it meters");
-    }
-
-    #[test]
     fn worker_ledger_gates_hooks_on_the_remaining_allowance_and_records_usage_for_the_parent() {
         let allow = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel, calls };
         let q = Quotas::for_worker(Some(vec![
@@ -767,48 +755,6 @@ mod tests {
         got.sort_by(|a, b| a.owner.cmp(&b.owner));
         let a = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel: Some(fuel), calls: Some(calls) };
         assert_eq!(got, vec![a("bob", 40, 2), a("carol", 0, 2), a("dan", 100, 3)]);
-    }
-
-    fn quotas_storage(max_storage: Option<u64>) -> Quotas {
-        Quotas {
-            max_fuel: None,
-            max_calls: None,
-            max_egress_calls: None,
-            max_egress_bytes: None,
-            max_egress_wall_ms: None,
-            max_storage,
-            max_objects: None,
-            window: None,
-            usage: Mutex::new(HashMap::new()),
-            backend: None,
-            worker_hooks: None,
-        }
-    }
-
-    #[test]
-    fn storage_quota_blocks_before_writing_over_the_cap() {
-        let q = quotas_storage(Some(100));
-        // Under the cap: 60 bytes is fine, then debit it.
-        assert!(!q.is_storage_exceeded("alice", 60));
-        q.debit_storage("alice", 60);
-        // 60 already stored: another 60 (→120) would exceed; 40 (→100) exactly fits.
-        assert!(q.is_storage_exceeded("alice", 60));
-        assert!(!q.is_storage_exceeded("alice", 40));
-        // A different tenant is independent.
-        assert!(!q.is_storage_exceeded("bob", 100));
-        // Storage is independent of fuel/calls (no fuel cap → never fuel-exceeded).
-        assert!(!q.is_exceeded("alice"));
-        // Reset clears the storage tally.
-        q.reset();
-        assert!(!q.is_storage_exceeded("alice", 100));
-    }
-
-    #[test]
-    fn no_storage_cap_never_enforces_or_tallies() {
-        let q = quotas_storage(None);
-        assert!(!q.is_storage_exceeded("alice", u64::MAX));
-        q.debit_storage("alice", 1_000_000); // no-op (nothing capped)
-        assert!(!q.is_storage_exceeded("alice", u64::MAX));
     }
 
     #[test]
@@ -859,16 +805,11 @@ mod tests {
     }
 
     #[test]
-    fn windowed_calls_cap_rolls_over_but_storage_survives() {
-        // The calls dimension through a rollover, and the ADR-0057 invariant that
-        // a rollover restarts fuel/calls ONLY — stored bytes are a level, not a
-        // rate, and must survive the window.
-        let q = Quotas {
-            window: Some(Duration::from_millis(50)),
-            max_storage: Some(100),
-            ..quotas(None, Some(2))
-        };
-        q.debit_storage("alice", 80);
+    fn windowed_calls_cap_rolls_over() {
+        // The calls dimension through a rollover. (The storage half of this test pinned the
+        // in-memory write meter; stored bytes are now the store's residency tally, restactd#183,
+        // which a window never touches by construction.)
+        let q = Quotas { window: Some(Duration::from_millis(50)), ..quotas(None, Some(2)) };
         q.debit("alice", 0);
         q.debit("alice", 0);
         assert!(q.is_exceeded("alice"), "2 calls >= cap 2");
@@ -876,8 +817,26 @@ mod tests {
         assert!(!q.is_exceeded("alice"), "calls tally expired with the window");
         q.debit("alice", 0); // rollover happens on this debit
         assert!(!q.is_exceeded("alice"), "1 call in the new window");
-        assert!(q.is_storage_exceeded("alice", 30), "storage survived the rollover (80+30>100)");
-        assert!(!q.is_storage_exceeded("alice", 20), "and is still the pre-rollover tally");
+    }
+
+    #[test]
+    fn parse_storage_cap_reads_unset_empty_off_zero_and_numbers() {
+        assert_eq!(parse_storage_cap(None), Ok(None), "unset: no cap");
+        assert_eq!(parse_storage_cap(Some("")), Ok(None), "empty: no cap");
+        assert_eq!(parse_storage_cap(Some("  ")), Ok(None), "blank: no cap");
+        assert_eq!(parse_storage_cap(Some("off")), Ok(None), "off: no cap");
+        assert_eq!(parse_storage_cap(Some("0")), Ok(Some(0)), "0 is a cap of zero, not no cap");
+        assert_eq!(parse_storage_cap(Some("1048576")), Ok(Some(1_048_576)));
+        assert_eq!(parse_storage_cap(Some(" 100 ")), Ok(Some(100)), "surrounding whitespace is trimmed");
+    }
+
+    #[test]
+    fn parse_storage_cap_refuses_everything_else_naming_the_variable() {
+        for bad in ["10GB", "10k", "-1", "+3", "1e4", "3.0", "abc", "18446744073709551616"] {
+            let e = parse_storage_cap(Some(bad)).expect_err(bad);
+            assert!(e.contains("RESTACT_QUOTA_STORAGE_BYTES"), "{bad}: the error names the variable: {e}");
+            assert!(e.contains("bytes"), "{bad}: and the unit: {e}");
+        }
     }
 
     #[test]
