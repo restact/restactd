@@ -19180,11 +19180,15 @@ async fn delivery_tracks_revocation_and_regrant() {
 
 /// A coordinator that records every `claim_subscription_fire` call and otherwise defers to the in-process
 /// one.
-struct ClaimRecorder {
+pub(crate) struct ClaimRecorder {
     inner: crate::coordinator::InProcessCoordinator,
-    claims: std::sync::Mutex<Vec<(String, u64)>>,
+    pub(crate) claims: std::sync::Mutex<Vec<(String, u64)>>,
     /// Each `claim_subscription_fires` call's ids, in call order.
-    batches: std::sync::Mutex<Vec<Vec<String>>>,
+    pub(crate) batches: std::sync::Mutex<Vec<Vec<String>>>,
+    /// Subscription ids whose claims this "node" loses (a peer won them).
+    pub(crate) lose: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The next this-many `claim_subscription_fires` calls lose every id.
+    pub(crate) lose_batches: std::sync::Mutex<usize>,
 }
 
 impl crate::coordinator::Coordinator for ClaimRecorder {
@@ -19203,11 +19207,17 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
         self.claims.lock().unwrap().push((id.to_string(), seq));
-        self.inner.claim_subscription_fire(id, seq)
+        self.inner.claim_subscription_fire(id, seq) && !self.lose.lock().unwrap().contains(id)
     }
     fn claim_subscription_fires(&self, ids: &[&str], seq: u64) -> Vec<bool> {
         self.batches.lock().unwrap().push(ids.iter().map(|s| s.to_string()).collect());
-        ids.iter().map(|id| self.claim_subscription_fire(id, seq)).collect()
+        let lose_all = {
+            let mut n = self.lose_batches.lock().unwrap();
+            let lose = *n > 0;
+            *n = n.saturating_sub(1);
+            lose
+        };
+        ids.iter().map(|id| self.claim_subscription_fire(id, seq) && !lose_all).collect()
     }
     fn notify_registry_change(&self, route: &str) {
         self.inner.notify_registry_change(route)
@@ -19218,11 +19228,13 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 }
 
 /// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
-fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
+pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
     let rec = Arc::new(ClaimRecorder {
         inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
         claims: Default::default(),
         batches: Default::default(),
+        lose: Default::default(),
+        lose_batches: Default::default(),
     });
     let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     s.coordinator = rec.clone();
@@ -19256,6 +19268,33 @@ async fn one_event_claims_its_subscriptions_in_one_batch() {
     batches[0].sort();
     ids.sort();
     assert_eq!(batches[0], ids, "the one call carried both subscriptions");
+}
+
+/// restact#691: a subscription whose claim a peer won does not fire here, the one this node won does, and
+/// the loser's reserved queue room is released (the pool goes idle).
+/// Kills: claim results zipped against the wrong pending entry (the lost one fires: a cross-node duplicate);
+/// a loser's reservation kept (`firings_idle` never returns).
+#[tokio::test]
+async fn a_lost_claim_does_not_fire_and_releases_its_room() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let bob_sub = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+    let (s, b) = rg_subscribe(&st, &alice, "alice/shared", "alicew:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    rec.lose.lock().unwrap().insert(bob_sub);
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 8)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), st.regs.firings_idle())
+        .await
+        .expect("the pool went idle: no reservation was leaked");
+    assert_eq!(fired, 1, "only the won claim fires");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the lost claim's target was not invoked");
+    assert_eq!(rg_n(&st, "alicew", &alice).await, 1, "the won claim's target was");
 }
 
 /// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the

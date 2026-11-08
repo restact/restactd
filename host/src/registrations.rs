@@ -1067,20 +1067,29 @@ impl FiringPool {
 /// taken. `None` when the registration is not to fire now: a schedule that already has a firing
 /// pending stays due (silently), and a full queue is logged.
 fn reserve_firing(state: &Arc<AppState>, rec: &RegistrationRecord) -> Option<Reservation> {
-    let owner = registrant_principal(&rec.owner).label().to_string();
-    let sched = (rec.kind == "schedule").then_some(rec.id.as_str());
-    match state.regs.pool.reserve(&owner, sched) {
+    match reserve_room(state, rec) {
         Ok(r) => Some(r),
         Err(ReserveRefusal::Active) => None,
         Err(ReserveRefusal::Full) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                "[{} {}] skipped a firing: registrant '{}' has too many firings queued",
-                rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
-            );
+            warn_queue_full(rec);
             None
         }
     }
+}
+
+/// [`reserve_firing`] without the queue-full warning, for a caller that retries.
+fn reserve_room(state: &Arc<AppState>, rec: &RegistrationRecord) -> Result<Reservation, ReserveRefusal> {
+    let owner = registrant_principal(&rec.owner).label().to_string();
+    let sched = (rec.kind == "schedule").then_some(rec.id.as_str());
+    state.regs.pool.reserve(&owner, sched)
+}
+
+fn warn_queue_full(rec: &RegistrationRecord) {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+        "[{} {}] skipped a firing: registrant '{}' has too many firings queued",
+        rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
+    );
 }
 
 /// One schedule sweep: fire every schedule whose interval has elapsed since its
@@ -1244,11 +1253,13 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .collect()
     };
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
-    // Decide every match first, then claim them all in ONE coordinator call (restact#691):
+    // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
     // subscriptions on a topic delayed every tenant's deliveries on the node.
     // `Err(reason)` is a read-gate skip, `Ok(slot)` a delivery.
     let mut pending: Vec<(RegistrationRecord, Result<Reservation, &'static str>)> = Vec::new();
+    // Past the read gate and the min gap, waiting for firing-pool room.
+    let mut todo: Vec<RegistrationRecord> = Vec::new();
     for rec in matches {
         // ADR-0110 D3: the read gate runs FIRST of all — before the min gap, the
         // cross-node claim, the quota and the payload — against the registrant
@@ -1279,10 +1290,42 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
                 }
             }
         }
+        todo.push(rec);
+    }
+    let mut fired = 0;
+    loop {
         // Room first, like the min-gap gate: a full queue skips the event with no claim spent
-        // and no min-gap recorded, so a peer node with room can still take it.
-        let Some(slot) = reserve_firing(state, &rec) else { continue };
-        pending.push((rec, Ok(slot)));
+        // and no min-gap recorded, so a peer node with room can still take it. A match that
+        // finds the queue full waits for the next round, which the losers' dropped
+        // reservations (and the winners' pumped submits) make room for.
+        let mut full = Vec::new();
+        for rec in todo {
+            match reserve_room(state, &rec) {
+                Ok(slot) => pending.push((rec, Ok(slot))),
+                Err(ReserveRefusal::Full) => full.push(rec),
+                Err(ReserveRefusal::Active) => {}
+            }
+        }
+        let reserved_any = pending.iter().any(|(_, d)| d.is_ok());
+        fired += claim_and_submit(state, ev, std::mem::take(&mut pending));
+        if full.is_empty() || !reserved_any {
+            full.iter().for_each(warn_queue_full);
+            break;
+        }
+        todo = full;
+    }
+    fired
+}
+
+/// One round of [`deliver_event`]: claim every pending (subscription, event) in one call, log
+/// the won read-gate skips, submit the won deliveries. Returns how many it submitted.
+fn claim_and_submit(
+    state: &Arc<AppState>,
+    ev: &crate::events::Event,
+    pending: Vec<(RegistrationRecord, Result<Reservation, &'static str>)>,
+) -> usize {
+    if pending.is_empty() {
+        return 0;
     }
     // Cross-node single-fire (ADR-0050): every node receives every event via the
     // LISTEN fan-out, so claim each (subscription, event) — exactly one node wins.

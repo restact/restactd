@@ -1170,8 +1170,10 @@ mod tests {
     /// restact#691: the batched claim gives each id the single claim's answer, in the caller's order: a cursor
     /// below the seq wins, one at it loses, a live subscription with no cursor row wins through the insert arm,
     /// and an id that is no live subscription loses and leaves no row.
-    /// Kills: a batch that answers in the database's row order; the presence check dropped (an at-seq cursor
-    /// re-won through the insert arm); the insert arm dropped; the `kind`/`registrations` filter dropped.
+    /// Kills: a batch that answers in the database's row order; the insert arm dropped; the
+    /// `kind`/`registrations` filter dropped. (Dropping the presence check is not caught here: the insert arm's
+    /// `ON CONFLICT … WHERE seq <` still refuses an at-seq cursor. The check keeps the common losing path out of
+    /// a transaction.)
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_batched_subscription_claim_matches_the_single_claim() {
         with_scratch_db(big_bounds(), |pg, url| async move {
@@ -1197,8 +1199,9 @@ mod tests {
     }
 
     /// Two nodes race batched claims over the same subscriptions for each seq: every (subscription, seq) has
-    /// exactly one winner.
-    /// Kills: a batch whose statements let both nodes take the same id.
+    /// exactly one winner. Before each round one id's cursor row is deleted, so its insert arm races too.
+    /// Kills: a batch whose statements let both nodes take the same id, on the UPDATE or on the insert arm
+    /// (`WHERE subscription_cursors.seq < EXCLUDED.seq` dropped).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_batched_subscription_claim_has_one_winner_across_two_nodes() {
         const ROUNDS: usize = 100;
@@ -1208,16 +1211,26 @@ mod tests {
             for id in IDS {
                 a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
             }
+            let mut admin = Some(conn(&url).await);
             let coords: Vec<_> = (0..8).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
             let barrier = Arc::new(std::sync::Barrier::new(8));
             let wins: Vec<Vec<Vec<bool>>> = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
                 let hs: Vec<_> = coords
                     .into_iter()
-                    .map(|co| {
-                        let barrier = barrier.clone();
+                    .enumerate()
+                    .map(|(t, co)| {
+                        let (barrier, rt) = (barrier.clone(), rt.clone());
+                        let mut admin = if t == 0 { admin.take() } else { None };
                         std::thread::spawn(move || {
                             (1..=ROUNDS)
                                 .map(|seq| {
+                                    // Everyone finished the previous round; one thread drops z's cursor; go.
+                                    barrier.wait();
+                                    if let Some(c) = admin.as_mut() {
+                                        rt.block_on(sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691z'").execute(c))
+                                            .expect("delete cursor");
+                                    }
                                     barrier.wait();
                                     co.claim_subscription_fires(&IDS, seq as u64)
                                 })
@@ -1423,8 +1436,9 @@ mod tests {
 
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
-    /// Kills: a claim that locks `subscription_cursors` then `registrations` against a TRUNCATE that takes
-    /// them in the other order, on the hot path or on the insert arm (the registrations read removed).
+    /// Kills: a claim, single or batched, that locks `subscription_cursors` then `registrations` against a
+    /// TRUNCATE that takes them in the other order, on the hot path or on the insert arm (the registrations
+    /// read removed).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_races_claims_without_deadlock() {
         use std::sync::atomic::AtomicU64;
@@ -1443,16 +1457,24 @@ mod tests {
             let next = Arc::new(AtomicU64::new(1));
             let started = std::time::Instant::now();
             let claimers: Vec<_> = (0..8)
-                .map(|_| {
+                .map(|t| {
                     let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
                     std::thread::spawn(move || {
                         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
                         let mut n = 0u64;
                         while !stop.load(Ordering::SeqCst) {
                             let seq = next.fetch_add(1, Ordering::SeqCst);
+                            let live = format!("s683k{}", (seq / 2) % 4);
+                            if t % 2 == 1 {
+                                // Half the claimers take the batched claim (restact#691), always with an
+                                // unregistered id beside a live one, so its insert arm races the TRUNCATE too.
+                                co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                n += 1;
+                                continue;
+                            }
                             // Every second claim names a subscription that is never registered, so the insert arm
                             // (no cursor row) races the TRUNCATE too.
-                            let id = if seq % 2 == 0 { "s683gone".to_string() } else { format!("s683k{}", (seq / 2) % 4) };
+                            let id = if seq % 2 == 0 { "s683gone".to_string() } else { live };
                             co.claim_subscription_fire(&id, seq);
                             n += 1;
                         }
