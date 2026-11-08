@@ -800,8 +800,8 @@ run_verb_admin_round() {
     bad "an object dataProperties should be refused: $BODY"
   fi
   # #1220: the schema's acl and non-string default reach the host as declared
-  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["public"],"write":["owner"]}}]}'
-  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["public"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["role:editor"],"write":["owner"]}}]}'
+  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
     ok "set_verb_props sets a declaration with an acl and an object default"
   else
     bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
