@@ -1,14 +1,15 @@
 ---
-status: proposed
+status: accepted
 summary: >-
   Guest-driven WASI calls are bounded before the host allocates for them. wasi:random returns at
   most 64 KiB per call; a verb store holds at most 10,000 live component handles; a stream write
   above 64 KiB, a blocking write above 4096 bytes and a poll list above 10,000 pollables are
-  refused before the list is lifted. Every breach traps. Fixed constants. No WIT change.
+  refused before the list is lifted. Every breach traps. Defaults; #1235 makes them settings.
 ---
 # ADR-0154 - Bound guest-driven WASI allocations (restactd#1068, restactd#1094)
 
-Proposed 2026-11-08; the defaults below await a maintainer's confirmation. Implemented in PR #1182.
+Accepted 2026-11-08 by Chris Byrd, who confirmed these values as defaults and ruled that each cap becomes a
+setting (restactd#1235). Implemented in PR #1182.
 Extends the per-verb limits of [ADR-0003](0003-untrusted-upload-trust-model.md) and
 [ADR-0022](0022-review-hardening-decisions.md); the memory cap itself is unchanged. No `wit/` change.
 
@@ -24,7 +25,8 @@ sees these, so a hostile upload could make the host allocate far more than its c
 
 Each cap is checked before the allocation and a breach is a trap, not a WASI error value, so the
 verb fails as any other trapping guest rather than learning a limit to
-probe. The constants sit beside `MAX_TABLE_ELEMENTS` and are not configurable.
+probe. The values below are the defaults. In this PR they are constants beside `MAX_TABLE_ELEMENTS`;
+restactd#1235 makes each one, and the table-element cap, a `RESTACT_*` setting with that default.
 
 | Surface | Cap | Where |
 |---|---|---|
@@ -48,8 +50,8 @@ fail if it does not.
 
 - Return a WASI error for an over-size request. Rejected: a trap gives the verb nothing to adapt to,
   and the stock sink does not use the permit anyway.
-- Make the caps environment variables. Rejected for now: no deployment needs a different value and
-  every knob is surface (see `docs/configuration.md`). A constant can become a variable later.
+- Fixed constants. Rejected: the operator should be able to tune every limit, so each cap becomes a
+  setting whose default is the value here (restactd#1235).
 - Rely on the per-store memory limiter. It does not see host-side lists, which is the defect.
 - Clamp the random size silently. Rejected: a short read from an entropy call is a correctness hazard.
 
