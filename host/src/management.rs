@@ -2631,6 +2631,8 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
 const MAX_PROP_NAME_BYTES: usize = 256;
 const MAX_PROP_TYPE_BYTES: usize = 256;
 const MAX_DECLARED_PROPS: usize = 256;
+/// #1204: a `default`'s size after normalization, measured as `store::value_size` (as toward `MAX_OBJECT_BYTES`).
+const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
 
 /// Parse the body of a `PUT …/props`: a JSON array of data-property
 /// declarations, or an object `{ "dataProperties": [...] }`.
@@ -2654,13 +2656,37 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
         if let Some(t) = p.ty.as_deref().filter(|t| t.len() > MAX_PROP_TYPE_BYTES) {
             return Err(format!("property type exceeds {MAX_PROP_TYPE_BYTES} bytes (got {})", t.len()));
         }
+        // #1204: `scope` is exactly instance|shared (stored records are not migrated; loading is unchanged).
+        if !matches!(p.scope.as_str(), "instance" | "shared") {
+            let esc: String = p.scope.chars().flat_map(char::escape_default).take(64).collect();
+            return Err(format!("property '{}': scope must be \"instance\" or \"shared\" (got '{esc}')", p.name));
+        }
+        for (key, list) in [("read", &p.acl.read), ("write", &p.acl.write)] {
+            if list.len() > MAX_MATCHERS_PER_ACTION {
+                return Err(format!(
+                    "property '{}': acl.{key} has {} matchers; the limit is {MAX_MATCHERS_PER_ACTION}",
+                    p.name,
+                    list.len()
+                ));
+            }
+            if let Some(m) = list.iter().find(|m| m.len() > MAX_MATCHER_LEN) {
+                return Err(format!(
+                    "property '{}': acl.{key} matcher is {} bytes; the limit is {MAX_MATCHER_LEN}",
+                    p.name,
+                    m.len()
+                ));
+            }
+        }
     }
     // ADR-0136 D7: a `default` may be any JSON value but null, under the same number rule as a stored one.
     for p in &mut props {
         if let Some(d) = p.default.take() {
-            p.default = Some(
-                crate::canonical_json::normalize_value(d).map_err(|e| format!("property '{}': default: {e}", p.name))?,
-            );
+            let d = crate::canonical_json::normalize_value(d).map_err(|e| format!("property '{}': default: {e}", p.name))?;
+            let n = store::value_size(&d);
+            if n > MAX_PROP_DEFAULT_BYTES {
+                return Err(format!("property '{}': default exceeds {MAX_PROP_DEFAULT_BYTES} bytes (got {n})", p.name));
+            }
+            p.default = Some(d);
         }
     }
     // `inherit` (ADR-0031) is value inheritance up the concrete-object ancestry; it

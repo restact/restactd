@@ -30,6 +30,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 ### Fixed
 
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.
+- `PUT :verb/props` also refuses a `scope` other than `instance` or `shared`, an `acl.read` or `acl.write` list of more than 64 matchers or a matcher over 512 bytes, and a `default` over 64 KiB, with `400 invalid-input`, before anything is stored.
 - `/admin/reset` and `/admin/checkpoint` answer `404` to every method, `OPTIONS` included, when `RESTACT_ADMIN_RESET` or `RESTACT_ADMIN_CHECKPOINT` is off.
 - A runner fault while validating a script upload answers `500 internal`, not `422 invalid-source`; only a syntax error, or the parse exhausting its limits, is the source's fault.
 - A published event whose data is over the caps answers `413 payload-too-large`, not `object-too-large`.
