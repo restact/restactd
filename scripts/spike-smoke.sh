@@ -303,6 +303,14 @@ check_body "discovery advertises verb-private-default" "verb-private-default" "$
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
 check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
 check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
+# restact#1153: an unrecognised deploy parameter is refused 400 invalid-input naming it, and nothing is deployed.
+UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/v1/modules?verb=sp1153:unk&frobnicate=1&$WALL")"
+case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
+check_code "the refused deploy left nothing deployed" 404 "$B/v1/sp1153:unk/meta"
+check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sp1153:typo&run_as=owner&$WALL"
+check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/v1/sp1153:typo/meta"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
 check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/policy"

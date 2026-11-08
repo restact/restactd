@@ -267,6 +267,9 @@ mod custom_route_credential_tests;
 // names, `?input=`). Written FIRST (TDD).
 #[cfg(test)]
 mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+mod strict_deploy_params_1153_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -5011,6 +5014,12 @@ async fn handle_v1_inner(
             // gated, so a public action may still be invoked anonymously.
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
+            }
+            // `PUT :verb/code` takes no query parameter, so any is unknown.
+            if prop == "code" && method == Method::PUT {
+                if let Some(name) = params.keys().min() {
+                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
+                }
             }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
