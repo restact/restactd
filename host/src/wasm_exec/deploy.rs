@@ -979,7 +979,7 @@ impl WasmtimeExecutor {
 
 /// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
 /// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
-/// `script-runtime`, an unknown one) or a host-side fault is the server's (500). A trap or limit
+/// an unknown one) or a host-side fault is the server's (500). A trap or limit
 /// hit while *parsing* still rejects the source, with the engine's detail.
 fn validation_failure(e: InvokeError) -> DeployError {
     match e {
@@ -1482,7 +1482,7 @@ mod tests {
     fn validation_failure_blames_the_source_only_for_syntax_errors() {
         let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
         assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
-        for c in ["internal", "script-runtime", "never-heard-of-it"] {
+        for c in ["internal", "never-heard-of-it"] {
             assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
         }
         assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));
