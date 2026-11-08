@@ -62,7 +62,7 @@ clamp?"). The owner is in `…/policy`, not `…/meta`.
 
 `GET …/props` reads the verb's data-property profile; `PUT …/props` declares
 properties (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes and at most 256 declarations, else `400 invalid-input`; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys
