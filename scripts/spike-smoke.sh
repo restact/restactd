@@ -261,6 +261,36 @@ for _R in "schedules::$_SCHED_ID" "subscriptions::$_SUB_ID"; do
   check_code "#577 DELETE /v1/$_KIND/<owned id> -> 204" 204 -X DELETE "$B/v1/$_KIND/$_RID"
   check_code "#577 HEAD /v1/$_KIND/<deleted id> -> 404" 404 -I "$B/v1/$_KIND/$_RID"
 done
+# restactd#1173: the other fixed routes agree the same way (OPTIONS 204, the 405 carries the same
+# Allow, listing HEAD wherever GET is served, and is a method-not-allowed problem). The grants and
+# exchange routes mount only with delegation live, so they are checked on the delegation host below.
+_NORM() { printf '%s' "$1" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ','; }
+# _check_1173 BASE PATH WANT-SET [no-store]
+_check_1173() {
+  local _B="$1" _P="$2" _WANT="$3" _NS="${4:-}" _AO _A4 _BODY _M _CC
+  check_code "#1173 OPTIONS $_P -> 204" 204 -X OPTIONS "$_B$_P"
+  _AO="$(_allow_of -X OPTIONS "$_B$_P")"
+  if [ "$(_NORM "$_AO")" = "$(_NORM "$_WANT")" ] && case "$_AO" in *", "*|"OPTIONS") true;; *) false;; esac; then ok "#1173 OPTIONS $_P Allow ($_AO)"; else bad "#1173 OPTIONS $_P Allow '$_AO' != set '$_WANT' joined \", \""; fi
+  if [ -n "$_NS" ]; then
+    _CC="$(curl -gs -o /dev/null -D - -X OPTIONS "$_B$_P" | tr -d '\r' | awk 'tolower($1)=="cache-control:"{print}')"
+    case "$_CC" in *no-store*) ok "#1173 OPTIONS $_P is no-store";; *) bad "#1173 OPTIONS $_P lacks no-store ('$_CC')";; esac
+  fi
+  for _M in PUT FOO; do
+    check_code "#1173 $_M $_P -> 405" 405 -X $_M "$_B$_P"
+    _A4="$(_allow_of -X $_M "$_B$_P")"
+    if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#1173 $_M $_P 405 Allow matches OPTIONS"; else bad "#1173 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
+    _BODY="$(curl -gs -X $_M "$_B$_P")"
+    case "$_BODY" in *method-not-allowed*) ok "#1173 $_M $_P 405 body is method-not-allowed";; *) bad "#1173 $_M $_P 405 body lacks method-not-allowed: '$_BODY'";; esac
+    if [ -n "$_NS" ]; then
+      _CC="$(curl -gs -o /dev/null -D - -X $_M "$_B$_P" | tr -d '\r' | awk 'tolower($1)=="cache-control:"{print}')"
+      case "$_CC" in *no-store*) ok "#1173 $_M $_P 405 is no-store";; *) bad "#1173 $_M $_P 405 lacks no-store ('$_CC')";; esac
+    fi
+  done
+}
+for _E in "/v1::GET, HEAD, OPTIONS" "/v1/modules::POST, OPTIONS" "/operations::GET, HEAD, OPTIONS" \
+          "/operations/no-such-op::GET, HEAD, DELETE, OPTIONS" "/v1/tokens/sub::POST, OPTIONS"; do
+  _check_1173 "$B" "${_E%%::*}" "${_E##*::}"
+done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
 check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus&$WALL"
@@ -1160,6 +1190,10 @@ else
   if ! curl -sf "$DB/healthz" >/dev/null 2>&1; then
     bad "delegation host did not start on :$DPORT"
   else
+    for _E in "/v1/tokens/grants::POST, GET, HEAD, OPTIONS" "/v1/tokens/grants/no-such-grant::GET, HEAD, PATCH, DELETE, OPTIONS" \
+              "/v1/tokens/exchange::POST, OPTIONS" "/v1/tokens/grants/redeem::POST, OPTIONS"; do
+      _check_1173 "$DB" "${_E%%::*}" "${_E##*::}" no-store
+    done
     check_json "discovery advertises delegated-tokens when signing is possible" \
       "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
       "$DB/.well-known/restact"
