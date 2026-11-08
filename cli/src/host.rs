@@ -291,6 +291,10 @@ pub enum Invocation {
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
+        /// The response body exactly as received; `body`'s `$raw` fallback is lossy for non-UTF-8.
+        bytes: Vec<u8>,
+        /// The response's `Content-Type` header, verbatim, when the host sent one.
+        content_type: Option<String>,
     },
     Problem(Problem),
 }
@@ -882,6 +886,8 @@ impl HostClient {
                 body,
                 is_json,
                 etag,
+                bytes,
+                content_type,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(
@@ -1409,6 +1415,31 @@ mod tests {
             } => {
                 assert_eq!(status, 200);
                 assert_eq!(body["$raw"], "plain text, not json");
+                assert!(!is_json);
+            }
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_xx_binary_body_keeps_its_exact_bytes_and_content_type() {
+        let body: &'static [u8] = b"\x89PNG\r\n\x1a\n\xff\xfe\x00";
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .invoke("docs:thumbnail", VerbKind::Function, None)
+            .await
+            .unwrap();
+        match result {
+            Invocation::Ok {
+                bytes,
+                content_type,
+                is_json,
+                ..
+            } => {
+                assert_eq!(bytes, body);
+                assert_eq!(content_type.as_deref(), Some("image/png"));
                 assert!(!is_json);
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
