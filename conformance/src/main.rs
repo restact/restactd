@@ -1655,6 +1655,70 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
+    // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
+    // the `restact-delegated` aud value. A server that does not advertise the feature owning
+    // them must neither emit the headers nor honor the aud. Both skip where the feature is
+    // advertised (the extension document governs); the core-minimal leg of
+    // scripts/conformance-test.sh withdraws both features so these bite.
+    let feat = |t: &str| r.features.contains(t);
+    let (has_ti, has_dt, has_dp) = (feat("targeted-invalidation"), feat("delegated-tokens"), feat("data-plane"));
+    let rs_js = ["source-languages", "object-data-access", "data-plane", "presentation-verbs", "verb-reference-deployment"]
+        .iter()
+        .all(|t| feat(t));
+    r.run_cond("CORE/RESERVED-READSET-01", move |c| {
+        if has_ti {
+            return Ok(Some("targeted-invalidation advertised; the Events document governs the headers".into()));
+        }
+        let hj = [("content-type", "application/json")];
+        let none = |what: &str, r: &Resp| match &r.read_set {
+            Some(h) => Err(format!("{what} carried a reserved header without targeted-invalidation: {h}")),
+            None => Ok(()),
+        };
+        none("discovery", &c.send("GET", "/.well-known/restact", &[], None)?)?;
+        none("function invocation", &c.send("GET", "/v1/conf:wc?input=a%20b", &[], None)?)?;
+        if has_dp {
+            stored(&c.send("PUT", "/v1/confrs1092/data", &hj, Some(br#"{"k":"v"}"#))?)?;
+            none("object GET", &c.send("GET", "/v1/confrs1092/data", &[], None)?)?;
+        }
+        if rs_js {
+            // The probe that makes restactd compute a read set: a ui+json function reading an object.
+            let dep = c.send(
+                "POST",
+                "/v1/modules?verb=confrs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&wall_ms=30000",
+                &[("content-type", "text/javascript")],
+                Some(br#"function invoke(i){ obj.getAt("confrs1092/data","k"); return "{}"; }"#),
+            )?;
+            status(&dep, 201)?;
+            let v = c.send("GET", "/v1/confrs1092:view", &[], None)?;
+            status(&v, 200)?;
+            if !v.ctype.as_deref().is_some_and(|t| t.starts_with("application/vnd.restact.ui+json")) {
+                return Err(format!("the read-set probe did not answer ui+json (content-type {:?}); it did not run", v.ctype));
+            }
+            none("ui+json function that read an object", &v)?;
+        }
+        Ok(None)
+    });
+    r.run_cond("CORE/RESERVED-DELEG-AUD-01", move |c| {
+        if has_dt {
+            return Ok(Some("delegated-tokens advertised; the delegation document governs".into()));
+        }
+        let Some(tok) = std::env::var("RESTACT_TOKEN_DELEGATED_AUD").ok().filter(|t| !t.is_empty()) else {
+            return Ok(Some("no delegated-aud token supplied (RESTACT_TOKEN_DELEGATED_AUD)".into()));
+        };
+        let bearer = format!("Bearer {tok}");
+        for path in ["/.well-known/restact", "/v1/conf:wc?input=a%20b"] {
+            let r = c.send("GET", path, &[("authorization", bearer.as_str())], None)?;
+            if r.status != 401 {
+                return Err(format!("{path} with an aud=restact-delegated bearer answered {} (wanted 401)", r.status));
+            }
+            // Control: the same route as the default client is not refused, so the 401 is the aud's.
+            let ok = c.send("GET", path, &[], None)?;
+            if ok.status == 401 {
+                return Err(format!("control: {path} as the default client answered 401"));
+            }
+        }
+        Ok(None)
+    });
     // The bare-path accessor GET is a function path too (#1092 item 4): `GET /v1/<obj>` dispatches
     // to `<obj>:get`, and its input comes from the body, else `?input=`. Deployed here (the setup
     // fixtures carry no accessor); skips where a server will not take the deploy.

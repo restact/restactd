@@ -11,8 +11,9 @@
 //! whole is not atomic. A store error part-way is a `500` carrying the counts already done, and a
 //! retry finishes the move (the `from` filter skips what already moved).
 //!
-//! Concurrency windows (ADR-0111 honest copy): the per-verb write runs inside ADR-0108 D11's
-//! per-process critical section, the object write under the object's coordinator lock. A worker
+//! Concurrency windows (ADR-0111 honest copy): the per-verb write runs in the verb critical
+//! section (cluster-wide on PostgreSQL, per-process elsewhere) and, under a coupled binding, the
+//! anchor object's lock too (restact#1169); the object write under the object's coordinator lock. A worker
 //! or peer node sees the new record when it next reloads the route (PostgreSQL: on the registry
 //! NOTIFY), and an invocation already in flight finishes under the authority it started with.
 
@@ -129,6 +130,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         verbs: &ExecVerbs(state.exec.as_ref()),
         secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
+        lock_anchors: state.object_binding.is_coupled(),
     };
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }

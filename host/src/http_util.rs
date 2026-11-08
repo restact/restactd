@@ -247,7 +247,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("invalid-filter", 422, false),
     ("invalid-source", 422, false),
     ("object-binding", 422, false),
-    ("payload-too-large", 422, false),
+    ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("module-too-large", 422, false),
     ("quota-exceeded", 422, false),
@@ -350,6 +350,23 @@ pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("2"));
     resp
+}
+
+/// A source validation that failed inside the runner (restact#1150): 500 `internal`. The detail
+/// (which can carry store error text) goes to the operator's log only, never the body.
+pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response {
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "source validation failed inside the runner for '{}': {}",
+        crate::egress::escape_field(verb),
+        crate::egress::escape_for_audit(detail)
+    );
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "source validation failed (see server log)".to_string(),
+        verb,
+    )
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
