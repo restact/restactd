@@ -16,7 +16,10 @@
 #       with the host stopped), or an object with no `$owner` and an unparseable own `$policy`, fails closed
 #       with 503 / `unavailable` on the JSON PUT (control), the binary PUT, and a verb's bound `set` and
 #       `remove`, never a landed write or a `not-found`. No secrets mount is
-#       configured here; that path is covered by the host's unit tests.
+#       configured here; that path is covered by the host's unit tests;
+#   (7) a declared `default` is read only for an `inherit` instance member with no stored value: a
+#       non-inherit member and a `shared` member read absent on the bound `get` and on `get-at`, and the
+#       data plane agrees (ADR-0040).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -346,6 +349,29 @@ corrupt_matrix() {
   done
 }
 
+# ---- (7) a declared default applies only to an `inherit` instance member --------------------------
+
+P1106='[{"name":"color","default":"red"},{"name":"tint","default":"blue","inherit":true},{"name":"tally","scope":"shared","default":0}]'
+D1106='function invoke(i){ function f(v){ return (v===null||v===undefined)?"none":JSON.stringify(v); }
+  var o=[]; ["color","tint","tally"].forEach(function(k){ o.push(k+"="+f(obj.get(k))+"/"+f(obj.getAt("w/1",k))); });
+  return o.join(","); }'
+
+default_matrix() {
+  local p="$1" A; A="$(mint alice)"
+  local AH=(-H "Authorization: Bearer $A") J=(-H 'Content-Type: application/json')
+  say "[$p] (7) a declared default is read only for an inherit instance member"
+  deploy "$A" 'w/{id}:dflt' action "$D1106" "$P1106"
+  code "[$p] alice seeds w/1 with no members" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{}' "$B/v1/w/1"
+  local R; R="$(curl -gs "${AH[@]}" -X POST "$B/v1/w/1:dflt")"
+  case "$R" in *tint=*) ok "[$p] vacuity: the verb ran and answered ($R)";; *) bad "[$p] the verb did not answer as expected: '$R'";; esac
+  case "$R" in *'tint="blue"/"blue"'*) ok "[$p] control: an inherit member reads its default (bound get and get-at)";; *) bad "[$p] inherit member default missing from '$R'";; esac
+  case "$R" in *'color=none/none'*) ok "[$p] a non-inherit member reads absent (bound get and get-at)";; *) bad "[$p] non-inherit member read a default: '$R'";; esac
+  case "$R" in *'tally=none/none'*) ok "[$p] a shared member reads absent (bound get and get-at)";; *) bad "[$p] shared member read a default: '$R'";; esac
+  local G; G="$(curl -gs "${AH[@]}" "$B/v1/w/1")"
+  case "$G" in *'"tint":"blue"'*) ok "[$p] control: the data plane shows the inherit default";; *) bad "[$p] data plane lacks the inherit default: '$G'";; esac
+  case "$G" in *'"color"'*) bad "[$p] the data plane shows a non-inherit default: '$G'";; *) ok "[$p] the data plane shows no non-inherit default";; esac
+}
+
 # restart_host <env...>: start a host on the existing data directory (start_host would wipe it).
 restart_host() {
   stop_host
@@ -362,11 +388,13 @@ for CONS in conditional atomic-invocation; do
   matrix "inproc/$CONS"
   typed_matrix "inproc/$CONS"
   corrupt_matrix "inproc/$CONS"
+  default_matrix "inproc/$CONS"
   say "Process isolation, consistency=$CONS"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "isolation/$CONS"
   typed_matrix "isolation/$CONS"
   corrupt_matrix "isolation/$CONS"
+  default_matrix "isolation/$CONS"
 done
 
 say "Results: $PASS passed, $FAIL failed"

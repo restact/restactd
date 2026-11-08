@@ -83,7 +83,8 @@ the property locally falls back to the **nearest ancestor's stored value** (walk
 `docs/123 → docs`), then to the declared **`default`** (the base case of the `default` fallback
 ADR-0040 introduced). When false nothing inherits, so plain REST is unaffected; undeclared properties
 never inherit. `inherit` is meaningful only for `instance` scope and is rejected on a `shared`
-declaration. **An inherited value needs the caller's read on the ancestor that holds it**; an
+declaration. A declared `default` is never read for a non-`inherit` or `shared` member (ADR-0040
+amendment, 2026-11-08). **An inherited value needs the caller's read on the ancestor that holds it**; an
 unreadable ancestor reads as absent (ADR-0112).
 
 Inheritance is applied identically on both read paths through one store-aware helper
