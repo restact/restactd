@@ -1193,7 +1193,7 @@ type OwnerDeltas = BTreeMap<String, (i64, i128)>;
 
 /// The net per-owner (rows, bytes) change of row writes, each given as (the old row's owner and
 /// charge, the new row's). Owners ascend, so every store judges the same owner first.
-fn owner_charge_deltas<'a>(
+pub(crate) fn owner_charge_deltas<'a>(
     moves: impl IntoIterator<Item = (Charged<'a>, Charged<'a>)>,
 ) -> OwnerDeltas {
     let mut out = OwnerDeltas::new();

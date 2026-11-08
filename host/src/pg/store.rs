@@ -242,7 +242,6 @@ pub struct PgStore {
 
 /// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
 /// (design 4.1; migration 0015 seeds with the same text). S1 runs both over one vector table.
-#[allow(dead_code)] // T4 uses it in write_rows; the S1 test reads it now
 pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' \
       AND jsonb_typeof(attrs->'$blob') = 'string' \
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
@@ -272,16 +271,19 @@ impl PgStore {
     }
 
     /// One write set in one transaction, the counts moving with the rows. The old owners are read
-    /// with the rows locked, the net per-owner change is checked against the cap (unless `cap` is
-    /// `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
+    /// with the rows locked, the net per-owner change is checked against the object and storage caps
+    /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
     /// nothing written.
-    fn write_rows(&self, writes: &[(String, crate::store::Attrs)], cap: Option<u64>) -> io::Result<()> {
+    fn write_rows(&self, writes: &[(String, crate::store::Attrs)], caps: (Option<u64>, Option<u64>)) -> io::Result<()> {
+        let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
-        let rows: Vec<(String, Option<String>, serde_json::Value)> = writes
+        // Each row: path, owner, the bytes it charges that owner (design 4.1), the value.
+        let rows: Vec<(String, Option<String>, i64, serde_json::Value)> = writes
             .iter()
             .map(|(k, a)| {
-                serde_json::to_value(a).map(|v| (k.clone(), a.str_of("$owner").map(String::from), v)).map_err(to_io)
+                let charge = i64::try_from(crate::store::row_charge(a)).unwrap_or(i64::MAX);
+                serde_json::to_value(a).map(|v| (k.clone(), a.str_of("$owner").map(String::from), charge, v)).map_err(to_io)
             })
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
@@ -289,14 +291,17 @@ impl PgStore {
             // A repeat write by the owner the row already has moves no count: one statement, no
             // transaction. The WHERE is judged on the locked row, so a racing owner change makes
             // it match nothing and the write falls through to the full path below.
-            if let [(key, owner, value)] = rows.as_slice() {
-                let updated = sqlx::query(
+            if let [(key, owner, charge, value)] = rows.as_slice() {
+                // The old row must charge the same bytes too, else the owner's tally moves.
+                let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE object_attrs SET attrs = $2 \
-                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text",
-                )
+                     WHERE object_path = $1 AND (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT DISTINCT FROM $3::text \
+                     AND ({ROW_CHARGE_SQL}) = $4::bigint"
+                )))
                 .bind(key)
                 .bind(value)
                 .bind(owner)
+                .bind(*charge)
                 .execute(&pool)
                 .await
                 .map_err(map_blob_write_err)?;
@@ -305,7 +310,7 @@ impl PgStore {
                 }
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
+            let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).collect();
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
             // read below and the upsert and hand the trigger an old blob that was not locked here. These
             // transaction locks, in hash order and before anything else, keep creators of a path in turn.
@@ -319,15 +324,14 @@ impl PgStore {
             .await
             .map_err(to_io)?;
             // One read of each old row, locked: its owner, its blob and the owner's charge for it
-            // (`$blob-size` when `$owner` is a string, else 0).
-            let stored: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            // (`ROW_CHARGE_SQL`, the shared `row_charge` rule).
+            let stored: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT object_path, \
                    (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), \
                    (CASE WHEN jsonb_typeof(attrs->'$blob') = 'string' THEN attrs->>'$blob' END), \
-                   (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
-                         THEN (attrs->>'$blob-size')::bigint ELSE 0 END) \
-                 FROM object_attrs WHERE object_path = ANY($1) ORDER BY object_path FOR UPDATE",
-            )
+                   ({ROW_CHARGE_SQL}) \
+                 FROM object_attrs WHERE object_path = ANY($1) ORDER BY object_path FOR UPDATE"
+            )))
             .bind(&keys)
             .fetch_all(&mut *tx)
             .await
@@ -336,61 +340,83 @@ impl PgStore {
                 stored.iter().filter_map(|(_, _, b, _)| b.clone()).collect();
             let gained: Vec<String> = rows
                 .iter()
-                .filter_map(|(_, _, v)| v.get("$blob").and_then(|b| b.as_str()).map(String::from))
+                .filter_map(|(_, _, _, v)| v.get("$blob").and_then(|b| b.as_str()).map(String::from))
                 .collect();
             blobs.extend(gained.iter().cloned());
-            // The owner each path holds as the set is applied in order (a path may repeat).
-            let mut held: std::collections::HashMap<String, Option<String>> =
-                stored.into_iter().map(|(k, o, _, _)| (k, o)).collect();
-            let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
-            for (key, new, _) in &rows {
+            // The owner and charge each path holds as the set is applied in order (a path may repeat).
+            let mut held: std::collections::HashMap<String, Option<(String, u64)>> = stored
+                .into_iter()
+                .map(|(k, o, _, c)| (k, o.map(|o| (o, c.max(0) as u64))))
+                .collect();
+            type Held = Option<(String, u64)>;
+            let mut moves: Vec<(Held, Held)> = Vec::new();
+            for (key, new, charge, _) in &rows {
                 let old = held.get(key).cloned().flatten();
-                if old != *new {
-                    if let Some(o) = old {
-                        *deltas.entry(o).or_insert(0) -= 1;
-                    }
-                    if let Some(n) = new {
-                        *deltas.entry(n.clone()).or_insert(0) += 1;
-                    }
-                }
-                held.insert(key.clone(), new.clone());
+                let new = new.clone().map(|o| (o, *charge as u64));
+                moves.push((old, new.clone()));
+                held.insert(key.clone(), new);
             }
-            for (owner, d) in deltas.iter().filter(|(_, d)| **d != 0) {
-                if *d > 0 {
-                    // `n + d <= cap` is judged on the locked row; a brand-new owner has no row to
-                    // lock, so its first insert is judged here and a racing insert falls into the
-                    // conflict branch, which re-checks against the committed row.
-                    let cap_i = cap.map(|c| i64::try_from(c).unwrap_or(i64::MAX));
-                    if cap_i.is_some_and(|c| *d > c) {
+            let deltas = crate::store::owner_charge_deltas(
+                moves.iter().map(|(o, n)| (o.as_ref().map(|(s, b)| (s.as_str(), *b)), n.as_ref().map(|(s, b)| (s.as_str(), *b)))),
+            );
+            let cap_i = cap.map(|c| i64::try_from(c).unwrap_or(i64::MAX));
+            let scap_i = storage_cap.map(|c| i64::try_from(c).unwrap_or(i64::MAX));
+            for (owner, (dn, db)) in &deltas {
+                let db = i64::try_from(*db).unwrap_or(if *db > 0 { i64::MAX } else { i64::MIN });
+                if *dn > 0 || db > 0 {
+                    // A brand-new owner has no row to lock, so its first insert is judged in the
+                    // statement's own WHERE (rows above, bytes there); a racing insert falls into the conflict branch, which re-checks
+                    // against the committed row. A write that keeps or lowers a dimension passes it.
+                    if cap_i.is_some_and(|c| *dn > c) {
                         return Err(crate::store::object_quota_error(owner));
                     }
                     let applied: Option<i64> = sqlx::query_scalar(
-                        "INSERT INTO object_counts (owner, n) VALUES ($1, $2) \
-                         ON CONFLICT (owner) DO UPDATE SET n = object_counts.n + $2 \
-                         WHERE $3::bigint IS NULL OR object_counts.n + $2 <= $3 RETURNING n",
+                        "INSERT INTO object_counts AS c (owner, n, bytes) \
+                         SELECT $1, GREATEST($2, 0), GREATEST($3, 0) WHERE $5::bigint IS NULL OR $3 <= $5 \
+                         ON CONFLICT (owner) DO UPDATE SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
+                         WHERE ($4::bigint IS NULL OR $2 <= 0 OR c.n + $2 <= $4) \
+                           AND ($5::bigint IS NULL OR $3 <= 0 OR c.bytes + $3 <= $5) RETURNING c.n",
                     )
                     .bind(owner)
-                    .bind(*d)
+                    .bind(*dn)
+                    .bind(db)
                     .bind(cap_i)
+                    .bind(scap_i)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
                     if applied.is_none() {
-                        return Err(crate::store::object_quota_error(owner));
+                        // Exact when the conflict branch refused (it holds the row lock); when the INSERT's
+                        // own filter refused, bytes alone exceed the cap and this read only names the dimension.
+                        let cur: Option<(i64, i64)> =
+                            sqlx::query_as("SELECT n, bytes FROM object_counts WHERE owner = $1")
+                                .bind(owner)
+                                .fetch_optional(&mut *tx)
+                                .await
+                                .map_err(to_io)?;
+                        let (n, _) = cur.unwrap_or((0, 0));
+                        return Err(if cap_i.is_some_and(|c| *dn > 0 && n.saturating_add(*dn) > c) {
+                            crate::store::object_quota_error(owner)
+                        } else {
+                            crate::store::storage_quota_error(owner)
+                        });
                     }
                 } else {
                     // The clamp at zero keeps a drifted tally from going negative; it is logged
                     // because it means the tally had already drifted (a recount repairs it).
-                    let before: Option<i64> = sqlx::query_scalar(
-                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0) WHERE c.owner = $1 \
-                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
+                    let before: Option<(i64, i64)> = sqlx::query_as(
+                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0), bytes = GREATEST(c.bytes + $3, 0) \
+                         WHERE c.owner = $1 \
+                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
+                                   (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner)",
                     )
                     .bind(owner)
-                    .bind(*d)
+                    .bind(*dn)
+                    .bind(db)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(to_io)?;
-                    if before.is_some_and(|n| n + *d < 0) {
+                    if before.is_some_and(|(n, b)| n + *dn < 0 || b.saturating_add(db) < 0) {
                         warn_count_drift();
                     }
                 }
@@ -411,7 +437,7 @@ impl PgStore {
                 .await
                 .map_err(to_io)?;
             }
-            for (key, _, value) in &rows {
+            for (key, _, _, value) in &rows {
                 sqlx::query(
                     "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
                      ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
@@ -828,11 +854,11 @@ impl Store for PgStore {
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], self.object_cap)
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], (self.object_cap, self.storage_cap))
     }
 
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], None)
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], (None, None))
     }
 
     /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
@@ -845,26 +871,28 @@ impl Store for PgStore {
         if writes.is_empty() {
             return Ok(());
         }
-        self.write_rows(writes, self.object_cap)
+        self.write_rows(writes, (self.object_cap, self.storage_cap))
     }
 
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
-            // One statement: the row goes and its owner's count is credited together.
-            let before: Option<i64> = sqlx::query_scalar(
+            // One statement: the row goes and its owner's count and bytes are credited together.
+            let before: Option<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
-                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner) \
-                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0) \
+                 RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
+                           ({ROW_CHARGE_SQL}) AS charge) \
+                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
                  WHERE c.owner = (SELECT owner FROM gone) \
-                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
-            )
+                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
+                           (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner), (SELECT charge FROM gone)"
+            )))
             .bind(&key)
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            if before.is_some_and(|n| n < 1) {
+            if before.is_some_and(|(n, b, c)| n < 1 || b < c) {
                 warn_count_drift();
             }
             Ok(())
@@ -921,11 +949,12 @@ impl Store for PgStore {
             // concurrent write from landing between the delete and the reinsert.
             sqlx::query("LOCK TABLE object_counts IN EXCLUSIVE MODE").execute(&mut *tx).await.map_err(to_io)?;
             sqlx::query("DELETE FROM object_counts").execute(&mut *tx).await.map_err(to_io)?;
-            sqlx::query(
-                "INSERT INTO object_counts (owner, n) \
-                 SELECT (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), count(*) FROM object_attrs \
-                 WHERE (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT NULL GROUP BY 1",
-            )
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO object_counts (owner, n, bytes) \
+                 SELECT (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), count(*), \
+                        COALESCE(sum({ROW_CHARGE_SQL}), 0)::bigint FROM object_attrs \
+                 WHERE (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) IS NOT NULL GROUP BY 1"
+            )))
             .execute(&mut *tx)
             .await
             .map_err(to_io)?;
