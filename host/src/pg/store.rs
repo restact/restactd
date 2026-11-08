@@ -499,6 +499,47 @@ impl Store for PgStore {
         })
     }
 
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() || has_nul(prefix) || verb.is_some_and(has_nul) {
+            return Ok(Vec::new());
+        }
+        // Index-only: the bytewise range over `deployments_route_pattern` (migration 0008) yields
+        // the routes without touching a record, and `USING ~<~` returns them in byte order straight
+        // from that index. A prefix of only U+10FFFF has no upper end: the range is open.
+        let hi = prefix_upper_bound(prefix);
+        let pool = self.backend.pool();
+        let prefix = prefix.to_string();
+        let verb = verb.map(str::to_string);
+        self.backend.block(async move {
+            let rows = match &hi {
+                Some(hi) => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 AND route ~<~ $2 \
+                         AND ($3::text IS NULL OR right(route, char_length($3) + 1) = ':' || $3) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(hi)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 \
+                         AND ($2::text IS NULL OR right(route, char_length($2) + 1) = ':' || $2) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+            };
+            rows.map_err(to_io)
+        })
+    }
+
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
         // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
         let pool = self.backend.pool();
