@@ -677,3 +677,356 @@ fn props_store_read_error_is_503_not_404() {
     fs.heal();
     assert_eq!(stored_props(&n, "pe:go"), 0, "nothing was written");
 }
+
+// ---- restact#204: a management write on a peer that missed an update is decided on the STORED
+// registration, never on this node's cached one. B stays stale until a request or `reload_route`
+// brings it up to date.
+
+use axum::http::HeaderMap;
+use serde_json::{json, Value};
+
+use crate::fault_store_tests::FaultStore;
+
+fn send_full(st: &Arc<AppState>, who: &str, method: &str, uri: &str, ctype: Option<&str>, extra: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, HeaderMap, String) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let mut req = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+        if let Some(c) = ctype {
+            req = req.header(header::CONTENT_TYPE, c);
+        }
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        let resp = crate::grants::test_router(st).oneshot(req.body(Body::from(body)).expect("request")).await.expect("response");
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, headers, String::from_utf8_lossy(&bytes).to_string())
+    })
+}
+
+/// A valid component, distinct per `i`.
+fn comp(i: usize) -> Vec<u8> {
+    verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
+}
+
+fn post_module_full(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> (StatusCode, HeaderMap, String) {
+    let hdrs: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
+    let q = if query.is_empty() { String::new() } else { format!("&{query}") };
+    send_full(&n.st, who, "POST", &format!("/v1/modules?verb={route}{q}"), Some("application/wasm"), hdrs, c.to_vec())
+}
+
+fn post_module(n: &Node, who: &str, route: &str, query: &str, create_only: bool, c: &[u8]) -> Reply {
+    let (s, _, b) = post_module_full(n, who, route, query, create_only, c);
+    (s, b)
+}
+
+fn put_facet(n: &Node, who: &str, route: &str, facet: &str, ctype: &str, if_match: Option<&str>, body: &[u8]) -> (StatusCode, HeaderMap, String) {
+    let hdrs: Vec<(&str, &str)> = if_match.map(|t| ("if-match", t)).into_iter().collect();
+    let uri = format!("/v1/{}/{facet}", route.replace('{', "%7B").replace('}', "%7D"));
+    send_full(&n.st, who, "PUT", &uri, Some(ctype), &hdrs, body.to_vec())
+}
+
+fn put_policy_as(n: &Node, who: &str, route: &str, body: Value) -> (StatusCode, HeaderMap, String) {
+    put_facet(n, who, route, "policy", "application/json", None, body.to_string().as_bytes())
+}
+
+fn get_policy_as(n: &Node, who: &str, route: &str) -> (StatusCode, HeaderMap, String) {
+    send_full(&n.st, who, "GET", &format!("/v1/{route}/policy"), None, &[], Vec::new())
+}
+
+fn etag_of(h: &HeaderMap) -> String {
+    h.get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+fn stored_row(n: &Node, route: &str) -> Option<crate::store::DeploymentRecord> {
+    n.st.store.deployment(&crate::registry::canonical_route(route)).expect("store read")
+}
+
+fn row_json(n: &Node, route: &str) -> Value {
+    serde_json::to_value(stored_row(n, route)).expect("record json")
+}
+
+/// alice deploys `route` on A (optionally with extra query), then B loads it.
+fn alice_deploys_b_learns(a: &Node, b: &Node, route: &str, query: &str) {
+    let (s, body) = post_module(a, "alice", route, query, false, &comp(1));
+    assert_eq!(s, StatusCode::CREATED, "setup deploy of {route}: {body}");
+    b.exec.reload_route(route);
+}
+
+const PROPS_BODY: &str = r#"[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]"#;
+
+/// Create-only on a stale peer: the owner gets 412, a non-writer 403 (authorization comes first),
+/// and neither touches the stored row.
+#[test]
+fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
+    let (a, b) = pair();
+    let route = "sp1:go";
+    assert_eq!(post_module(&a, "alice", route, "", true, &comp(1)).0, StatusCode::CREATED);
+    let before = row_json(&a, route);
+
+    let (s, body) = post_module(&b, "alice", route, "", true, &comp(2));
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "create-only on a stale peer: {body}");
+    let (s, body) = post_module(&b, "bob", route, "", true, &comp(2));
+    assert_eq!(s, StatusCode::FORBIDDEN, "authorization comes before 412: {body}");
+    assert_eq!(row_json(&a, route), before, "the refused create-only writes changed the row");
+}
+
+/// A plain deploy by another subject on a peer that never saw the route cannot take it over, and
+/// the refusal leaves B with the stored owner.
+#[test]
+fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
+    let (a, b) = pair();
+    let route = "sp2:go";
+    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    let before = row_json(&a, route);
+
+    let (s, body) = post_module(&b, "bob", route, "", false, &comp(2));
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob replaced alice's verb from a stale node: {body}");
+    assert_eq!(row_json(&a, route), before);
+    let (s, _, body) = get_policy_as(&b, "alice", route);
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["owner"], json!("alice"), "B was not healed by the refusal: {body}");
+}
+
+/// The owner's re-upload on a node that still lists the old policy keeps the policy a peer narrowed.
+#[test]
+fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
+    let (a, b) = pair();
+    let route = "sp3:go";
+    alice_deploys_b_learns(&a, &b, route, "exec=public");
+    assert_eq!(put_policy_as(&a, "alice", route, json!({"execute": "owner"})).0, StatusCode::NO_CONTENT);
+
+    let (s, body) = post_module(&b, "alice", route, "", false, &comp(2));
+    assert!(s.is_success(), "the owner's re-upload on B: {s} {body}");
+    assert_eq!(stored_row(&a, route).unwrap().execute, vec!["owner".to_string()], "the narrowing did not survive the re-upload");
+}
+
+/// A writer revoked on A cannot replace the code from B, by `PUT code`, `POST /v1/modules`, or an
+/// instance-path write against the revoked wildcard definition.
+#[test]
+fn stale_peer_revoked_writer_cannot_replace_code() {
+    let (a, b) = pair();
+    let route = "sp4:go";
+    let def = "sp4w/{id}:go";
+    for r in [route, def] {
+        alice_deploys_b_learns(&a, &b, r, "");
+        assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
+        b.exec.reload_route(r);
+        assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner"]})).0, StatusCode::NO_CONTENT, "revoke on A");
+    }
+    let (before, before_def) = (row_json(&a, route), row_json(&a, def));
+
+    let (s, _, body) = put_facet(&b, "bob", route, "code", "application/wasm", None, &comp(2));
+    assert_eq!(s, StatusCode::FORBIDDEN, "PUT code after the revocation: {body}");
+    let (s, body) = post_module(&b, "bob", route, "", false, &comp(3));
+    assert_eq!(s, StatusCode::FORBIDDEN, "POST after the revocation: {body}");
+    let (s, _, body) = put_facet(&b, "bob", "sp4w/7:go", "code", "application/wasm", None, &comp(2));
+    assert_eq!(s, StatusCode::FORBIDDEN, "instance write against the revoked definition: {body}");
+    assert_eq!((row_json(&a, route), row_json(&a, def)), (before, before_def), "a refused write changed a row");
+    assert!(stored_row(&a, "sp4w/7:go").is_none(), "no instance row may appear");
+}
+
+/// A stale `If-Match` is 412 and the refusal heals B: its next GET serves the committed tag, which
+/// a retry then matches.
+#[test]
+fn stale_peer_if_match_is_412_heals_and_returns_the_committed_tag() {
+    let (a, b) = pair();
+    let route = "sp5:go";
+    alice_deploys_b_learns(&a, &b, route, "");
+    let t0 = etag_of(&get_policy_as(&b, "alice", route).1);
+    assert!(!t0.is_empty(), "B serves a policy ETag");
+    let (s, h, body) = put_policy_as(&a, "alice", route, json!({"execute": ["owner", "sub:bob"]}));
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let t_a = etag_of(&h);
+    assert_ne!(t_a, t0, "the change moved the tag");
+
+    let next = br#"{"execute":["owner","sub:carol"]}"#;
+    let (s, _, body) = put_facet(&b, "alice", route, "policy", "application/json", Some(&t0), next);
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "the stale tag on B: {body}");
+    let t1 = etag_of(&get_policy_as(&b, "alice", route).1);
+    assert_eq!(t1, t_a, "B healed: its next GET serves the current tag");
+    let (s, h, body) = put_facet(&b, "alice", route, "policy", "application/json", Some(&t1), next);
+    assert_eq!(s, StatusCode::NO_CONTENT, "the current tag: {body}");
+    let c = node(&a.st.store, &a.st.coordinator); // a node that has loaded the committed row
+    assert_eq!(etag_of(&h), etag_of(&get_policy_as(&c, "alice", route).1), "the returned tag is the committed row's");
+}
+
+/// A verb deleted on A is not brought back by a policy, props, rollback or code write on B.
+#[test]
+fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
+    let (a, b) = pair();
+    for op in ["policy", "props", "rollback", "code"] {
+        let route = format!("sp6{op}:go");
+        alice_deploys_b_learns(&a, &b, &route, "");
+        if op == "props" {
+            let (s, _, body) = put_facet(&a, "alice", &route, "props", "application/json", None, PROPS_BODY.as_bytes());
+            assert_eq!(s, StatusCode::NO_CONTENT, "control: the props body is valid on a live verb: {body}");
+        }
+        let sha = stored_row(&a, &route).expect("stored").sha256;
+        let (s, _, body) = send_full(&a.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new());
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{op}] delete on A: {body}");
+        assert!(stored_row(&a, &route).is_none(), "[{op}] precondition: deleted");
+
+        let (s, _, body) = match op {
+            "policy" => put_policy_as(&b, "alice", &route, json!({"execute": "owner"})),
+            "props" => put_facet(&b, "alice", &route, "props", "application/json", None, PROPS_BODY.as_bytes()),
+            "rollback" => send_full(&b.st, "alice", "POST", &format!("/v1/{route}/rollback"), Some("application/json"), &[], json!({"sha256": sha}).to_string().into_bytes()),
+            _ => put_facet(&b, "alice", &route, "code", "application/wasm", None, &comp(2)),
+        };
+        assert_eq!(s, StatusCode::NOT_FOUND, "[{op}] on the peer after the delete: {body}");
+        assert!(stored_row(&a, &route).is_none(), "[{op}] the deleted verb was resurrected");
+    }
+}
+
+/// After A reowns a verb, its former owner's writes on B are refused and the new owner's succeed.
+#[test]
+fn stale_peer_former_owner_cannot_undo_a_reown() {
+    let (a, b) = pair();
+    let route = "sp7:go";
+    alice_deploys_b_learns(&a, &b, route, "");
+    assert!(a.exec.reown(route, "alice", "carol").is_some_and(|r| r.is_ok()), "reown on A");
+    assert_eq!(stored_row(&a, route).unwrap().owner, "carol", "precondition: reowned on A");
+
+    let (s, _, body) = put_policy_as(&b, "alice", route, json!({"execute": "public"}));
+    assert_eq!(s, StatusCode::FORBIDDEN, "the old owner's policy write on B: {body}");
+    let (s, _, body) = send_full(&b.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new());
+    assert_eq!(s, StatusCode::FORBIDDEN, "the old owner's DELETE on B: {body}");
+    assert_eq!(stored_row(&a, route).map(|r| r.owner), Some("carol".to_string()), "the reown stands");
+    let (s, _, body) = put_policy_as(&b, "carol", route, json!({"execute": "public"}));
+    assert_eq!(s, StatusCode::NO_CONTENT, "the new owner on B: {body}");
+    assert_eq!(stored_row(&a, route).unwrap().owner, "carol");
+}
+
+/// When the stored row cannot be read, every verb write on a peer answers 503 `unavailable` and
+/// writes nothing.
+#[test]
+fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
+    let (fs, a, b) = fault_pair();
+    let route = "sp8:go";
+    alice_deploys_b_learns(&a, &b, route, "");
+    let sha = stored_row(&a, route).expect("stored").sha256;
+    let before = row_json(&a, route);
+    fs.fail_deployment_read(route);
+
+    let cases: Vec<(&str, (StatusCode, HeaderMap, String))> = vec![
+        ("create-only POST", post_module_full(&b, "alice", route, "", true, &comp(2))),
+        ("plain POST", post_module_full(&b, "alice", route, "", false, &comp(2))),
+        ("PUT code", put_facet(&b, "alice", route, "code", "application/wasm", None, &comp(3))),
+        ("PUT policy", put_policy_as(&b, "alice", route, json!({"execute": "owner"}))),
+        ("PUT props", put_facet(&b, "alice", route, "props", "application/json", None, PROPS_BODY.as_bytes())),
+        ("POST rollback", send_full(&b.st, "alice", "POST", &format!("/v1/{route}/rollback"), Some("application/json"), &[], json!({"sha256": sha}).to_string().into_bytes())),
+        ("DELETE code", send_full(&b.st, "alice", "DELETE", &format!("/v1/{route}/code"), None, &[], Vec::new())),
+    ];
+    let injected = fs.injected();
+    fs.heal();
+    assert!(injected > 0, "the read fault never fired (intercept did not fire)");
+    for (what, (s, _, body)) in &cases {
+        assert_eq!(*s, StatusCode::SERVICE_UNAVAILABLE, "{what} must fail closed when the stored row cannot be read: {body}");
+        assert!(body.contains("unavailable"), "{what}: {body}");
+    }
+    assert_eq!(row_json(&a, route), before, "a refused write changed the row");
+}
+
+/// A process-isolation node syncs from the store before deciding, like an in-process node.
+#[test]
+fn stale_peer_process_isolation_node_syncs_too() {
+    use crate::process_exec::ProcessExecutor;
+    let (a, _unused) = pair();
+    let store = a.st.store.clone();
+    let coord = a.st.coordinator.clone();
+    // Built before the deploy, so its registry is stale.
+    let inner = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
+    let dir = tempfile::tempdir().expect("tempdir");
+    crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    let st = crate::http_tests::mk_state_bound(Arc::new(pe), Some(crate::grants_tests::SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    st.coordinator = coord;
+    st.process_isolation = true;
+    let st = Arc::new(st);
+
+    let route = "sp9:go";
+    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    let before = row_json(&a, route);
+
+    let (s, _, body) = send_full(&st, "bob", "POST", &format!("/v1/modules?verb={route}"), Some("application/wasm"), &[], comp(2));
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob through a process-isolation node: {body}");
+    assert_eq!(row_json(&a, route), before);
+    let (s, _, body) = send_full(&st, "alice", "GET", &format!("/v1/{route}/policy"), None, &[], Vec::new());
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["owner"], json!("alice"), "{body}");
+}
+
+/// A node whose coordinator does not span nodes adds no store read: one `PUT policy` costs exactly
+/// the one `deployment()` read the handler itself makes.
+#[test]
+fn single_node_verb_write_adds_no_store_read() {
+    let fs = FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let n = node(&store, &coord);
+    deploy(&n, "sp10:go");
+    let before = fs.deployment_reads();
+    assert_eq!(put_policy_as(&n, "alice", "sp10:go", json!({"execute": "owner"})).0, StatusCode::NO_CONTENT);
+    assert_eq!(fs.deployment_reads() - before, 1, "a single-node PUT policy costs exactly one deployment read");
+}
+
+/// Rewrite `route`'s stored row so it cannot load on any node: its code is a retired core module.
+fn make_unloadable(n: &Node, route: &str) {
+    let core = b"\0asm\x01\0\0\0".to_vec();
+    let sha = crate::store::sha256_hex(&core);
+    n.st.store.put_blob(&sha, &core).expect("put blob");
+    let mut rec = stored_row(n, route).expect("stored");
+    rec.sha256 = sha;
+    rec.source_sha256 = None;
+    n.st.store.put_deployment(&rec).expect("put row");
+}
+
+/// A write on a peer whose stored row cannot load is refused, not judged on the entry the peer held
+/// before (which lets bob write), and the peer drops the entry it could not refresh.
+#[test]
+fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry() {
+    let (a, b) = pair();
+    let route = "sp11:go";
+    alice_deploys_b_learns(&a, &b, route, "");
+    assert_eq!(put_policy_as(&a, "alice", route, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
+    b.exec.reload_route(route);
+    let stale = b.exec.verb_registration_at(route).expect("B runs the verb");
+    assert!(stale.policy.write.iter().any(|m| format!("{m:?}").contains("bob")), "B's entry lets bob write: {:?}", stale.policy);
+    make_unloadable(&a, route);
+    let before = row_json(&a, route);
+
+    let (s, _, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
+    assert!(matches!(s, StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE), "bob's write against a row that cannot load: {s} {body}");
+    assert_eq!(row_json(&a, route), before, "the refused write changed the row");
+}
+
+/// Capture every tracing event on this thread until the guard drops.
+fn capture() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    (layer, guard)
+}
+
+fn messages(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String> {
+    layer.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect()
+}
+
+/// The deployment listener's reload of a row that cannot load logs the one skip warning and does
+/// not call it a store read failure.
+#[test]
+fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
+    let (a, b) = pair();
+    let route = "sp12:go";
+    alice_deploys_b_learns(&a, &b, route, "");
+    make_unloadable(&a, route);
+
+    let (layer, _g) = capture();
+    b.exec.reload_route(route);
+    let all = messages(&layer);
+    assert_eq!(all.iter().filter(|m| m.contains("retired core-module")).count(), 1, "one skip warning: {all:?}");
+    assert!(!all.iter().any(|m| m.contains("failed to read store")), "a row that cannot load is not a store read failure: {all:?}");
+}

@@ -1662,5 +1662,75 @@ rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
+# Phase T: a verb management write is decided against the STORED registration, not the node's cached
+# one (restact#204; the create-only race is Phase D). The resync backstop is parked at an hour, so only the
+# code under test can bring a node up to date. A change that reaches the store without a
+# notification (as in Phase P) leaves B stale; the write that follows must still see the store.
+say "Phase T: verb management writes on a stale node read the store (restact#204)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase T: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase T"; fi
+else
+  truncate_all
+  start_two RESTACT_PG_RESYNC_INTERVAL_SECS=3600 || exit 2
+  t_deploy() { # NODE TOKEN ROUTE BODY [curl args...] -> HTTP status
+    local node="$1" tok="$2" route="$3" body="$4"; shift 4
+    code_of -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: text/javascript' --data-binary "$body" "$@" \
+      "$node/v1/modules?verb=$route&kind=function&lang=text/javascript&$WALL"
+  }
+  t_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  t_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  t_policy_lists_bob() { t_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
+
+  # T/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "own:"+i;}' "$A/v1/modules?verb=t204own:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "T/hijack setup: deploy t204own:echo on A" || true
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    --data-binary '{"write":["owner","sub:bob"]}' "$A/v1/t204own:echo/policy"
+  setup_ok "T/hijack setup: grant bob write on A" || true
+  if poll_eq yes t_policy_lists_bob "$B" t204own:echo; then
+    ok "T/hijack: B serves the write grant for bob"
+    before=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record,'{write}','[\"owner\"]') WHERE route = 't204own:echo'")
+    [ "$n" = "UPDATE 1" ] && ok "T/hijack: bob's grant revoked in the store ($n)" || bad "T/hijack: store edit did not hit one row: '$n'"
+    # No notification was sent, so B has not applied it (this fails loudly if the edit starts to
+    # notify, which would turn the case into a vacuous pass).
+    sleep 1
+    [ "$(t_policy_lists_bob "$B" t204own:echo)" = yes ] && ok "T/hijack: B still lists bob's grant" \
+      || bad "T/hijack: B applied the unnotified revoke; the case proves nothing"
+    c=$(t_deploy "$B" "$BOB" t204own:echo 'function invoke(i){return "bob";}')
+    [ "$c" = 403 ] && ok "T/hijack: bob's deploy on stale B is refused ($c)" || bad "T/hijack: bob's deploy on B: HTTP $c (want 403)"
+    after=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    [ "$after" = "$before" ] && ok "T/hijack: the stored owner, code and source are unchanged ($after)" \
+      || bad "T/hijack: the stored row changed: '$before' -> '$after'"
+  else
+    bad "T/hijack setup: B never served bob's grant (got '$POLL_GOT')"
+  fi
+
+  # T/resurrect: the row is deleted in the store with no notification; B still serves the verb.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "gone:"+i;}' "$A/v1/modules?verb=t204gone:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "T/resurrect setup: deploy t204gone:echo on A" || true
+  if poll_eq 200 t_policy_code "$B" t204gone:echo; then
+    ok "T/resurrect: B serves t204gone:echo"
+    n=$(pg_sql "DELETE FROM deployments WHERE route = 't204gone:echo'")
+    [ "$n" = "DELETE 1" ] && ok "T/resurrect: the row deleted in the store ($n)" || bad "T/resurrect: store delete did not hit one row: '$n'"
+    sleep 1
+    c=$(t_policy_code "$B" t204gone:echo)
+    [ "$c" = 200 ] && ok "T/resurrect: B still serves the deleted verb ($c)" \
+      || bad "T/resurrect: B applied the unnotified delete ($c); the case proves nothing"
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary '{"execute":"public"}' "$B/v1/t204gone:echo/policy")
+    [ "$c" = 404 ] && ok "T/resurrect: PUT policy on stale B is 404" || bad "T/resurrect: PUT policy on B: HTTP $c (want 404)"
+    cnt=$(pg_sql "SELECT count(*) FROM deployments WHERE route = 't204gone:echo'")
+    [ "$cnt" = 0 ] && ok "T/resurrect: the deleted verb stays deleted" || bad "T/resurrect: $cnt rows for t204gone:echo (want 0)"
+  else
+    bad "T/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
+  fi
+  stop_hosts
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
