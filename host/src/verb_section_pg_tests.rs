@@ -214,3 +214,117 @@ async fn pg_vcr_create_only_auto_create_two_keys() {
         "the winner's backing object exists"
     );
 }
+
+/// #1169: under a coupled binding reown takes the anchor's cluster lock, like every other management write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_reown_waits_for_the_anchor_lock() {
+    use crate::reown::{reown_verb_record, Env, MoveVerb, Progress, RecordMove, ReownRequest};
+    struct Mover<'a>(&'a dyn Store);
+    impl MoveVerb for Mover<'_> {
+        fn move_verb(&self, route: &str, from: &str, to: &str) -> Option<Result<crate::executors::ReownVerbOutcome, crate::wasm_exec::DeployError>> {
+            match reown_verb_record(self.0, route, from, to) {
+                RecordMove::NotSelected => None,
+                RecordMove::Refused(e) | RecordMove::Uncertain(e) => Some(Err(e)),
+                RecordMove::Moved { outcome, .. } => Some(Ok(outcome)),
+            }
+        }
+    }
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
+    let anchor = format!("ws/{}", obj());
+    let route = format!("{anchor}:go");
+    let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        "route": route, "kind": "action", "sha256": "", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+    }))
+    .expect("record");
+    rec.owner = "bob".into();
+    rec.sha256 = crate::store::sha256_hex(route.as_bytes());
+    a.store.put_blob(&rec.sha256, route.as_bytes()).expect("blob");
+    a.store.put_deployment(&rec).expect("deployment");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (a_co, anchor2) = (a.st.coordinator.clone(), anchor.clone());
+    let holder = std::thread::spawn(move || {
+        a_co.with_locks(&[anchor2.as_str()], &mut || {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        })
+        .expect("hold the anchor on node A");
+    });
+    held_rx.recv().expect("node A holds the anchor");
+
+    let (b_store, b_co, path) = (b.store.clone(), b.st.coordinator.clone(), anchor.clone());
+    let mover_thread = std::thread::spawn(move || {
+        let mover = Mover(b_store.as_ref());
+        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true };
+        let req = ReownRequest::new("bob", "alice", &path, true, false).expect("request");
+        crate::reown::run(&env, &req, &mut Progress::default(), &mut |_| Ok(())).expect("reown");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(stored(&a, &route).owner, "bob", "reown on node B moved the verb while node A held the anchor lock");
+    release_tx.send(()).unwrap();
+    holder.join().expect("holder");
+    mover_thread.join().expect("reown finishes after the release");
+    assert_eq!(stored(&a, &route).owner, "alice");
+}
+
+/// #1167: an instance-path write authorizes against the definition the STORE resolves, not this node's stale registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_instance_write_sees_peer_specific_definition() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (o, alice, bob) = (obj(), token("alice"), token("bob"));
+    let generic = format!("{o}/{{id}}:go");
+    assert_eq!(deploy(&a, &generic, &alice, false, v1()).await.0, StatusCode::CREATED);
+    assert_eq!(policy_put(&a, &generic, &alice, None, json!({"write": ["sub:bob"]})).await, StatusCode::NO_CONTENT);
+    b.st.exec.reload_route(&generic); // B holds the generic definition and nothing more
+    assert_eq!(deploy(&a, &format!("{o}/{{id}}/b/{{id}}:go"), &alice, false, v1()).await.0, StatusCode::CREATED); // owner-only
+    let (s, _, body) = send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
+    assert!(b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(), "a refused write must store nothing");
+}
+
+// ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
+
+async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    (s, b)
+}
+
+/// `o:a` and `o:b` deployed through A, both loaded on B (no declaration yet).
+async fn two_verbs(a: &Node, b: &Node, o: &str, tok: &str) {
+    for v in ["a", "b"] {
+        let r = format!("{o}:{v}");
+        assert_eq!(deploy(a, &r, tok, false, v1()).await.0, StatusCode::CREATED);
+        b.st.exec.reload_route(&r);
+    }
+}
+
+fn declared(n: &Node, o: &str) -> usize {
+    ["a", "b"].iter().map(|v| stored(n, &format!("{o}:{v}")).data_properties.len()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_props_conflict_across_nodes() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    // Sequential: B's registry is stale (no LISTEN loop), the store holds A's declaration.
+    let o = obj();
+    two_verbs(&a, &b, &o, &alice).await;
+    let (s, body) = props_put(&a, &format!("{o}:a"), &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (s, body) = props_put(&b, &format!("{o}:b"), &alice).await;
+    assert_eq!(s, StatusCode::CONFLICT, "node B checked its stale registry, not the stored declarations: {body}");
+    assert_eq!(declared(&a, &o), 1, "the refused declaration must store nothing");
+    // Concurrent: exactly one of two simultaneous declarations commits.
+    for i in 0..8 {
+        let o = format!("{}p{i}", obj());
+        two_verbs(&a, &b, &o, &alice).await;
+        let (ra, rb) = (format!("{o}:a"), format!("{o}:b"));
+        let ((sa, ba), (sb, bb)) = tokio::join!(props_put(&a, &ra, &alice), props_put(&b, &rb, &alice));
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
+        assert_eq!(declared(&a, &o), 1, "object {o}: the store declares count once");
+    }
+}

@@ -1283,6 +1283,21 @@ pub trait Store: Send + Sync {
         self.deployments_where(&|route| route.starts_with(&colon) || route.starts_with(&slash))
     }
 
+    /// Stored routes beginning with `prefix` (bytewise), optionally only those ending `:<verb>`;
+    /// routes only, sorted bytewise (restact#1167). An empty prefix or one holding a NUL lists
+    /// nothing. The default filters `deployments()` (Mem/Fs hold every record in memory);
+    /// PostgreSQL overrides it with an index-only range scan of the route index. Cost: the scan
+    /// grows with the routes under `prefix`, and `refresh_definitions` runs it, for a caller who
+    /// is not yet authorized, while holding the reconcile mutex.
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let suffix = verb.map(|v| format!(":{v}"));
+        let recs = self.deployments_where(&|r| r.starts_with(prefix) && suffix.as_deref().is_none_or(|s| r.ends_with(s)))?;
+        Ok(recs.into_iter().map(|r| r.route).collect())
+    }
+
     /// The registrants of every stored lifecycle hook (`onCreate`/`onChange`/`onDelete`): the
     /// same source the hooks themselves load from, so a hook a peer node stored counts before
     /// this node's registry has it. PostgreSQL reads a partial index of the hook routes.
