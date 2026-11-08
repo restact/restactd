@@ -109,6 +109,8 @@ mod tree_deadline_tests;
 #[cfg(test)]
 mod wasi_alloc_tests;
 #[cfg(test)]
+mod wasi_limits_tests;
+#[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
 #[cfg(test)]
