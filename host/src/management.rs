@@ -586,7 +586,8 @@ fn canonical_verb_key(route: &str) -> String {
 }
 
 /// Run `f` inside the verb's critical section. Blocks the calling (blocking-pool) thread.
-pub(crate) fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
+/// Per process only: every caller goes through [`verb_section`].
+fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     let key = canonical_verb_key(route);
     let lock = {
         let mut map = verb_key_locks().lock().unwrap_or_else(|e| e.into_inner());
@@ -598,6 +599,76 @@ pub(crate) fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     };
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     f()
+}
+
+/// How [`verb_section`] re-reads the route on a multi-node coordinator before its body decides.
+#[derive(Clone, Copy)]
+pub(crate) enum Refresh<'a> {
+    /// The body reads the store itself (`reown`'s `move_verb`), so no registry refresh is needed.
+    Skip,
+    /// Re-read the exact key (a deploy's checks only look at the exact key).
+    Exact(&'a dyn crate::executors::Executor),
+    /// Re-read the exact key and the pattern defining it (a property op may resolve an instance path).
+    WithPattern(&'a dyn crate::executors::Executor),
+}
+
+/// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
+/// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
+/// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
+/// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
+/// store per `refresh` so `f` decides on the latest commit (restact#204). Any failure to lock or
+/// re-read is `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// Mem/Fs: no extra lock, no extra read, exactly the per-process section.
+pub(crate) fn verb_section<R>(
+    coord: &dyn crate::coordinator::Coordinator,
+    refresh: Refresh<'_>,
+    anchor: Option<&str>,
+    route: &str,
+    f: impl FnOnce() -> R,
+) -> Result<R, InvokeError> {
+    let multi = coord.spans_nodes();
+    let vkey = multi.then(|| format!("verb:{}", canonical_verb_key(route)));
+    let keys: Vec<&str> = anchor.into_iter().chain(vkey.as_deref()).collect();
+    if keys.is_empty() {
+        return Ok(with_verb_key(route, f));
+    }
+    let body = move || -> Result<R, InvokeError> {
+        if multi {
+            let (exec, pattern) = match refresh {
+                Refresh::Skip => (None, false),
+                Refresh::Exact(e) => (Some(e), false),
+                Refresh::WithPattern(e) => (Some(e), true),
+            };
+            if let Some(e) = exec {
+                e.refresh_route(route, pattern).map_err(|e| {
+                    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
+                    InvokeError::Unavailable("the verb registry could not be refreshed from the store; retry".to_string())
+                })?;
+            }
+        }
+        Ok(f())
+    };
+    let (mut body, mut out) = (Some(body), None);
+    coord
+        .with_locks(&keys, &mut || {
+            if let Some(b) = body.take() {
+                out = Some(with_verb_key(route, b));
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the verb section's lock could not be taken: {e:?}");
+            InvokeError::Unavailable("the verb section lock is unavailable; retry".to_string())
+        })?;
+    out.unwrap_or_else(|| Err(InvokeError::Unavailable("the verb section did not run".to_string())))
+}
+
+/// The 503 detail of a failed [`verb_section`].
+fn section_detail(e: InvokeError) -> String {
+    match e {
+        InvokeError::Unavailable(d) => d,
+        other => format!("the verb section failed: {other:?}"),
+    }
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
@@ -1085,7 +1156,7 @@ async fn upload_module_inner(
         } else {
             Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts))
         };
-        let run = || with_verb_key(&verb, || {
+        let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -1319,30 +1390,10 @@ async fn upload_module_inner(
                 Err(GateOrDeploy::Deploy(e))
             }
         }
-        });
-        let mut run = Some(run);
-        let mut deployed = None;
-        match crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled()) {
-            Some(anchor) => {
-                let locked = coordinator.with_locks(&[anchor.as_str()], &mut || {
-                    if let Some(r) = run.take() {
-                        deployed = Some(r());
-                    }
-                    Ok(())
-                });
-                if let Err(e) = locked {
-                    return Err(GateOrDeploy::Deploy(DeployError::Io(format!("object lock unavailable: {e:?}"))));
-                }
-            }
-            None => {
-                if let Some(r) = run.take() {
-                    deployed = Some(r());
-                }
-            }
-        }
-        let Some(deployed) = deployed else {
-            return Err(GateOrDeploy::Deploy(DeployError::Io("deploy did not run".to_string())));
         };
+        let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
+        let deployed = verb_section(&*coordinator, Refresh::Exact(&*exec), anchor.as_deref(), &verb, run)
+            .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
         let (info, created, req_actor) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
         // (a hook that writes the same object takes the lock again).
@@ -1532,40 +1583,10 @@ fn property_op_inner(
     // uploaded bytes and the registration, and must not hold the object lock (or a pooled
     // connection). The locked half uses it only if the registration is unchanged.
     let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
-    let run = || {
-        with_verb_key(route, || {
-            property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
-        })
-    };
-    let Some(anchor) = anchor else { return run() };
-    let mut run = Some(run);
-    let mut resp = None;
-    let locked = state.coordinator.with_locks(&[anchor.as_str()], &mut || {
-        if let Some(r) = run.take() {
-            resp = Some(r());
-        }
-        Ok(())
-    });
-    match (locked, resp) {
-        (Ok(()), Some(r)) => r,
-        (Err(e), _) => {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_MGMT,
-                "verb property write: the anchor's object lock could not be taken: {e:?}"
-            );
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the object lock is unavailable; retry".to_string(),
-                route,
-            )
-        }
-        (Ok(()), None) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "write did not run".to_string(),
-            route,
-        ),
+    let run = || property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint);
+    match verb_section(&*state.coordinator, Refresh::WithPattern(&*state.exec), anchor.as_deref(), route, run) {
+        Ok(r) => r,
+        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
     }
 }
 

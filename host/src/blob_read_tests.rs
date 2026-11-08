@@ -362,3 +362,80 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
     }
     assert_eq!(totals[0], totals[1], "blob reads per load must not grow with the script verb count: {totals:?}");
 }
+
+/// restact#204: `refresh_route` (the multi-node verb section's re-read) reports a blob READ error
+/// instead of leaving the route unregistered and answering Ok; `reload_route` stays best-effort.
+#[test]
+fn refresh_route_reports_a_blob_read_error() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap(); // B starts empty and stale
+    let a = WasmtimeExecutor::new(store).unwrap();
+    let info = a.deploy("blob:peer", &component(0), opts("application/wasm")).unwrap();
+    faulty.fail_get_blob(&info.sha256);
+    assert!(b.refresh_route("blob:peer", false).is_err(), "a failed blob read must not read as a clean refresh");
+    assert!(b.verb_info("blob:peer").is_none());
+    b.reload_route("blob:peer"); // log-and-ignore, never panics
+    faulty.heal();
+    b.refresh_route("blob:peer", false).unwrap();
+    assert!(b.verb_info("blob:peer").is_some());
+}
+
+/// restact#204: a stored record this node cannot load (here: its blob is absent) is an error from
+/// `refresh_route`, never "no such route", so a create-only or a first-deployer POST cannot win.
+#[test]
+fn refresh_route_refuses_a_stored_record_it_cannot_load() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap();
+    let a = WasmtimeExecutor::new(store).unwrap();
+    let info = a.deploy("blob:hidden", &component(1), opts("application/wasm")).unwrap();
+    faulty.hide_blob(&info.sha256);
+    assert!(b.refresh_route("blob:hidden", false).is_err(), "a present but unloadable record must fail closed");
+    assert!(b.verb_registration_at("blob:hidden").is_none());
+    faulty.heal();
+    b.refresh_route("blob:hidden", false).unwrap();
+    assert!(b.verb_registration_at("blob:hidden").is_some());
+}
+
+/// restact#204: `refresh_route(instance_path, true)` refreshes the defining wildcard pattern too,
+/// under the one reconcile guard (a second `begin_reconcile` on this thread would self-deadlock).
+#[test]
+fn refresh_route_with_pattern_does_not_self_deadlock() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let b = Arc::new(WasmtimeExecutor::new(store.clone()).unwrap()); // B starts empty and stale
+    let a = WasmtimeExecutor::new(store).unwrap();
+    a.deploy("wild/{id}:go", &component(2), opts("application/wasm")).unwrap();
+    b.refresh_route("wild/{id}:go", false).unwrap(); // B now knows the pattern, so the instance path resolves to it
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bb = b.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(bb.refresh_route("wild/7:go", true));
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_route hung (reconcile guard re-entered)");
+    r.unwrap();
+    // A peer redeploys the pattern; only a pattern-refreshing re-read of the INSTANCE path sees it.
+    a.deploy("wild/{id}:go", &component(3), opts("application/wasm")).unwrap();
+    b.refresh_route("wild/7:go", false).unwrap();
+    assert_ne!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "an exact-only refresh must not touch the pattern");
+    b.refresh_route("wild/7:go", true).unwrap();
+    assert_eq!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "the defining pattern was refreshed");
+}
+
+/// restact#204: B holds an OLDER entry and the peer's newer record is unloadable here: the refresh
+/// fails closed instead of keeping the stale entry (whose owner and policy a decision would read).
+#[test]
+fn refresh_route_refuses_to_keep_a_stale_entry_over_an_unloadable_record() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap();
+    let a = WasmtimeExecutor::new(store).unwrap();
+    a.deploy("blob:stale", &component(1), opts("application/wasm")).unwrap();
+    b.refresh_route("blob:stale", false).unwrap();
+    let newer = a.deploy("blob:stale", &component(2), opts("application/wasm")).unwrap();
+    faulty.hide_blob(&newer.sha256);
+    assert!(b.refresh_route("blob:stale", false).is_err(), "a stale entry must not stand in for an unloadable newer record");
+    faulty.heal();
+    b.refresh_route("blob:stale", false).unwrap();
+    assert_eq!(b.verb_code("blob:stale").unwrap().1, newer.sha256);
+}

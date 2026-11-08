@@ -30,8 +30,8 @@ policy on an owner re-upload, so re-apply it there.
 **Create-only** (feature `verb-conditional-requests`): add `-H 'If-None-Match: *'` to deploy only if
 the route is free. An existing verb at that route (an empty segment is refused `400`; `{x}` = `{id}`, as for
 replacement) gives `412 precondition-failed` and nothing changes, or the replacement's `401`/`403`
-if you could not have replaced it; of concurrent create-only deploys handled by one host process at most one wins (the
-serialization is per node, so it does not span the nodes of a multi-node PostgreSQL deployment).
+if you could not have replaced it; of concurrent create-only deploys at most one wins (on PostgreSQL across all nodes, via a cluster-wide
+lock; a failed re-read of the route answers `503` and writes nothing).
 Any other `If-None-Match`, or an `If-Match`, on this endpoint is `400`. Without the feature the
 header is ignored, so check discovery first.
 

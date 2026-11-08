@@ -280,6 +280,9 @@ mod blob_read_tests;
 mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.

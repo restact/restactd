@@ -39,6 +39,10 @@ impl PgCoordinator {
 }
 
 impl Coordinator for PgCoordinator {
+    fn spans_nodes(&self) -> bool {
+        true
+    }
+
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.locks.lock_for(key)
     }
