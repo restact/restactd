@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
+Amended by [ADR-0148](0148-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
+
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 
 

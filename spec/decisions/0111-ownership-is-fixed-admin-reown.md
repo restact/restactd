@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
+The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0148](0148-verb-management-writes-serialized-across-postgres-nodes.md).
+
 Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
