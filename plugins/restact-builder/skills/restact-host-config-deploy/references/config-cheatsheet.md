@@ -153,7 +153,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 |---|---|---|
 | `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Boolean (`1`/`true`/`on`/`yes` allow; `0`/`false`/`off`/`no` or unset refuse; anything else refuses boot). Permits a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |
 | `RESTACT_PG_POOL_SIZE` | `16` | Query pool size per node. |
-| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node concurrent-object-write ceiling. |
+| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node ceiling on concurrent object writes and verb-management writes. |
 | `RESTACT_PG_RUNTIME_THREADS` | `4` | Backend Tokio runtime threads. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server statement timeout (stuck write / hot-key lock wait). `0` disables (not recommended). |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |

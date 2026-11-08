@@ -408,29 +408,56 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
+        if let Err(e) = self.refresh_route(route, false) {
+            // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so it is escaped.
+            let route = crate::egress::escape_field(route);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: registry reload of '{route}' failed to read store: {e}"
+            );
+        }
+    }
+
+    /// [`reload_route`](Self::reload_route) returning the store error (restact#204).
+    pub fn refresh_route(&self, route: &str, pattern: bool) -> std::io::Result<()> {
         // Reconciles run one at a time; the floor is taken before the store read, so anything
         // this node writes or removes after it is newer than the read.
+        // The guard is held across both reads below and `begin_reconcile` is not reentrant, so the
+        // pattern refresh goes through `refresh_one`, never back through here.
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        self.refresh_one(route, floor)?;
+        if pattern {
+            let (object_path, verb) = split_route(route);
+            if let Some((_, _, def)) = self.ctx.registry.resolve_def_route(object_path, verb) {
+                if crate::registry::canonical_route(&def) != crate::registry::canonical_route(route) {
+                    self.refresh_one(&def, floor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read, index and verify ONE route under an already-held reconcile guard and its `floor`.
+    fn refresh_one(&self, route: &str, floor: u64) -> std::io::Result<()> {
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
         // scan `deployments` once per node per deploy.
-        let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
-            Ok(rec) => rec,
-            Err(e) => {
-                // ADR-0100 D10:
-                // `route` is a PEER's `pg_notify` payload -- a deployer's own
-                // route, verbatim (`pg/events.rs`'s listener), so it carries
-                // the same forgery risk F-1 proved for the durable record.
-                let route = crate::egress::escape_field(route);
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: registry reload of '{route}' failed to read store: {e}"
-                );
-                return;
-            }
-        };
+        let rec = self.store.deployment(&crate::registry::canonical_route(route))?;
         match rec {
             Some(rec) => {
-                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut BlobMemo::new()));
+                let mut blobs = BlobMemo::new();
+                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs));
+                // A present record this node could not turn into a registry entry (blob read
+                // error, blob absent, unloadable or retired component) must not read as "no such
+                // route" or keep a stale entry: the caller would create-over it or let another
+                // principal own it. Fail closed (restact#204). `index_one` answers true on a
+                // legitimate floor skip (a newer local write), so that is not a failure.
+                if !indexed {
+                    let why = match blobs.0.get(&rec.sha256) {
+                        Some(Err(e)) => format!("blob read failed: {e}"),
+                        _ => "the stored deployment could not be loaded on this node".to_string(),
+                    };
+                    return Err(std::io::Error::other(why));
+                }
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
@@ -438,6 +465,7 @@ impl WasmtimeExecutor {
                 self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
             }
         }
+        Ok(())
     }
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every stored

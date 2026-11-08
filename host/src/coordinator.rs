@@ -90,6 +90,14 @@ pub trait Coordinator: Send + Sync {
         out
     }
 
+    /// Whether this coordinator's locks exclude OTHER NODES (a shared database), so the verb
+    /// critical section (`management::verb_section`) must take a cluster lock and re-read the
+    /// route before deciding. `false` for every single-process coordinator. An embedder's custom
+    /// multi-node coordinator keeps per-process verb sections until it overrides this (restact#204).
+    fn spans_nodes(&self) -> bool {
+        false
+    }
+
     /// Hold exclusive write locks on `keys` (sorted internally) for the duration of
     /// `body`, which performs the reload→validate→persist. If `body` returns `Err`
     /// the locks are still released; whatever it persisted before erroring is the

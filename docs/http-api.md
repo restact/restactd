@@ -375,9 +375,8 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`).
 only if the route is free: when a registration already exists at that exact route (the reference
 host refuses an object path with an empty segment, `400`, and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route, handled by
-one host process, at most one succeeds (the serialization is per node; see the paragraph on
-conditional management writes below). It is
+you could not have replaced that verb. Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
+across all nodes; see the paragraph on conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
 
@@ -466,11 +465,13 @@ reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `
 `POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
 nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
-authorization: a caller without the right gets its `401`/`403`, never a `412`. Within one host process, the reference host runs every
+authorization: a caller without the right gets its `401`/`403`, never a `412`. The reference host runs every
 write to a verb, and every `POST /v1/modules` to the same exact path pattern and verb name (a write to an instance
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
-facet cannot both succeed and a policy write is never lost to a concurrent re-upload. That serialization is per node:
-on a multi-node PostgreSQL deployment it does not span nodes. An `If-Match` or `If-None-Match`
+facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
+holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. In-process and filesystem hosts serialize within the
+process. An `If-Match` or `If-None-Match`
 value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
