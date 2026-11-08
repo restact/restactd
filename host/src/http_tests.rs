@@ -2094,6 +2094,65 @@ async fn management_props_bounds_name_type_and_count() {
     assert_eq!(stored, after, "a refused PUT must not change the stored declarations");
 }
 
+/// #1204: `scope` is exactly instance|shared; `acl.read`/`acl.write` lists are at most 64 entries of
+/// at most 512 bytes; a `default` is at most 64 KiB. Refused 400, nothing stored.
+#[tokio::test]
+async fn management_props_bounds_scope_acl_and_default() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound2&kind=function", &demo).await;
+    let uri = "/v1/propz:bound2/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
+    async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
+        assert_eq!(r.0, StatusCode::BAD_REQUEST, "{}", r.1);
+        assert!(r.1.contains("invalid-input") && r.1.contains(needle), "{}", r.1);
+        let (_, after) = get(st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+
+    for sc in ["instance", "shared"] {
+        let (s, b) = put(format!(r#"[{{"name":"s","scope":"{sc}"}}]"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "scope {sc}: {b}");
+    }
+    let (_, stored) = get(&st, uri).await;
+    for bad in ["Shared", "global", "", r"x\u0001y"] {
+        let r = put(format!(r#"[{{"name":"s","scope":"{bad}"}}]"#)).await;
+        refused(&st, uri, &stored, r, "scope must be").await;
+    }
+    let r = put(format!(r#"[{{"name":"s","scope":"{}"}}]"#, "z".repeat(5000))).await;
+    assert!(r.1.len() < 1000, "echoed scope must be clipped: {}", r.1.len());
+    refused(&st, uri, &stored, r, "scope must be").await;
+
+    for key in ["read", "write"] {
+        let list = |n: usize, len: usize| {
+            let m = format!("\"role:{}\"", "r".repeat(len - 5));
+            format!("[{}]", vec![m; n].join(","))
+        };
+        let body = |n: usize, len: usize| format!(r#"[{{"name":"a","acl":{{"{key}":{}}}}}]"#, list(n, len));
+        let (s, b) = put(body(64, 10)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 64 entries: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(65, 10)).await;
+        refused(&st, uri, &stored, r, "65 matchers").await;
+        let (s, b) = put(body(1, 512)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 512-byte matcher: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(1, 513)).await;
+        refused(&st, uri, &stored, r, "513").await;
+    }
+
+    // default: a string counts its UTF-8 length; exactly 64 KiB accepted, one more refused.
+    let (s, b) = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "default at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let r = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024 + 1))).await;
+    refused(&st, uri, &stored, r, "default").await;
+}
+
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
 #[tokio::test]
 async fn management_props_refuses_a_default_nested_past_the_bound() {
