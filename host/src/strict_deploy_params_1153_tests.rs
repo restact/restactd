@@ -58,6 +58,15 @@ async fn meta(st: &Arc<AppState>, tok: &str, route: &str) -> R {
     send(st, "GET", &format!("/v1/{route}/meta"), Some(tok), "application/json", Vec::new()).await
 }
 
+/// The code validator `GET /v1/<route>/code` serves; it changes when the deployed code does.
+async fn code_etag(st: &Arc<AppState>, tok: &str, route: &str) -> String {
+    let req = Request::builder().method("GET").uri(format!("/v1/{route}/code"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}")).body(Body::empty()).expect("request");
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK, "GET code");
+    resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
 fn assert_refused_naming(r: &R, what: &str, names: &[&str]) {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: want 400, got {}: {}", r.status, r.text);
     assert_eq!(r.json["restact_code"], "invalid-input", "{what}: problem code is invalid-input: {}", r.text);
@@ -169,8 +178,15 @@ async fn c1153_put_code_redeploy_refuses_an_unknown_parameter() {
     let route = format!("{}:probe", uniq("s1153"));
     let first = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&description=first-version")).await;
     assert_eq!(first.status, StatusCode::CREATED, "setup deploy: {}", first.text);
-    let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
+    let before = code_etag(&st, &alice, &route).await;
+    let other = crate::link_at_deploy_tests::verb_component("(core module)");
+    let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", other.clone()).await;
     assert_refused_naming(&r, "PUT code ?frobnicate=1", &["frobnicate"]);
+    let after = code_etag(&st, &alice, &route).await;
+    assert_eq!(after, before, "the refused PUT left the deployed code untouched");
+    let ok = send(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), "application/wasm", other).await;
+    assert!(ok.status.is_success(), "an unparameterised PUT still redeploys: {}", ok.text);
+    assert_ne!(code_etag(&st, &alice, &route).await, before, "the validator moves when the code does");
 }
 
 /// Pin: every parameter the host accepts today still deploys, one deploy each and then all
