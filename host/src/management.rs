@@ -2639,10 +2639,31 @@ const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
 pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
         crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    // #1206: an unknown member is refused, never silently dropped (`scop`, an `acl` action `manage`).
+    // Checked on the raw JSON; the record structs stay lenient so stored records still load.
+    let esc = |k: &str| k.chars().flat_map(char::escape_default).take(64).collect::<String>();
     let arr = match v.get("dataProperties") {
-        Some(a) => a.clone(),
+        Some(a) => {
+            if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "dataProperties")) {
+                return Err(format!("unknown member '{}'; the object form has only dataProperties", esc(k)));
+            }
+            a.clone()
+        }
         None => v,
     };
+    for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
+        let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
+        if let Some(k) = d.keys().find(|k| !matches!(k.as_str(), "name" | "scope" | "final" | "type" | "default" | "inherit" | "acl")) {
+            return Err(format!(
+                "property '{name}': unknown member '{}'; the members are name, scope, final, type, default, inherit and acl",
+                esc(k)
+            ));
+        }
+        if let Some(k) = d.get("acl").and_then(|a| a.as_object()).and_then(|a| a.keys().find(|k| !matches!(k.as_str(), "read" | "write"))) {
+            return Err(format!("property '{name}': unknown acl member '{}'; the members are read and write", esc(k)));
+        }
+    }
     let mut props: Vec<store::PropertyDefRecord> =
         serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
     // #1134: bound what every discovery surface repeats; refuse, never truncate.
