@@ -60,6 +60,7 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
+pub(crate) use lifecycle::refresh_failure_detail;
 pub use lifecycle::StoreRole;
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
@@ -1119,7 +1120,8 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
 /// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
-/// commit (`final`, `$policy`, the size caps) stay silent.
+/// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
+/// governing policy cannot be resolved fails the commit with `Unavailable`.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1367,10 +1369,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         // ACL against the FRESH `$owner` (the pending creator when the
                         // object is still absent/empty). A concurrent create or
                         // narrowing makes the racing write drop rather than land.
+                        // An unresolvable policy is a store fault, not a narrowing: failing
+                        // visibly commits nothing, where a silent drop would hide the corruption.
+                        let stored = (!fresh.is_empty()).then(|| ctx.effective_object_policy(&d.object_path, &fresh));
+                        if let Some(s) = &stored {
+                            s.require_resolved()?;
+                        }
                         let object_vetoed = fresh.contains_key("$owner")
-                            && !ctx
-                                .effective_object_policy(&d.object_path, &fresh)
-                                .allows_write(principal);
+                            && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
                         let acl_vetoed = match &prop {
                             Some((p, _, _)) if p.scope != PropScope::Shared => {
                                 let acl_owner = data::acl_owner_of(
@@ -1730,8 +1736,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                if let Err(e) = ctx
-                    .check_creation_gate(op, &merged, principal, incoming.contains_key("$policy"))
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, principal, &authz)
+                    .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
+                    // An unresolvable policy is a store fault, answered before the grant rules in the
+                    // JSON core's order and returned as such rather than as a discarded write.
+                    .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
                     .and_then(|()| {
                         data::check_object_write(
                             &ctx.registry,
@@ -1770,6 +1779,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     }
                     if matches!(&e, InvokeError::Quota(_)) {
                         log_object_cap_discard(&format!("creating {}", p.key));
+                        return Err(e);
+                    }
+                    if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
                     // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
@@ -3183,7 +3195,11 @@ impl rest_act::plugin::object::Host for HostState {
                         &name,
                         d.pending_create,
                     )
-                    .map_err(|_| Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+                    .map_err(|e| match e {
+                        // A store fault is not a hidden object: it must stay visible.
+                        Deny::Refused { ref code, .. } if code == "unavailable" => e,
+                        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+                    })
             } else {
                 self.ctx.buffered_prop_write_check(
                     &d.object_path,
@@ -3461,13 +3477,13 @@ impl rest_act::plugin::event::Host for HostState {
         let publisher = crate::events::verb_publisher(&self.route_pattern);
         // The payload plus the stamp it will carry is already a floor on the stored size, so an
         // oversized payload is refused before it is parsed or copied.
-        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("object-too-large", m))?;
+        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
         let data = crate::events::stamp_publisher(&data, &publisher)
             .map_err(|m| ie("invalid-input", m.to_string()))?;
         // The cap counts the data as stored, `$publisher` included.
-        crate::events::check_event_data_len(&data).map_err(|m| ie("object-too-large", m))?;
+        crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
         // What one invocation publishes in total is bounded too.
-        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("object-too-large", m))?;
+        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
@@ -5070,7 +5086,8 @@ impl WasmtimeExecutor {
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
         // No reconcile may read the store between the registry clear and the wipe: it would
-        // re-add the verbs the wipe is about to remove.
+        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
+        // and can, on PostgreSQL only; the next resync heals it.)
         let (_reconcile, _) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         self.ctx.quotas.reset();

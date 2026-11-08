@@ -74,6 +74,8 @@ Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
 
+An unrecognised query parameter is `400 invalid-input` (named in `detail`); nothing is deployed.
+
 Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 
 | Property | GET | PUT | DELETE |
@@ -117,5 +119,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

@@ -39,6 +39,13 @@ is the definition of passing the core. The profile differs from a full run in th
 - Every other token still gates its checks as before.
 - A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 
+Two core checks (`CORE/RESERVED-READSET-01`, `CORE/RESERVED-DELEG-AUD-01`) assert the reserved names:
+a server that does not advertise `targeted-invalidation` emits neither `Restact-Read-Set` header, and
+one that does not advertise `delegated-tokens` refuses with `401` a bearer whose `aud` contains
+`restact-delegated` (token in `RESTACT_TOKEN_DELEGATED_AUD`). Each skips on a server that advertises
+the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
+delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
+
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
 or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.
@@ -95,7 +102,8 @@ the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delega
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP.
+checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
+`CORE/RESERVED-DELEG-AUD-01`.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.

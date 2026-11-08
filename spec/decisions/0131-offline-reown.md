@@ -97,7 +97,7 @@ A new module, `host/src/reown.rs`, holds everything both doors share. Neither do
    write through `put_attrs_owner_move`, which moves ADR-0129's count with the owner. It returns
    whether it moved the object. This is the only object owner write in the host, and both doors use it.
 5. `run(env, request, progress, on_item)` is today's `reown_blocking` without the `AppState`: verbs
-   then objects, each sorted, every verb inside `management::with_verb_key`, the secret-mount skip,
+   then objects, each sorted, every verb inside `management::verb_section`, the secret-mount skip,
    dry-run counting, and `Progress` updated item by item. `on_item` is called after each item
    commits (or is selected, on a dry run). The command prints from it; the handler passes a no-op.
 6. `Progress`, with `body()` (the HTTP `200` body) and `audit_message(operator, request, progress,
@@ -458,5 +458,5 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
   section), ADR-0111, ADR-0118 D6 and D11, ADR-0121 (external subjects), ADR-0124, ADR-0125 D1 and
   D4, ADR-0129.
 - `host/src/admin_reown.rs`, `host/src/wasm_exec/manage.rs` (`reown`), `host/src/management.rs`
-  (`with_verb_key`), `host/src/datadir_lock.rs`, `host/src/cli/checkpoint.rs`,
+  (`verb_section`), `host/src/datadir_lock.rs`, `host/src/cli/checkpoint.rs`,
   `host/src/secrets.rs` (`decide`, `mount_matches`), `host/src/pg/mod.rs` (`connect_worker`).
