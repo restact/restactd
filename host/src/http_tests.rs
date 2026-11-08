@@ -19183,6 +19183,8 @@ async fn delivery_tracks_revocation_and_regrant() {
 struct ClaimRecorder {
     inner: crate::coordinator::InProcessCoordinator,
     claims: std::sync::Mutex<Vec<(String, u64)>>,
+    /// Each `claim_subscription_fires` call's ids, in call order.
+    batches: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 impl crate::coordinator::Coordinator for ClaimRecorder {
@@ -19203,12 +19205,57 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
         self.claims.lock().unwrap().push((id.to_string(), seq));
         self.inner.claim_subscription_fire(id, seq)
     }
+    fn claim_subscription_fires(&self, ids: &[&str], seq: u64) -> Vec<bool> {
+        self.batches.lock().unwrap().push(ids.iter().map(|s| s.to_string()).collect());
+        ids.iter().map(|id| self.claim_subscription_fire(id, seq)).collect()
+    }
     fn notify_registry_change(&self, route: &str) {
         self.inner.notify_registry_change(route)
     }
     fn notify_registration_change(&self) {
         self.inner.notify_registration_change()
     }
+}
+
+/// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
+fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
+    let rec = Arc::new(ClaimRecorder {
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        claims: Default::default(),
+        batches: Default::default(),
+    });
+    let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    s.coordinator = rec.clone();
+    (Arc::new(s), rec)
+}
+
+/// restact#691: one event claims every matching subscription in ONE coordinator call, read-gate skips and
+/// deliveries alike, so the claim cost per event does not grow with one tenant's subscription count.
+/// Kills: a per-subscription claim call in `deliver_event`; a skip claimed outside the batch.
+#[tokio::test]
+async fn one_event_claims_its_subscriptions_in_one_batch() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let mut ids = Vec::new();
+    for (who, target) in [(&bob, "bobw:mark"), (&alice, "alicew:mark")] {
+        let (s, b) = rg_subscribe(&st, who, "alice/shared", target, Some("onChange")).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        ids.push(serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
+    }
+    // Bob can no longer read the topic: his is a skip, alice's a delivery.
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 7)).await;
+    st.regs.firings_idle().await;
+    assert_eq!(fired, 1, "alice's delivery only");
+    let mut batches = rec.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "one claim call for the event: {batches:?}");
+    batches[0].sort();
+    ids.sort();
+    assert_eq!(batches[0], ids, "the one call carried both subscriptions");
 }
 
 /// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the
@@ -19218,12 +19265,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 #[tokio::test]
 async fn subscription_skip_takes_the_claim() {
     let Some(st) = rg_state(false) else { return };
-    let rec = Arc::new(ClaimRecorder { inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())), claims: Default::default() });
-    let st = {
-        let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-        s.coordinator = rec.clone();
-        Arc::new(s)
-    };
+    let (st, rec) = with_claim_recorder(st);
     let (alice, bob, _, _) = rg_tokens();
     rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;

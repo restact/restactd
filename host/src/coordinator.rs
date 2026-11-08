@@ -120,6 +120,14 @@ pub trait Coordinator: Send + Sync {
     /// cursor, and the node that moves it past `ev_seq` wins.
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool;
 
+    /// [`Self::claim_subscription_fire`] for every subscription in `sub_ids` against one event,
+    /// in one call: `result[i]` is whether this node won `sub_ids[i]`. PostgreSQL overrides it so
+    /// an event costs a bounded number of round trips however many subscriptions match it
+    /// (restact#691); the default claims one at a time.
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        sub_ids.iter().map(|id| self.claim_subscription_fire(id, ev_seq)).collect()
+    }
+
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
     /// deploy / remove / policy / property edit), so each peer reloads that route's
     /// in-memory registry entry from the shared store (ADR-0050 cross-node control
@@ -495,6 +503,10 @@ impl Coordinator for FileLockCoordinator {
 
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
         self.inner.claim_subscription_fire(sub_id, ev_seq)
+    }
+
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        self.inner.claim_subscription_fires(sub_ids, ev_seq)
     }
 
     fn notify_registry_change(&self, route: &str) {

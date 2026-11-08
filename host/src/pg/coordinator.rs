@@ -218,6 +218,77 @@ impl Coordinator for PgCoordinator {
         })
     }
 
+    /// The single claim above over a set of subscriptions, statement for statement with `= ANY`: the
+    /// UPDATE, then the presence check for the ids it did not move, then the insert arm for any with no
+    /// cursor row. Same lock order, same per-id outcome, at most four round trips (restact#691).
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        if sub_ids.is_empty() {
+            return Vec::new();
+        }
+        let pool = self.backend.pool();
+        let ids: Vec<String> = sub_ids.iter().map(|s| s.to_string()).collect();
+        let seq = ev_seq as i64;
+        let r: io::Result<std::collections::HashSet<String>> = self.backend.block(async move {
+            let mut won: std::collections::HashSet<String> = sqlx::query_scalar(
+                "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = ANY($1) AND seq < $2 RETURNING sub_id",
+            )
+            .bind(&ids)
+            .bind(seq)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?
+            .into_iter()
+            .collect();
+            let rest: Vec<String> = ids.iter().filter(|i| !won.contains(*i)).cloned().collect();
+            if rest.is_empty() {
+                return Ok(won);
+            }
+            let present: Vec<String> = sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1)")
+                .bind(&rest)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+            // A present cursor the UPDATE didn't move loses, as in the single claim.
+            let absent: Vec<String> = rest.into_iter().filter(|i| !present.contains(i)).collect();
+            if absent.is_empty() {
+                return Ok(won);
+            }
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            // `registrations` first, then the cursor: TRUNCATE's order (see the single claim).
+            let _live: Vec<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = ANY($1) AND kind = 'subscription'")
+                .bind(&absent)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            let inserted: Vec<String> = sqlx::query_scalar(
+                "INSERT INTO subscription_cursors (sub_id, seq) \
+                 SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' \
+                 ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                 WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
+            )
+            .bind(&absent)
+            .bind(seq)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            won.extend(inserted);
+            Ok(won)
+        });
+        match r {
+            Ok(won) => sub_ids.iter().map(|id| won.contains(*id)).collect(),
+            Err(e) => {
+                // Fail CLOSED, as the single claim does.
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "warning: subscription-fire claim failed for {} subscription(s): {e}",
+                    sub_ids.len()
+                );
+                vec![false; sub_ids.len()]
+            }
+        }
+    }
+
     fn notify_registry_change(&self, route: &str) {
         let pool = self.backend.pool();
         let route = route.to_string();

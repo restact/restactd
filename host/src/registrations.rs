@@ -1243,8 +1243,12 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .cloned()
             .collect()
     };
-    let mut fired = 0;
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
+    // Decide every match first, then claim them all in ONE coordinator call (restact#691):
+    // a claim per subscription cost a database round trip each, so one tenant's many
+    // subscriptions on a topic delayed every tenant's deliveries on the node.
+    // `Err(reason)` is a read-gate skip, `Ok(slot)` a delivery.
+    let mut pending: Vec<(RegistrationRecord, Result<Reservation, &'static str>)> = Vec::new();
     for rec in matches {
         // ADR-0110 D3: the read gate runs FIRST of all — before the min gap, the
         // cross-node claim, the quota and the payload — against the registrant
@@ -1252,17 +1256,8 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         // final skip: no invocation, no quota, no min-gap trace, no retry.
         if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
             // The skip takes the same claim a delivery takes, so a pair already
-            // decided is never delivered later by a peer. Only the claim winner logs.
-            if state.coordinator.claim_subscription_fire(&rec.id, ev.seq) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                    "[subscription {}] delivery skipped by the read gate: registrant '{}', reason={}, seq={}",
-                    rec.id,
-                    crate::egress::escape_field(&rec.owner),
-                    reason,
-                    ev.seq
-                );
-            }
+            // decided is never delivered later by a peer.
+            pending.push((rec, Err(reason)));
             continue;
         }
         // The node-local min-gap gate runs next, before the cross-node claim
@@ -1284,16 +1279,38 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
                 }
             }
         }
-        // Cross-node single-fire (ADR-0050): every node receives every event via the
-        // LISTEN fan-out, so claim the (subscription, event) — exactly one node wins.
-        // In-process this always wins (no cross-node duplication). A loser records
-        // nothing (no phantom min-gap memory on a node that did not fire).
         // Room first, like the min-gap gate: a full queue skips the event with no claim spent
         // and no min-gap recorded, so a peer node with room can still take it.
         let Some(slot) = reserve_firing(state, &rec) else { continue };
-        if !state.coordinator.claim_subscription_fire(&rec.id, ev.seq) {
+        pending.push((rec, Ok(slot)));
+    }
+    // Cross-node single-fire (ADR-0050): every node receives every event via the
+    // LISTEN fan-out, so claim each (subscription, event) — exactly one node wins.
+    // In-process this always wins (no cross-node duplication). A loser records
+    // nothing (no phantom min-gap memory on a node that did not fire) and drops its
+    // reservation.
+    let ids: Vec<&str> = pending.iter().map(|(r, _)| r.id.as_str()).collect();
+    let won = state.coordinator.claim_subscription_fires(&ids, ev.seq);
+    let mut fired = 0;
+    for ((rec, decision), won) in pending.into_iter().zip(won) {
+        if !won {
             continue;
         }
+        let slot = match decision {
+            Ok(slot) => slot,
+            Err(reason) => {
+                // Only the claim winner logs the skip.
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "[subscription {}] delivery skipped by the read gate: registrant '{}', reason={}, seq={}",
+                    rec.id,
+                    crate::egress::escape_field(&rec.owner),
+                    reason,
+                    ev.seq
+                );
+                continue;
+            }
+        };
         // Won the claim and past the gap: record the fire instant for the next gap
         // check, then deliver.
         state

@@ -1167,6 +1167,78 @@ mod tests {
         .await;
     }
 
+    /// restact#691: the batched claim gives each id the single claim's answer, in the caller's order: a cursor
+    /// below the seq wins, one at it loses, a live subscription with no cursor row wins through the insert arm,
+    /// and an id that is no live subscription loses and leaves no row.
+    /// Kills: a batch that answers in the database's row order; the presence check dropped (an at-seq cursor
+    /// re-won through the insert arm); the insert arm dropped; the `kind`/`registrations` filter dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_batched_subscription_claim_matches_the_single_claim() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            for id in ["s691a", "s691b", "s691c"] {
+                pg.store.put_registration(&sub_rec(id, "pgev/c691")).expect("put");
+            }
+            assert!(claim(&pg, "s691b", 9), "setup: b's cursor at 9");
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691c'").execute(&mut c).await.expect("delete");
+            let won = pg.coordinator.claim_subscription_fires(&["s691c", "nope", "s691b", "s691a"], 9);
+            assert_eq!(won, vec![true, false, false, true]);
+            assert_eq!(cursor(&mut c, "s691a").await, Some(9));
+            assert_eq!(cursor(&mut c, "s691c").await, Some(9), "the insert arm created c's cursor");
+            assert_eq!(cursor(&mut c, "nope").await, None, "no row for a non-subscription");
+            assert_eq!(
+                pg.coordinator.claim_subscription_fires(&["s691a", "s691b", "s691c"], 9),
+                vec![false, false, false],
+                "a decided event is never claimed twice"
+            );
+            assert!(pg.coordinator.claim_subscription_fires(&[], 10).is_empty());
+        })
+        .await;
+    }
+
+    /// Two nodes race batched claims over the same subscriptions for each seq: every (subscription, seq) has
+    /// exactly one winner.
+    /// Kills: a batch whose statements let both nodes take the same id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_batched_subscription_claim_has_one_winner_across_two_nodes() {
+        const ROUNDS: usize = 100;
+        const IDS: [&str; 3] = ["s691x", "s691y", "s691z"];
+        scratch(|url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            for id in IDS {
+                a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
+            }
+            let coords: Vec<_> = (0..8).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let wins: Vec<Vec<Vec<bool>>> = tokio::task::spawn_blocking(move || {
+                let hs: Vec<_> = coords
+                    .into_iter()
+                    .map(|co| {
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || {
+                            (1..=ROUNDS)
+                                .map(|seq| {
+                                    barrier.wait();
+                                    co.claim_subscription_fires(&IDS, seq as u64)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("claimer")).collect()
+            })
+            .await
+            .expect("claimers");
+            for seq in 0..ROUNDS {
+                for (i, id) in IDS.iter().enumerate() {
+                    let n = wins.iter().filter(|w| w[seq][i]).count();
+                    assert_eq!(n, 1, "{id} seq {} was won {n} times", seq + 1);
+                }
+            }
+        })
+        .await;
+    }
+
     /// A claim for a subscription that has been deleted loses and leaves no row behind; a claim for a schedule's
     /// id never wins and never touches the schedule.
     /// Kills: an upsert with no join to `registrations`; no `ON DELETE CASCADE`; the `kind` filter dropped.
