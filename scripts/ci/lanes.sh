@@ -10,7 +10,7 @@
 #   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
 #   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E (default: run)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
-#   RESTACT_GUESTS_PREBUILT=1 (exported to every entry, #1234) suites build no example or runner guest and fail with exit 2 if an
+#   RESTACT_GUESTS_PREBUILT=1 (exported to every entry, restact#1234) suites build no example or runner guest and fail with exit 2 if an
 #                     artifact is missing: a lane's rebuild would expose a core module to a lane reading the .wasm. Build them first
 #                     (scripts/build-examples.sh, build-js-runner.sh, build-py-runner.sh; `make suites` does).
 #

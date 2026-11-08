@@ -206,6 +206,8 @@ runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exi
 runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
 runner "a gated entry with its gate false -> exit 0 and SKIP" pass $'A|ok|true\nC|m?mcp|exit 1' "SKIP" RESTACT_LANES=3 RESTACT_GATE_MCP=false
 runner "an entry no lane runner serves is NOT RUN -> non-zero (warmup fine)" fail $'warmup|w|true\nA|a|true\nD|orphan|true' "orphan NOT RUN" RESTACT_LANES=3
+runner "lane entries see RESTACT_GUESTS_PREBUILT=1" pass $'warmup|w|test "$RESTACT_GUESTS_PREBUILT" = 1\nA|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=3
+runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=1 RESTACT_GUESTS_PREBUILT=
 # A suite that leaks a background child holding stdout must not stall serial mode past its own exit.
 t0=$SECONDS
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
@@ -213,6 +215,16 @@ runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 1
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
+
+# --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
+scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }
+mkdir -p "$T/gp/scripts/ci" "$T/gp/scripts/lib"
+printf 'A|x|./scripts/x-test.sh\n' >"$T/gp/scripts/ci/lanes.txt"
+printf '#!/usr/bin/env bash\n( cd examples/demo && cargo component build --release )\n' >"$T/gp/scripts/x-test.sh"
+if scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1; then echo "FAIL guests-prebuilt check accepted a direct cargo component build"; fail=1
+else echo "ok   guests-prebuilt check rejects a direct build"; fi
+printf '#!/usr/bin/env bash\nbuild_guest component demo\n' >"$T/gp/scripts/x-test.sh"
+scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1 || { echo "FAIL guests-prebuilt check rejected build_guest"; fail=1; }
 
 if [ "$fail" -eq 0 ]; then echo "test-lanes: all ok"; else echo "test-lanes: FAILED"; fi
 exit "$fail"

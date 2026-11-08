@@ -4,7 +4,7 @@
 #     . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
 # (cli/scripts/mcp/lib.sh sources it for the MCP suites.)
 #
-# RESTACT_GUESTS_PREBUILT=1 (set by scripts/ci/lanes.sh): build_guest/require_guest below build nothing.
+# RESTACT_GUESTS_PREBUILT=1 (set by scripts/ci/lanes.sh): build_guest only checks that the prebuilt artifact exists (require_guest never builds).
 #
 # Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
 #
