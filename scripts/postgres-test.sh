@@ -1665,7 +1665,7 @@ stop_hosts
 # Phase T: a verb management write is decided against the STORED registration, not the node's cached
 # one (restact#204; the create-only race is Phase D). The resync backstop is parked at an hour, so only the
 # code under test can bring a node up to date. A change that reaches the store without a
-# notification (as in Phase P) leaves B stale; the write that follows must still see the store.
+# notification (as in the restact#580 Phase P) leaves B stale; the write that follows must still see the store.
 say "Phase T: verb management writes on a stale node read the store (restact#204)"
 if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
   if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase T: JS runner not built but RESTACT_REQUIRE_JS=1"

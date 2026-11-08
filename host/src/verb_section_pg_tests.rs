@@ -3,8 +3,9 @@
 //! Two nodes = two `connect_serialized` backends (own pools, own `PgCoordinator`) over one
 //! database. No LISTEN loop runs, so a node's in-memory registry stays stale on purpose: every
 //! decision must re-read the committed route under the cluster lock. In one test process both
-//! nodes share the static `with_verb_key` map, so these cells prove the RE-READ, not the advisory
-//! lock itself; the lock's cross-process exclusion is `scripts/postgres-test.sh` Phase D.
+//! nodes share the static `with_verb_key` map, so the two-node cells prove the RE-READ; the
+//! advisory lock itself is pinned by `pg_vcr_verb_lock_is_cluster_wide` and
+//! `pg_vcr_strict_management_write_waits_for_its_anchor`, which hold the key from a raw session.
 //! Components are runner-free WAT, so this runs before the JS runner is built.
 //! Skips without `RESTACT_DATABASE_URL`; fails under `RESTACT_TEST_REQUIRE_PG`.
 // The feature gate lives here so lib.rs can declare the module with the exact `#[cfg(test)]` the
@@ -428,15 +429,17 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
     assert_eq!(deploy(&a, &defined, &alice, false, v1()).await.0, StatusCode::CREATED);
     let mut conn = raw_conn().await;
 
-    for (spelled, what) in [(defined.clone(), "the defined spelling"), (format!("{o}/{{k}}:go"), "another wildcard spelling")] {
+    for (i, (spelled, what)) in [(defined.clone(), "the defined spelling"), (format!("{o}/{{k}}:go"), "another wildcard spelling")].into_iter().enumerate() {
         let key = format!("verb:{o}/{{}}:go");
+        let before = serde_json::to_value(stored(&a, &defined)).unwrap();
         lock_key(&mut conn, &key).await;
         let w = {
             let (a, alice) = (a.clone(), alice.clone());
-            tokio::spawn(async move { policy_put(&a, &spelled, &alice, None, json!({"execute": "owner"})).await })
+            tokio::spawn(async move { policy_put(&a, &spelled, &alice, None, json!({"execute": ["owner", format!("sub:u{i}")]})).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let blocked = !w.is_finished();
+        assert_eq!(serde_json::to_value(stored(&a, &defined)).unwrap(), before, "the write committed while the lock was held ({what})");
         unlock_key(&mut conn, &key).await;
         let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
         assert!(blocked, "a write through {what} must wait for the verb's cluster lock");
@@ -464,12 +467,13 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
     let mut anchor = raw_conn().await;
 
     for op in ["PUT policy", "POST deploy"] {
+        let before = serde_json::to_value(stored(&a, &route)).unwrap();
         lock_key(&mut anchor, &tag).await;
         let w = {
             let (a, route, alice) = (a.clone(), route.clone(), alice.clone());
             tokio::spawn(async move {
                 if op == "PUT policy" {
-                    policy_put(&a, &route, &alice, None, json!({"execute": "owner"})).await
+                    policy_put(&a, &route, &alice, None, json!({"execute": ["owner", "sub:anch"]})).await
                 } else {
                     deploy(&a, &route, &alice, false, v2()).await.0
                 }
@@ -477,6 +481,7 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let blocked = !w.is_finished();
+        assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "[{op}] the write committed while the anchor was held");
         unlock_key(&mut anchor, &tag).await;
         let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
         assert!(blocked, "[{op}] a coupled-mode write must wait for its anchor's lock");

@@ -875,6 +875,7 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
         };
         assert_eq!(s, StatusCode::NOT_FOUND, "[{op}] on the peer after the delete: {body}");
         assert!(stored_row(&a, &route).is_none(), "[{op}] the deleted verb was resurrected");
+        assert!(b.exec.verb_registration_at(&route).is_none(), "[{op}] the peer dropped its stale entry");
     }
 }
 
@@ -984,7 +985,8 @@ fn make_unloadable(n: &Node, route: &str) {
 }
 
 /// A write on a peer whose stored row cannot load is refused, not judged on the entry the peer held
-/// before (which lets bob write), and the peer drops the entry it could not refresh.
+/// before (which lets bob write): 503 telling the operator to repair it. The peer keeps the entry
+/// it could not refresh; only the write is refused.
 #[test]
 fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry() {
     let (a, b) = pair();
@@ -998,8 +1000,10 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     let before = row_json(&a, route);
 
     let (s, _, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
-    assert!(matches!(s, StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE), "bob's write against a row that cannot load: {s} {body}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's write against a row that cannot load: {body}");
+    assert!(body.contains("an operator must repair it"), "{body}");
     assert_eq!(row_json(&a, route), before, "the refused write changed the row");
+    assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
 }
 
 /// Capture every tracing event on this thread until the guard drops.
@@ -1026,6 +1030,7 @@ fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
 
     let (layer, _g) = capture();
     b.exec.reload_route(route);
+    assert!(b.exec.verb_registration_at(route).is_some(), "the listener keeps the entry the peer already runs");
     let all = messages(&layer);
     assert_eq!(all.iter().filter(|m| m.contains("retired core-module")).count(), 1, "one skip warning: {all:?}");
     assert!(!all.iter().any(|m| m.contains("failed to read store")), "a row that cannot load is not a store read failure: {all:?}");
