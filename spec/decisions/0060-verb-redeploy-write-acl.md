@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0060 — Verb replacement honors the verb's `write` ACL; policy and deletion are `manage`
 
-Amended by [ADR-0148](0148-verb-management-writes-serialized-across-postgres-nodes.md): across PostgreSQL nodes the replacement race grants privilege, so management writes are serialized cluster-wide (the "no new locking" consequence no longer holds there).
+Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): across PostgreSQL nodes the replacement race grants privilege, so management writes are serialized cluster-wide (the "no new locking" consequence no longer holds there).
 
 ## Context
 
