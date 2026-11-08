@@ -41,7 +41,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 
 say "Building host + demo"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "First host — upload persist:echo (data dir = $DATA)"
 start_host || { echo "host did not start; see $LOG"; exit 2; }

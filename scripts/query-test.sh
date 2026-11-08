@@ -307,7 +307,7 @@ Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.ma
 typed_query_matrix() {
   local p="$1" g want J=(-H 'Content-Type: application/json')
   say "[$p] (13) typed rows and the D4 rank order"
-  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
+  GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
     && ok "[$p] obj-probe builds against the typed WIT" \
     || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
   code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"

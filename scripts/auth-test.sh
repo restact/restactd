@@ -96,9 +96,9 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"

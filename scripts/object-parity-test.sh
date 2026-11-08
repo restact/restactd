@@ -152,7 +152,7 @@ matrix() {
 # The payload is `cmd args` split on single spaces, so JSON arguments carry no spaces.
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 probe_build() {
-  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
+  GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
     && ok "obj-probe builds against the typed WIT" \
     || bad "obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
 }
