@@ -255,3 +255,49 @@ async fn c1153_open_host_refuses_too() {
     let r = deploy(&st, None, &format!("verb={route}&kind=action&frobnicate=1")).await;
     assert_refused_naming(&r, "open host", &["frobnicate"]);
 }
+
+async fn refused_detail(query: &str) -> String {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{query}")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    r.json["detail"].as_str().unwrap_or("").to_string()
+}
+
+/// A control character in the echoed name is escaped, never raw.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_the_echoed_name_is_escaped() {
+    let d = refused_detail("bad%01=1").await;
+    assert!(d.contains(r"'bad\u{1}'"), "escaped in the detail: {d}");
+    assert!(!d.contains('\u{1}'), "no raw control character: {d}");
+}
+
+/// A long name is clipped to 64 characters in the detail.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_the_echoed_name_is_clipped() {
+    let d = refused_detail(&format!("{}=1", "x".repeat(200))).await;
+    assert!(d.contains(&"x".repeat(64)), "the first 64 characters are named: {d}");
+    assert!(!d.contains(&"x".repeat(65)), "no more than 64: {d}");
+}
+
+/// The detail lists exactly the accepted parameters.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_the_detail_lists_the_accepted_parameters() {
+    let d = refused_detail("frobnicate=1").await;
+    let want = format!("the parameters are {}", crate::management::DEPLOY_PARAMS.join(", "));
+    assert!(d.ends_with(&want), "want a detail ending `{want}`: {d}");
+}
+
+/// A PUT of code takes no parameters, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_put_code_detail_says_it_takes_no_parameters() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("s1153"));
+    let first = deploy(&st, Some(&alice), &format!("verb={route}&kind=action")).await;
+    assert_eq!(first.status, StatusCode::CREATED, "setup deploy: {}", first.text);
+    let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
+    let d = r.json["detail"].as_str().unwrap_or("");
+    assert!(d.contains("'frobnicate'") && d.contains("takes no parameters"), "{d}");
+}
