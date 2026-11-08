@@ -189,6 +189,8 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod multi_node_mem_tests;
+#[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
 mod same_level_precedence_tests;
@@ -283,6 +285,9 @@ mod blob_read_tests;
 mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
@@ -2542,14 +2547,16 @@ pub(crate) fn build_router_rooted(
             get(get_operation).delete(cancel_operation),
         )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
-        // handler 404s when unconfigured (deny-by-default — indistinguishable
-        // from no route, OPTIONS included).
+        // `off_gate` layer 404s every method when unconfigured (deny-by-default —
+        // indistinguishable from no route, OPTIONS included).
         .route(
             "/admin/reset",
-            post(admin::admin_reset).options(admin::options_admin_reset),
+            post(admin::admin_reset)
+                .options(admin::options_admin_reset)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), admin::off_gate)),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
-        // (OPTIONS included) when unconfigured.
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the `off_gate` layer
+        // 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/reown",
             post(admin_reown::admin_reown)
@@ -2563,10 +2570,12 @@ pub(crate) fn build_router_rooted(
                 )),
         )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the handler 404s (OPTIONS included) when unconfigured.
+        // the `off_gate` layer 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+            post(checkpoint::admin_checkpoint)
+                .options(checkpoint::options_admin_checkpoint)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate)),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so

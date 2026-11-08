@@ -1474,6 +1474,8 @@ impl Executor for ConflictExec {
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
     fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
     fn reload_all(&self) { self.inner.reload_all() }
     fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
@@ -2010,4 +2012,71 @@ async fn reown_audit_event_carries_the_request_span() {
         cur = sp.parent;
     }
     assert!(found, "the audit event descends from the `http.server` span of /admin/reown");
+}
+
+// ---- #1169: the HTTP door locks the coupled anchor only under a coupled binding ----
+
+/// `POST /admin/reown` (bob -> alice at `ws/a`, verb only) while another holder has the anchor's lock.
+/// Returns (the verb's owner 300 ms in, the call's status, whether the call had returned by then).
+async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (String, StatusCode, bool, String) {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let st = crate::anchored_definitions_tests::shared_coordinator_state_on(store.clone(), coord, None, binding);
+    let st = with_reown_policy(st, &["sub:op"]);
+    let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        "route": "ws/a:z", "kind": "action", "sha256": "", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+    }))
+    .expect("record");
+    rec.owner = "bob".into();
+    let code = crate::link_at_deploy_tests::verb_component("");
+    rec.sha256 = crate::store::sha256_hex(&code);
+    store.put_blob(&rec.sha256, &code).expect("blob");
+    store.put_deployment(&rec).expect("deployment");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let co = st.coordinator.clone();
+    let holder = std::thread::spawn(move || {
+        co.with_locks(&["ws/a"], &mut || {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        })
+        .expect("hold the anchor");
+    });
+    held_rx.recv().expect("the anchor is held");
+    let body = json!({"from": "bob", "to": "alice", "path": "ws/a", "subtree": true, "dryRun": false}).to_string();
+    let st2 = st.clone();
+    let call = tokio::spawn(async move { raw(&st2, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await });
+    if binding.is_coupled() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    } else {
+        // Uncoupled: wait (bounded) for the call to finish while the lock is still held, so a loaded runner can't flake it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !call.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let during = store.deployment("ws/a:z").expect("read").expect("verb").owner;
+    let returned = call.is_finished();
+    release_tx.send(()).unwrap();
+    holder.join().expect("holder");
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), call).await.expect("the call finishes after the release").expect("join");
+    (during, r.status, returned, r.text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_under_a_coupled_binding_waits_for_the_anchor_lock() {
+    let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Strict).await;
+    assert_eq!(during, "bob", "reown moved the verb while the anchor lock was held (coupled binding)");
+    assert!(!returned, "the call returned while the anchor lock was held");
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
+    let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Implicit).await;
+    assert_eq!(during, "alice", "implicit binding: no anchor lock, so the move is not held up");
+    assert!(returned);
+    assert_eq!(status, StatusCode::OK, "{text}");
 }

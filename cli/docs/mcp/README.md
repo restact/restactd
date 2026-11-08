@@ -272,7 +272,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
   `deploy_verb`, `invoke_verb` and discovered-verb tools. Only a failure with no HTTP answer at all
-  (connection refused, DNS, TLS), or a discovery document that does not parse, is a protocol error.
+  (connection refused, DNS, TLS), or a discovery document that does not parse or is larger than
+  8 MiB, is a protocol error.
 
 ## Development
 

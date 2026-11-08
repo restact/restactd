@@ -75,7 +75,7 @@ tokens `401`).
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
-| `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `object-too-large`. Zero or non-numeric refuses boot. |
+| `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `payload-too-large`. Zero or non-numeric refuses boot. |
 | `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` | Per-topic replay-ring (and global durable-log) byte budget, oldest first; also the most one invocation, hooks it fires included, may publish in total (`413`). A resume behind it (or behind a dropped topic or pruned PostgreSQL rows) gets a `gap` event with `missed` on every backend. |
 | `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` | Byte budget across all topics' rings; the globally oldest events go first. Each topic entry also costs a fixed amount; subscriber channel memory is bounded by `RESTACT_MAX_SSE_STREAMS`, not by this. Zero or non-numeric refuses boot. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
@@ -140,7 +140,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
 | `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
 | `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |
-| `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). `structuredContent` for a JSON-object body, or any JSON body on MCP `2026-07-28`; otherwise (a non-object body on an older revision, or a body with repeated keys) the body comes back as text. A UTF-8 body is returned unchanged; invalid UTF-8 bytes become U+FFFD. |
+| `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). A success body is returned as the verb produced it: an undeclared media type is classified by content, a declared one by media type. A JSON type gives `structuredContent` (an object, or any value on MCP `2026-07-28`; not with repeated keys) plus the text; other textual UTF-8 is text only; a non-textual type or non-UTF-8 bytes are base64 (`image`/`audio` block, else a blob resource). |
 | `RESTACT_JS_RUNNER_WASM` | installed: `<share>/runners/js_runner.wasm`; checkout: the built path | QuickJS runner for `text/javascript`. Installed (the binary has a sibling `share/restactd/`) never looks in the cwd. `off` or an explicit path that can't be registered → JS tier withdrawn (its MIME → `415`, deployed verbs keep running). |
 | `RESTACT_PY_RUNNER_WASM` | installed: `<share>/runners/py_runner.wasm`; checkout: the built path | monty runner for `text/x-python`; same rules (`off`, explicit path with no fallback → `415` when it can't be registered). |
 | `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. A release build bakes in the hashes of its shipped runners, so the variable overrides that pin; boot prints `javascript:`/`python:` `off (<reason>)` or `stored runner kept (<reason>)`. |
@@ -149,11 +149,13 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 ## PostgreSQL cluster tunables (`--features postgres`)
 
+Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster takes different locks for one write) and register the same native verbs on every node.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Boolean (`1`/`true`/`on`/`yes` allow; `0`/`false`/`off`/`no` or unset refuse; anything else refuses boot). Permits a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |
 | `RESTACT_PG_POOL_SIZE` | `16` | Query pool size per node. |
-| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node concurrent-object-write ceiling. |
+| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node ceiling on concurrent object writes and verb-management writes. |
 | `RESTACT_PG_RUNTIME_THREADS` | `4` | Backend Tokio runtime threads. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server statement timeout (stuck write / hot-key lock wait). `0` disables (not recommended). |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |

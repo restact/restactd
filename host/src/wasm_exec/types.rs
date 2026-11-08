@@ -192,6 +192,8 @@ pub enum DeployError {
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
+    /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
+    Unavailable(String),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -202,6 +204,8 @@ pub enum DeployError {
     /// window. Not a verdict on the source → 503 `unavailable` + `Retry-After`,
     /// nothing stored (restact#491, ADR-0123).
     ValidationTimeout,
+    /// The runner failed in a way that does not describe the source (restact#1150): a server fault, 500 `internal`.
+    Internal(String),
     /// A reserved representation-accessor name (`get`/`list`/`create`/`update`/
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
@@ -270,9 +274,11 @@ impl std::fmt::Display for DeployError {
             DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
+            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
+            DeployError::Internal(m) => write!(f, "internal: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),

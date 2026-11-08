@@ -224,6 +224,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
+    "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
+    "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
