@@ -73,10 +73,16 @@ pub(crate) const DEPLOY_PARAMS: &[&str] = &[
 ];
 
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
-/// matched case-sensitively. The name is echoed only to a caller that has already authenticated.
+/// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
 pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
     let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
-    problem(StatusCode::BAD_REQUEST, "invalid-input", format!("unknown deploy parameter `{name}`"), verb)
+    let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
+    let detail = if known.is_empty() {
+        format!("unknown parameter '{esc}'; this upload takes no parameters")
+    } else {
+        format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
+    };
+    problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
 }
 
 /// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
