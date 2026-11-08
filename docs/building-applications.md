@@ -255,7 +255,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 (features `binary-values` + `object-binary`):
 
 - Data plane: `PUT /v1/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
-  `GET` serves them back with that content type + an opaque `ETag` (not the content hash; [ADR-0148](../spec/decisions/0148-object-etag-covers-owner-and-policy.md)). The object's representation
+  `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the
