@@ -6,7 +6,7 @@ summary: >-
 ---
 # ADR-0108 — Verbs are born private; the `readers:<path>` matcher; conditional requests on verb management
 
-D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0148](0148-verb-management-writes-serialized-across-postgres-nodes.md).
+D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 
 ## Context
 
