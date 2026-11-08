@@ -282,7 +282,7 @@ anything else is refused `invalid-input` at publish (a verb surfaces it as `422`
 one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
 `$publisher` member and leaves the rest of the text as the verb wrote it. The topic is at most 1024 bytes
 (else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
-invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 object-too-large`
+invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 payload-too-large`
 with nothing stored or broadcast. A verb that publishes to a topic
 others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
@@ -375,9 +375,8 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`).
 only if the route is free: when a registration already exists at that exact route (the reference
 host refuses an object path with an empty segment, `400`, and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route, handled by
-one host process, at most one succeeds (the serialization is per node; see the paragraph on
-conditional management writes below). It is
+you could not have replaced that verb. Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
+across all nodes; see the paragraph on conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
 
@@ -426,7 +425,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a wrapper member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -466,11 +465,18 @@ reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `
 `POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
 nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
-authorization: a caller without the right gets its `401`/`403`, never a `412`. Within one host process, the reference host runs every
+authorization: a caller without the right gets its `401`/`403`, never a `412`. The reference host runs every
 write to a verb, and every `POST /v1/modules` to the same exact path pattern and verb name (a write to an instance
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
-facet cannot both succeed and a policy write is never lost to a concurrent re-upload. That serialization is per node:
-on a multi-node PostgreSQL deployment it does not span nodes. An `If-Match` or `If-None-Match`
+facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
+holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. A write to an
+instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
+exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes a
+per-object-pattern lock on every backend, and on PostgreSQL a name that another verb of the same object already declares, on any
+node, is `409` (`503` when the stored declarations cannot be read); this check assumes every node registers the same native
+verbs. In-process and filesystem hosts serialize within the
+process. An `If-Match` or `If-None-Match`
 value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
@@ -588,7 +594,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
 | `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner itself failed while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
@@ -689,6 +695,8 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
+On the four registration paths (`/v1/schedules`, `/v1/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
+
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
 need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
 [Deploy a verb](#deploy-a-verb)).
@@ -781,6 +789,12 @@ Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_
 one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted
 under that subject carries the same power, for example a user bearer that a plugin minted for it.
 Only delegated and path-scoped tokens are refused.
+
+**On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
+the shared store, while the other nodes keep serving and writing. A management write on ANY node
+(including the resetting one, through the held refresh) can land between the two steps, and the next
+resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
+as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

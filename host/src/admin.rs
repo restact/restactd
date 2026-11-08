@@ -32,6 +32,18 @@ const ROUTE: &str = "/admin/reset";
 /// records the residual races).
 const QUIESCE_TIMEOUT_SECS: u64 = 10;
 
+/// Route-level off-gate: off -> 404 for every method, so a stray verb never reveals the route.
+pub(crate) async fn off_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.reset_policy.is_none() {
+        return not_configured();
+    }
+    next.run(req).await
+}
+
 fn not_configured() -> Response {
     problem(
         StatusCode::NOT_FOUND,

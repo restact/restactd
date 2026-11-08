@@ -189,6 +189,8 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod multi_node_mem_tests;
+#[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
 mod same_level_precedence_tests;
@@ -280,6 +282,9 @@ mod blob_read_tests;
 mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
@@ -2539,14 +2544,16 @@ pub(crate) fn build_router_rooted(
             get(get_operation).delete(cancel_operation),
         )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
-        // handler 404s when unconfigured (deny-by-default — indistinguishable
-        // from no route, OPTIONS included).
+        // `off_gate` layer 404s every method when unconfigured (deny-by-default —
+        // indistinguishable from no route, OPTIONS included).
         .route(
             "/admin/reset",
-            post(admin::admin_reset).options(admin::options_admin_reset),
+            post(admin::admin_reset)
+                .options(admin::options_admin_reset)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), admin::off_gate)),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
-        // (OPTIONS included) when unconfigured.
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the `off_gate` layer
+        // 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/reown",
             post(admin_reown::admin_reown)
@@ -2560,10 +2567,12 @@ pub(crate) fn build_router_rooted(
                 )),
         )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the handler 404s (OPTIONS included) when unconfigured.
+        // the `off_gate` layer 404s (OPTIONS included) when unconfigured.
         .route(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+            post(checkpoint::admin_checkpoint)
+                .options(checkpoint::options_admin_checkpoint)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate)),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
@@ -2571,19 +2580,31 @@ pub(crate) fn build_router_rooted(
         // `modules` precedent).
         .route(
             "/v1/schedules",
-            post(registrations::create_schedule).get(registrations::list_schedules),
+            post(registrations::create_schedule)
+                .get(registrations::list_schedules)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/schedules/{id}",
-            get(registrations::schedule_item).delete(registrations::schedule_item),
+            get(registrations::schedule_item)
+                .delete(registrations::schedule_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         )
         .route(
             "/v1/subscriptions",
-            post(registrations::create_subscription).get(registrations::list_subscriptions),
+            post(registrations::create_subscription)
+                .get(registrations::list_subscriptions)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/subscriptions/{id}",
-            get(registrations::subscription_item).delete(registrations::subscription_item),
+            get(registrations::subscription_item)
+                .delete(registrations::subscription_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
     // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an

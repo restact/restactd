@@ -2038,6 +2038,165 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
+/// #1134: each declared `name` and `type` is bounded at 256 bytes and the declaration count at
+/// 256; over a bound is `400 invalid-input`, never truncated, and nothing is stored.
+#[tokio::test]
+async fn management_props_bounds_name_type_and_count() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound&kind=function", &demo).await;
+    let uri = "/v1/propz:bound/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    let a = |n: usize| "a".repeat(n);
+
+    // name: 256 accepted, 257 refused (and the prior declarations survive; each leg asserts it).
+    let (s, _) = put(format!(r#"[{{"name":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "name at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("name exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused name must leave the prior declarations");
+
+    // The bound is in BYTES: 128 two-byte chars are 256 (accepted), 129 are 258 (refused).
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(128))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "multi-byte name at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(129))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused multi-byte name must leave the prior declarations");
+
+    // type: likewise.
+    let (s, _) = put(format!(r#"[{{"name":"t","type":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "type at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"t","type":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("type exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused type must leave the prior declarations");
+
+    // count: 256 accepted, 257 refused.
+    let many = |n: usize| format!("[{}]", (0..n).map(|i| format!(r#"{{"name":"p{i}"}}"#)).collect::<Vec<_>>().join(","));
+    let (s, b) = put(many(256)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "count at cap: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(many(257)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("exceed 256 declarations (got 257)"), "{b}");
+    // Nothing written on refusal: the 256-declaration set is intact.
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused PUT must not change the stored declarations");
+}
+
+/// #1204: `scope` is exactly instance|shared; `acl.read`/`acl.write` lists are at most 64 entries of
+/// at most 512 bytes; a `default` is at most 64 KiB. Refused 400, nothing stored.
+#[tokio::test]
+async fn management_props_bounds_scope_acl_and_default() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound2&kind=function", &demo).await;
+    let uri = "/v1/propz:bound2/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
+    async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
+        assert_eq!(r.0, StatusCode::BAD_REQUEST, "{}", r.1);
+        assert!(r.1.contains("invalid-input") && r.1.contains(needle), "{}", r.1);
+        let (_, after) = get(st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+
+    for sc in ["instance", "shared"] {
+        let (s, b) = put(format!(r#"[{{"name":"s","scope":"{sc}"}}]"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "scope {sc}: {b}");
+    }
+    let (_, stored) = get(&st, uri).await;
+    for bad in ["Shared", "global", "", r"x\u0001y"] {
+        let r = put(format!(r#"[{{"name":"s","scope":"{bad}"}}]"#)).await;
+        refused(&st, uri, &stored, r, "scope must be").await;
+    }
+    let r = put(format!(r#"[{{"name":"s","scope":"{}"}}]"#, "z".repeat(5000))).await;
+    assert!(r.1.len() < 1000, "echoed scope must be clipped: {}", r.1.len());
+    refused(&st, uri, &stored, r, "scope must be").await;
+
+    for key in ["read", "write"] {
+        let list = |n: usize, len: usize| {
+            let m = format!("\"role:{}\"", "r".repeat(len - 5));
+            format!("[{}]", vec![m; n].join(","))
+        };
+        let body = |n: usize, len: usize| format!(r#"[{{"name":"a","acl":{{"{key}":{}}}}}]"#, list(n, len));
+        let (s, b) = put(body(64, 10)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 64 entries: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(65, 10)).await;
+        refused(&st, uri, &stored, r, "65 matchers").await;
+        let (s, b) = put(body(1, 512)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 512-byte matcher: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(1, 513)).await;
+        refused(&st, uri, &stored, r, "513").await;
+    }
+
+    // default: a string counts its UTF-8 length; exactly 64 KiB accepted, one more refused.
+    let (s, b) = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "default at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let r = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024 + 1))).await;
+    refused(&st, uri, &stored, r, "default").await;
+}
+
+/// #1206: an unknown member in a declaration, its `acl` or the wrapper object is refused, never dropped.
+#[tokio::test]
+async fn management_props_refuses_unknown_members() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:unk&kind=function", &demo).await;
+    let uri = "/v1/propz:unk/props";
+    let put = |body: &str| {
+        let st = st.clone();
+        let body = body.to_string();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Every known member together, then a GET -> PUT round trip of the exact served body.
+    let all = r#"[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]"#;
+    let (s, b) = put(all).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(&stored).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "GET->PUT round trip: {b}");
+    let (_, stored) = get(&st, uri).await;
+
+    let cases: [(&str, &str); 7] = [
+        (r#"[{"name":"x","scop":"shared"}]"#, "unknown member 'scop'"),
+        (r#"[{"name":"x","Final":true}]"#, "unknown member 'Final'"),
+        (r#"[{"name":"x","acl":{"manage":["owner"]}}]"#, "unknown acl member 'manage'"),
+        (r#"[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]"#, "unknown acl member 'Write'"),
+        (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
+        (r#"[{"name":"x","bad\u0001":1}]"#, "unknown member 'bad\\\\u{1}'"),
+        (r#"[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]"#, "unknown acl member 'delete'"),
+    ];
+    for (body, needle) in cases {
+        let (s, b) = put(body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert!(b.contains("invalid-input") && b.contains(needle), "{body}: {b}");
+        assert!(b.contains("property 'x'") || body.contains("extra"), "{b}");
+        let (_, after) = get(&st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+    // Non-object declaration / acl stay 400.
+    for body in [r#"["x"]"#, r#"[{"name":"x","acl":["public"]}]"#] {
+        assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
 #[tokio::test]
 async fn management_props_refuses_a_default_nested_past_the_bound() {
@@ -9709,7 +9868,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 9] = [
+    let probes: [(&str, &str); 15] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
@@ -9757,6 +9916,54 @@ async fn wasm_proposal_surface_is_pinned() {
         (
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
+        ),
+        // The rows below are off only because wasmtime's defaults leave them off, not because
+        // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
+        // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
+        // shared-everything-threads surface; it must not be accepted by a future default flip or
+        // dependency bump.
+        (
+            "shared-everything-threads",
+            "(core module (global (shared i32) (i32.const 0)))",
+        ),
+        // Component-model threading: a canonical thread builtin.
+        (
+            "cm-threading",
+            r#"(core type $ft (func (param i32)))
+               (core module $t (table (export "t") 1 funcref))
+               (core instance $ti (instantiate $t))
+               (alias core export $ti "t" (core table $tbl))
+               (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
+        ),
+        // Component-model threading, a builtin with no prerequisites.
+        (
+            "cm-threading-index",
+            "(core func (canon thread.index))",
+        ),
+        // The component-model-async pin: an async lift with a callback, which only that
+        // feature gates.
+        (
+            "cm-async",
+            r#"(core module $s (func (export "f") (result i32) i32.const 0)
+                              (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "cbk") (type $at) (canon lift (core func $si "f") async (callback (core func $si "cb"))))"#,
+        ),
+        // Async-stackful: an async lift with no callback. The component-model-async pin
+        // refuses it first, since an `async` function type needs that feature, and no fixture
+        // can reach the stackful gate without it. It guards the case where both flip.
+        (
+            "cm-async-stackful",
+            r#"(core module $s (func (export "f")))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
+        ),
+        // Stack switching: a continuation type.
+        (
+            "stack-switching",
+            "(core module (type $ft (func)) (type $ct (cont $ft)))",
         ),
     ];
     // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
@@ -13618,6 +13825,8 @@ async fn schedules_and_subscriptions_register_and_fire() {
     );
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = op_request(&st, "HEAD", &format!("/v1/schedules/{sched_id}"), Some(&bob)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "HEAD as a non-owner is as absent as GET");
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &alice).await;
     assert_eq!(s, StatusCode::OK);
 
@@ -15273,6 +15482,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
         let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}/{id}"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item GET: {body}");
+        let (s, body) = op_request(&st, "HEAD", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item HEAD: {body}");
         let (s, _) = op_request(&st, "GET", &format!("/v1/{noun}/no-such"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} made-up id");
         let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
@@ -15287,6 +15498,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
     assert!(body.contains("sch-anon"), "{body}");
     let (s, _) = op_request(&open, "GET", "/v1/schedules/sch-anon", None).await;
     assert_eq!(s, StatusCode::OK);
+    let (s, body) = op_request(&open, "HEAD", "/v1/schedules/sch-anon", None).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, ""), "HEAD behaves as GET, no body");
 }
 
 // =========================================================================
@@ -19118,9 +19331,15 @@ async fn delivery_tracks_revocation_and_regrant() {
 
 /// A coordinator that records every `claim_subscription_fire` call and otherwise defers to the in-process
 /// one.
-struct ClaimRecorder {
+pub(crate) struct ClaimRecorder {
     inner: crate::coordinator::InProcessCoordinator,
-    claims: std::sync::Mutex<Vec<(String, u64)>>,
+    pub(crate) claims: std::sync::Mutex<Vec<(String, u64)>>,
+    /// Each `claim_subscription_fires` call's ids, in call order.
+    pub(crate) batches: std::sync::Mutex<Vec<Vec<String>>>,
+    /// Subscription ids whose claims this "node" loses (a peer won them).
+    pub(crate) lose: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The next this-many `claim_subscription_fires` calls lose every id.
+    pub(crate) lose_batches: std::sync::Mutex<usize>,
 }
 
 impl crate::coordinator::Coordinator for ClaimRecorder {
@@ -19139,7 +19358,17 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
         self.claims.lock().unwrap().push((id.to_string(), seq));
-        self.inner.claim_subscription_fire(id, seq)
+        self.inner.claim_subscription_fire(id, seq) && !self.lose.lock().unwrap().contains(id)
+    }
+    fn claim_subscription_fires(&self, ids: &[&str], seq: u64) -> Vec<bool> {
+        self.batches.lock().unwrap().push(ids.iter().map(|s| s.to_string()).collect());
+        let lose_all = {
+            let mut n = self.lose_batches.lock().unwrap();
+            let lose = *n > 0;
+            *n = n.saturating_sub(1);
+            lose
+        };
+        ids.iter().map(|id| self.claim_subscription_fire(id, seq) && !lose_all).collect()
     }
     fn notify_registry_change(&self, route: &str) {
         self.inner.notify_registry_change(route)
@@ -19149,6 +19378,76 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     }
 }
 
+/// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
+pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
+    let rec = Arc::new(ClaimRecorder {
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        claims: Default::default(),
+        batches: Default::default(),
+        lose: Default::default(),
+        lose_batches: Default::default(),
+    });
+    let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    s.coordinator = rec.clone();
+    (Arc::new(s), rec)
+}
+
+/// restact#691: one event claims every matching subscription in ONE coordinator call, read-gate skips and
+/// deliveries alike, so the claim cost per event does not grow with one tenant's subscription count.
+/// Kills: a per-subscription claim call in `deliver_event`; a skip claimed outside the batch.
+#[tokio::test]
+async fn one_event_claims_its_subscriptions_in_one_batch() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let mut ids = Vec::new();
+    for (who, target) in [(&bob, "bobw:mark"), (&alice, "alicew:mark")] {
+        let (s, b) = rg_subscribe(&st, who, "alice/shared", target, Some("onChange")).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        ids.push(serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
+    }
+    // Bob can no longer read the topic: his is a skip, alice's a delivery.
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 7)).await;
+    st.regs.firings_idle().await;
+    assert_eq!(fired, 1, "alice's delivery only");
+    let mut batches = rec.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "one claim call for the event: {batches:?}");
+    batches[0].sort();
+    ids.sort();
+    assert_eq!(batches[0], ids, "the one call carried both subscriptions");
+}
+
+/// restact#691: a subscription whose claim a peer won does not fire here, the one this node won does, and
+/// the loser's reserved queue room is released (the pool goes idle).
+/// Kills: claim results zipped against the wrong pending entry (the lost one fires: a cross-node duplicate);
+/// a loser's reservation kept (`firings_idle` never returns).
+#[tokio::test]
+async fn a_lost_claim_does_not_fire_and_releases_its_room() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let bob_sub = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+    let (s, b) = rg_subscribe(&st, &alice, "alice/shared", "alicew:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    rec.lose.lock().unwrap().insert(bob_sub);
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 8)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), st.regs.firings_idle())
+        .await
+        .expect("the pool went idle: no reservation was leaked");
+    assert_eq!(fired, 1, "only the won claim fires");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the lost claim's target was not invoked");
+    assert_eq!(rg_n(&st, "alicew", &alice).await, 1, "the won claim's target was");
+}
+
 /// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the
 /// event's seq: the claim is what makes the skip final on a cluster (a peer that evaluates the event later
 /// cannot deliver it). No invocation happens.
@@ -19156,12 +19455,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 #[tokio::test]
 async fn subscription_skip_takes_the_claim() {
     let Some(st) = rg_state(false) else { return };
-    let rec = Arc::new(ClaimRecorder { inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())), claims: Default::default() });
-    let st = {
-        let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-        s.coordinator = rec.clone();
-        Arc::new(s)
-    };
+    let (st, rec) = with_claim_recorder(st);
     let (alice, bob, _, _) = rg_tokens();
     rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;
