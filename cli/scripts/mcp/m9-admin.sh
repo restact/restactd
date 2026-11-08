@@ -671,6 +671,9 @@ run_verb_admin_round() {
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
+      and ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.items
+            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","name","scope","type"])
+              and (.properties.default | has("type") | not) and (.properties.acl.additionalProperties == false)] == [true])
       and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
       and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | all)
     ' >/dev/null 2>&1; then
@@ -795,6 +798,13 @@ run_verb_admin_round() {
     ok "set_verb_props with an object (not an array) is refused and the declarations survive"
   else
     bad "an object dataProperties should be refused: $BODY"
+  fi
+  # #1220: the schema's acl and non-string default reach the host as declared
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["role:editor"],"write":["owner"]}}]}'
+  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
+    ok "set_verb_props sets a declaration with an acl and an object default"
+  else
+    bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
   fi
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
