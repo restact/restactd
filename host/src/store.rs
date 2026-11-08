@@ -1237,17 +1237,12 @@ fn check_owner_caps(
     Ok(())
 }
 
-/// Apply `deltas` to Mem's owner map; an owner that reaches (0, 0) is dropped.
-fn apply_owner_deltas(counts: &mut HashMap<String, (u64, u64)>, deltas: &OwnerDeltas) {
+/// Apply `deltas` to an owner tally map; an owner that reaches (0, 0) is dropped.
+fn apply_owner_deltas<M: TallyMap>(counts: &mut M, deltas: &OwnerDeltas) {
     let add = |v: u64, d: i128| (v as i128).saturating_add(d).clamp(0, u64::MAX as i128) as u64;
     for (owner, (dn, db)) in deltas {
-        let (n, b) = counts.get(owner).copied().unwrap_or((0, 0));
-        let next = (add(n, *dn as i128), add(b, *db));
-        if next == (0, 0) {
-            counts.remove(owner);
-        } else {
-            counts.insert(owner.clone(), next);
-        }
+        let (n, b) = counts.tally(owner);
+        counts.set_tally(owner, (add(n, *dn as i128), add(b, *db)));
     }
 }
 
@@ -1277,53 +1272,48 @@ fn owner_deltas<'a>(
     out
 }
 
-/// Refuse when any owner's net rise would carry its count past `cap` (`None`: no cap). Owners
-/// are judged in ascending order, so the refusal names the same owner on every store.
-fn check_object_cap(
-    cap: Option<u64>,
-    deltas: &BTreeMap<String, i64>,
-    current: impl Fn(&str) -> u64,
-) -> io::Result<()> {
-    let Some(cap) = cap else { return Ok(()) };
-    for (owner, d) in deltas {
-        if *d > 0 && current(owner).saturating_add(*d as u64) > cap {
-            return Err(object_quota_error(owner));
-        }
-    }
-    Ok(())
+/// An owner-to-(rows, bytes) map: Mem's in-memory tally and the Fs file image.
+trait TallyMap {
+    fn tally(&self, owner: &str) -> (u64, u64);
+    fn set_tally(&mut self, owner: &str, t: (u64, u64));
 }
 
-/// Apply `deltas` to an owner-to-count map; an owner that reaches zero is dropped.
-fn apply_deltas<M: CountMap>(counts: &mut M, deltas: &BTreeMap<String, i64>) {
-    for (owner, d) in deltas {
-        let n = counts.get_count(owner);
-        let next = if *d >= 0 { n.saturating_add(*d as u64) } else { n.saturating_sub(d.unsigned_abs()) };
-        counts.set_count(owner, next);
+impl TallyMap for HashMap<String, (u64, u64)> {
+    fn tally(&self, owner: &str) -> (u64, u64) {
+        self.get(owner).copied().unwrap_or((0, 0))
     }
-}
-
-/// The owner-to-count map of the Fs file image.
-trait CountMap {
-    fn get_count(&self, owner: &str) -> u64;
-    fn set_count(&mut self, owner: &str, n: u64);
-}
-
-impl CountMap for BTreeMap<String, u64> {
-    fn get_count(&self, owner: &str) -> u64 {
-        self.get(owner).copied().unwrap_or(0)
-    }
-    fn set_count(&mut self, owner: &str, n: u64) {
-        if n == 0 {
+    fn set_tally(&mut self, owner: &str, t: (u64, u64)) {
+        if t == (0, 0) {
             self.remove(owner);
         } else {
-            self.insert(owner.to_string(), n);
+            self.insert(owner.to_string(), t);
         }
     }
 }
 
-/// File under the Fs data directory holding the per-owner counts: a JSON object of owner to
-/// count. Written under `locks/object-index.lock`.
+impl TallyMap for BTreeMap<String, (u64, u64)> {
+    fn tally(&self, owner: &str) -> (u64, u64) {
+        self.get(owner).copied().unwrap_or((0, 0))
+    }
+    fn set_tally(&mut self, owner: &str, t: (u64, u64)) {
+        if t == (0, 0) {
+            self.remove(owner);
+        } else {
+            self.insert(owner.to_string(), t);
+        }
+    }
+}
+
+/// File under the Fs data directory holding the per-owner tallies: a JSON object of owner to
+/// `{"n": rows, "bytes": stored bytes}`. A pre-#183 file (owner to a bare count) fails to parse and is rebuilt. Written under `locks/object-index.lock`.
 pub const OBJECT_COUNTS_FILE: &str = "object-counts.json";
+
+/// One owner's entry in the counts file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnerTally {
+    n: u64,
+    bytes: u64,
+}
 
 /// Directory under the Fs data directory holding one [`BlobMeta`] file per blob.
 const BLOB_REFS_DIR: &str = "blob-refs";
@@ -1474,12 +1464,34 @@ impl RowKey {
         let owner = row_owner(attrs).map(str::to_string);
         Self { owner, blob: row_blob(attrs).map(str::to_string), charge: row_charge(attrs) }
     }
+
+    /// The owner and the bytes this row charges it.
+    fn charged(&self) -> Charged<'_> {
+        self.owner.as_deref().map(|o| (o, self.charge))
+    }
+}
+
+/// Split net deltas into the rises and the falls of each dimension, so a store can raise a tally
+/// before a row lands and lower it after (a crash leaves a tally high, never low).
+fn split_rises_falls(deltas: OwnerDeltas) -> (OwnerDeltas, OwnerDeltas) {
+    let (mut rises, mut falls) = (OwnerDeltas::new(), OwnerDeltas::new());
+    for (o, (dn, db)) in deltas {
+        if (dn.max(0), db.max(0)) != (0, 0) {
+            rises.insert(o.clone(), (dn.max(0), db.max(0)));
+        }
+        if (dn.min(0), db.min(0)) != (0, 0) {
+            falls.insert(o, (dn.min(0), db.min(0)));
+        }
+    }
+    (rises, falls)
 }
 
 /// Count one row against its owner.
-fn count_owner(counts: &mut BTreeMap<String, u64>, attrs: &Attrs) {
+fn count_owner(counts: &mut BTreeMap<String, (u64, u64)>, attrs: &Attrs) {
     if let Some(owner) = row_owner(attrs) {
-        *counts.entry(owner.to_string()).or_insert(0) += 1;
+        let e = counts.entry(owner.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.saturating_add(row_charge(attrs));
     }
 }
 
@@ -2364,7 +2376,7 @@ impl MemStore {
             self.require_blob_bytes([h])?;
         }
         if let Some(counts) = counts.as_mut() {
-            apply_owner_deltas(counts, &deltas);
+            apply_owner_deltas(&mut **counts, &deltas);
         }
         rows.insert(object_path.to_string(), attrs.clone());
         // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
@@ -2614,7 +2626,7 @@ impl Store for MemStore {
             self.require_blob_bytes(gains)?;
         }
         if let Some(counts) = counts.as_mut() {
-            apply_owner_deltas(counts, &deltas);
+            apply_owner_deltas(&mut **counts, &deltas);
         }
         let mut index = self.index.lock_safe();
         for (key, attrs) in writes {
@@ -2633,7 +2645,7 @@ impl Store for MemStore {
         if let Some(gone) = rows.remove(object_path) {
             if let Some(owner) = row_owner(&gone) {
                 let deltas = owner_charge_deltas([(Some((owner, row_charge(&gone))), None)]);
-                apply_owner_deltas(&mut self.counts.lock_safe(), &deltas);
+                apply_owner_deltas(&mut *self.counts.lock_safe(), &deltas);
             }
             if let Some(h) = row_blob(&gone) {
                 let net = blob_deltas([(Some(h), None)]);
@@ -2781,8 +2793,7 @@ pub struct FsStore {
     index_lock_path: PathBuf,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
-    /// The per-owner stored-bytes cap, fixed at open (`None`: no cap). Enforced from T3.
-    #[allow(dead_code)]
+    /// The per-owner stored-bytes cap, fixed at open (`None`: no cap).
     storage_cap: Option<u64>,
     /// Per-blob metadata (`blob-refs/<sha>.json`: [`BlobMeta`]). Derived state, outside the store
     /// artifacts: the boot rebuild recreates it from the rows and the deployments. Read and written only
@@ -3286,27 +3297,50 @@ impl FsStore {
             .unwrap_or_default()
     }
 
-    /// The counts file as written. A missing file reads as no counts (the server recounts at
-    /// open); an unparsable one is an `InvalidData` error.
-    fn read_counts(&self) -> io::Result<BTreeMap<String, u64>> {
+    /// The counts file as written. A missing file reads as no counts only when `state/` is empty;
+    /// beside rows it is an `InvalidData` error (rebuilt under the lock), as an unparsable one is.
+    fn read_counts(&self) -> io::Result<BTreeMap<String, (u64, u64)>> {
         match fs::read(&self.counts_path) {
-            Ok(data) => serde_json::from_slice(&data)
+            Ok(data) => serde_json::from_slice::<BTreeMap<String, OwnerTally>>(&data)
+                .map(|m| m.into_iter().map(|(o, t)| (o, (t.n, t.bytes))).collect())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{OBJECT_COUNTS_FILE}: {e}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            // Missing beside existing rows is a lost file, not an empty store: rebuild it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let rows = fs::read_dir(&self.state_dir)?.next().is_some();
+                if rows {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, format!("{OBJECT_COUNTS_FILE}: missing")))
+                } else {
+                    Ok(BTreeMap::new())
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An owner's (rows, bytes); a torn or old-format file is rebuilt under the lock.
+    fn owner_tally(&self, owner: &str) -> io::Result<(u64, u64)> {
+        match self.read_counts() {
+            Ok(counts) => Ok(counts.tally(owner)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let _guard = self.index_lock()?;
+                Ok(self.counts_locked()?.tally(owner))
+            }
             Err(e) => Err(e),
         }
     }
 
     /// The counts for a change made under the index lock: a torn file is rebuilt from the rows.
-    fn counts_locked(&self) -> io::Result<BTreeMap<String, u64>> {
+    fn counts_locked(&self) -> io::Result<BTreeMap<String, (u64, u64)>> {
         match self.read_counts() {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => self.recount_locked(),
             other => other,
         }
     }
 
-    fn write_counts(&self, counts: &BTreeMap<String, u64>) -> io::Result<()> {
-        let data = serde_json::to_vec(counts).map_err(io::Error::other)?;
+    fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
+        let image: BTreeMap<&String, OwnerTally> =
+            counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
+        let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
         write_atomic(&self.counts_path, &data)
     }
 
@@ -3340,8 +3374,8 @@ impl FsStore {
 
     /// Rebuild the counts from the state files, which are the truth (not `objects.json`, which a
     /// crash can leave short of a row). Caller holds the index lock.
-    fn recount_locked(&self) -> io::Result<BTreeMap<String, u64>> {
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    fn recount_locked(&self) -> io::Result<BTreeMap<String, (u64, u64)>> {
+        let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         self.walk_state_rows(|a| count_owner(&mut counts, a))?;
         self.write_counts(&counts)?;
         Ok(counts)
@@ -3352,7 +3386,7 @@ impl FsStore {
     /// lock guarantees it at boot). The blob metadata is rebuilt from nothing: the reference counts from the
     /// rows, the code flags from the deployments and their history; pins and a stale reclaim hold are dropped.
     fn rebuild_derived_locked(&self, owners: bool, blobs: bool) -> io::Result<()> {
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut refs: BTreeMap<String, u64> = BTreeMap::new();
         let skipped = self.walk_state_rows(|a| {
             if owners {
@@ -3674,24 +3708,24 @@ impl FsStore {
         let mut idx = read_object_index(&self.objects_path)?;
         // Re-read under the lock: the decision above was only a hint.
         let old = self.stored_row_key(object_path);
-        let deltas = owner_deltas([(old.owner.as_deref(), new.owner.as_deref())]);
+        let deltas = owner_charge_deltas([(old.charged(), new.charged())]);
         let net = blob_deltas([(old.blob.as_deref(), new.blob.as_deref())]);
         let mut before = None;
         if !deltas.is_empty() {
             let counts = self.counts_locked()?;
             if enforce {
-                check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+                check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
             }
             before = Some(counts);
         }
         if let Some(h) = new.blob.as_deref().filter(|_| !net.is_empty()) {
             self.require_blob_bytes([h])?;
         }
-        let (rises, falls): (BTreeMap<_, _>, BTreeMap<_, _>) = deltas.into_iter().partition(|(_, d)| *d > 0);
+        let (rises, falls) = split_rises_falls(deltas);
         let mut moved_counts = false;
         if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
             let mut counts = snapshot.clone();
-            apply_deltas(&mut counts, &rises);
+            apply_owner_deltas(&mut counts, &rises);
             self.write_counts(&counts)?;
             moved_counts = true;
         }
@@ -3720,8 +3754,8 @@ impl FsStore {
         let indexed = self.index_add_with(object_path, &mut idx);
         self.drop_refs_locked(&net);
         if let Some(mut counts) = before {
-            apply_deltas(&mut counts, &rises);
-            apply_deltas(&mut counts, &falls);
+            apply_owner_deltas(&mut counts, &rises);
+            apply_owner_deltas(&mut counts, &falls);
             self.write_counts(&counts)?;
         }
         indexed
@@ -4236,12 +4270,12 @@ impl Store for FsStore {
         // A damaged index refuses the whole batch before any count or state file is written.
         let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
-        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.owner.as_deref(), n.owner.as_deref())));
+        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
         let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
         let mut before = None;
         if !deltas.is_empty() {
             let counts = self.counts_locked()?;
-            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
             before = Some(counts);
         }
         // A blob a path ends the batch with, and did not hold before it, must have its bytes.
@@ -4252,10 +4286,10 @@ impl Store for FsStore {
             last.insert(key.as_str(), new.blob.as_deref());
         }
         self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))?;
-        let (rises, falls): (BTreeMap<_, _>, BTreeMap<_, _>) = deltas.into_iter().partition(|(_, d)| *d > 0);
+        let (rises, falls) = split_rises_falls(deltas);
         if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
             let mut counts = snapshot.clone();
-            apply_deltas(&mut counts, &rises);
+            apply_owner_deltas(&mut counts, &rises);
             self.write_counts(&counts)?;
         }
         let prior = match self.add_refs_locked(&net) {
@@ -4288,8 +4322,8 @@ impl Store for FsStore {
         }
         self.drop_refs_locked(&net);
         if let Some(mut counts) = before {
-            apply_deltas(&mut counts, &rises);
-            apply_deltas(&mut counts, &falls);
+            apply_owner_deltas(&mut counts, &rises);
+            apply_owner_deltas(&mut counts, &falls);
             self.write_counts(&counts)?;
         }
         result
@@ -4308,9 +4342,9 @@ impl Store for FsStore {
         // Drop the blob's reference, then credit the row's owner, after the file is gone: a crash in
         // between leaves each count too high, never too low.
         self.drop_refs_locked(&blob_deltas([(old.blob.as_deref(), None)]));
-        if let Some(owner) = old.owner {
+        if old.owner.is_some() {
             let mut counts = self.counts_locked()?;
-            apply_deltas(&mut counts, &owner_deltas([(Some(owner.as_str()), None)]));
+            apply_owner_deltas(&mut counts, &owner_charge_deltas([(old.charged(), None)]));
             self.write_counts(&counts)?;
         }
         // Prune the on-disk index (disk is authoritative, review OPS-1): read it
@@ -4335,19 +4369,11 @@ impl Store for FsStore {
     fn storage_cap(&self) -> Option<u64> {
         self.storage_cap
     }
-    fn owner_stored_bytes(&self, _owner: &str) -> io::Result<u64> {
-        // T3 (ADR-0152): the counts file's `bytes` is not maintained yet.
-        Err(io::Error::new(io::ErrorKind::Unsupported, "FsStore does not tally stored bytes yet"))
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> {
+        Ok(self.owner_tally(owner)?.1)
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
-        match self.read_counts() {
-            Ok(counts) => Ok(counts.get_count(owner)),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                let _guard = self.index_lock()?;
-                Ok(self.counts_locked()?.get_count(owner))
-            }
-            Err(e) => Err(e),
-        }
+        Ok(self.owner_tally(owner)?.0)
     }
     fn recount_owner_objects(&self) -> io::Result<()> {
         let _guard = self.index_lock()?;
@@ -7940,7 +7966,7 @@ mod objcount_tests {
     fn objcount_s7_recount_corrects_wrong_numbers() {
         let tmp = tempfile::tempdir().unwrap();
         let s = fs_with_rows(tmp.path());
-        std::fs::write(tmp.path().join(OBJECT_COUNTS_FILE), br#"{"alice":99,"bob":0,"ghost":7}"#).unwrap();
+        std::fs::write(tmp.path().join(OBJECT_COUNTS_FILE), br#"{"alice":{"n":99,"bytes":0},"bob":{"n":0,"bytes":0},"ghost":{"n":7,"bytes":0}}"#).unwrap();
         assert_recounted(&s);
         assert_eq!(s.owner_object_count("ghost").unwrap(), 0, "an owner with no rows ends at zero");
     }
@@ -7950,7 +7976,7 @@ mod objcount_tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = fs_with_rows(tmp.path());
         // A creation that incremented the count and died before the state file was written.
-        std::fs::write(tmp.path().join(OBJECT_COUNTS_FILE), br#"{"alice":4,"bob":1}"#).unwrap();
+        std::fs::write(tmp.path().join(OBJECT_COUNTS_FILE), br#"{"alice":{"n":4,"bytes":0},"bob":{"n":1,"bytes":0}}"#).unwrap();
         assert_recounted(&s);
     }
 

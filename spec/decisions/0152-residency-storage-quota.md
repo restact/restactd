@@ -100,7 +100,7 @@ it is set.
 **Memory store:** under the mutex that guards the rows. **Filesystem store:** in
 `object-counts.json`, whose value per owner becomes the pair, under `locks/object-index.lock`;
 rises before the state file and falls after it (ADR-0151 D6's order), so a crash leaves the bytes
-high, never low; the boot rebuild adds the bytes to its one walk of `state/`. **PostgreSQL:** a
+high, never low; the boot rebuild adds the bytes to its one walk of `state/`. A counts file that is missing beside rows is rebuilt under the lock by whichever process reads it first, as a torn one already is; this narrows ADR-0129's "workers never recount" to that repair. **PostgreSQL:** a
 `bytes` column on `object_counts` (migration 0015, seeded from the rows), moved by the same
 conditional upsert as the count, in ascending owner order. The single-statement fast path also
 requires the row's charge to be unchanged, and `delete_attrs` credits the charge in its one
