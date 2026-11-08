@@ -125,6 +125,9 @@ pub struct Resp {
     pub cache_control: Option<String>,
     /// Every `Vary` header value, joined with `, `.
     pub vary: Option<String>,
+    /// `Restact-Read-Set` and `Restact-Read-Set-Coarse`, as `name: value` pairs joined with `, `
+    /// (the core reserves both names for servers advertising `targeted-invalidation`).
+    pub read_set: Option<String>,
     pub body: String,
     /// The raw response body, for payloads that are not UTF-8 (`body` is its lossy UTF-8 decoding).
     pub body_bytes: Vec<u8>,
@@ -221,9 +224,15 @@ impl Client {
         let cache_control = hdr("cache-control");
         let vary_values: Vec<&str> = resp.headers().get_all("vary").iter().filter_map(|v| v.to_str().ok()).collect();
         let vary = if vary_values.is_empty() { None } else { Some(vary_values.join(", ")) };
+        let rs: Vec<String> = ["restact-read-set", "restact-read-set-coarse"]
+            .iter()
+            .filter(|n| resp.headers().contains_key(**n))
+            .map(|n| format!("{n}: {}", String::from_utf8_lossy(resp.headers()[*n].as_bytes())))
+            .collect();
+        let read_set = if rs.is_empty() { None } else { Some(rs.join(", ")) };
         let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, body, body_bytes })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, body_bytes })
     }
 }
 
