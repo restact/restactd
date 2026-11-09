@@ -106,6 +106,9 @@ mod wasi_wall_tests;
 /// restact#244: one wall-clock deadline per composition tree.
 #[cfg(test)]
 mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+mod tree_deadline_hook_tests;
 #[cfg(test)]
 mod wasi_alloc_tests;
 #[cfg(test)]
