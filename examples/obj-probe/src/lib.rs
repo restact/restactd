@@ -12,6 +12,7 @@
 //!   cas <path> <key> <new-json> <exp>  -> set-at-if(.., json(<new-json>), <exp>), <exp> = - | t:<text> | j:<json>
 //!   qry <prefix> <order_by|-> <desc 0|1> <limit> -> one line per row "<path> ov=<kind>:<text> <k>=<kind>:<text>,.."
 //!   call <route> <rest...> -> compose::invoke(route, rest)    -> callee output
+//!   call-catch <route> <rest...> -> as `call`, but a callee error is `ERR:<code>:<message>` and the run goes on
 //!
 //! Binary writes (#227, `object-binary-write`). A `<ct>` is percent-decoded (`%01` is U+0001) and
 //! `-` is the empty string:
@@ -272,9 +273,18 @@ impl Guest for Component {
                     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
                 Ok(out)
             }
+            "call-catch" => {
+                let mut p = rest.splitn(2, ' ');
+                let route = p.next().unwrap_or("");
+                let sub = p.next().unwrap_or("");
+                Ok(match compose::invoke(route, sub.as_bytes()) {
+                    Ok(out) => out,
+                    Err(e) => format!("ERR:{}:{}", e.code, e.message).into_bytes(),
+                })
+            }
             _ => Err(err(
                 "invalid-input",
-                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|setbytes-spin|trap|multi|call",
+                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|setbytes-spin|trap|multi|call|call-catch",
             )),
         }
     }

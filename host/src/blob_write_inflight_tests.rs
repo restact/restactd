@@ -257,7 +257,6 @@ async fn h10_composition_credits_a_shared_objects_committed_bytes_once() {
 /// Needs the obj-probe op `call-catch <route> <payload>`: a callee's error becomes an `ERR:` line
 /// instead of ending the parent, which `call` does for a `probe-trap`.
 #[tokio::test]
-#[ignore = "needs obj-probe `call-catch` (a parent that survives its child's trap)"]
 async fn h11_a_trapped_frames_staged_bytes_stay_counted_for_the_tree() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -358,5 +357,192 @@ async fn h12_in_flight_bytes_are_charged_to_the_rows_owner() {
         assert_eq!(code(&out[1]), "quota", "[{n}] runs_as=owner creates are charged to alice, so 60 + 50 is refused: {out:?}");
         assert_only_admitted_put(&fx, puts, &out, n);
         assert_eq!((held(&fx, &fx.a), held(&fx, &fx.b)), (60, 60), "[{n}]");
+    }
+}
+
+/// `compose_fx`, with the ops a `{` payload runs (the stored `hook-ops` property) seeded on `home`, so a
+/// child call can stage several writes in one frame. `ops` may name paths made from the fixture.
+async fn compose_fx_hook(wasm: &[u8], b: &Be, atomic: bool, tag: &str, ops: impl FnOnce(&T) -> String) -> (T, String) {
+    let fx = fx_on(wasm, b, atomic).await;
+    let home = fx.p(tag);
+    let ops = ops(&fx);
+    fx.seed(&home, json!({"a":"1","hook-ops":ops}), &fx.open).await;
+    fx.deploy(wasm, "caller", "action", &format!("&object=allow&calls={home}:run")).await;
+    (fx, home)
+}
+
+/// A: a child commits 60, then a second child rewrites the same path in the same tree. The committed
+/// 60 stays pinned until the tree ends, so the rewrite is 60 held + 60 superseded + 60 > 100: a
+/// later write that replaces a blob this tree committed puts that length back (ADR-0152 D3). Across
+/// two invocations it is a plain same-size rewrite.
+#[tokio::test]
+async fn a_replacing_a_blob_the_tree_committed_counts_it_as_superseded() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in capped(100) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let (fx, home) = compose_fx(&wasm, &b, atomic, "a1").await;
+            let puts = fx.store.blob_puts();
+            let out = go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}\ncall {home}:run setbytes text/plain {}", fill('a', 60), fill('b', 60)));
+            assert_eq!(out[0], "ok", "[{n}] the first child commits its 60: {out:?}");
+            assert_eq!(code(&out[1]), "quota", "[{n}] the second child's rewrite counts the pinned 60: {out:?}");
+            assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] the refused rewrite never reached put_blob");
+            assert_eq!(held(&fx, &fx.a), 60, "[{n}]");
+        }
+        for b in capped(100) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let (fx, home) = compose_fx(&wasm, &b, atomic, "a2").await;
+            assert_eq!(go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('a', 60))), ["ok"], "[{n}] control");
+            let out = go(&fx, &fx.a, "caller", &home, &format!("call {home}:run setbytes text/plain {}", fill('b', 60)));
+            assert_eq!(out, ["ok"], "[{n}] control: a separate tree rewrites at the same size: {out:?}");
+            assert_eq!(held(&fx, &fx.a), 60, "[{n}]");
+        }
+    }
+    // The committing (conditional) `set-bytes-at` reads the same ledger: after a child committed 60 on the
+    // foreign `p`, the parent's own committing rewrite of `p` is a rise.
+    for b in capped(100) {
+        let n = b.name;
+        let (fx, home) = compose_fx(&wasm, &b, false, "a3").await;
+        let p = fx.p("a3-p");
+        fx.seed(&p, json!({"a":"1"}), &fx.open).await;
+        fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={p}:run")).await;
+        let puts = fx.store.blob_puts();
+        let out = go(&fx, &fx.a, "callp", &home, &format!("call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}", fill('a', 60), fill('b', 60)));
+        assert_eq!(out[0], "ok", "[{n}] {out:?}");
+        assert_eq!(code(&out[1]), "quota", "[{n}] the committing rewrite counts the 60 the tree committed: {out:?}");
+        assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] the refused rewrite never reached put_blob");
+    }
+}
+
+/// A child commits 60 at the foreign `p`; the parent's committing `set-bytes-at` then replaces it with 1
+/// byte. The 60 stay pinned until the tree ends, so a later write counts them again: held 1 + pinned 60
+/// + `x` 50 = 111 > 100 is refused, and 39 (exactly 100) is admitted (ADR-0152 D3).
+#[tokio::test]
+async fn a2_a_committing_set_bytes_at_puts_back_the_blob_the_tree_committed() {
+    let Some(wasm) = have_probe() else { return };
+    for (len, refused) in [(50usize, true), (39, false)] {
+        for b in capped(100) {
+            let n = format!("{} len={len}", b.name);
+            let (fx, home) = compose_fx(&wasm, &b, false, "a2p").await;
+            let (p, x) = (fx.p("a2p-p"), fx.p("a2p-x"));
+            for q in [&p, &x] {
+                fx.seed(q, json!({"a":"1"}), &fx.open).await;
+            }
+            fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={p}:run")).await;
+            let puts = fx.store.blob_puts();
+            let out = go(&fx, &fx.a, "callp", &home, &format!("call {p}:run setbytes text/plain {}\nsetbytesat {p} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 60), fill('b', 1), fill('c', len)));
+            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] the child's 60 and the 1-byte replacement are admitted: {out:?}");
+            if refused {
+                assert_eq!(code(&out[2]), "quota", "[{n}] held 1 + the 60 the tree committed and replaced + 50 > 100: {out:?}");
+                assert_eq!(fx.store.blob_puts() - puts, 2, "[{n}] the refused x never reached put_blob");
+            } else {
+                assert_eq!(out[2], "ok", "[{n}] control: 1 + 60 + 39 is exactly the cap: {out:?}");
+            }
+        }
+    }
+}
+
+/// B: a child's bound commit that the host drops silently (the object grew past its size cap between
+/// the child's calls and its commit, so the merged write is over the cap) returns `Ok` but lands
+/// nothing. Its bytes are not a committed blob, so they stay counted for the rest of the tree.
+///
+/// The drop is forced from verbs: `home` is seeded to leave a few KiB under the 1 MiB object cap;
+/// child A stages `set p2` and a 30-byte blob (each call fits), then has child B commit `set p4` (fits);
+/// A's own commit then no longer fits and is dropped. Nobody holds A's 30, so 30 pinned + `x` 71 > 100.
+#[tokio::test]
+async fn b_a_silently_dropped_commit_leaves_its_bytes_counted() {
+    let Some(wasm) = have_probe() else { return };
+    // Bytes under the object cap: p2 + the blob reference fits, p4 fits, p2 + p4 + reference does not.
+    // With P the size of one property, the gap is P + reference <= slack < 2P + reference; the middle,
+    // whatever the reference weighs (about 100 bytes), is P + P/2 + 100.
+    const VALUE: usize = 4000;
+    let prop = "p2".len() + crate::store::value_size(&json!(fill('2', VALUE)));
+    let slack = prop + prop / 2 + 100;
+    for (len, refused) in [(71usize, true), (70, false)] {
+        for b in capped(100) {
+            let n = format!("{} len={len}", b.name);
+            let (fx, home) = compose_fx_hook(&wasm, &b, false, "b", |_| String::new()).await;
+            // A is `caller` (it may call `run`); the root is `caller2` (it may call `caller`).
+            fx.deploy(&wasm, "caller2", "action", &format!("&object=allow&calls={home}:caller")).await;
+            let x = fx.p("b-x");
+            fx.seed(&x, json!({"a":"1"}), &fx.open).await;
+            let ops = format!("set p2 {};;setbytes text/plain {};;call {home}:run set p4 {}", fill('2', VALUE), fill('c', 30), fill('4', VALUE));
+            let size = |fx: &T| fx.attrs(&home).iter().filter(|(k, _)| *k != crate::provenance::ATTR).map(|(k, v)| k.len() + crate::store::value_size(v)).sum::<usize>();
+            let put = |filler: usize| format!(r#"{{"f":"{}","hook-ops":"{ops}","$policy":{}}}"#, "x".repeat(filler), fx.open);
+            assert!(fx.put_json(&fx.alice, &home, &put(0)).await.status.is_success(), "[{n}] setup");
+            let base = size(&fx);
+            let r = fx.put_json(&fx.alice, &home, &put(1024 * 1024 - slack - base)).await;
+            assert!(r.status.is_success(), "[{n}] setup near the cap: {}", r.status);
+            assert_eq!(size(&fx), 1024 * 1024 - slack, "[{n}] the object leaves exactly the slack");
+            let puts = fx.store.blob_puts();
+            let out = go(&fx, &fx.a, "caller2", &home, &format!("call {home}:caller {{\nsetbytesat {x} text/plain {}", fill('q', len)));
+            let a = fx.attrs(&home);
+            assert!(!a.contains_key("p2") && a.contains_key("p4") && fx.blob_ref(&home).is_none(), "[{n}] A's commit was dropped silently and B's landed (without this the case is vacuous): {out:?}");
+            assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] A and B reported success: {out:?}");
+            if refused {
+                assert_eq!(code(&out[3]), "quota", "[{n}] A's 30 never landed, so they stay pinned: 30 + 71 > 100: {out:?}");
+                assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] only A's blob reached put_blob");
+            } else {
+                assert_eq!(out[3], "ok", "[{n}] control: 30 + 70 is exactly the cap: {out:?}");
+            }
+        }
+    }
+}
+
+/// C: the committed charge of a shared object is credited once per tree however many frames stage it.
+/// `home` holds 80; the parent stages 15; a child on `home` stages 15 and then writes `y`: 80 held + 30
+/// staged - 80 credit + `y` fits up to 70, and 71 is refused. A second credit of the 80 would admit 71.
+/// Atomic only: a committing `y` is decided by the store's own tally (80 held), which has no credit.
+#[tokio::test]
+async fn c_a_shared_objects_committed_charge_is_credited_once_across_frames() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [true] {
+        for (len, refused) in [(71usize, true), (70, false)] {
+            for b in capped(100) {
+                let n = format!("{} atomic={atomic} len={len}", b.name);
+                let (fx, home) = compose_fx_hook(&wasm, &b, atomic, "c", |fx| format!("setbytes text/plain {};;setbytesat {} text/plain {}", fill('b', 15), fx.p("c-y"), fill('y', len))).await;
+                let y = fx.p("c-y");
+                fx.seed(&y, json!({"a":"1"}), &fx.open).await;
+                assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed");
+                let puts = fx.store.blob_puts();
+                let out = go(&fx, &fx.a, "caller", &home, &format!("setbytes text/plain {}\ncall {home}:run {{", fill('a', 15)));
+                assert_eq!(out[0], "ok", "[{n}] {out:?}");
+                assert_eq!(out[1], "ok", "[{n}] the child's 15 over the parent's 15 is admitted: {out:?}");
+                if refused {
+                    assert_eq!(code(&out[2]), "quota", "[{n}] 80 held + 30 staged - 80 credited + 71 > 100: {out:?}");
+                    assert_eq!(fx.store.blob_puts() - puts, 2, "[{n}] the refused y never reached put_blob");
+                } else {
+                    assert_eq!(out[2], "ok", "[{n}] control: 70 is exactly the cap: {out:?}");
+                }
+            }
+        }
+    }
+}
+
+/// D: a frame that stages 10 on a path with a committed 50 and then traps gives the 50's credit back
+/// (its stagings are gone) and keeps the 10 pinned. The parent then holds 50 + 10 pinned: a write of 41 is
+/// refused, 40 is exactly the cap. A credit kept after the trap (-40 net) would admit 41.
+#[tokio::test]
+async fn d_a_trapped_frame_over_a_committed_path_releases_its_credit() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for (len, refused) in [(41usize, true), (40, false)] {
+            for b in capped(100) {
+                let n = format!("{} atomic={atomic} len={len}", b.name);
+                let (fx, home) = compose_fx_hook(&wasm, &b, atomic, "d", |_| format!("setbytes text/plain {};;trap", fill('t', 10))).await;
+                let x = fx.p("d-x");
+                fx.seed(&x, json!({"a":"1"}), &fx.open).await;
+                assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 50))), ["ok"], "[{n}] setup: 50 committed");
+                let puts = fx.store.blob_puts();
+                let out = go(&fx, &fx.a, "caller", &home, &format!("call-catch {home}:run {{\nsetbytesat {x} text/plain {}", fill('q', len)));
+                assert_eq!(code(&out[0]), "probe-trap", "[{n}] the child staged 10 and trapped (without this the case is vacuous): {out:?}");
+                if refused {
+                    assert_eq!(code(&out[1]), "quota", "[{n}] 50 held + 10 pinned + 41 > 100: {out:?}");
+                    assert_eq!(fx.store.blob_puts() - puts, 1, "[{n}] only the trapped 10 reached put_blob");
+                } else {
+                    assert_eq!(out[1], "ok", "[{n}] control: 50 + 10 + 40 is exactly the cap: {out:?}");
+                }
+            }
+        }
     }
 }

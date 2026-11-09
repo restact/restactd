@@ -128,11 +128,12 @@ refused when
     held(o) + through(o) − credit(o) + len − base > cap
 
 - `held(o)` is the store's committed bytes for `o`;
-- `through(o)` is the bytes the tree has written through for `o`'s objects and not yet committed:
-  staged, superseded or discarded;
-- `credit(o)` is the committed charge that the tree's live stagings will replace, each path's
-  charge credited at most once per tree, so composing many frames over one object cannot multiply it;
-- `base` is the target's committed charge if the tree is not already staging that path, else 0.
+- `through(o)` is the bytes the tree has written through for `o`'s objects that are not the
+  committed blob of their path: staged, superseded or discarded;
+- `credit(o)` is each path's charge from before the tree that the tree's live stagings will replace,
+  credited at most once per tree, so composing many frames over one object cannot multiply it;
+- `base` is the target's committed charge, or 0 when the tree is already staging that path or
+  committed its blob.
 
 As in D2, this check never refuses a call whose rise `through(o) − credit(o) + len − base` is not
 positive, so an owner over its cap can still shrink or rewrite a path at the same size; the store
@@ -140,10 +141,14 @@ still judges each commit (D2). The rise counts what
 the tree superseded, so a second rewrite of a path already staged in the tree is a rise, and an owner
 cannot pin unbounded superseded bytes by rewriting one path in a loop.
 
-`through − credit` is the tree's net change plus what it superseded, which is ruling B. A frame
-that commits takes its final staged lengths out of `through`; one that is discarded leaves them in,
-because the bytes stay pinned until the tree ends (ADR-0151 D3). A conditional-mode `set-bytes-at`
-commits at the call, so it reads `through(o) − credit(o)` and records nothing. The ledger is
+`through − credit` is the tree's net change plus what it superseded, which is ruling B. Every byte
+the tree writes through stays pinned until the tree ends (ADR-0151 D3), so it stays in `through`
+until then, except while it is the committed blob of its path, which `held` already counts. A frame
+takes a path's length out of `through` only when its write of that path actually lands (the row
+read back after the commit names the frame's blob; the frame's success is not enough), and a later
+write in the tree that replaces a blob the tree committed puts that length back. A conditional-mode
+`set-bytes-at` commits at the call, so it reads `through(o) − credit(o)` and records nothing except
+that put-back. The ledger is
 advisory and can drift under composition; the commit is exact, and a guest that passes the call and
 loses at commit is answered as ADR-0129 D4 answers a count loss: the invocation's writes are
 discarded and the caller gets `429 quota`.
@@ -195,8 +200,8 @@ principal of its frame, and each is charged to the row's fixed `$owner`. It cann
 at a victim: writing into another owner's object needs that owner's write grant, and then raises
 the owner's holdings by at most `RESTACT_MAX_BLOB_BYTES` per object it may write. It cannot
 understate a charge, since `$blob-size` is reserved and host-written, and dedup does not help. One
-tree cannot hold more than the cap in flight (D3); concurrent trees can, transiently, until each
-ends (R3). An authorized writer of another owner's object learns one bit, whether that owner is at
+tree holds about the cap in flight at most, within D3's advisory drift; concurrent trees can hold
+more, transiently, until each ends (R3). An authorized writer of another owner's object learns one bit, whether that owner is at
 its cap; the check runs after every authorization gate and hidden objects answer as empty paths.
 The check only refuses, so the capability never exceeds the caller's authority.
 
@@ -251,7 +256,8 @@ The check only refuses, so the capability never exceeds the caller's authority.
   without moving the bytes; older nodes do not enforce the cap. The documented recount repairs it.
 - **R3, transient disk use above the cap.** Concurrent trees of one principal (at most ADR-0144's
   per-principal cap per node) each write through up to the cap, and a data-plane `PUT` writes its
-  bytes before the row check. ADR-0151 reclaims them when each call ends.
+  bytes before the row check. ADR-0151 reclaims them when each call ends. Another writer that
+  overwrites a blob a tree committed hides that blob from the tree's ledger until the tree ends.
 - **R4, JSON attributes** (Q4) are bounded only by 1 MiB times `RESTACT_QUOTA_OBJECTS`, and not at
   all without it. The documentation tells operators to set both.
 - **R5, code bytes** are bounded only through `RESTACT_QUOTA_VERBS`.

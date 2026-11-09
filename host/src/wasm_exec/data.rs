@@ -12,6 +12,32 @@ use crate::policy::Subject;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
+/// An invocation tree's in-flight binary bytes for one owner at one path (ADR-0152 D3): `net` is
+/// `through - credit`, `staged` is whether the tree already accounts the path's committed blob
+/// (staging it with the charge credited, or having committed it itself), so the base is 0.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Inflight {
+    pub(crate) net: i128,
+    pub(crate) staged: bool,
+}
+
+/// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
+pub(crate) type InflightOf<'a> = &'a dyn Fn(&str) -> Inflight;
+
+pub(crate) fn no_inflight(_: &str) -> Inflight {
+    Inflight::default()
+}
+
+/// The owner a binary write's row has after the write: the stored `$owner`, or the caller on a
+/// create; none for a legacy ownerless row, which is not counted.
+pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principal) -> Option<String> {
+    match current.str_of("$owner") {
+        Some(o) => Some(o.to_string()),
+        None if current.is_empty() => Some(principal.label().to_string()),
+        None => None,
+    }
+}
+
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
 /// call is running inside a verb invocation that has a live [`crate::request`]
 /// context. A no-op otherwise — a lifecycle hook / schedule / subscription firing
@@ -2038,7 +2064,7 @@ impl ExecCtx {
         buffered: bool,
         pending: u64,
         blob_len: u64,
-        inflight: u64,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
         let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
@@ -2103,33 +2129,35 @@ impl ExecCtx {
         principal: &Principal,
         current: &crate::store::Attrs,
         len: u64,
-        inflight: u64,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
-        let owner = match current.str_of("$owner") {
-            Some(o) => o.to_string(),
-            None if current.is_empty() => principal.label().to_string(),
-            None => return Ok(()),
-        };
-        self.storage_over_cap(path, &owner, crate::store::row_charge(current), len, inflight)
+        let Some(owner) = blob_row_owner(current, principal) else { return Ok(()) };
+        let inf = inflight(&owner);
+        // A path whose committed blob the tree already accounts (credited, or written by the tree) has base 0 (ADR-0152 D3).
+        let base = if inf.staged { 0 } else { crate::store::row_charge(current) };
+        self.storage_over_cap(path, &owner, base, len, inf.net)
     }
 
-    /// `owner_stored_bytes(owner) - replaced + len + inflight > cap` is a `quota` refusal; free without a cap.
+    /// `held(o) + inflight + len - replaced > cap` is a `quota` refusal; free without a cap. `inflight` is the
+    /// tree's `through - credit` (negative while it replaces committed bytes).
     fn storage_over_cap(
         &self,
         path: &str,
         owner: &str,
         replaced: u64,
         len: u64,
-        inflight: u64,
+        inflight: i128,
     ) -> std::result::Result<(), InvokeError> {
         let Some(cap) = self.store.storage_cap() else { return Ok(()) };
-        // A write that does not raise the owner's bytes is never refused (ADR-0152 D2): an owner over
-        // the cap can always delete, shrink or overwrite with something no larger.
-        if len.saturating_add(inflight) <= replaced {
+        // A call whose rise is not positive is never refused (ADR-0152 D2/D3): an owner over the cap can
+        // always delete, shrink or rewrite at the same size. Superseded bytes are in `inflight`, so a
+        // second rewrite of a staged path is a rise.
+        let rise = inflight + i128::from(len) - i128::from(replaced);
+        if rise <= 0 {
             return Ok(());
         }
         let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
-        if held.saturating_sub(replaced).saturating_add(len).saturating_add(inflight) > cap {
+        if i128::from(held) + rise > i128::from(cap) {
             return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
         }
         Ok(())
@@ -2151,7 +2179,7 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, 0)
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
     /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
@@ -2166,7 +2194,7 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
         pending: u64,
-        inflight: u64,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         let caller = principal.label().to_string();
@@ -3668,7 +3696,7 @@ impl ExecCtx {
         pre: FreePre<'_>,
         buffered_mount_birth: bool,
         pending: u64,
-        blob: Option<(u64, u64)>,
+        blob: Option<(u64, InflightOf<'_>)>,
     ) -> InvokeError {
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
@@ -3706,7 +3734,7 @@ impl ExecCtx {
                 // refused at an empty path, so a hidden object answers the same.
                 None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
                     // A binary write at a hidden object is charged to the caller, as at an empty path.
-                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight),
+                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
                     None => Ok(()),
                 }),
             }
