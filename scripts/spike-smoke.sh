@@ -288,7 +288,9 @@ _check_1173() {
   done
 }
 for _E in "/v1::GET, HEAD, OPTIONS" "/v1/modules::POST, OPTIONS" "/operations::GET, HEAD, OPTIONS" \
-          "/operations/no-such-op::GET, HEAD, DELETE, OPTIONS" "/v1/tokens/sub::POST, OPTIONS"; do
+          "/operations/no-such-op::GET, HEAD, DELETE, OPTIONS" "/v1/tokens/sub::POST, OPTIONS" \
+          "/.well-known/restact::GET, HEAD, OPTIONS" "/openapi.json::GET, HEAD, OPTIONS" \
+          "/healthz::GET, HEAD, OPTIONS" "/readyz::GET, HEAD, OPTIONS"; do
   _check_1173 "$B" "${_E%%::*}" "${_E##*::}"
 done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
