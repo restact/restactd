@@ -47,11 +47,12 @@ verb's `object.set`.
 
 ## Conditional requests
 
-`GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
+`GET` responses carry an `ETag`, opaque and covering the object's own `$owner` and `$policy`, so a policy or owner change changes it. `?meta=policy` has no `ETag`; to edit a policy: `GET` the object and keep its `ETag`, `GET ?meta=policy&raw=1`, `PUT` `$policy` with `If-Match: <ETag>`, and on `412` start again.
+ Use `If-None-Match` for caching (`304`) and
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
 `PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
 does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
-Both headers work the same on JSON values, binary values (the `ETag` is the content hash),
+Both headers work the same on JSON values, binary values (the `ETag` is opaque, not the content hash),
 `GET` and `DELETE`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`.
 A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. A caller
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
@@ -96,7 +97,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   use `put_object` for properties. The object `path`
   must be plain ASCII with no `?`, `#`, `:`, `%`, whitespace or dot segment.
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
-  `Vary: Authorization` (per-bearer browser caching; the content-hash ETag
+  `Vary: Authorization` (per-bearer browser caching; the ETag
   revalidates via `304`, which refreshes both headers).
 - Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML

@@ -49,5 +49,5 @@ cannot classify their output without turning ordinary JSON results into blobs.
 - No verb output is rewritten on the facet. A JSON result of an undeclared verb keeps its structured shape.
 - The image, audio and blob blocks are a reading of "MUST NOT rewrite" against "all other content as text".
   stackumi/restact#91 asks the maintainers to amend the paragraph; until then this ADR stays proposed.
-- The `restact mcp` bridge still decodes binary bodies lossily and has no declared-type marker
-  (restactd#1171). It adopts this rule there.
+- The `restact mcp` bridge applies this rule over HTTP (restactd#1171, `cli/docs/mcp/DESIGN.md` D31). HTTP carries no
+  declared-type marker, so it classifies an absent or `application/octet-stream` body by content.

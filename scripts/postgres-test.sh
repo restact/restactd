@@ -1662,5 +1662,29 @@ rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
+# Phase T: ADR-0148 cell 19 (restact#252) -- the object ETag is keyed by the shared host key, so
+# both nodes serve ONE tag for one object and caller; a `$policy` write on A changes the tag B
+# serves, and the tag taken before it is refused (412) on B.
+say "Phase T: the object ETag is one value across nodes and covers \$policy (ADR-0148)"
+truncate_all
+start_two || exit 2
+tetag() { curl -gs -o /dev/null -D - -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/etag/pg" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"a":"1"}' "$A/v1/etag/pg")
+[ "$c" = 201 ] && ok "T: alice creates etag/pg on A ($c)" || bad "T: create: HTTP $c (want 201)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "T: nodes A and B serve one tag ($TA)" || bad "T: tags differ across nodes (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TA" --data '{"a":"2"}' "$B/v1/etag/pg")
+[ "$c" = 204 ] && ok "T: B commits a PUT with A's tag ($c)" || bad "T: B refused A's tag (HTTP $c, want 204)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "T: the nodes still agree after the write" || bad "T: tags differ after the write (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$A/v1/etag/pg")
+[ "$c" = 204 ] && ok "T: a \$policy write on A ($c)" || bad "T: \$policy write: HTTP $c (want 204)"
+TB2=$(tetag "$B")
+[ -n "$TB2" ] && [ "$TB2" != "$TB" ] && ok "T: ADR-0148: B's tag changed after the \$policy write on A" || bad "T: ADR-0148: B's tag is unchanged by the \$policy write ($TB -> $TB2)"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TB" --data '{"a":"3"}' "$B/v1/etag/pg")
+[ "$c" = 412 ] && ok "T: ADR-0148: A's pre-policy tag is 412 on B ($c)" || bad "T: ADR-0148: pre-policy tag on B: HTTP $c (want 412)"
+stop_hosts
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

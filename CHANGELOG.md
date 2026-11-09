@@ -26,6 +26,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - Each release publishes archives of `restactd`, `restactd-full`, `restact` and `restact-conformance` for Linux (x86-64 and arm64) and Apple-silicon macOS, a runners archive, a documentation archive, `checksums.txt`, and slim and `-full` container images at `ghcr.io/stackumi/restactd`.
 - restactd is licensed under Apache-2.0, and contributions need a Developer Certificate of Origin sign-off.
 - U+0000 is refused on every write, on every store (ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. All three stores refuse it the same way. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
+- An object's `ETag` covers its own stored `$owner` and `$policy` (ADR-0148, #252): a policy write, policy removal or owner reassignment now changes the tag, so `If-Match` detects it. The tag is opaque and keyed to the store and the object path, and a binary value's tag is no longer its content hash. Every object's tag changes once at upgrade, so a cached validator misses once and an earlier `If-Match` gets `412` once. `?meta=policy` has no `ETag`: read the object's tag first, then the policy, then `PUT` with `If-Match`.
 
 ### Fixed
 
@@ -46,6 +47,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - Replay on an event stream never includes events from before the object was last deleted. A delete is refused with `503` when the event log cannot record it.
 - A response's media type and its security headers come from the definition that produced it. A definition deployed after the run no longer changes the `Content-Type`, the hardening headers or the presentation read-set header, in-process or under process isolation. A replayed idempotent action is served with the type its first response had.
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
+- `restact mcp` returns a successful host body byte-exact, chosen by its media type: JSON is structured content with the body unchanged as text, other UTF-8 text stays text, and anything else is base64 of the exact bytes (an image or audio block, or an embedded blob; `resources/read` returns blob contents). A binary body no longer loses its invalid bytes to U+FFFD inside a `{"$raw": ...}` wrapper, and JSON that repeats a member name is returned as text only.
 
 ### Compatibility
 
