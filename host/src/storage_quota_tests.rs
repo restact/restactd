@@ -210,6 +210,28 @@ async fn h2_overwriting_one_object_repeatedly_under_the_cap_never_trips() {
     }
 }
 
+/// H2b (ADR-0152 D2): an owner over the cap (here by a reown) may shrink and rewrite at the same
+/// size, never grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn h2b_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
+    for b in backends(100) {
+        let n = b.name;
+        let h = host(b.store.clone());
+        let t = tag();
+        let (alice, bob) = (format!("alice{t}"), format!("bob{t}"));
+        let (p1, p3) = (format!("{t}/one"), format!("{t}/three"));
+        assert_stored(&put_bin(&h.st, &alice, &p1, 60, b'a').await, &format!("[{n}] alice's 60"));
+        assert_stored(&put_bin(&h.st, &bob, &p3, 80, b'b').await, &format!("[{n}] bob's 80"));
+        let mut a = h.st.store.get_attrs(&p3).expect("get_attrs");
+        a.insert("$owner".to_string(), alice.clone().into());
+        h.st.store.put_attrs_owner_move(&p3, &a).expect("a reown ignores the cap");
+        assert_eq!(held(&h.st, &alice), 140, "[{n}] over the cap by the reown");
+        assert_stored(&put_bin(&h.st, &alice, &p3, 50, b'c').await, &format!("[{n}] a shrink over the cap"));
+        assert_stored(&put_bin(&h.st, &alice, &p3, 50, b'd').await, &format!("[{n}] a same-size rewrite over the cap"));
+        assert_storage_quota(&put_bin(&h.st, &alice, &p3, 51, b'e').await, &format!("[{n}] growth over the cap"));
+    }
+}
+
 /// H3: a delete frees the space; the same write that was refused is then admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn h3_a_delete_frees_the_space() {

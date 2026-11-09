@@ -570,7 +570,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0094 D6: `Some(hit)` when `tenant` is at or over one of the three
     /// egress caps, counting the call about to run. Checked BEFORE a mediated
-    /// call (the `quota_storage_exceeded` precedent). Default `None` — a backend
+    /// call. Default `None` — a backend
     /// with no egress accounting never gates.
     fn quota_egress_exceeded(&self, _tenant: &str) -> Option<QuotaHit> {
         None
@@ -579,18 +579,6 @@ pub(crate) trait Executor: Send + Sync {
     /// ADR-0094 D6: record one mediated call's measured bytes + wall time
     /// against `tenant`. Default no-op; the in-process executor tallies it.
     fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
-
-    /// `Some(hit)` when storing `additional` blob bytes would push `tenant` over
-    /// its storage quota (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). Checked before
-    /// a blob `PUT`. The default is `None` (no storage cap); the in-process
-    /// executor consults its quotas.
-    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> Option<QuotaHit> {
-        None
-    }
-
-    /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
-    /// no-op; the in-process executor tallies it.
-    fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
     /// is `If-None-Match: *` (restact#182): an existing slot is refused

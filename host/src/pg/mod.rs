@@ -275,16 +275,11 @@ pub struct PgBackends {
 /// over the shared connection backend. Also starts the background prune loop.
 #[cfg(test)]
 pub fn connect(url: &str) -> io::Result<PgBackends> {
-    connect_with_object_cap(url, None)
+    connect_with_caps(url, None, None)
 }
 
-/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap). The event log's
-/// bounds come from the environment; a bad value is an error, so the host does not start.
-pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
-    connect_with_caps(url, object_cap, None)
-}
-
-/// [`connect_with_object_cap`] with the per-owner stored-bytes cap too.
+/// [`connect`], with the per-owner object and stored-bytes caps the store enforces (`None`: no cap). The
+/// event log's bounds come from the environment; a bad value is an error, so the host does not start.
 pub fn connect_with_caps(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>) -> io::Result<PgBackends> {
     connect_inner(url, object_cap, storage_cap, event_log_bounds_from_env()?)
 }
@@ -399,10 +394,10 @@ pub struct PgWorkerBackends {
 /// cluster-wide against the parent's data-plane writes through the same advisory locks
 /// — strictly better than the FsStore worker's per-process locks. Skips migrations
 /// (the parent applied them) and starts no prune loop / LISTEN loop.
-pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
+pub fn connect_worker(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
+        store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
     })
 }

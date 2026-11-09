@@ -295,18 +295,10 @@ pub(crate) fn data_plane_op(
             }
             if is_binary {
                 let tenant = principal.label();
-                let n = body.len() as u64;
-                // Two quota dimensions (review Sec-H2): the fuel/calls quota (as a JSON
-                // PUT) AND the dedicated per-tenant STORAGE-bytes quota
-                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). A blob lives off the
-                // size-capped attribute map, so without a storage dimension a loop of
-                // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
-                // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if let Some(hit) = state
-                    .exec
-                    .quota_exceeded(tenant)
-                    .or_else(|| state.exec.quota_storage_exceeded(tenant, n))
-                {
+                // The fuel/calls quota as for a JSON PUT. The stored-bytes quota
+                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0152) is the store's, checked under the
+                // object lock in the write itself.
+                if let Some(hit) = state.exec.quota_exceeded(tenant) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 let ct = content_type.clone().unwrap_or_default();
@@ -320,7 +312,6 @@ pub(crate) fn data_plane_op(
                 ) {
                     Ok(created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
-                        state.exec.quota_debit_storage(tenant, n); // the stored bytes
                         put_success(created)
                     }
                     Err(e) => write_error_to_problem(object_path, e),

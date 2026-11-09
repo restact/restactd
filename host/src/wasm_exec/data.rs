@@ -2028,6 +2028,7 @@ impl ExecCtx {
     /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
     /// the invocation holds in a buffer; `pending` is the creations it has staged that the
     /// owner's count has not seen.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blob_write_gate(
         &self,
         path: &str,
@@ -2036,6 +2037,8 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         buffered: bool,
         pending: u64,
+        blob_len: u64,
+        inflight: u64,
     ) -> std::result::Result<(), InvokeError> {
         let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
@@ -2074,7 +2077,7 @@ impl ExecCtx {
                         Some(p) => self.check_http_preconditions(path, principal, empty, p),
                         None => Ok(()),
                     };
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending));
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending, Some((blob_len, inflight))));
                 }
                 return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
             }
@@ -2089,6 +2092,47 @@ impl ExecCtx {
         // prefix this way can never be born governed and is refused. After
         // the two gates above, for the same reasons as the JSON path.
         self.connector_birth_check(path, current.is_empty())
+    }
+
+    /// The advisory storage check (ADR-0152 D4) for a binary write of `len` bytes over `current`: refuse
+    /// when the row's owner after the write (the stored `$owner`, or the caller on a create; none for a
+    /// legacy ownerless row) would hold more than the cap. `inflight` is the invocation tree's term.
+    pub(crate) fn check_blob_storage(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        len: u64,
+        inflight: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        let owner = match current.str_of("$owner") {
+            Some(o) => o.to_string(),
+            None if current.is_empty() => principal.label().to_string(),
+            None => return Ok(()),
+        };
+        self.storage_over_cap(path, &owner, crate::store::row_charge(current), len, inflight)
+    }
+
+    /// `owner_stored_bytes(owner) - replaced + len + inflight > cap` is a `quota` refusal; free without a cap.
+    fn storage_over_cap(
+        &self,
+        path: &str,
+        owner: &str,
+        replaced: u64,
+        len: u64,
+        inflight: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(cap) = self.store.storage_cap() else { return Ok(()) };
+        // A write that does not raise the owner's bytes is never refused (ADR-0152 D2): an owner over
+        // the cap can always delete, shrink or overwrite with something no larger.
+        if len.saturating_add(inflight) <= replaced {
+            return Ok(());
+        }
+        let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
+        if held.saturating_sub(replaced).saturating_add(len).saturating_add(inflight) > cap {
+            return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
+        }
+        Ok(())
     }
 
     /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
@@ -2107,7 +2151,7 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0)
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, 0)
     }
 
     /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
@@ -2122,6 +2166,7 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
         pending: u64,
+        inflight: u64,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         let caller = principal.label().to_string();
@@ -2136,9 +2181,11 @@ impl ExecCtx {
                 .map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
-            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending)?;
+            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, bytes.len() as u64, inflight)?;
             // The ancestor-creation guard, before the blob lands.
             self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
+            // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
+            self.check_blob_storage(path, principal, &attrs, bytes.len() as u64, inflight)?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -3581,7 +3628,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0)
+            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
         } else {
             err
         }
@@ -3601,7 +3648,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true, pending)
+            self.free_path_answer(object_path, principal, incoming, None, true, pending, None)
         } else {
             err
         }
@@ -3612,6 +3659,7 @@ impl ExecCtx {
     /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
     /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
     /// creations the calling invocation has staged and the owner's count has not seen yet.
+    #[allow(clippy::too_many_arguments)]
     fn free_path_answer(
         &self,
         object_path: &str,
@@ -3620,6 +3668,7 @@ impl ExecCtx {
         pre: FreePre<'_>,
         buffered_mount_birth: bool,
         pending: u64,
+        blob: Option<(u64, u64)>,
     ) -> InvokeError {
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
@@ -3655,7 +3704,11 @@ impl ExecCtx {
                 Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                 // The creation rules end with the owner's count: at the cap, this write would be
                 // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending),
+                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                    // A binary write at a hidden object is charged to the caller, as at an empty path.
+                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight),
+                    None => Ok(()),
+                }),
             }
         })();
         match decided {
@@ -4079,8 +4132,8 @@ pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T,
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
     // The store's count check is the authoritative one: its typed refusal is the owner's cap, not a fault.
-    if crate::store::object_quota_refusal(e).is_some() {
-        return InvokeError::Quota(crate::quota::QuotaHit::objects());
+    if let Some(r) = crate::store::object_quota_refusal(e) {
+        return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
     emit_fault_record((
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),

@@ -99,6 +99,27 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
     }
 }
 
+/// Parse a `RESTACT_QUOTA_STORAGE_BYTES` value (restactd#183): the same rules as [`parse_object_cap`].
+pub(crate) fn parse_storage_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_STORAGE_BYTES", "bytes", raw)
+}
+
+/// The ONE reader of `RESTACT_QUOTA_STORAGE_BYTES` for the server: the boot refusal for an unusable value.
+pub(crate) fn storage_cap_from_env() -> Result<Option<u64>, String> {
+    parse_storage_cap(std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
+}
+
+/// The value a process-isolation worker receives from its parent; a worker without it refuses to start.
+pub(crate) fn storage_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Err(
+            "RESTACT_QUOTA_STORAGE_BYTES is not set; a worker takes the storage cap from its parent and refuses to start without it"
+                .to_string(),
+        ),
+        Some(v) => parse_storage_cap(Some(v)),
+    }
+}
+
 /// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
 pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
     parse_cap("RESTACT_QUOTA_VERBS", "verbs", raw)
@@ -145,6 +166,11 @@ impl QuotaHit {
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
         Self { dimension: "objects", retry_after_secs: None }
+    }
+
+    /// The quota hit for a store refusal's dimension (`"storage"` or `"objects"`).
+    pub(crate) fn from_refusal(r: &crate::store::ObjectQuotaRefusal) -> Self {
+        if r.dimension == "storage" { Self::storage() } else { Self::objects() }
     }
 
     /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
@@ -205,19 +231,12 @@ struct Usage {
     /// meaningful when a window is configured.
     window_start: Option<Instant>,
     /// ADR-0094 D6 Tier-0 metering: mediated outbound calls, their bytes
-    /// (request + response) and their wall time. Tracked in-process per node,
-    /// the `storage` posture directly below and for the same reason — these are
-    /// cost dimensions, and a cross-node ledger for them is a schema change that
+    /// (request + response) and their wall time. Tracked in-process per node;
+    /// these are cost dimensions, and a cross-node ledger for them is a schema change that
     /// belongs with the operator-facing work, not with the first landing.
     egress_calls: u64,
     egress_bytes: u64,
     egress_wall_ms: u64,
-    /// Cumulative stored binary-blob bytes (ADR-0053). Tracked in-process per node — so
-    /// on a PostgreSQL cluster the storage cap is per-node (N× the configured value),
-    /// like the documented best-effort fuel/calls degradation; cross-node-exact storage
-    /// accounting (a `QuotaStore` column) is a follow-up. Storage is a cost dimension
-    /// distinct from compute, so it is NOT folded into `fuel`.
-    storage: u64,
 }
 
 pub struct Quotas {
@@ -230,7 +249,8 @@ pub struct Quotas {
     max_egress_calls: Option<u64>,
     max_egress_bytes: Option<u64>,
     max_egress_wall_ms: Option<u64>,
-    /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0057 (storage is never windowed).
+    /// Per-owner stored-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`). Held only to echo in the posture
+    /// line: the tally and the cap live in the store (restactd#183).
     max_storage: Option<u64>,
     /// Per-owner stored-object cap (`RESTACT_QUOTA_OBJECTS`). Held here only to echo in the posture
     /// line: the count and the cap live in the store, which is what enforces it.
@@ -282,7 +302,7 @@ impl Quotas {
             max_egress_calls: parse("RESTACT_QUOTA_EGRESS_CALLS"),
             max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
             max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
-            max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
+            max_storage: storage_cap_from_env().ok().flatten(),
             max_objects: object_cap_from_env().ok().flatten(),
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
@@ -528,21 +548,9 @@ impl Quotas {
         e.calls = e.calls.saturating_add(1);
     }
 
-    /// Would storing `additional` blob bytes push `principal` over the storage cap
-    /// (`RESTACT_QUOTA_STORAGE_BYTES`)? Checked BEFORE a blob `PUT` writes, so the write
-    /// is refused rather than rolled back. `false` when no storage cap is set. The
-    /// tally is in-process (per node) regardless of the fuel/calls backend.
-    pub fn is_storage_exceeded(&self, principal: &str, additional: u64) -> bool {
-        let Some(max) = self.max_storage else {
-            return false;
-        };
-        let cur = self.usage.lock_safe().get(principal).map(|u| u.storage).unwrap_or(0);
-        cur.saturating_add(additional) > max
-    }
-
     /// ADR-0094 D6: is `principal` at or over one of the three egress caps —
     /// checked BEFORE a mediated call runs, with the call itself counted (`+1`),
-    /// the `is_storage_exceeded` precedent. `None` when no egress cap is set:
+    /// `None` when no egress cap is set:
     /// D6 meters unconditionally but gates only what an operator capped.
     pub fn egress_exceeded(&self, principal: &str) -> Option<QuotaHit> {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
@@ -602,19 +610,6 @@ impl Quotas {
         (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
     }
 
-    /// Is this a process-isolation worker holding a storage cap it cannot meter? The parent owns the
-    /// storage tally and nothing yet carries it to the worker (restact#227 dispatch b), so a worker's
-    /// binary write under a cap would go unmetered: it must be refused instead.
-    pub fn worker_storage_unmetered(&self) -> bool {
-        self.worker_hooks.is_some() && self.max_storage.is_some()
-    }
-
-    /// Test seam (#227): set the per-tenant storage-bytes cap without process-global env.
-    #[cfg(test)]
-    pub(crate) fn set_storage_cap(&mut self, max: Option<u64>) {
-        self.max_storage = max;
-    }
-
     /// Test seam: set the three egress caps without process-global env.
     #[cfg(test)]
     pub(crate) fn set_egress_caps(
@@ -626,17 +621,6 @@ impl Quotas {
         self.max_egress_calls = calls;
         self.max_egress_bytes = bytes;
         self.max_egress_wall_ms = wall_ms;
-    }
-
-    /// Record `bytes` of stored blob against `principal` (ADR-0053). No-op when no
-    /// storage cap is configured (don't tally what isn't capped).
-    pub fn debit_storage(&self, principal: &str, bytes: u64) {
-        if self.max_storage.is_none() {
-            return;
-        }
-        let mut u = self.usage.lock_safe();
-        let e = u.entry(principal.to_string()).or_default();
-        e.storage = e.storage.saturating_add(bytes);
     }
 
     /// Forget all accrued usage (the operator clean-reset, ADR-0047). The

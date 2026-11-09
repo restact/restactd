@@ -1693,10 +1693,8 @@ pub trait Store: Send + Sync {
     /// default: every store and wrapper decides.
     fn object_cap(&self) -> Option<u64>;
     /// The per-owner stored-bytes cap, fixed at open (`None`: no cap; ADR-0152).
-    #[allow(dead_code)] // read by the host wiring (T6) and the tests
     fn storage_cap(&self) -> Option<u64>;
     /// The bytes `owner`'s rows charge ([`row_charge`]); 0 for an owner with none.
-    #[allow(dead_code)] // read by the host wiring (T6) and the tests
     fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64>;
     /// The advisory object count charged to `owner`: rows whose attrs carry `$owner == owner`.
     /// No trait default: every store and wrapper decides.
@@ -2299,6 +2297,7 @@ impl MemStore {
     }
 
     /// A store that refuses a creation past `cap` objects per owner (`None`: no cap).
+    #[cfg_attr(not(test), allow(dead_code))] // the server opens with `with_caps`
     pub fn with_object_cap(cap: Option<u64>) -> Self {
         Self::with_caps(cap, None)
     }

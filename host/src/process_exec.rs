@@ -377,6 +377,8 @@ impl ProcessExecutor {
             // The object cap (restact#391): the same explicit hand-over of the resolved value
             // (`off` or a number), because the worker's own environment is not read for it.
             .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
+            // The storage cap (ADR-0152 D6): handed over the same way; a worker without it refuses to start.
+            .env("RESTACT_QUOTA_STORAGE_BYTES", crate::quota::object_cap_as_env(self.inner.store().storage_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -1240,13 +1242,6 @@ impl Executor for ProcessExecutor {
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
-    }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
-        self.inner.quota_storage_exceeded(tenant, additional)
-    }
-    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
-        self.inner.quota_debit_storage(tenant, bytes)
     }
 
     // Execution is delegated to an isolated worker process.

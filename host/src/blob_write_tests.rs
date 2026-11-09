@@ -536,6 +536,31 @@ async fn sb1_the_storage_quota_refuses_before_put_blob() {
     }
 }
 
+/// ADR-0152 D2: an owner over its cap (here by a reown) can always shrink or rewrite at the same
+/// size through a verb; only growth is refused.
+#[tokio::test]
+async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
+    let Some(wasm) = have_probe() else { return };
+    let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
+    let fx = Fx::new(&wasm, store, Opts::default()).await;
+    let (home, moved) = (fx.p("ov-home"), fx.p("ov-moved"));
+    fx.seed(&home, json!({"a":"1"}), OPEN).await;
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(60)));
+    assert_eq!(out, ["ok"], "control: alice's row holds 60 bytes");
+    assert_eq!(fx.put_bin(&fx.bob, &moved, "text/plain", &[b'm'; 80]).await.status, StatusCode::CREATED, "control: bob's own 80 bytes");
+    let mut a = fx.attrs(&moved);
+    a.insert("$owner".to_string(), "alice".into());
+    a.insert("$policy".to_string(), fx.attrs(&home)["$policy"].clone());
+    fx.st.store.put_attrs_owner_move(&moved, &a).expect("a reown ignores the cap");
+    assert_eq!(fx.st.store.owner_stored_bytes("alice").unwrap(), 140, "alice is over her cap by the reown");
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytes text/plain {}", "b".repeat(50), "c".repeat(50)));
+    assert_eq!(out, ["ok", "ok"], "bound: a shrink and then a same-size rewrite are admitted over the cap: {out:?}");
+    let out = fx.run("bob", "run", &home, &format!("setbytesat {moved} text/plain {}\nsetbytesat {moved} text/plain {}", "d".repeat(50), "e".repeat(50)));
+    assert_eq!(out, ["ok", "ok"], "at: a shrink and then a same-size rewrite are admitted over the cap: {out:?}");
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "f".repeat(51)));
+    assert_eq!(code(&out[0]), "quota", "growth over the cap is still refused: {out:?}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // 2. What is stored
 // ---------------------------------------------------------------------------------------------
