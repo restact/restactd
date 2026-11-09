@@ -9868,7 +9868,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 9] = [
+    let probes: [(&str, &str); 15] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
@@ -9916,6 +9916,54 @@ async fn wasm_proposal_surface_is_pinned() {
         (
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
+        ),
+        // The rows below are off only because wasmtime's defaults leave them off, not because
+        // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
+        // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
+        // shared-everything-threads surface; it must not be accepted by a future default flip or
+        // dependency bump.
+        (
+            "shared-everything-threads",
+            "(core module (global (shared i32) (i32.const 0)))",
+        ),
+        // Component-model threading: a canonical thread builtin.
+        (
+            "cm-threading",
+            r#"(core type $ft (func (param i32)))
+               (core module $t (table (export "t") 1 funcref))
+               (core instance $ti (instantiate $t))
+               (alias core export $ti "t" (core table $tbl))
+               (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
+        ),
+        // Component-model threading, a builtin with no prerequisites.
+        (
+            "cm-threading-index",
+            "(core func (canon thread.index))",
+        ),
+        // The component-model-async pin: an async lift with a callback, which only that
+        // feature gates.
+        (
+            "cm-async",
+            r#"(core module $s (func (export "f") (result i32) i32.const 0)
+                              (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "cbk") (type $at) (canon lift (core func $si "f") async (callback (core func $si "cb"))))"#,
+        ),
+        // Async-stackful: an async lift with no callback. The component-model-async pin
+        // refuses it first, since an `async` function type needs that feature, and no fixture
+        // can reach the stackful gate without it. It guards the case where both flip.
+        (
+            "cm-async-stackful",
+            r#"(core module $s (func (export "f")))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
+        ),
+        // Stack switching: a continuation type.
+        (
+            "stack-switching",
+            "(core module (type $ft (func)) (type $ct (cont $ft)))",
         ),
     ];
     // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
@@ -12989,6 +13037,96 @@ fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
+
+/// On these fixed routes OPTIONS and the method-mismatch 405 share one `Allow` string, the 405
+/// is a `method-not-allowed` problem, and a method answers 405 iff OPTIONS omits it (restact#1173).
+#[tokio::test]
+async fn fixed_routes_options_and_405_agree() {
+    let st = fresh_state();
+    let table: &[(&str, &[&str])] = &[
+        ("/v1", &["GET", "HEAD", "OPTIONS"]),
+        ("/v1/modules", &["POST", "OPTIONS"]),
+        ("/operations", &["GET", "HEAD", "OPTIONS"]),
+        ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/sub", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
+        ("/v1/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/exchange", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants/redeem", &["POST", "OPTIONS"]),
+    ];
+    let allow_of = |h: &HeaderMap| {
+        h.get(header::ALLOW)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // The ordinary router leaves the grants/exchange routes dark; `test_router` mounts them live.
+    async fn send_via(
+        st: &Arc<AppState>,
+        path: &str,
+        req: Request<Body>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let r = if path.starts_with("/v1/tokens/") && path != "/v1/tokens/sub" {
+            crate::grants::test_router(st)
+        } else {
+            router(st)
+        };
+        let resp = r.oneshot(req).await.unwrap();
+        let (s, h) = (resp.status(), resp.headers().clone());
+        (s, h, axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+    // Collect every failure so one run shows the whole gap.
+    let mut bad: Vec<String> = Vec::new();
+    for (path, expect) in table {
+        let req = |m: &str| Request::builder().method(m).uri(*path).body(Body::empty()).unwrap();
+        let (s, h, _) = send_via(&st, path, req("OPTIONS")).await;
+        let ao = allow_of(&h);
+        let grants_route = path.starts_with("/v1/tokens/") && *path != "/v1/tokens/sub";
+        let no_store = |h: &HeaderMap| {
+            h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("no-store"))
+        };
+        if grants_route && !no_store(&h) {
+            bad.push(format!("OPTIONS {path} lacks Cache-Control: no-store"));
+        }
+        for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            let (s, _, _) = send_via(&st, path, req(m)).await;
+            let listed = expect.contains(&m);
+            if listed == (s == StatusCode::METHOD_NOT_ALLOWED) {
+                bad.push(format!("{m} {path} -> {s}, listed in Allow: {listed}"));
+            }
+        }
+        if s != StatusCode::NO_CONTENT {
+            bad.push(format!("OPTIONS {path} -> {s}"));
+        }
+        let mut got: Vec<&str> = ao.split(", ").collect();
+        let mut want: Vec<&str> = expect.to_vec();
+        got.sort_unstable();
+        want.sort_unstable();
+        if got != want {
+            bad.push(format!("OPTIONS {path} Allow '{ao}', want set {want:?} joined with \", \""));
+        }
+        for m in ["FOO", "PUT"] {
+            let (s, h, body) = send_via(&st, path, req(m)).await;
+            if s != StatusCode::METHOD_NOT_ALLOWED {
+                bad.push(format!("{m} {path} -> {s}, want 405"));
+                continue;
+            }
+            if grants_route && !no_store(&h) {
+                bad.push(format!("{m} {path} 405 lacks Cache-Control: no-store"));
+            }
+            if allow_of(&h) != ao {
+                bad.push(format!("{m} {path} 405 Allow '{}' != OPTIONS '{ao}'", allow_of(&h)));
+            }
+            let ct = h.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()).unwrap_or("");
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["restact_code"].as_str().map(str::to_owned));
+            if !ct.starts_with("application/problem+json") || code.as_deref() != Some("method-not-allowed") {
+                bad.push(format!("{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "#1173 mismatches:\n{}", bad.join("\n"));
+}
 
 #[tokio::test]
 async fn options_on_verbs_and_unknown() {

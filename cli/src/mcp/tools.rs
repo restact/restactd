@@ -4491,6 +4491,14 @@ mod tests {
             "describe the declaration shape: {}",
             props["dataProperties"]
         );
+        // The host refuses unknown members (#1206), so the schema lists exactly its set.
+        let item = &props["dataProperties"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        let mut members: Vec<&str> = item["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["acl", "default", "final", "inherit", "name", "scope", "type"]);
+        assert_eq!(item["properties"]["acl"]["additionalProperties"], false);
+        assert!(item["properties"]["default"].get("type").is_none(), "default takes any non-null JSON");
     }
 
     #[test]
