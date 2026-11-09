@@ -2,8 +2,8 @@
 //! that tree's wall-clock deadline, not on a fresh one from its own wall. A hook fired by a plain
 //! data-plane write has no enclosing tree and keeps its own wall.
 //!
-//! The hook is a JavaScript busy loop with its fuel limit raised to the ceiling, so only a wall can
-//! end it. Needs the js-runner artifact: a test skips with a note when it is absent, and panics
+//! The hook is a JavaScript loop that works for 2 s by the clock and then writes a marker, so the
+//! verdict is whether the marker exists. Needs the js-runner artifact: a test skips with a note when it is absent, and panics
 //! when `RESTACT_REQUIRE_JS=1`.
 
 use std::sync::Arc;
@@ -16,11 +16,9 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::Store;
-use crate::wasi_wall_tests::MARGIN;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
-const SPIN: &str = "function invoke(i){ var n = 0; while (true) { n++; } }";
 
 fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
@@ -106,21 +104,35 @@ fn tag() -> String {
     uniq("h").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-/// Control: a plain data-plane PUT (no enclosing tree) fires a spinning hook with its own 1.5 s
-/// wall and runs to that wall, so the hook fires and spins until a wall ends it. Without it the
-/// bounded cells below could pass on a hook that never ran.
-async fn assert_hook_runs_to_its_own_wall(st: &Arc<AppState>, leg: &str) {
-    let (alice, bob) = (token("alice"), token("bob"));
-    let ctl = format!("hc{}", tag());
-    deploy(st, &bob, &format!("{ctl}/{{id}}:onCreate"), 1_500, SPIN).await;
-    let (s, _, took) = timed(st, "PUT", &format!("/v1/{ctl}/1"), &alice, r#"{"k":"v"}"#).await;
-    assert!(s.is_success(), "{leg}: control PUT: {s}");
-    assert!(took >= Duration::from_millis(1_000), "{leg}: control: the hook did not run to its own wall ({took:?}); it is not firing");
+/// A hook that works for 2 s by the clock, then writes `{mark}/done`. Cut by a 1 s enclosing
+/// deadline it never writes; on its own 30 s wall it finishes. The marker, not the elapsed time, is
+/// the verdict: an unbounded busy loop would end on its fuel after a machine-dependent time.
+fn slow_hook(mark: &str) -> String {
+    format!(r#"function invoke(i){{ var end = Date.now() + 2000; while (Date.now() < end) {{}} obj.setAt("{mark}/done", "k", "v"); return "ok"; }}"#)
 }
 
-fn assert_cut_at_root_wall(leg: &str, what: &str, s: StatusCode, body: &str, took: Duration) {
-    assert!(took < MARGIN, "{leg}: {what}: the root's 1000 ms wall did not bound the hook fired by its write ({took:?}, hook wall 30 s): {s} {body}");
+/// Did the hook writing `mark` finish? It runs as bob, so bob owns and can read the marker.
+async fn finished(st: &Arc<AppState>, mark: &str) -> bool {
+    let (s, _) = raw(st, "GET", &format!("/v1/{mark}/done"), &token("bob"), None, "").await;
+    s.is_success()
+}
+
+/// Control: a plain data-plane PUT (no enclosing tree) fires the slow hook, which finishes on its
+/// own wall. Without it the cells below could pass on a hook that never ran, never wrote, or ran
+/// out of fuel before its 2 s.
+async fn assert_data_plane_hook_finishes(st: &Arc<AppState>, leg: &str) {
+    let (alice, bob) = (token("alice"), token("bob"));
+    let (ctl, mark) = (format!("hc{}", tag()), format!("mc{}", tag()));
+    deploy(st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
+    let (s, _, _) = timed(st, "PUT", &format!("/v1/{ctl}/1"), &alice, r#"{"k":"v"}"#).await;
+    assert!(s.is_success(), "{leg}: control PUT: {s}");
+    assert!(finished(st, &mark).await, "{leg}: control: a data-plane hook did not finish on its own wall");
+}
+
+/// The root waited on its hook until its own 1 s wall, and the hook did not finish.
+async fn assert_cut_at_root_wall(st: &Arc<AppState>, leg: &str, what: &str, mark: &str, s: StatusCode, body: &str, took: Duration) {
     assert!(took >= Duration::from_millis(700), "{leg}: {what}: ended before the root's wall ({took:?}): {s} {body}");
+    assert!(!finished(st, mark).await, "{leg}: {what}: the hook ran past the root's 1000 ms wall to its 2 s write ({took:?}): {s} {body}");
 }
 
 /// Hook fired by a FOREIGN `obj.setAt` inside the root (default consistency: the write happens
@@ -130,22 +142,21 @@ async fn a_hook_fired_by_a_foreign_write_in_the_tree_is_bounded_by_the_trees_dea
     let Some(runner) = have_runner() else { return };
     for (leg, st, _keep) in legs(&runner) {
         eprintln!("leg: {leg}");
+        assert_data_plane_hook_finishes(&st, &leg).await;
         let (alice, bob) = (token("alice"), token("bob"));
-        let t = tag();
+        let (t, mark) = (tag(), format!("mk{}", tag()));
         let obj = format!("hk{t}");
         let root_src = format!(r#"function invoke(i){{ obj.setAt("{obj}/x1", "k", "v"); return "wrote"; }}"#);
-        deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, SPIN).await;
+        deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("rt{t}:go"), 1_000, &root_src).await;
-        assert_hook_runs_to_its_own_wall(&st, &leg).await;
         let (s, body, took) = timed(&st, "POST", &format!("/v1/rt{t}:go"), &alice, "").await;
-        assert_cut_at_root_wall(&leg, "foreign setAt", s, &body, took);
+        assert_cut_at_root_wall(&st, &leg, "foreign setAt", &mark, s, &body, took).await;
     }
 }
 
 /// Hook fired by the root's BOUND `obj.set`, which is buffered and persisted at the frame's commit
 /// (`persist_object_data_checked`), so the hook fires from inside the commit. The first half is a
-/// control for this path: the same shape with a roomy root wall and a 1.5 s hook runs to the
-/// hook's wall, so the bound below is the enclosing deadline and not a hook that never fired.
+/// control for this path: the same shape with a roomy root wall lets the hook finish.
 #[tokio::test]
 async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadline() {
     let Some(runner) = have_runner() else { return };
@@ -154,16 +165,17 @@ async fn a_hook_fired_by_a_bound_write_at_commit_is_bounded_by_the_trees_deadlin
         let (alice, bob) = (token("alice"), token("bob"));
         let src = r#"function invoke(i){ obj.set("k", "v"); return "wrote"; }"#;
 
-        let ctl = format!("bc{}", tag());
-        deploy(&st, &bob, &format!("{ctl}/{{id}}:onCreate"), 1_500, SPIN).await;
+        let (ctl, mark) = (format!("bc{}", tag()), format!("mb{}", tag()));
+        deploy(&st, &bob, &format!("{ctl}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{ctl}/{{id}}:go"), 30_000, src).await;
-        let (s, body, took) = timed(&st, "POST", &format!("/v1/{ctl}/1:go"), &alice, "").await;
-        assert!(took >= Duration::from_millis(1_000), "{leg}: bound-write control: the commit hook did not run ({took:?}): {s} {body}");
+        let (s, body, _) = timed(&st, "POST", &format!("/v1/{ctl}/1:go"), &alice, "").await;
+        assert!(s.is_success(), "{leg}: bound-write control: {s} {body}");
+        assert!(finished(&st, &mark).await, "{leg}: bound-write control: the commit hook did not finish under a roomy root wall");
 
-        let obj = format!("hb{}", tag());
-        deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, SPIN).await;
+        let (obj, mark) = (format!("hb{}", tag()), format!("mk{}", tag()));
+        deploy(&st, &bob, &format!("{obj}/{{id}}:onCreate"), 30_000, &slow_hook(&mark)).await;
         deploy(&st, &alice, &format!("{obj}/{{id}}:go"), 1_000, src).await;
         let (s, body, took) = timed(&st, "POST", &format!("/v1/{obj}/1:go"), &alice, "").await;
-        assert_cut_at_root_wall(&leg, "bound set at commit", s, &body, took);
+        assert_cut_at_root_wall(&st, &leg, "bound set at commit", &mark, s, &body, took).await;
     }
 }
