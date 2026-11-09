@@ -29,12 +29,14 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.
 - `PUT :verb/props` also refuses a `scope` other than `instance` or `shared`, an `acl.read` or `acl.write` list of more than 64 matchers or a matcher over 512 bytes, and a `default` over 64 KiB, with `400 invalid-input`, before anything is stored.
 - `PUT :verb/props` refuses an unknown member with `400 invalid-input` instead of dropping it: a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl` (a typo such as `scop`), an `acl` member other than `read` and `write` (such as `manage`), and a wrapper member other than `dataProperties`. Nothing is stored.
 - `/admin/reset` and `/admin/checkpoint` answer `404` to every method, `OPTIONS` included, when `RESTACT_ADMIN_RESET` or `RESTACT_ADMIN_CHECKPOINT` is off.
 - A runner fault while validating a script upload answers `500 internal`, not `422 invalid-source`; only a syntax error, or the parse exhausting its limits, is the source's fault.
 - A published event whose data is over the caps answers `413 payload-too-large`, not `object-too-large`.
+- A verb's `wasi:random` call returns at most 64 KiB and traps on a larger request, a verb holds at most 10,000 live component handles, and a stream write above the stream's 64 KiB permit or a `wasi:io/poll` list of more than 10,000 pollables traps.
 - A deploy refuses a `calls` list of more than 256 entries, a `calls` entry longer than `RESTACT_MAX_ROUTE_BYTES`, and a `produces` value longer than 256 bytes with `400 invalid-input`, before anything is stored.
 - A composed call tree runs within the root verb's wall-clock limit; a composed verb no longer gets a fresh one.
 - On PostgreSQL, verb management writes (deploys including create-only `If-None-Match: *`, policy and other verb property writes, reown) are serialized cluster-wide, so concurrent create-only deploys on different nodes can no longer both succeed (#204). Each such write holds one `RESTACT_PG_LOCK_POOL_SIZE` connection, and a failed re-read of the route answers `503` and writes nothing.

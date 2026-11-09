@@ -59,6 +59,8 @@ fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a pl
 
 For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
 
+Every connection the host opens runs at READ COMMITTED, whatever the database's `default_transaction_isolation` says, because the advisory-lock bounds (the async-operation cap and eviction, the grants paths) rely on a transaction that waited on a lock seeing what committed meanwhile.
+
 Tuning variables, with defaults:
 
 | Variable | Default | Meaning |
@@ -67,8 +69,8 @@ Tuning variables, with defaults:
 | `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold write locks; the ceiling on concurrent object writes and verb-management writes per node. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a hot-key lock wait. |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | 10000 | How long a writer waits for a pooled connection before failing. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys and settled operations. The event log is bounded on insert instead. |
-| `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which settled idempotency keys and async operations are pruned. Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys and settled operations. The event log is bounded on insert instead. Expired rows are deleted 1000 at a time, at most a million per table per tick; a larger backlog drains over later ticks. |
+| `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which settled idempotency keys and async operations are pruned. Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. The prune and that deletion skip rows the other holds, so neither waits on the other. |
 | `RESTACT_PG_RESYNC_INTERVAL_SECS` | 60 | How often a node reconciles its verb registry with the stored deployments and policies (1 to 86400; no off switch). Bounds how long a lost notification can leave a stale verb or policy. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | 67108864 | Most bytes the event log holds. Every publish drops the oldest events until the new one fits, so the bound holds at every instant. Boot refuses a value below the largest event a verb can publish, and junk, `0` or a value above `i64::MAX`. |
 | `RESTACT_PG_EVENT_LOG_CAP` | 10000 | Most recent events kept for SSE replay, across all topics. A hard row cap checked at every insert beside the byte bound, with the same refusals at boot. |

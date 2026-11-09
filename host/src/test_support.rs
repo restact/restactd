@@ -293,12 +293,25 @@ mod tests {
         }
     }
 
+    /// A loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed,
+    /// no other test's `:0` bind or outgoing connect can be handed it, so a post-Drop check on it
+    /// can't be fooled by a parallel test (restact#1093).
+    fn non_ephemeral_spec() -> String {
+        let seed = std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
+        (0..200)
+            .map(|i| 20_000 + (seed % 10_000 + i) % 10_000)
+            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())
+            .map(|p| format!("127.0.0.1:{p}"))
+            .expect("a free port in 20000..30000")
+    }
+
     /// restact#1033, held once for every one-shot listener (restact#1054): after the handler has
-    /// returned, the port stays bound until `Drop`, then is free.
+    /// returned, the port stays bound until `Drop`, then is free. The port is non-ephemeral so the
+    /// "then is free" half is exact.
     #[test]
     fn a_served_server_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
-        let s = LoopbackServer::start("localhost:0", |incoming| {
+        let s = LoopbackServer::start(&non_ephemeral_spec(), |incoming| {
             if let Some(mut sock) = incoming.next() {
                 let mut buf = [0u8; 256];
                 let _ = sock.read(&mut buf);
