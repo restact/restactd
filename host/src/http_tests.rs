@@ -13042,7 +13042,14 @@ fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
 /// is a `method-not-allowed` problem, and a method answers 405 iff OPTIONS omits it (restact#1173).
 #[tokio::test]
 async fn fixed_routes_options_and_405_agree() {
-    let st = fresh_state();
+    // The admin routes are deny-by-default (404 for every method while off), so the table runs on
+    // a state with all three configured; the off state is pinned below.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(
+        with_reown_policy(with_reset_policy(fresh_state(), &["role:wizard"]), &["role:wizard"]),
+        &["role:wizard"],
+        snaps.path(),
+    );
     let table: &[(&str, &[&str])] = &[
         ("/v1", &["GET", "HEAD", "OPTIONS"]),
         ("/v1/modules", &["POST", "OPTIONS"]),
@@ -13053,6 +13060,13 @@ async fn fixed_routes_options_and_405_agree() {
         ("/v1/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
         ("/v1/tokens/exchange", &["POST", "OPTIONS"]),
         ("/v1/tokens/grants/redeem", &["POST", "OPTIONS"]),
+        ("/admin/reset", &["POST", "OPTIONS"]),
+        ("/admin/reown", &["POST", "OPTIONS"]),
+        ("/admin/checkpoint", &["POST", "OPTIONS"]),
+        ("/.well-known/restact", &["GET", "HEAD", "OPTIONS"]),
+        ("/openapi.json", &["GET", "HEAD", "OPTIONS"]),
+        ("/healthz", &["GET", "HEAD", "OPTIONS"]),
+        ("/readyz", &["GET", "HEAD", "OPTIONS"]),
     ];
     let allow_of = |h: &HeaderMap| {
         h.get(header::ALLOW)
@@ -13122,6 +13136,18 @@ async fn fixed_routes_options_and_405_agree() {
                 .and_then(|v| v["restact_code"].as_str().map(str::to_owned));
             if !ct.starts_with("application/problem+json") || code.as_deref() != Some("method-not-allowed") {
                 bad.push(format!("{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"));
+            }
+        }
+    }
+    // Off, an admin route stays indistinguishable from no route: 404 for OPTIONS and a wrong
+    // method alike, never the 405 / Allow that would reveal it exists.
+    let off = fresh_state();
+    for path in ["/admin/reset", "/admin/reown", "/admin/checkpoint"] {
+        for m in ["OPTIONS", "PUT", "GET"] {
+            let req = Request::builder().method(m).uri(path).body(Body::empty()).unwrap();
+            let (s, h, _) = send_via(&off, path, req).await;
+            if s != StatusCode::NOT_FOUND || h.contains_key(header::ALLOW) {
+                bad.push(format!("{m} {path} while off -> {s}, Allow {:?} (want bare 404)", h.get(header::ALLOW)));
             }
         }
     }

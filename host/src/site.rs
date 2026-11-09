@@ -38,7 +38,7 @@ pub(crate) async fn healthz() -> &'static str {
 /// outside its safelist. Used directly as the router's fallback when the
 /// built-in site is off (`build_router_with`, `lib.rs`), and by `repo_doc`'s
 /// own refusals below, so the two can never drift.
-fn not_found_response(req_path: &str) -> Response {
+pub(crate) fn not_found_response(req_path: &str) -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
 }
 
