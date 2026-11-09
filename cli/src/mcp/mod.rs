@@ -21,6 +21,7 @@ mod problem;
 mod registrations;
 mod resources;
 mod route;
+mod strict_json;
 mod target;
 mod tools;
 mod transport;
