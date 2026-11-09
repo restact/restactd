@@ -5506,7 +5506,8 @@ mod llm_call_site_tests {
 
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -5523,8 +5524,6 @@ mod llm_call_site_tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
