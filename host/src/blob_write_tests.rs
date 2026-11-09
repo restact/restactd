@@ -100,16 +100,25 @@ struct CountingStore {
     reclaim_before_commit: std::sync::atomic::AtomicBool,
     /// `release_blob_pins` calls that reached this wrapper.
     releases: std::sync::atomic::AtomicUsize,
+    /// Runs once, just before the next row write: another writer landing between a verb's call and its commit.
+    before_row_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default(), releases: Default::default() })
+        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default(), releases: Default::default(), before_row_write: Mutex::new(None) })
     }
     fn reclaim_before_next_commit(&self) {
         self.reclaim_before_commit.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    fn lose_pins_if_armed(&self) {
+    fn before_next_row_write(&self, f: impl FnOnce() + Send + 'static) {
+        *self.before_row_write.lock().unwrap() = Some(Box::new(f));
+    }
+    fn run_row_write_hooks(&self) {
+        let hook = self.before_row_write.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         if self.reclaim_before_commit.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.inner.release_blob_pins(crate::store::process_blob_scope(), None).expect("drop the pins");
         }
@@ -170,12 +179,12 @@ impl Store for CountingStore {
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
-        self.lose_pins_if_armed();
+        self.run_row_write_hooks();
         self.bump(p);
         self.inner.put_attrs(p, a)
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
-        self.lose_pins_if_armed();
+        self.run_row_write_hooks();
         for (p, _) in w {
             self.bump(p);
         }
@@ -239,6 +248,8 @@ struct Opts {
     ancestry: bool,
     /// `alice` is the host operator (a root-scope verb deploys only for the operator).
     operator: bool,
+    /// Replace the fixture's `alice`/`bob` token subjects (a shared PostgreSQL database keeps every owner's tally across tests).
+    subjects: Option<(&'static str, &'static str)>,
 }
 
 struct Resp {
@@ -288,7 +299,7 @@ impl Fx {
         }
         let st = Arc::new(st);
         let tag: String = uniq("bw").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let fx = Fx { st, exec, fault, store: counting, root: format!("bw{tag}"), alice: token("alice"), bob: token("bob") };
+        let fx = Fx { st, exec, fault, store: counting, root: format!("bw{tag}"), alice: token(o.subjects.map_or("alice", |s| s.0)), bob: token(o.subjects.map_or("bob", |s| s.1)) };
         fx.deploy(wasm, "run", "action", "&object=allow").await;
         fx.deploy(wasm, "frun", "function", "&object=allow").await;
         fx.deploy(wasm, "nogrant", "action", "&object=deny").await;
@@ -553,8 +564,11 @@ async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     a.insert("$policy".to_string(), fx.attrs(&home)["$policy"].clone());
     fx.st.store.put_attrs_owner_move(&moved, &a).expect("a reown ignores the cap");
     assert_eq!(fx.st.store.owner_stored_bytes("alice").unwrap(), 140, "alice is over her cap by the reown");
-    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytes text/plain {}", "b".repeat(50), "c".repeat(50)));
-    assert_eq!(out, ["ok", "ok"], "bound: a shrink and then a same-size rewrite are admitted over the cap: {out:?}");
+    // Separate invocations: within one, the second rewrite of a staged path is a rise (ADR-0152 D3).
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "b".repeat(50)));
+    assert_eq!(out, ["ok"], "bound: a shrink is admitted over the cap: {out:?}");
+    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "c".repeat(50)));
+    assert_eq!(out, ["ok"], "bound: a same-size rewrite is admitted over the cap: {out:?}");
     let out = fx.run("bob", "run", &home, &format!("setbytesat {moved} text/plain {}\nsetbytesat {moved} text/plain {}", "d".repeat(50), "e".repeat(50)));
     assert_eq!(out, ["ok", "ok"], "at: a shrink and then a same-size rewrite are admitted over the cap: {out:?}");
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "f".repeat(51)));
@@ -1452,3 +1466,7 @@ async fn gc_a_staged_read_of_a_reclaimed_blob_answers_503() {
         }
     }
 }
+
+// restactd#183: the invocation tree's in-flight bytes (ADR-0152 D3).
+#[path = "blob_write_inflight_tests.rs"]
+mod inflight;

@@ -31,9 +31,9 @@ use crate::policy::ObjectBinding;
 use crate::store::{FsStore, MemStore, Store};
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
 
-struct Be {
-    name: &'static str,
-    store: Arc<dyn Store>,
+pub(crate) struct Be {
+    pub(crate) name: &'static str,
+    pub(crate) store: Arc<dyn Store>,
     _dir: Option<tempfile::TempDir>,
     #[cfg(feature = "postgres")]
     _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
@@ -55,7 +55,7 @@ fn pg_store(cap: Option<u64>) -> Option<Arc<dyn Store>> {
 }
 
 /// Mem, Fs and (when configured) PostgreSQL stores, each with the storage cap `cap`.
-fn backends(cap: u64) -> Vec<Be> {
+pub(crate) fn backends(cap: u64) -> Vec<Be> {
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open_with_caps(dir.path(), None, Some(cap)).expect("open FsStore");
     #[allow(unused_mut)]

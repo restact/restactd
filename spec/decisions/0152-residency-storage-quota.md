@@ -134,6 +134,12 @@ refused when
   charge credited at most once per tree, so composing many frames over one object cannot multiply it;
 - `base` is the target's committed charge if the tree is not already staging that path, else 0.
 
+As in D2, this check never refuses a call whose rise `through(o) − credit(o) + len − base` is not
+positive, so an owner over its cap can still shrink or rewrite a path at the same size; the store
+still judges each commit (D2). The rise counts what
+the tree superseded, so a second rewrite of a path already staged in the tree is a rise, and an owner
+cannot pin unbounded superseded bytes by rewriting one path in a loop.
+
 `through − credit` is the tree's net change plus what it superseded, which is ruling B. A frame
 that commits takes its final staged lengths out of `through`; one that is discarded leaves them in,
 because the bytes stay pinned until the tree ends (ADR-0151 D3). A conditional-mode `set-bytes-at`
