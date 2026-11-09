@@ -2086,7 +2086,7 @@ impl ExecCtx {
                 return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
             }
         }
-        // `If-Match` / `If-None-Match` against the blob ETag, after the two
+        // `If-Match` / `If-None-Match` against the object's tag, after the two
         // authorization gates above (RFC 9110 13.2.1).
         if let Some(pre) = pre {
             self.check_http_preconditions(path, principal, current, pre)?;
@@ -2356,13 +2356,12 @@ impl ExecCtx {
                 ObjectRepr::Absent
             }
         };
-        // A mount slot answers as one with no blob: the JSON branch below.
-        if attrs.contains_key("$blob") && !self.is_secret_mount_path(path) {
-            // Binary: the object-level read gate, exactly as `object_get_blob_checked`
-            // (own `$policy.read`, else a governing anchor's, else default).
-            if !self.object_read_allowed(path, &attrs, principal) {
-                return denied(&attrs);
-            }
+        // One read gate and one tag for both kinds (ADR-0148 D1/D6). A mount slot answers as one
+        // with no blob: the JSON branch below.
+        let Some((readable, etag)) = self.read_object_tagged_from(path, &attrs, principal) else {
+            return denied(&attrs);
+        };
+        if self.serves_blob(path, &attrs) {
             let Some(sha) = attrs.str_of("$blob") else {
                 return ObjectRepr::Absent;
             };
@@ -2371,7 +2370,7 @@ impl ExecCtx {
                 .map(String::from)
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             match self.store.get_blob(sha) {
-                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
+                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
                 // Past the read gate the object exists and the caller may read it, so a ref the
                 // store cannot serve is a fault, never "absent" (restact#999).
                 Ok(None) => {
@@ -2388,11 +2387,7 @@ impl ExecCtx {
                 }
             }
         } else {
-            // JSON: the per-property ACL filter on the attrs we already loaded.
-            match self.read_object_from_attrs(path, &attrs, principal) {
-                Some(readable) => ObjectRepr::Json(readable),
-                None => denied(&attrs),
-            }
+            ObjectRepr::Json(readable, etag)
         }
     }
 
@@ -3131,11 +3126,10 @@ impl ExecCtx {
         match pre {
             WritePrecondition::Http(_) => Ok(()),
             WritePrecondition::IfMatch(want) => {
-                // The ETag is over the CALLER-READABLE representation (the same view
-                // `GET`/`object_get` serves), so `If-Match` here means exactly what it
-                // meant in the old handler-level check — just now under the lock.
-                let readable = self.read_object_from_attrs(object_path, current, principal);
-                if !crate::data_plane::if_match_satisfied(&readable, want) {
+                // The tag is the one `GET` serves (ADR-0148), so `If-Match` here means exactly
+                // what it meant in the old handler-level check, just now under the lock.
+                let tag = self.current_etag(object_path, principal, current);
+                if !crate::data_plane::if_match_satisfied(&tag, want) {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "If-Match did not match the current state of /v1/{object_path}"
                     )));
@@ -3175,28 +3169,63 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// The caller-visible ETag of the object's current representation, or `None`
-    /// when it is absent or not readable by `principal`. A binary value's ETag is
-    /// its content hash (what `GET` serves); a JSON object's is over the
-    /// caller-readable property map.
+    /// The caller-visible ETag of the object's current state (ADR-0148 D6), or `None`
+    /// when it is absent or not readable by `principal`.
     fn current_etag(
         &self,
         object_path: &str,
         principal: &Principal,
         current: &crate::store::Attrs,
     ) -> Option<String> {
-        if current.is_empty() {
+        self.read_object_tagged_from(object_path, current, principal).map(|(_, t)| t)
+    }
+
+    /// Does `attrs` hold a binary value this object serves as one? A secrets-mount slot never does.
+    fn serves_blob(&self, object_path: &str, attrs: &crate::store::Attrs) -> bool {
+        attrs.contains_key("$blob") && !self.is_secret_mount_path(object_path)
+    }
+
+    /// The caller-readable map and its tag from ONE `get_attrs` snapshot (ADR-0148 D6).
+    pub(crate) fn read_object_tagged(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(crate::store::Attrs, String)> {
+        if !is_addressable_object_path(object_path) {
             return None;
         }
-        // A mount slot never serves binary content, so its write-side ETag is the GET's
-        // representation ETag, whatever it stored before the mount.
-        if let Some(sha) = current.str_of("$blob").filter(|_| !self.is_secret_mount_path(object_path)) {
-            return self
-                .object_read_allowed(object_path, current, principal)
-                .then(|| format!("\"{sha}\""));
+        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+        self.read_object_tagged_from(object_path, &attrs, principal)
+    }
+
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
+    /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
+    /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
+    /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
+    /// added members are removed again before the map is returned.
+    fn read_object_tagged_from(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> Option<(crate::store::Attrs, String)> {
+        let mut basis = self.read_object_from_attrs(object_path, attrs, principal)?;
+        let mut extra: Vec<&str> = vec!["$owner", "$policy"];
+        if self.serves_blob(object_path, attrs) {
+            extra.extend(["$blob", "$blob-type"]);
         }
-        self.read_object_from_attrs(object_path, current, principal)
-            .map(|attrs| crate::data_plane::object_etag(&attrs))
+        extra.retain(|k| match attrs.get(*k) {
+            Some(v) => {
+                basis.insert((*k).to_string(), v.clone());
+                true
+            }
+            None => false,
+        });
+        let tag = self.page_token_key.object_tag(object_path, &crate::canonical_json::canonical_json_map(&basis));
+        for k in extra {
+            basis.remove(k);
+        }
+        Some((basis, tag))
     }
 
     /// Evaluate the data-plane `If-Match` / `If-None-Match` pair against the
@@ -3808,7 +3837,7 @@ pub(crate) type FreePre<'a> = Option<&'a dyn Fn(&crate::store::Attrs) -> std::re
 /// lock so the check and the write it guards are one compare-and-swap.
 pub(crate) enum WritePrecondition {
     /// An `If-Match` given as a raw header string, used by the budget ledger's
-    /// own conditional writes: the object's caller-readable-representation ETag
+    /// own conditional writes: the object's tag (`ExecCtx::current_etag`, ADR-0148)
     /// must satisfy `want` (a `*`, or a comma-list of validators, RFC 9110
     /// 13.1.1). An absent (or read-denied) object satisfies no validator and
     /// gives `PreconditionFailed`. No HTTP request reaches this variant; the
@@ -5560,12 +5589,32 @@ mod tests {
 
     // ---- ADR-0061: atomic conditional writes (If-Match) + per-property CAS -------
 
-    /// The whole-object ETag over the caller-readable representation — the same value
-    /// `data_plane`'s `If-Match` compares against — so a test can supply a valid /
-    /// stale validator.
+    /// The object's current tag (ADR-0148 D6), from one snapshot with the readable map.
     fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
-        let readable = exec.object_get(path, who).unwrap_or_default();
-        crate::data_plane::object_etag(&readable)
+        exec.ctx().read_object_tagged(path, who).map(|(_, tag)| tag).expect("a readable object")
+    }
+
+    /// A blob object that later gains a JSON member keeps a blob-basis tag, so the tag
+    /// `read_object_tagged` returns is the one `GET` serves and a ledger `IfMatch` commits.
+    #[test]
+    fn read_object_tagged_on_a_blob_object_matches_the_get_tag_and_satisfies_if_match() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        exec.object_put_blob("bl/1", &anon, "image/png", vec![1, 2, 3], None).expect("blob put");
+        let mut m = BTreeMap::new();
+        m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
+        exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
+        let (_, tag) = exec.ctx().read_object_tagged("bl/1", &anon).expect("readable");
+        match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
+            crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
+            _ => panic!("expected the binary representation"),
+        }
+        let mut n = BTreeMap::new();
+        n.insert("note".to_string(), serde_json::Value::from("y".to_string()));
+        exec.ctx()
+            .write_object_props_pre("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
+            .expect("IfMatch on its own tag commits");
     }
 
     /// A matching `If-Match` commits; a stale one is refused with `PreconditionFailed`
@@ -6440,12 +6489,30 @@ mod tests {
     /// would leave the counter short.
     #[test]
     fn if_match_retry_loop_has_no_lost_updates_under_contention() {
+        if_match_retry_loop(None);
+    }
+
+    /// ADR-0148 cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
+    /// covers), the map and the tag taken from ONE snapshot. A tag computed from the readable map
+    /// alone would miss its own `If-Match` and spin forever.
+    #[test]
+    fn if_match_retry_loop_has_no_lost_updates_when_the_object_stores_a_policy() {
+        if_match_retry_loop(Some(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+    }
+
+    fn if_match_retry_loop(policy: Option<&str>) {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
         let anon = Principal::anonymous();
         let mut seed = BTreeMap::new();
         seed.insert("n".to_string(), serde_json::Value::from("0".to_string()));
+        if let Some(p) = policy {
+            seed.insert("$policy".to_string(), serde_json::Value::from(p.to_string()));
+        }
         exec.object_put("ctr/1", &anon, seed, None).expect("seed");
+        if policy.is_some() {
+            assert!(store.get_attrs("ctr/1").unwrap().contains_key("$policy"), "control: the policy is stored");
+        }
 
         const WRITERS: usize = 8;
         const PER_WRITER: usize = 25;
@@ -6456,9 +6523,8 @@ mod tests {
                 let who = Principal::anonymous();
                 for _ in 0..PER_WRITER {
                     loop {
-                        let cur = exec.object_get("ctr/1", &who).unwrap();
+                        let (cur, tag) = exec.ctx().read_object_tagged("ctr/1", &who).expect("readable");
                         let n: u64 = cur.str_of("n").unwrap().parse().unwrap();
-                        let tag = crate::data_plane::object_etag(&cur);
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), serde_json::Value::from((n + 1).to_string()));
                         match exec.object_put("ctr/1", &who, next, Some(crate::Preconditions::if_match_value(&tag))) {
@@ -6473,13 +6539,7 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-        let final_n: u64 = exec
-            .object_get("ctr/1", &anon)
-            .unwrap()
-            .str_of("n")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let final_n: u64 = exec.object_get("ctr/1", &anon).unwrap().str_of("n").unwrap().parse().unwrap();
         assert_eq!(
             final_n,
             (WRITERS * PER_WRITER) as u64,
