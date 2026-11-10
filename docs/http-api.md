@@ -168,7 +168,7 @@ An object's value can be **binary** — an avatar, post media — not just JSON 
 object's representation then *is* those bytes:
 
 ```sh
-# store bytes (write-ACL/`final`/size checked like any property write)
+# store bytes (the object's write policy and the size cap apply; property ACLs and `final` do not)
 curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
      localhost:8080/v1/users/alice/avatar
 # GET serves them back, byte-identical, with the stored Content-Type + an opaque ETag
@@ -185,13 +185,16 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
   media.
+- A binary value sits beside the object's JSON properties. A binary `PUT` replaces the binary value and
+  leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
+  place. A verb still reads the properties with `get` and `get-at`.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
   **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
-  Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
+  Conversely, a `Content-Type` in the JSON family (`application/json`, `text/json`, or any `+json` suffix, e.g.
   `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
   merge), not a blob.
 - A store error while reading a binary value is never a `404`. An error reading the object's
@@ -213,8 +216,24 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
-  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
-  not available.
+  the script heap) — the read-time media-transform pattern.
+- A compiled verb can also write a binary value with `set-bytes(content-type, data)` and
+  `set-bytes-at(path, content-type, data)` (feature `object-binary-write`); the script tiers can only
+  read. A verb's write is authorized as a binary `PUT` of that object by the principal the verb runs as (its caller, or its owner for a `runs_as=owner` verb) would be:
+  the object's `write` policy decides. As with `set-at`, `set-bytes-at` can write only where that
+  principal could have written directly, so a verb is never a confused deputy.
+  A principal who may not read an existing object gets the answer a free
+  path would give. Property ACLs do not apply, and the object's properties are left as they are.
+  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+    stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
+    `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take that
+    principal past the storage quota is refused `quota`.
+  - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
+  - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
+    the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
+  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
+    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
 
 ### Object collection (`GET /v1`) and queries
 

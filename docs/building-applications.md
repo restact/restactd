@@ -254,7 +254,7 @@ queryable. The same primitive backs `GET /v1` object listing
 
 ### Binary / media values
 
-A property's value can be binary (an avatar, a header image, post media), stored as a
+An object can hold a binary value beside its properties (an avatar, a header image, post media), stored as a
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
@@ -271,8 +271,9 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 
 Because a verb's output is already binary, the canonical pattern is a read-time transform: an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
-the new bytes, with no second stored copy and no write capability needed. (Verb-persisted binary,
-`set-bytes`, and streaming are not available.)
+the new bytes, with no second stored copy and no write capability needed. (An uploaded wasm verb can also persist binary with `set-bytes` / `set-bytes-at`, see
+[Acting on object data](authoring-verbs.md#acting-on-object-data); a native verb has no binary write,
+and a custom route stores one with `rc.exec.object_put_blob`. Streaming is not available.)
 
 ### Representation negotiation
 
