@@ -266,6 +266,10 @@ pub(crate) struct ExecCtx {
     /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
     /// inherits it and never revokes) agrees with its parent.
     delegation_enabled: bool,
+    /// The feature tokens the server advertises, set by the host once it is built (and again after
+    /// a reset). A verb that requires a token outside it is refused `501` before it runs, on every
+    /// path that invokes a deployed verb. Unset counts as advertising nothing, so it fails closed.
+    advertised: Arc<Mutex<Option<Arc<std::collections::BTreeSet<String>>>>>,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -349,6 +353,13 @@ pub(crate) struct ExecCtx {
 }
 
 impl ExecCtx {
+    /// The first of `required` the server does not advertise, as the refusal's fixed sentence.
+    fn unadvertised_required(&self, required: &[String]) -> Option<String> {
+        let adv = self.advertised.lock_safe().clone();
+        let missing = required.iter().find(|t| !adv.as_ref().is_some_and(|a| a.contains(t.as_str())))?;
+        Some(format!("this server does not advertise the feature '{missing}' that this verb requires"))
+    }
+
     /// Get-or-create the lock guarding a storage key. Delegates to the injected
     /// `Coordinator` (ADR-0050) — `InProcessCoordinator` by default, so this stays
     /// the same per-process lock map every call site has always seen.
@@ -2306,7 +2317,7 @@ impl HostState {
         // snapshot did not seed, so repeated gets agree and do not re-walk.
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+            if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
                 {
@@ -4408,6 +4419,17 @@ fn invoke_core_resolved(
         });
     }
 
+    // Required features (draft, Deployment profile): after the execute check, so a caller who may
+    // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
+    // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
+    // code, so a verb cannot forge it.
+    if !dv.requires.is_empty() {
+        if let Some(detail) = ctx.unadvertised_required(&dv.requires) {
+            delegation_refusal.lock_safe().record("unsupported-feature", &detail);
+            return Err(InvokeError::Refused { code: "unsupported-feature".to_string(), detail });
+        }
+    }
+
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
     // The execute check ABOVE ran against the REAL caller (policy still gates
@@ -4812,8 +4834,10 @@ fn try_load_object_snapshot(
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
     let mut inherit_checked = HashSet::new();
+    // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
+    // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
-        if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {

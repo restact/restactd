@@ -1403,6 +1403,7 @@ impl RecCoord {
 
 impl Coordinator for RecCoord {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> { self.inner.lock_for(key) }
+    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.inner.with_locks(keys, body)
     }
@@ -1460,6 +1461,7 @@ impl Executor for ConflictExec {
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
     fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
     fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
     fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {

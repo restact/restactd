@@ -32,8 +32,8 @@ struct Node {
     store: Arc<dyn Store>,
 }
 
-fn node(url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
-    let pg = crate::pg::tests::connect_serialized(url).expect("connect the PostgreSQL test backend");
+fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
+    let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
     let st = crate::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
     Node { st, store: pg.store }
 }
@@ -53,7 +53,9 @@ fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectB
         }
     };
     let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-    Some((g, node(&url, native, binding), node(&url, native, binding)))
+    use crate::pg::test_support as ts;
+    let mut budget = ts::reserve(2 * ts::POOLS_WEIGHT);
+    Some((g, node(budget.split(ts::POOLS_WEIGHT), &url, native, binding), node(budget.split(ts::POOLS_WEIGHT), &url, native, binding)))
 }
 
 /// A unique object part (alphanumeric) for this run.

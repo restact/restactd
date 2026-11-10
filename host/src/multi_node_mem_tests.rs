@@ -32,6 +32,9 @@ impl Coordinator for SpanningCoord {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.0.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.0.stripe_of(key)
+    }
     fn spans_nodes(&self) -> bool {
         true
     }

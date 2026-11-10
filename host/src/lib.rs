@@ -293,6 +293,12 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+mod requires_features_1159_tests;
+#[cfg(test)]
+mod requires_invoke_paths_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -550,7 +556,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
             Arc::new(MemStore::with_object_cap(object_cap))
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -663,6 +669,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cross-process object-write locks need their stripe seed: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
+    );
+    std::process::exit(1);
+}
+
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
 /// [`FileLockCoordinator`] when this process shares object writes with other processes
 /// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
@@ -688,11 +708,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
 fn select_fs_coordinator(
     fs_dir: Option<&str>,
     wanted: bool,
+    is_worker: bool,
     store: Arc<dyn Store>,
 ) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
-            match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
+            let path = std::path::Path::new(dir);
+            // The worker only loads the server's stripe seed; the server creates it, at boot,
+            // before any worker can be spawned.
+            let opened = if is_worker {
+                FileLockCoordinator::open_worker(path, store.clone())
+            } else {
+                FileLockCoordinator::open_server(path, store.clone())
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
@@ -700,6 +729,7 @@ fn select_fs_coordinator(
                     );
                     Arc::new(c)
                 }
+                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
                 Err(e) => fatal_cross_process_locks(&e),
             }
         }
@@ -3585,6 +3615,7 @@ fn build_worker_executor(
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
+        true,
         store.clone(),
     );
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
@@ -3683,6 +3714,9 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(f) = &req.advertised_features {
+            exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
+        }
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -5016,13 +5050,15 @@ async fn handle_v1_inner(
                         }
                         let resp = match kind {
                             VerbKind::Function => {
-                                // Mirror the verb GET input rule: body, else `?input=`.
-                                let input = if !body.is_empty() {
-                                    body
-                                } else if let Some(v) = params.get("input") {
-                                    Bytes::copy_from_slice(v.as_bytes())
-                                } else {
-                                    body
+                                // Mirror the verb GET input rule: the body, or `?input=`, never both.
+                                if params.contains_key("input") && !body.is_empty() {
+                                    let resp = both_inputs_refused(&route);
+                                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                    return resp;
+                                }
+                                let input = match params.get("input") {
+                                    Some(v) => Bytes::copy_from_slice(v.as_bytes()),
+                                    None => body,
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
@@ -5267,14 +5303,17 @@ async fn handle_v1_inner(
                 // cannot attach a body to a GET (the Fetch standard forbids it).
                 // The query `?input=…` carries it instead — and, being part of the
                 // URL, it participates in the cache key, which is exactly right for
-                // a safe/cacheable function (ADR-0021). A body still wins when one
-                // is present (e.g. a non-browser GET-with-body).
-                let input = if !body.is_empty() {
-                    body
-                } else if let Some(v) = params.get("input") {
-                    Bytes::copy_from_slice(v.as_bytes())
-                } else {
-                    body
+                // a safe/cacheable function (ADR-0021). A request carrying both is
+                // refused: a body-derived response must not sit under a URL keyed
+                // by `?input=`.
+                if params.contains_key("input") && !body.is_empty() {
+                    let resp = both_inputs_refused(&route);
+                    log_invocation_access("GET", &route, principal.label(), resp.status());
+                    return resp;
+                }
+                let input = match params.get("input") {
+                    Some(v) => Bytes::copy_from_slice(v.as_bytes()),
+                    None => body,
                 };
                 let pre = Preconditions::from_headers_deferred(&headers);
                 // ADR-0100 D10: capture the subject before `principal` moves
@@ -5347,6 +5386,17 @@ fn precondition_refused(route: &str, instance: &str) -> Response {
             "{route} does not accept If-Match or If-None-Match: the write is made by a verb, not checked against a stored ETag. Resend without the header"
         ),
         instance,
+    )
+}
+
+/// `400 invalid-input` for a function request carrying both `?input=` and a body: a body-derived
+/// response must not sit under a URL whose cache key is the `?input=` value.
+fn both_inputs_refused(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "a function request takes its input from the `input` query parameter or the request body, not both".to_string(),
+        route,
     )
 }
 

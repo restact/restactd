@@ -32,6 +32,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 ### Fixed
 
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
+- A verb's bound `get` on an object with no stored data of its own now reads absent: no inherited value and no declared `default`, matching `GET` and `get-at`. After the verb's own `set` on that object, its later reads inherit and default as before (#539).
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.
 - `PUT :verb/props` also refuses a `scope` other than `instance` or `shared`, an `acl.read` or `acl.write` list of more than 64 matchers or a matcher over 512 bytes, and a `default` over 64 KiB, with `400 invalid-input`, before anything is stored.
 - `PUT :verb/props` refuses an unknown member with `400 invalid-input` instead of dropping it: a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl` (a typo such as `scop`), an `acl` member other than `read` and `write` (such as `manage`), and a wrapper member other than `dataProperties`. Nothing is stored.
