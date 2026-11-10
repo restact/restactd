@@ -685,11 +685,11 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`) |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full, including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table among them), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
 | `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
@@ -802,6 +802,10 @@ For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same a
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
+A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
+meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
+new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
+`quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
 
 ### Async operations
 
