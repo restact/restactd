@@ -1907,5 +1907,54 @@ n=$(pg_sql "SELECT count(*) FROM blob_pins WHERE pinned_at >= $V_START")
 [ "$n" = 0 ] && ok "V: no pin made in this phase outlives its invocation" || bad "V: blob_pins holds '$n' pin(s) from this phase (want 0)"
 
 # ============================================================================
+# Phase W: the object path cap (1024 bytes) holds against PostgreSQL's index limits. A path at the cap
+# is created, evented and deleted, for a plain object and for an anchor (an object with its own
+# $policy, whose delete derives a longer replay-floor key); a path one byte over is a 400, never a 503.
+say "Phase W: an object path of exactly 1024 bytes lives a full life on PostgreSQL; 1025 is a 400"
+truncate_all
+start_two || exit 2
+wpath() { # wpath PREFIX LEN: an ASCII path of exactly LEN bytes (64-byte segments after a remainder-sized first one)
+  local pre="$1" len="$2" rest full pad p i
+  rest=$((len - ${#pre})); full=$((rest / 64)); pad=$((rest % 64))
+  p="$pre"; for ((i = 0; i < pad; i++)); do p="${p}x"; done
+  for ((i = 0; i < full; i++)); do p="$p/$(printf 'y%.0s' $(seq 1 63))"; done
+  printf '%s' "$p"
+}
+WH=(-H "Authorization: Bearer $ALICE"); WJ='Content-Type: application/json'
+WPOL='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
+for kind in plain anchor; do
+  wp=$(wpath "wcap$$-$kind" 1024); body='{"k":"1"}'; [ "$kind" = anchor ] && body="{\"k\":\"1\",$WPOL}"
+  c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d "$body" "$A/v1/$wp")
+  [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
+  # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
+  PF="${TMPDIR:-/tmp}/restact-pg-wcap.txt"; : > "$PF"
+  ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
+  sleep 0.5
+  c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
+  [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
+  c=$(code_of -X DELETE "${WH[@]}" "$A/v1/$wp")
+  [ "$c" = 204 ] && ok "W: ... and deleted (HTTP $c)" || bad "W: $kind delete at 1024 bytes: HTTP $c (want 204)"
+  c=$(code_of "${WH[@]}" "$B/v1/$wp")
+  [ "$c" = 404 ] && ok "W: ... and gone on node B" || bad "W: $kind read after delete on B: HTTP $c (want 404)"
+  wait "$wr" 2>/dev/null
+  for ev in onCreate onChange onDelete; do
+    grep -aq "^event: $ev" "$PF" && ok "W: $kind: the $ev event is in the shared event_log" || bad "W: $kind: no $ev event for a 1024-byte topic (stream: $(head -c 200 "$PF" | tr '\n' ' '))"
+  done
+done
+wl=$(wpath "wcap$$-over" 1025)
+for node in "$A" "$B"; do
+  r=$(curl -gs -m 10 -w '\n%{http_code}' -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$node/v1/$wl")
+  case "$r" in *$'\n'400) ok "W: a 1025-byte path is 400 on $node (it was a 503 from 2695 bytes)";; *) bad "W: 1025-byte PUT on $node: $(printf '%s' "$r" | tail -1) (want 400)";; esac
+  case "$r" in *invalid-input*1024*|*1024*invalid-input*) ok "W: ... invalid-input naming the cap";; *) bad "W: refusal does not name invalid-input and 1024: ${r:0:200}";; esac
+done
+# A path that PostgreSQL's own index refused (3000 bytes) is the cap's 400 too, not a store fault.
+wh="wcap$$-huge/$(head -c 20000 /dev/urandom | base64 -w0 | tr -dc 'a-z0-9' | head -c 3000 | fold -w 60 | paste -sd/)"   # incompressible: the index limit is on the compressed key
+c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$A/v1/$wh")
+[ "$c" = 400 ] && ok "W: a 3000-byte path is 400, not a 503 (HTTP $c)" || bad "W: 3000-byte PUT: HTTP $c (want 400)"
+n=$(pg_sql "SELECT count(*) FROM object_attrs WHERE object_path IN ('$wl','$wh')")
+[ "$n" = 0 ] && ok "W: no row was stored for an over-cap path" || bad "W: object_attrs holds '$n' row(s) for an over-cap path"
+stop_hosts
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

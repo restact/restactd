@@ -258,6 +258,9 @@ mod put_create_tests;
 mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
