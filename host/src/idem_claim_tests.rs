@@ -356,3 +356,220 @@ async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(matches!(st.shared.idem_claim("held-0"), IdemOutcome::InProgress), "a held claim was evicted");
 }
+
+// ---- one principal's churn cannot evict another principal's settled results ----
+
+/// Settled results one principal holds in these tests: below every reasonable per-principal
+/// share (a quarter of the table is 256), so "under its own share" holds for any design.
+const VICTIM_DONE: usize = 64;
+
+mod cross_principal {
+    use super::{ck, VICTIM_DONE};
+    use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState, MAX_IDEMPOTENCY_ENTRIES};
+
+    fn settle(s: &InProcessSharedState, principal: &str, i: impl std::fmt::Display + Copy) {
+        let k = ck(principal, i);
+        assert!(matches!(s.idem_claim(&k), IdemOutcome::Claimed), "{principal} claim {i}");
+        s.idem_commit(&k, format!("{principal}-{i}").into_bytes());
+    }
+
+    fn replays(s: &InProcessSharedState, principal: &str, i: impl std::fmt::Display + Copy) -> bool {
+        // A miss claims the key (a side effect), so release it to leave the table as found.
+        match s.idem_claim(&ck(principal, i)) {
+            IdemOutcome::Replay(_) => true,
+            IdemOutcome::Claimed => {
+                s.idem_release(&ck(principal, i));
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The vulnerability: A's flood of new keys evicts B's settled results.
+    #[test]
+    fn one_principals_flood_does_not_evict_another_principals_settled_results() {
+        let s = InProcessSharedState::new();
+        for i in 0..VICTIM_DONE {
+            settle(&s, "bob", i);
+        }
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES * 3 {
+            settle(&s, "alice", i);
+        }
+        let lost: Vec<usize> = (0..VICTIM_DONE).filter(|i| !replays(&s, "bob", i)).collect();
+        assert!(lost.is_empty(), "alice evicted {} of bob's settled results (first lost: {:?})", lost.len(), lost.first());
+        match s.idem_claim(&ck("bob", 0)) {
+            IdemOutcome::Replay(b) => assert_eq!(b, b"bob-0", "the replay must be bob's own bytes"),
+            _ => panic!("bob's oldest result is gone"),
+        }
+    }
+
+    /// Eviction stays best-effort for the flooder itself: A's oldest go first, A's newest stay.
+    #[test]
+    fn the_flooding_principals_own_oldest_results_are_evicted_first() {
+        let s = InProcessSharedState::new();
+        for i in 0..VICTIM_DONE {
+            settle(&s, "bob", i);
+        }
+        let n = MAX_IDEMPOTENCY_ENTRIES * 2;
+        for i in 0..n {
+            settle(&s, "alice", i);
+        }
+        assert!(replays(&s, "alice", n - 1), "alice's newest result must be kept");
+        // Recent ones first: probing the oldest claims (then releases) its key, which is harmless.
+        let kept: Vec<usize> = (0..n).filter(|&i| replays(&s, "alice", i)).collect();
+        assert!(!kept.is_empty() && kept.len() < n, "alice keeps some but not all of {n} results: kept {}", kept.len());
+        let first_kept = *kept.first().unwrap();
+        assert!(kept.iter().all(|&i| i >= first_kept) && kept.len() == n - first_kept, "alice's retained results must be her newest contiguous run (oldest evicted first)");
+        assert!(!replays(&s, "alice", 0), "alice's oldest result must be evicted");
+    }
+
+    /// A principal under its share is also not starved by the flood in the other direction:
+    /// the flooder keeps a full window of its own newest results, not a sliver.
+    #[test]
+    fn a_flooding_principal_still_keeps_at_least_the_victim_sized_window() {
+        let s = InProcessSharedState::new();
+        for i in 0..VICTIM_DONE {
+            settle(&s, "bob", i);
+        }
+        let n = MAX_IDEMPOTENCY_ENTRIES * 2;
+        for i in 0..n {
+            settle(&s, "alice", i);
+        }
+        let recent = (n - VICTIM_DONE..n).filter(|&i| replays(&s, "alice", i)).count();
+        assert_eq!(recent, VICTIM_DONE, "alice's own newest {VICTIM_DONE} results must replay");
+    }
+
+    /// Several principals under their share each keep everything while one floods.
+    #[test]
+    fn many_principals_under_their_share_all_survive_one_flood() {
+        let s = InProcessSharedState::new();
+        let others = ["bob", "carol", "dave"];
+        for p in others {
+            for i in 0..VICTIM_DONE {
+                settle(&s, p, i);
+            }
+        }
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES * 3 {
+            settle(&s, "alice", i);
+        }
+        for p in others {
+            let lost = (0..VICTIM_DONE).filter(|&i| !replays(&s, p, i)).count();
+            assert_eq!(lost, 0, "{p} lost {lost} settled results to alice's flood");
+        }
+    }
+
+    /// Every principal at an equal share, then a newcomer: the newcomer is stored (Done entries are
+    /// evictable, so this is never Saturated) and the table stays bounded, evicting one entry.
+    /// DESIGN-DEPENDENT: which principal pays for the slot is not asserted, only the minimum.
+    #[test]
+    fn a_new_principal_is_stored_when_every_principal_is_at_its_share() {
+        let s = InProcessSharedState::new();
+        let share = MAX_IDEMPOTENCY_ENTRIES / 4;
+        let ps = ["p0", "p1", "p2", "p3"];
+        for p in ps {
+            for i in 0..share {
+                settle(&s, p, i);
+            }
+        }
+        let k = ck("newcomer", 0);
+        let o = s.idem_claim(&k);
+        assert!(matches!(o, IdemOutcome::Claimed), "a settled-only table must make room for a newcomer, not refuse it");
+        s.idem_commit(&k, b"new".to_vec());
+        assert!(matches!(s.idem_claim(&k), IdemOutcome::Replay(_)), "the newcomer's result must be stored");
+        let total_kept: usize = ps.iter().map(|p| (0..share).filter(|&i| replays(&s, p, i)).count()).sum::<usize>() + 1;
+        assert!(total_kept <= MAX_IDEMPOTENCY_ENTRIES, "the table must stay within its cap");
+        assert!(total_kept >= MAX_IDEMPOTENCY_ENTRIES - 1, "a single newcomer should cost one entry, lost {}", MAX_IDEMPOTENCY_ENTRIES + 1 - total_kept);
+    }
+
+    /// Boundary: a principal exactly at its share (a quarter of the table) keeps all of it while
+    /// another principal churns the rest of the table, and a principal over its share loses only
+    /// its own. DESIGN-DEPENDENT on the share size: assumes the share is at least a quarter, the
+    /// per-principal in-flight ceiling.
+    #[test]
+    fn a_principal_exactly_at_a_quarter_share_keeps_all_of_it() {
+        let s = InProcessSharedState::new();
+        let share = MAX_IDEMPOTENCY_ENTRIES / 4;
+        for i in 0..share {
+            settle(&s, "bob", i);
+        }
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES * 3 {
+            settle(&s, "alice", i);
+        }
+        let lost = (0..share).filter(|&i| !replays(&s, "bob", i)).count();
+        assert_eq!(lost, 0, "bob, at a quarter of the table, lost {lost} settled results to alice");
+    }
+
+    /// A flood of held (Pending) claims by one principal must not evict another's settled results
+    /// either: claiming makes room only from the claimant's own entries.
+    #[test]
+    fn one_principals_held_claims_do_not_evict_another_principals_settled_results() {
+        let s = InProcessSharedState::new();
+        for i in 0..VICTIM_DONE {
+            settle(&s, "bob", i);
+        }
+        // Fill the table with alice's settled entries, then hold claims up to her sub-cap.
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+            settle(&s, "alice", i);
+        }
+        for i in 0..crate::shared_state::MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
+            let o = s.idem_claim(&ck("alice", format!("held-{i}")));
+            assert!(matches!(o, IdemOutcome::Claimed), "alice held claim {i}");
+        }
+        let lost = (0..VICTIM_DONE).filter(|&i| !replays(&s, "bob", i)).count();
+        assert_eq!(lost, 0, "alice's held claims evicted {lost} of bob's settled results");
+    }
+}
+
+/// End to end: B's stored result still replays after A's churn, so B's retry runs no second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
+    use crate::shared_state::{IdemOutcome, MAX_IDEMPOTENCY_ENTRIES};
+    let Some(wasm) = clock() else { return };
+    let st = state();
+    deploy(&st, "idem:churn", "&wall_ms=30000", &wasm).await;
+
+    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:churn", Some("k-bob"), "sleep:10").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "{body}");
+
+    for i in 0..MAX_IDEMPOTENCY_ENTRIES * 2 {
+        let k = format!("alice\u{0}idem:churn\u{0}flood-{i}");
+        assert!(matches!(st.shared.idem_claim(&k), IdemOutcome::Claimed), "flood {i}");
+        st.shared.idem_commit(&k, b"x".to_vec());
+    }
+
+    // A re-run would sleep 1500 ms and answer slept:1500.
+    let t = Instant::now();
+    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:churn", Some("k-bob"), "sleep:1500").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "bob's retry must replay his stored result: {body}");
+    assert!(t.elapsed() < Duration::from_millis(1000), "a replay runs no guest code: {:?}", t.elapsed());
+}
+
+/// Anonymous callers under auth: their keyed calls store nothing (the key is ignored), so a flood
+/// of them cannot touch an authenticated principal's results. Holds today; guards the design.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
+    use crate::shared_state::IdemOutcome;
+    let Some(wasm) = clock() else { return };
+    let st = state();
+    deploy(&st, "idem:anon", "&wall_ms=30000", &wasm).await;
+
+    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:anon", Some("k-bob"), "sleep:10").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "{body}");
+
+    for i in 0..8 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/idem:anon")
+            .header("idempotency-key", format!("anon-{i}"))
+            .body(Body::from("sleep:10"))
+            .unwrap();
+        let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "anonymous public action call {i}");
+    }
+    for i in 0..8 {
+        let k = format!("anonymous\u{0}idem:anon\u{0}anon-{i}");
+        assert!(matches!(st.shared.idem_claim(&k), IdemOutcome::Claimed), "an anonymous keyed call must store no entry (key {i})");
+        st.shared.idem_release(&k);
+    }
+    assert!(matches!(st.shared.idem_claim("bob\u{0}idem:anon\u{0}k-bob"), IdemOutcome::Replay(_)), "bob's result is intact");
+}
