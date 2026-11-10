@@ -301,6 +301,10 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
     }
 }
 
+/// The epoch of the cluster's event sequence (ADR-0158 D2): constant, because the sequence never restarts
+/// (the clean reset truncates without `RESTART IDENTITY`).
+const SEQUENCE_EPOCH: &str = "pg";
+
 impl EventTransport for PgEventTransport {
     fn publish(&self, topic: &str, name: &str, data: &str) -> u64 {
         let pool = self.backend.pool();
@@ -335,6 +339,25 @@ impl EventTransport for PgEventTransport {
             );
             0
         })
+    }
+
+    fn replay_mark(&self) -> Option<(String, u64)> {
+        let pool = self.backend.pool();
+        // The sequence's `last_value`, never `max(seq)`: an append still in flight holds a number above every
+        // committed row, and the mark must bound it (the same expression as migration 0010).
+        let r: io::Result<i64> = self.backend.block(async move {
+            sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq")
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)
+        });
+        match r {
+            Ok(n) => Some((SEQUENCE_EPOCH.to_string(), n.max(0) as u64)),
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence read failed: {e}");
+                None
+            }
+        }
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {

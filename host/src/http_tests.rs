@@ -25878,6 +25878,9 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
             (Vec::new(), 0)
         }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            Some(("test".to_string(), 0))
+        }
     }
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
     let bus = exec.event_bus();

@@ -298,6 +298,9 @@ impl Executor for WasmtimeExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        self.ctx.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }

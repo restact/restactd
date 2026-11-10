@@ -257,7 +257,7 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     let (b_store, b_co, path) = (b.store.clone(), b.st.coordinator.clone(), anchor.clone());
     let mover_thread = std::thread::spawn(move || {
         let mover = Mover(b_store.as_ref());
-        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true };
+        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true, mark: crate::replay_floor::MarkSource::None };
         let req = ReownRequest::new("bob", "alice", &path, true, false).expect("request");
         crate::reown::run(&env, &req, &mut Progress::default(), &mut |_| Ok(())).expect("reown");
     });

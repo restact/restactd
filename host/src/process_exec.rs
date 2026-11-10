@@ -1214,6 +1214,10 @@ impl Executor for ProcessExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        // A stored-state read over committed shared-store state, not verb execution.
+        self.inner.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         self.inner.readers_can_read(object_path, principal)
     }

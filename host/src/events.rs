@@ -565,11 +565,17 @@ pub trait EventTransport: Send + Sync {
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
     /// cut to stay in those bounds (zero without a cursor).
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
+    /// The sequence space's `(epoch, high-water)` for an authorization mark (ADR-0158 D2): an upper bound on every
+    /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
+    /// the caller treats as a refusal.
+    fn replay_mark(&self) -> Option<(String, u64)>;
 }
 
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
+    /// Names this bus's sequence space (ADR-0158 D2): a mark taken in another epoch is ignored.
+    epoch: String,
     /// Cross-node transport (ADR-0050), set once at startup on the PostgreSQL
     /// backend. When present, the cluster seq + fan-out flow through it + the LISTEN
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
@@ -600,6 +606,7 @@ pub type CapturedEvent = (String, String, String, bool);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
+    epoch: String,
     /// The retained events and their running byte total.
     recent: Mutex<(VecDeque<Event>, usize)>,
     cap: usize,
@@ -624,6 +631,7 @@ impl EventBus {
     pub fn with_budgets(ring_max_bytes: usize, total_max_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(0),
+            epoch: mint_epoch(),
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
             ring_cap: 256,
@@ -659,6 +667,12 @@ impl EventBus {
         // Resume the seq counter past the highest persisted id (monotonic cursors).
         let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
         bus.seq = AtomicU64::new(max_seq);
+        // The epoch lives with the log (ADR-0158 D2): a log that survives keeps its marks valid; a missing one
+        // starts a new sequence space, so a mark from the old one is ignored.
+        match store.get_attrs(DURABLE_KEY).ok().and_then(|a| a.str_of("epoch").map(String::from)) {
+            Some(e) if !e.is_empty() => bus.epoch = e,
+            _ => persist_epoch(&*store, &bus.epoch),
+        }
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
             let lim = bus.limits();
@@ -669,6 +683,7 @@ impl EventBus {
         }
         bus.durable = Some(DurableLog {
             store,
+            epoch: bus.epoch.clone(),
             recent: Mutex::new(recent),
             cap,
             max_bytes,
@@ -680,6 +695,23 @@ impl EventBus {
     /// are recorded for the parent to republish, not fanned out.
     pub fn start_capture(&self) {
         *self.capture.lock_safe() = Some(Vec::new());
+    }
+
+    /// Whether this bus records publishes for a parent instead of fanning them out (the isolation worker).
+    pub fn is_capturing(&self) -> bool {
+        self.capture.lock_safe().is_some()
+    }
+
+    /// The `(epoch, high-water)` an authorization mark records (ADR-0158 D2): the largest seq allocated so far.
+    /// `None` in capture mode, whose seqs are the parent's to assign, and when a transport cannot read its own.
+    pub fn replay_mark(&self) -> Option<(String, u64)> {
+        if self.is_capturing() {
+            return None;
+        }
+        match self.transport.get() {
+            Some(t) => t.replay_mark(),
+            None => Some((self.epoch.clone(), self.seq.load(Ordering::SeqCst))),
+        }
     }
 
     /// Drain the captured `(topic, name, data, by_verb)` records (worker → parent forward). `by_verb`
@@ -981,6 +1013,8 @@ impl EventBus {
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);
+            // Marks live with the objects, which a reset leaves alone, so the epoch stays valid (ADR-0158 D2).
+            persist_epoch(&*d.store, &d.epoch);
         }
     }
 }
@@ -1011,6 +1045,7 @@ impl DurableLog {
         };
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
+        attrs.insert("epoch".to_string(), self.epoch.clone().into());
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_EVENTS,
@@ -1028,6 +1063,32 @@ impl DurableLog {
 fn ancestors_of(path: &str) -> Vec<String> {
     let segs: Vec<&str> = path.split('/').collect();
     (1..segs.len()).rev().map(|n| segs[..n].join("/")).collect()
+}
+
+/// A fresh sequence-space name (ADR-0158 D2): random, so two boots never share one.
+fn mint_epoch() -> String {
+    let mut b = [0u8; 12];
+    // A failing CSPRNG leaves a zero epoch, which still differs from every minted one with overwhelming odds.
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Record `epoch` beside the durable log. Best effort: a failure only makes the next boot mint a new epoch,
+/// which ignores older marks and so withholds more, never less.
+fn persist_epoch(store: &dyn Store, epoch: &str) {
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("epoch".to_string(), epoch.to_string().into());
+    if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
+    }
+}
+
+/// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
+/// the stored epoch and the largest retained seq. `None` when there is no log, so no mark is recorded.
+pub fn durable_mark(store: &dyn Store) -> Option<(String, u64)> {
+    let epoch = store.get_attrs(DURABLE_KEY).ok()?.str_of("epoch").map(String::from).filter(|e| !e.is_empty())?;
+    let high = load_durable(store).iter().map(|e| e.seq).max().unwrap_or(0);
+    Some((epoch, high))
 }
 
 /// Load the persisted global log (opt-in durability), or empty on absence/error.

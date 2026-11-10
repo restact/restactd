@@ -411,18 +411,30 @@ pub enum ReownConnectError {
     Io(String),
 }
 
+/// What `restactd reown` runs on: the worker backends, and the cluster's event sequence for the
+/// authorization mark an owner move records (ADR-0158 D3). The transport only reads the sequence here;
+/// it starts no listener and publishes nothing.
+pub struct PgReownBackends {
+    pub store: Arc<dyn crate::store::Store>,
+    pub coordinator: Arc<dyn crate::coordinator::Coordinator>,
+    pub events: Arc<dyn crate::events::EventTransport>,
+}
+
 /// Connect as one more node for `restactd reown` (ADR-0131 D4): the worker connection (no
 /// migrations, small lazy pools, no prune loop and no listener), after the schema check. The
 /// command never migrates.
-pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
+pub fn connect_reown(url: &str) -> Result<PgReownBackends, ReownConnectError> {
     let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
     // The server's TLS rule and URL parsing, before anything connects.
     connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
     check_schema(&backend, url)?;
-    Ok(PgWorkerBackends {
+    // Nothing is published from here, so the bounds are never applied.
+    let bounds = EventLogBounds { max_bytes: 1, max_rows: 1 };
+    Ok(PgReownBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        coordinator: Arc::new(PgCoordinator::new(backend.clone())),
+        events: Arc::new(PgEventTransport::new(backend, std::time::Duration::ZERO, bounds, 0)),
     })
 }
 

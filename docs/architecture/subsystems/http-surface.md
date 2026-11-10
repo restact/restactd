@@ -13,6 +13,8 @@ sources:
   - path: host/src/cron.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/events.rs
+  - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
   - path: host/src/site.rs
@@ -43,6 +45,13 @@ before authentication. Handlers are split per concern over the shared `AppState`
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners).
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
+
+- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization
+  floor of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's
+  `(epoch, high-water)`, in the same write; a subscribe replays only events after the cursor and after the
+  highest floor on the object and the ancestors its governance walk reads (`Executor::replay_floor`, which
+  shares `nearest_marked_anchor`'s walk and its fail-closed rules). The one `replay_start` function takes every
+  floor as a term.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

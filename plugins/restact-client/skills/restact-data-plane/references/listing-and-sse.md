@@ -40,6 +40,9 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (replay never includes events from before the object was last deleted); a `gap` event means you fell
   behind the replay window — its data is `{"$publisher":{"kind":"host"},"missed":<n>}`; reconcile with a full `GET`, then resume.
+- Replay also stops at an authorization change: events published before the latest edit of the object's
+  `$policy`, a reown of it, or either on an ancestor that governs it are never replayed, even if you can read the
+  object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
 - Streams are capped in number (`503` past the cap) and in lifetime (the server

@@ -1939,6 +1939,7 @@ impl ExecCtx {
                 )));
             }
         }
+        let policy_before = fresh.get("$policy").cloned();
         for (name, value) in &incoming {
             fresh.insert(name.clone(), value.clone());
         }
@@ -1961,6 +1962,11 @@ impl ExecCtx {
         // on every backend; a refusal above returned before this line. The
         // actor is the delegation record of the write's frame or request.
         crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
+        // ADR-0158 D1(a): any change to the stored `$policy` (set, changed, removed, or present on
+        // creation) moves the object's replay floor, in the same write.
+        if fresh.get("$policy") != policy_before.as_ref() {
+            self.stamp_replay_floor(object_path, &mut fresh)?;
+        }
         // ADR-0100 D4: `restact.store.op` wraps the actual store write —
         // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
         // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
@@ -3539,11 +3545,23 @@ impl ExecCtx {
         &self,
         object_path: &str,
     ) -> std::result::Result<Option<AnchorRecord>, String> {
+        self.walk_governing_ancestors(object_path, &mut |_, _| {})
+    }
+
+    /// The walk behind [`nearest_marked_anchor`](Self::nearest_marked_anchor), with `visit` called on each
+    /// ancestor record the walk reads, nearest first, the anchor included. One walk serves the read gate and
+    /// the replay floor (ADR-0158 D5), so the two always agree about who governs and fail closed alike.
+    fn walk_governing_ancestors(
+        &self,
+        object_path: &str,
+        visit: &mut dyn FnMut(&str, &crate::store::Attrs),
+    ) -> std::result::Result<Option<AnchorRecord>, String> {
         if !self.policy_inheritance {
             return Ok(None);
         }
         for anc in ancestor_paths(object_path) {
             let a_attrs = self.store.get_attrs(&anc).map_err(|e| e.to_string())?;
+            visit(&anc, &a_attrs);
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
                 // evaluation", never "not an anchor". Fixed text: no record content.
@@ -3566,6 +3584,45 @@ impl ExecCtx {
             }
         }
         Ok(None)
+    }
+
+    /// The authorization floor of `topic`'s replay (ADR-0158 D5): the highest current-epoch mark on the
+    /// object itself and, when it has no `$policy` of its own and inheritance is on, on every ancestor the
+    /// governance walk reads. Events at or below it were published under authority that has since changed.
+    /// A host topic has no object and no floor. `Err` is a store fault or a walk that failed closed.
+    pub(crate) fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        if !is_addressable_object_path(topic) {
+            return Ok(0);
+        }
+        let epoch = match self.event_bus.replay_mark() {
+            Some((epoch, _)) => epoch,
+            // A worker's bus has no mark and serves no subscriber.
+            None if self.event_bus.is_capturing() => return Ok(0),
+            None => return Err(InvokeError::Unavailable("the event sequence could not be read".to_string())),
+        };
+        let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
+        let mut floor = crate::replay_floor::mark_seq(&own, &epoch);
+        if !own.contains_key("$policy") {
+            self.walk_governing_ancestors(topic, &mut |_, a| floor = floor.max(crate::replay_floor::mark_seq(a, &epoch)))
+                .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+        }
+        Ok(floor)
+    }
+
+    /// Record the authorization mark into `fresh`, the map a `$policy` change is about to commit
+    /// (ADR-0158 D3). Read inside the object's critical section, so no event published before the change
+    /// can sit above it. A worker's bus has none to give: a verb never changes a `$policy`, and a creation
+    /// it makes begins an incarnation (ADR-0143) that no earlier event survives.
+    fn stamp_replay_floor(&self, object_path: &str, fresh: &mut crate::store::Attrs) -> std::result::Result<(), InvokeError> {
+        match crate::replay_floor::MarkSource::Bus(&self.event_bus).current() {
+            Ok(Some(mark)) => crate::replay_floor::stamp(fresh, &mark),
+            Ok(None) => {}
+            Err(e) => {
+                emit_fault_record((format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)), e));
+                return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// The refusal a gate returns when [`nearest_marked_anchor`](Self::nearest_marked_anchor)
@@ -4706,7 +4763,7 @@ pub(crate) fn check_object_size_stamped(
     extra: Option<(&str, &serde_json::Value)>,
     owner_stamp: Option<&str>,
 ) -> std::result::Result<(), InvokeError> {
-    let host_owned = |k: &str| k == crate::provenance::ATTR;
+    let host_owned = |k: &str| k == crate::provenance::ATTR || k == crate::replay_floor::ATTR;
     let replaced = |k: &str| extra.is_some_and(|(n, _)| n == k);
     let mut keys = base.keys().filter(|k| !host_owned(k) && !replaced(k)).count();
     let mut bytes: usize = base
@@ -7569,6 +7626,9 @@ mod tests {
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
             (Vec::new(), 0)
         }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            Some(("test".to_string(), 0))
+        }
     }
 
     fn probed_exec(fail_ondelete: bool) -> (WasmtimeExecutor, Arc<MemStore>, Arc<BoundaryProbe>) {
@@ -7666,6 +7726,9 @@ mod tests {
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
             (Vec::new(), 0)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            Some(("test".to_string(), 0))
         }
     }
 
