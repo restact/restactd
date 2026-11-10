@@ -659,9 +659,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
+    // Taken first so a hook the seeding writes fire sees the set, and again once the runners
+    // have registered, since they change `source-languages`.
+    crate::discovery::refresh_advertised_features(state);
     bootstrap_content(state);
-    // Runners registered above change `source-languages`, so the executor's advertised set is
-    // taken after them.
     crate::discovery::refresh_advertised_features(state);
 }
 

@@ -186,7 +186,7 @@ async fn rq_composed_call_is_refused() {
         fx.deploy(&format!("{marker}y:run"), "outer2", false, &format!("{marker}x:run")).await;
         fx.go(false);
         let r = fx.req("POST", &format!("/v1/{marker}y:run"), &[], "application/json", "{}").await;
-        assert!(!r.status.is_success(), "{} {}", r.status, r.text);
+        assert!(refused(&r), "the outer verb propagates the host's refusal: {} {}", r.status, r.text);
         assert!(!fx.hit("composed2").await, "the composed verb must not run");
     });
 }

@@ -66,7 +66,7 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
 
 The "Optional + advertised" rule above is superseded. The core draft's "Verb invocation (the bare
 verb)" now makes `?input=` a MUST: a server accepts a function's input there, MAY also accept it in
-the body, and a request carrying both is refused `400 invalid-input` before the verb runs. `query-input` stays registered and is one of the
-core tokens every conformant server advertises (the feature-token registry's "Core tokens" table), so
-a client can still check for it. [ADR-0141](0141-core-query-input-upload-and-wall-clock-bound.md)
+the body, and a request carrying both is refused `400 invalid-input` before the verb runs.
+`query-input` stays registered and is one of the core tokens every conformant server advertises
+(the feature-token registry's "Core tokens" table), so a client can still check for it. [ADR-0141](0141-core-query-input-upload-and-wall-clock-bound.md)
 records the change. The reference host refuses the pair.

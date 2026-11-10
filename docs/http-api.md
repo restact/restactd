@@ -324,15 +324,17 @@ matched, so `%64escription=…` is `description`; decoding the key is lossy, so 
 
 `requires` declares the feature tokens the verb needs, as a comma-separated list of lowercase
 kebab-case names (`requires=data-plane,event-subscriptions`); an empty value declares none. A value
-that is not such a list, or names more than 256 tokens, is `400 invalid-input`; a repeated `requires` key adds its values. A token this host does not advertise in
-`service.features` is `501 unsupported-feature` naming it; either way nothing is deployed. The list is
-reflected as `requiresFeatures` in discovery, `:verb/meta` and `/openapi.json`'s `x-restact-verb`, and
-omitted when none was declared. A POST re-declares it (an omitted value clears it); `PUT :verb/code`
-and a rollback preserve it. While the host does not advertise a token a deployed verb requires,
-running the verb answers `501 unsupported-feature` naming it, and the verb does not run. That holds on every
-path that runs a deployed verb for a caller allowed to execute it: a direct request (including one with an
-`Idempotency-Key`), accessor dispatch, a call composed from another verb, a lifecycle hook, and a schedule or
-subscription firing. An asynchronous start is accepted, and its operation ends with the same error.
+that is not such a list, or names more than 256 tokens, is `400 invalid-input`; a repeated
+`requires` key adds its values. A token this host does not advertise in `service.features` is
+`501 unsupported-feature` naming it; either way nothing is deployed. The list is reflected as
+`requiresFeatures` in discovery, `:verb/meta` and `/openapi.json`'s `x-restact-verb`, and omitted
+when none was declared. A POST re-declares it (an omitted value clears it); `PUT :verb/code` and a
+rollback preserve it. While the host does not advertise a token a deployed verb requires, running
+the verb answers `501 unsupported-feature` naming it, and the verb does not run. That holds on
+every path that runs a deployed verb for a caller allowed to execute it: a direct request
+(including one with an `Idempotency-Key`), accessor dispatch, a call composed from another verb, a
+lifecycle hook, and a schedule or subscription firing. An asynchronous start is accepted, and its
+operation ends with the same error.
 
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 

@@ -2817,6 +2817,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         };
         status(&c.send("POST", &format!("/v1/modules?verb=confreq:v&kind=function&requires={tok}"), &ct, Some(&wc))?, 201)
             .map_err(|e| format!("`requires` with an advertised token: {e}"))?;
+        // A verb whose required features are all advertised must run, not be refused for them.
+        let ran = c.send("GET", "/v1/confreq:v", &[], None)?;
+        if ran.status == 501 && ran.body.contains("unsupported-feature") {
+            return Err(format!("a verb requiring only advertised features must run, got {}", ran.body));
+        }
         if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
             return Err(format!("discovery must reflect requiresFeatures [{tok}], got {:?}", declared(c, "confreq:v")?));
         }
