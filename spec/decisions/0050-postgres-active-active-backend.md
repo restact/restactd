@@ -7,6 +7,7 @@ summary: >-
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 
 
 ## Context

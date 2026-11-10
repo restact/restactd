@@ -65,6 +65,11 @@ pub struct WireRequest {
     /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    /// The blob-pin scope (`<node-instance>/w<n>`) the worker pins under. The parent releases it after
+    /// reaping the worker, whatever the exit. Internal to this IPC; an older payload without it makes
+    /// the worker use its own process scope.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_scope: String,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -219,9 +224,13 @@ const WORKER_POLL_MS: u64 = 5;
 /// before the worker's events are republished and before its response is returned
 /// — so no client-observable effect of a worker's write can precede the
 /// invalidation. Dropping without having fired fires it then.
+///
+/// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
+/// reclaimed on every exit, including a kill that left no report.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
+    blob_scope: &'a str,
 }
 
 impl ReapGuard<'_> {
@@ -229,6 +238,13 @@ impl ReapGuard<'_> {
         if !self.fired {
             self.fired = true;
             self.store.note_foreign_write();
+            if let Err(e) = self.store.release_blob_pins(self.blob_scope, None) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "worker blob pin release failed for {}: {e}",
+                    self.blob_scope
+                );
+            }
         }
     }
 }
@@ -345,6 +361,10 @@ impl ProcessExecutor {
         // handed explicitly below.
         #[cfg(test)]
         crate::test_support::scrub_inherited_env(&mut cmd);
+        // The WASI and table caps are handed over resolved, like the object cap below.
+        for (k, v) in self.inner.wasi_limits().as_env() {
+            cmd.env(k, v);
+        }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
@@ -439,6 +459,12 @@ impl ProcessExecutor {
             .flatten()
             .map(|a| a.owner.clone())
             .collect();
+        static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let blob_scope = format!(
+            "{}/w{}",
+            crate::store::process_blob_scope(),
+            WORKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -453,6 +479,7 @@ impl ProcessExecutor {
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            blob_scope: blob_scope.clone(),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -496,7 +523,7 @@ impl ProcessExecutor {
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
-        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false };
+        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false, blob_scope: &blob_scope };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
         match child.stdin.take() {
@@ -1176,6 +1203,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
@@ -1192,7 +1222,7 @@ impl Executor for ProcessExecutor {
         // to answer in-process, exactly like `object_directly_readable` above.
         self.inner.object_readable_from_snapshot(object_path, attrs, principal)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
     fn object_policy(
@@ -1202,6 +1232,14 @@ impl Executor for ProcessExecutor {
         raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(object_path, principal, raw)
+    }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(route, caller, anonymous_only)
     }
     fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
         self.inner.object_provenance(object_path, principal)
@@ -1419,6 +1457,7 @@ mod tests {
             compile_cache_key_b64: None,
             hook_allowance: None,
             deadline_unix_ms: None,
+            blob_scope: String::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -2544,6 +2583,75 @@ mod tests {
             .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
             .expect_err("deadline");
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+    }
+
+    /// #722 E5: a worker killed at the deadline after a set-bytes reports nothing, yet the bytes it
+    /// wrote through are reclaimed, because the parent releases the worker's pins after reaping it.
+    /// A watcher confirms the worker really wrote before it was killed, so the absence afterwards
+    /// is a reclaim and not a kill that came too early.
+    #[test]
+    fn a_killed_workers_unreferenced_blob_is_reclaimed() {
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    return;
+                }
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
+        pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+        store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
+
+        let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
+        let sha = crate::store::sha256_hex(text.as_bytes());
+        let file = dir.path().join("blobs").join(format!("{sha}.wasm"));
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (file, seen, stop) = (file.clone(), seen.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if file.exists() {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        // Long enough for the worker to start and write, short enough to keep the test quick; the
+        // probe then spins until the parent's deadline kills it.
+        pe.set_worker_timeout_ms(6_000);
+        let err = pe
+            .invoke("pw/e5:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
+            .expect_err("the spinning worker is killed at the deadline");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
+        assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
+        assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
+        assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
     }
 
     #[test]

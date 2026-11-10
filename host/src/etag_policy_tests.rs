@@ -327,6 +327,7 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
             StoreRole::Worker,
             None,
             key,
+            crate::wasi_limits::WasiLimits::default(),
         )
         .expect("worker executor");
         let st = crate::http_tests::mk_state(Arc::new(worker_exec), Some(SECRET.to_vec()), Default::default());

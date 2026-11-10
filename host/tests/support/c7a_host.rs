@@ -121,6 +121,18 @@ pub const STRIPPED_ENV: &[&str] = &[
     "RESTACT_WORKER",
 ];
 
+#[allow(dead_code)]
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+pub const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 pub fn base_command(data: &std::path::Path, port: u16) -> Command {
     let bin = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = Command::new(bin);

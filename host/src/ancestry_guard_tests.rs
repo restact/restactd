@@ -100,6 +100,14 @@ fn arm_state(st: &mut AppState, cfg: &Cfg) {
     st.ancestry_guard = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
 }
 
+/// A deployment may name only bytes the store holds (PostgreSQL enforces it with a trigger), so a
+/// fixture stores the bytes first and names their hash.
+fn stored_code(store: &dyn Store) -> String {
+    let sha = crate::store::sha256_hex(b"ancestry-guard-fixture");
+    store.put_blob(&sha, b"ancestry-guard-fixture").expect("code blob");
+    sha
+}
+
 /// An auth-on (unless `cfg.auth` is false) host over `store` whose executor and state share ONE
 /// coordinator, with the JS tier, a secrets mount, and `RESTACT_ADMIN_REOWN=sub:op`.
 pub(crate) fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>) -> Arc<AppState> {
@@ -651,7 +659,7 @@ fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
         ];
         for r in &routes {
             let rec = serde_json::from_value(serde_json::json!({
-                "route": r, "kind": "action", "sha256": "deadbeef",
+                "route": r, "kind": "action", "sha256": stored_code(&*b.store),
                 "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
             }))
             .expect("record");
@@ -702,7 +710,7 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
         let routes = [format!("{t}:a"), format!("{t}/x:a"), format!("{t}x:a"), format!("{t}/x:b"), ":a".to_string()];
         for r in &routes {
             let rec = serde_json::from_value(serde_json::json!({
-                "route": r, "kind": "action", "sha256": "deadbeef", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+                "route": r, "kind": "action", "sha256": stored_code(&*b.store), "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
             }))
             .expect("record");
             b.store.put_deployment(&rec).expect("put");
@@ -719,7 +727,7 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
         let top = format!("{}{t}", '\u{10FFFF}');
         let top_route = format!("{top}:a");
         let rec = serde_json::from_value(serde_json::json!({
-            "route": top_route, "kind": "action", "sha256": "deadbeef", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            "route": top_route, "kind": "action", "sha256": stored_code(&*b.store), "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
         }))
         .expect("record");
         b.store.put_deployment(&rec).expect("put");
@@ -743,7 +751,7 @@ fn the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded() {
         let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
         let put = |route: String, owner: &str| {
             let rec = serde_json::from_value(serde_json::json!({
-                "route": route, "kind": "action", "sha256": "deadbeef", "owner": owner,
+                "route": route, "kind": "action", "sha256": stored_code(&*b.store), "owner": owner,
                 "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
             }))
             .expect("record");

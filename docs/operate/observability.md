@@ -121,6 +121,7 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `restact.llm.calls`, `.tokens` | Calls to configured model connectors. |
 | `restact.auth.decisions`, `restact.policy.decisions` | Authentication and authorization outcomes, including denials. |
 | `restact.guest.log.dropped` | Verb log lines dropped by the rate limiter. |
+| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | Binary values freed because nothing references them any more, by backend and by what found them (`overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry`). PostgreSQL frees a blob on an overwrite or delete in a database trigger, which is not counted. Under `RESTACT_ISOLATION=process` a reclaim that happens inside a worker is not counted either, because workers build no exporter; the parent's release after it reaps the worker is counted. |
 
 The three instruments that carry a verb route label stop adding new label sets after 500; further sets fold into one point with `otel.metric.overflow=true`. Use the access log for per-route accounting on a host with many routes.
 
