@@ -19517,7 +19517,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     ) -> Result<(), crate::wasm_exec::InvokeError> {
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
@@ -27436,7 +27436,7 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
     fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {

@@ -167,6 +167,15 @@ impl RegState {
     }
 }
 
+/// When `rec` next fires: one interval after its last firing (or after creation, before the
+/// first). `None` for a subscription and a malformed schedule.
+fn due_at(rec: &RegistrationRecord) -> Option<u64> {
+    if rec.kind != "schedule" {
+        return None;
+    }
+    rec.interval_seconds.map(|i| rec.last_fired_unix.saturating_add(i))
+}
+
 /// Render a record as its public JSON representation.
 fn record_json(rec: &RegistrationRecord) -> serde_json::Value {
     let mut v = serde_json::json!({
@@ -185,7 +194,11 @@ fn record_json(rec: &RegistrationRecord) -> serde_json::Value {
     if let Some(e) = &rec.event {
         v["event"] = e.clone().into();
     }
-    if rec.last_fired_unix > 0 {
+    // A new interval schedule is stored with last_fired = createdAt, so "has fired" means a later
+    // time; a firing in the creation second stays hidden, which the interval floor prevents
+    // (ADR-0146).
+    let fired = rec.last_fired_unix > rec.created_at_unix;
+    if rec.kind == "schedule" && fired {
         v["lastFiredAt"] = rec.last_fired_unix.into();
     }
     render_outcome(rec, &mut v);
@@ -204,10 +217,9 @@ fn render_outcome(rec: &RegistrationRecord, v: &mut serde_json::Value) {
             v["lastError"] = serde_json::json!({ "code": code, "at": o.error_at });
         }
     }
-    // Computed, never stored: a schedule is next due one interval after its last firing (its
-    // creation time, until it first fires).
-    if let Some(i) = rec.interval_seconds {
-        v["nextFireAt"] = rec.last_fired_unix.saturating_add(i).into();
+    // Computed, never stored: one interval after the last firing (creation, before the first).
+    if let Some(t) = due_at(rec) {
+        v["nextFireAt"] = t.into();
     }
 }
 
@@ -448,6 +460,38 @@ async fn create_registration(
             )
         }
     };
+    // Strict body: only this kind's members, each of its type. An unknown or server-owned member
+    // (`id`, `createdAt`, `lastFiredAt`, `lastOutcome`, ...) is refused, never ignored.
+    let allowed: &[&str] = if kind == "schedule" {
+        &["target", "intervalSeconds"]
+    } else {
+        &["target", "topic", "event"]
+    };
+    let Some(members) = v.as_object() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "the body must be a JSON object".into(), noun);
+    };
+    if let Some(k) = members.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("'{}' is not a member of a {kind} registration", crate::egress::escape_field(k)),
+            noun,
+        );
+    }
+    for (name, ok) in [
+        ("target", members.get("target").map(|t| t.is_string())),
+        ("topic", members.get("topic").map(|t| t.is_string())),
+        ("event", members.get("event").map(|t| t.is_string())),
+        ("intervalSeconds", members.get("intervalSeconds").map(|t| t.is_u64())),
+    ] {
+        if ok == Some(false) {
+            let want = match name {
+                "intervalSeconds" => "a non-negative integer",
+                _ => "a string",
+            };
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("'{name}' must be {want}"), noun);
+        }
+    }
     let target = match v.get("target").and_then(|t| t.as_str()) {
         Some(t) if !t.is_empty() => t.to_string(),
         _ => {
@@ -576,6 +620,7 @@ async fn create_registration(
             .filter(|st| st.actor == principal.label())
             .map(|st| st.grant),
     };
+    let now = now_unix();
     let rec = RegistrationRecord {
         id: state.regs.next_id(kind),
         kind: kind.to_string(),
@@ -584,10 +629,11 @@ async fn create_registration(
         interval_seconds,
         topic,
         event,
-        created_at_unix: now_unix(),
+        created_at_unix: now,
         // A schedule's first firing is one interval AFTER registration (not
-        // immediately), so registering is never itself an invocation.
-        last_fired_unix: now_unix(),
+        // immediately), so registering is never itself an invocation. Both fields read one
+        // clock sample: a second boundary between two reads would show `lastFiredAt` before any firing.
+        last_fired_unix: now,
         grant,
         outcome: Default::default(),
     };
@@ -1212,12 +1258,7 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     let due: Vec<RegistrationRecord> = {
         let live = state.regs.live.read_safe();
         live.values()
-            .filter(|r| {
-                r.kind == "schedule"
-                    && r.interval_seconds
-                        .map(|i| r.last_fired_unix.saturating_add(i) <= now)
-                        .unwrap_or(false)
-            })
+            .filter(|r| due_at(r).is_some_and(|t| t <= now))
             .cloned()
             .collect()
     };
@@ -1250,18 +1291,22 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
             let Some(cur) = live.get(&rec.id) else { continue };
             rec.outcome = cur.outcome.clone();
             let r = state.coordinator.claim_schedule(&rec, prev);
-            if matches!(r, Ok(true)) {
+            if matches!(r, Ok(Some(_))) {
                 live.insert(rec.id.clone(), rec.clone());
             }
             r
         };
         match claim {
-            Ok(true) => {
+            Ok(Some(claimed_from)) => {
+                // The due time comes from the last-fired value the claim replaced (on PostgreSQL
+                // the row's, which a lost claim by a stale node would not have shown).
+                let due = claimed_from.saturating_add(rec.interval_seconds.unwrap_or(0));
                 let payload = serde_json::json!({
                     "event": "schedule",
                     "schedule": rec.id,
                     "target": rec.target,
                     "firedAt": now,
+                    "dueAt": due,
                 });
                 // ADR-0100 D4: `restact.schedule.fire` is a ROOT span per firing, opened when
                 // the pool runs it. `restact.schedule.fired` counts schedule fires ONLY
@@ -1286,7 +1331,7 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                 fired += 1;
             }
             // Another node claimed this firing (advanced `last_fired` first).
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => tracing::error!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[schedule {}] claim/persist failed: {e}",
@@ -1570,6 +1615,9 @@ mod fairness_tests;
 
 #[cfg(test)]
 mod outcome_tests;
+
+#[cfg(test)]
+mod strict_tests;
 
 #[cfg(test)]
 mod r3_i1_tests {

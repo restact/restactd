@@ -10023,7 +10023,7 @@ mod tests {
                 let _ = self.tx.lock_safe().send(keys.iter().map(|k| k.to_string()).collect());
                 self.inner.with_locks(keys, body)
             }
-            fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+            fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
                 self.inner.claim_schedule(rec, prev)
             }
             fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {

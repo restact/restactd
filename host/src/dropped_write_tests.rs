@@ -634,7 +634,7 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
         }
         Err(crate::wasm_exec::InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.0.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {

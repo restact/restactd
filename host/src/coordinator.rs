@@ -122,11 +122,13 @@ pub trait Coordinator: Send + Sync {
 
     /// Atomically claim the right to fire schedule `rec` (whose `last_fired_unix` the
     /// caller has already advanced to "now"), given its previously-seen
-    /// `prev_fired`. Returns whether THIS node won the claim; the winner persists the
+    /// `prev_fired`. `Some(previous)` means THIS node won, `previous` being the stored
+    /// `last_fired` the claim replaced (the firing's due time is computed from it, not from
+    /// the possibly stale local copy); `None` means another node did. The winner persists the
     /// advance (so this call is the sole writer of `last_fired`, symmetric across
-    /// backends). In-process: always wins (single node) and persists. PostgreSQL: a
-    /// compare-and-swap `UPDATE … WHERE last_fired_unix = prev_fired` — one node wins.
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<bool>;
+    /// backends). In-process: always wins (single node), `previous` is `prev_fired`, and it
+    /// persists. PostgreSQL: a compare-and-swap on the row — one node wins.
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>>;
 
     /// Atomically claim the right to fire subscription `sub_id` for the event with
     /// `ev_seq`, so a subscription fires exactly ONCE cluster-wide (every node receives
@@ -270,10 +272,10 @@ impl Coordinator for InProcessCoordinator {
         body()
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
         // Single node always wins; persist the advance (the sole `last_fired` writer).
         self.store.put_registration(rec)?;
-        Ok(true)
+        Ok(Some(prev_fired))
     }
 
     fn claim_subscription_fire(&self, _sub_id: &str, _ev_seq: u64) -> bool {
@@ -596,7 +598,7 @@ impl Coordinator for FileLockCoordinator {
         result
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev_fired)
     }
 
@@ -896,9 +898,10 @@ mod tests {
             grant: None,
             outcome: Default::default(),
         };
-        assert!(
+        assert_eq!(
             c.claim_schedule(&rec, 40).unwrap(),
-            "single node always wins"
+            Some(40),
+            "single node always wins, reporting the previous last-fired"
         );
         // Persisted the advance to the store.
         let got = store.registrations().unwrap();
