@@ -593,7 +593,7 @@ impl WasmtimeExecutor {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        let pre_delete_attrs =
+        let pre_delete_read =
             self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
@@ -603,7 +603,7 @@ impl WasmtimeExecutor {
             &self.ctx,
             object_path,
             principal.subject.as_deref(),
-            pre_delete_attrs,
+            pre_delete_read,
         );
         Ok(())
     }
@@ -611,8 +611,8 @@ impl WasmtimeExecutor {
     /// The locked body of [`object_delete`](Self::object_delete): existence, delete
     /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
     /// (restact#983), `pre_step`, the cascade and the store delete all run
-    /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
-    /// caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
+    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
     /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
     /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
     /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
@@ -626,7 +626,7 @@ impl WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-    ) -> std::result::Result<Arc<crate::store::Attrs>, InvokeError> {
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -634,9 +634,9 @@ impl WasmtimeExecutor {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // The pre-delete attrs, captured inside the lock the instant the delete is known to proceed, for
-        // the `onDelete` hook's registrant read check after the lock is released.
-        let mut pre_delete_attrs: Option<Arc<crate::store::Attrs>> = None;
+        // The read set captured inside the lock the instant the delete is known to proceed; the
+        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
+        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             // restact#205: a store error is a fault (503), never an empty "absent".
             let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
@@ -686,10 +686,7 @@ impl WasmtimeExecutor {
             // gates, so a caller who may not delete gets `403` and an absent
             // object `404`, never `400` or `412`.
             let mut pending_pre = pre;
-            // Snapshot NOW: the delete gate above just confirmed this delete
-            // proceeds, and `attrs` is exactly the object's state the instant before
-            // it is removed — the same instant a `GET` would have read.
-            pre_delete_attrs = Some(Arc::new(attrs.clone()));
+            carried_read = Some(read_set.clone());
             if cascade {
                 // The definitions come from the STORE (not this node's registry), so one
                 // another node deployed is removed, and its authority checked, before this
@@ -810,10 +807,8 @@ impl WasmtimeExecutor {
             );
             result
         })?;
-        // `pre_delete_attrs` is always `Some` here (`with_locks` returned `Ok`, which
-        // only happens after the snapshot line above ran) — the `unwrap_or_default`
-        // is defense-in-depth, not an expected branch.
-        Ok(pre_delete_attrs.unwrap_or_default())
+        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
+        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
     }
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the

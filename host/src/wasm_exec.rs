@@ -689,9 +689,9 @@ pub(crate) fn fire_hook(
     // hook still runs under its registrant's authority, never the writer's, but
     // its frame carries the actor (and so do hook-to-write-to-hook chains).
     actor: Option<String>,
-    // ADR-0120 D8: for `onDelete`, the object's attrs the instant before removal (the
-    // read gate cannot read an object that is already gone); `None` for the others.
-    pre_delete_attrs: Option<&crate::store::Attrs>,
+    // ADR-0120 D8, ADR-0159 D4: for `onDelete`, the read set captured under the delete lock (the
+    // object is gone and its anchors may have changed since); `None` for the others.
+    pre_delete_read: Option<&crate::policy::PreDeleteRead>,
 ) {
     if !ctx.hooks_enabled {
         return;
@@ -738,8 +738,8 @@ pub(crate) fn fire_hook(
     // principal is the registrant's subject-only principal, never the writer or `runs_as`.
     {
         let registrant = registrant_principal(&dv.policy.owner);
-        let readable = match pre_delete_attrs {
-            Some(attrs) => !attrs.is_empty() && ctx.effective_object_policy(object_path, attrs).allows_read(&registrant),
+        let readable = match pre_delete_read {
+            Some(set) => set.admits(&registrant),
             None => ctx.object_directly_readable(object_path, &registrant),
         };
         if !readable {
@@ -939,12 +939,12 @@ fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+    pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
 ) {
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
+    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_read));
 }
 
 /// ADR-0109 D9: add the optional `actor` member when the write is a delegated
