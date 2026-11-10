@@ -744,6 +744,9 @@ impl WasmtimeExecutor {
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
                 publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs.clone())?;
+                // Before the cascade and the purge, so a fault here refuses a delete that has removed nothing. A
+                // tombstone left by a later failure sits over a live anchor and only withholds more history.
+                self.ctx.write_tombstone(object_path, &attrs)?;
                 pre_step(&attrs)?;
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
@@ -791,9 +794,10 @@ impl WasmtimeExecutor {
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
                 publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs)?;
+                // Before the purge, for the same reason as in the cascade branch.
+                self.ctx.write_tombstone(object_path, &attrs)?;
                 pre_step(&attrs)?;
             }
-            self.ctx.write_tombstone(object_path, &attrs)?;
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).
             let op_span =
@@ -3652,7 +3656,8 @@ impl ExecCtx {
 
     /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
     /// now were published under authority that is going away, and the path may be re-created. Written before
-    /// the delete, so a fault refuses the delete; one left by a delete that then fails only withholds history.
+    /// anything is removed, so a fault refuses the delete; one left by a delete that then fails only withholds
+    /// history.
     fn write_tombstone(&self, object_path: &str, attrs: &crate::store::Attrs) -> std::result::Result<(), InvokeError> {
         let marked = attrs.get("$policy").and_then(|v| v.as_str()).is_some_and(crate::store::object_policy_marked_inherit);
         if !marked {
@@ -3660,8 +3665,9 @@ impl ExecCtx {
         }
         let mut t = crate::store::Attrs::new();
         self.stamp_replay_floor(object_path, &mut t)?;
+        // No mark means a capturing bus, whose deletes run in the parent; refuse rather than delete unmarked.
         if t.is_empty() {
-            return Ok(());
+            return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
         }
         self.store.put_attrs(&crate::replay_floor::tombstone_key(object_path), &t).map_err(|e| store_fault(object_path, "write", &e))
     }
@@ -8579,6 +8585,78 @@ mod tests {
             "a refused cascade delete must never touch the (corrupted) manifest file"
         );
         assert_ne!(before, after);
+    }
+
+    /// The tombstone of a marked anchor is written before the cascade removes anything, so a write fault
+    /// refuses the whole delete: the bound verb is still served and still stored, and the object stays
+    /// (ADR-0158 D4). Asserts the fault fired. Kills: the tombstone written after the cascade.
+    #[test]
+    fn a_tombstone_fault_on_a_cascade_delete_leaves_the_bound_verb_in_place() {
+        let faulty = crate::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(faulty.clone()).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts()).expect("deploy the bound verb");
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()));
+        exec.object_put("thing", &thing_owner(), attrs, None).expect("a marked anchor");
+        let injected = faulty.injected();
+        faulty.fail_put_attrs("@replay-floor/thing");
+        let r = exec.object_delete("thing", &thing_owner(), true, None);
+        assert!(faulty.injected() > injected, "the tombstone write was never attempted: {r:?}");
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert!(exec.resolve_kind("thing:poke").is_some(), "the verb is still served");
+        assert!(faulty.deployment("thing:poke").expect("read").is_some(), "and still stored");
+        assert!(faulty.get_attrs("thing").expect("read").contains_key("$owner"), "the object stays");
+    }
+
+    /// The same for a secrets mount: a tombstone fault refuses the delete before the backend purge, so the
+    /// secret survives with its reference. Kills: the tombstone written after the purge.
+    #[test]
+    fn a_tombstone_fault_on_a_secret_mount_delete_keeps_the_secret() {
+        use std::sync::Mutex;
+        struct Mem(Mutex<std::collections::HashMap<String, u64>>);
+        impl crate::secrets::SecretsBackend for Mem {
+            fn put(&self, key: &str, _v: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+                self.0.lock().unwrap().insert(key.to_string(), 1);
+                Ok(crate::secrets::SecretMeta { version: 1, created_at_unix: 1, updated_at_unix: 1 })
+            }
+            fn meta(&self, key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+                Ok(self.0.lock().unwrap().get(key).map(|_| crate::secrets::SecretMeta { version: 1, created_at_unix: 1, updated_at_unix: 1 }))
+            }
+            fn delete(&self, key: &str) -> std::io::Result<()> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+            fn resolve(&self, _k: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+                Ok(None)
+            }
+            fn ping(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn label(&self) -> &'static str {
+                "mem (test)"
+            }
+        }
+        const PATH: &str = "ws/w1/secrets/k";
+        let faulty = crate::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(faulty.clone()).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        let backend = Arc::new(Mem(Mutex::new(Default::default())));
+        exec.set_secrets_backend(backend.clone());
+        exec.secret_mount_put(PATH, &thing_owner(), Zeroizing::new(b"v".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
+            .expect("create the secret");
+        // The mount carries a marked policy, as a stored record can.
+        let mut stored = faulty.get_attrs(PATH).expect("read");
+        stored.insert("$policy".to_string(), serde_json::Value::from(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()));
+        faulty.put_attrs(PATH, &stored).expect("mark it");
+        let injected = faulty.injected();
+        faulty.fail_put_attrs(&format!("@replay-floor/{PATH}"));
+        let r = exec.secret_mount_delete(PATH, &thing_owner(), &crate::Preconditions::default(), false);
+        assert!(faulty.injected() > injected, "the tombstone write was never attempted: {r:?}");
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert!(backend.0.lock().unwrap().contains_key(PATH), "the secret value was not purged");
+        assert!(faulty.get_attrs(PATH).expect("read").contains_key("$owner"), "and its reference stays");
     }
 
     // ---- restact#284: a declared property's ACL may only NARROW the

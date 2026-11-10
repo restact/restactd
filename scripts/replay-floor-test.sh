@@ -301,12 +301,13 @@ durable_cases() {
 
   durable_toggle_cases "$p" "$env"
   tombstone_durable_cases "$p" "$env"
+  tombstone_budget_cases "$p" "$env"
 }
 
 
 tombstone_durable_cases() {
-  local p="$1" env="$2" a x e0 out
-  say "[$p] (8) a tombstone survives a restart that retains the events, and a restart that does not sweeps it"
+  local p="$1" env="$2" a x e0 out b
+  say "[$p] (8) a tombstone survives a restart that retains the events, and a restart that keeps no log keeps the logged epoch's"
   start_host $env RESTACT_DURABLE_EVENTS=1 || return
   code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
@@ -323,9 +324,51 @@ tombstone_durable_cases() {
   pub "$AH" "$x" X3-after >/dev/null
   out="$(sse "$BH" "$x" "$e0" hdr)"
   resume "[$p] after the durable restart" "$out" X3-after X1-secret
-  on_disk "@replay-floor/$a" || bad "[$p] precondition: the tombstone is on disk before the non-durable restart (else the sweep check proves nothing)"
+  # A boot that keeps no log never writes the log's epoch, so a later durable boot resumes it: the tombstone
+  # of that epoch must survive, or the events it withheld are replayed to a reader the deletion admitted.
   KEEP_DATA=1 start_host $env || return
-  wait_gone "@replay-floor/$a" && ok "[$p] a restart without the log is a new epoch: the boot sweep removes the tombstone" || bad "[$p] the foreign-epoch tombstone is still in the data dir 10 s after boot"
+  sleep 2
+  on_disk "@replay-floor/$a" && ok "[$p] a restart without the log keeps the tombstone of the epoch the log records" || bad "[$p] the boot sweep removed a tombstone whose epoch a durable boot resumes"
+  b="$p/xb"
+  code "[$p] (no log) anchor $b" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$b"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$b"
+  on_disk "@replay-floor/$b" && ok "[$p] (no log) a tombstone of this boot's epoch is stored" || bad "[$p] (no log) no tombstone"
+  KEEP_DATA=1 start_host $env || return
+  wait_gone "@replay-floor/$b" && ok "[$p] the next boot sweeps it: that epoch is neither logged nor retained" || bad "[$p] the tombstone of an epoch nothing can resume is still in the data dir 10 s after boot"
+  on_disk "@replay-floor/$a" && ok "[$p] ...and still keeps the logged epoch's" || bad "[$p] the sweep removed the logged epoch's tombstone"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  pub "$AH" "$x" X4-after >/dev/null
+  out="$(sse "$CH" "$x" - hdr)"
+  has "[$p] a third, durable boot: carol's fresh subscribe gets the live tail" X4-after "$out"
+  lacks "[$p] ...and nothing the deleted anchor withheld (X1)" X1-secret "$out"
+  lacks "[$p] ...nor the earlier X0" X0 "$out"
+  resume "[$p] bob's resume on the third boot" "$(sse "$BH" "$x" "$e0" hdr)" X4-after X1-secret
+}
+
+# A durable boot whose ring budget is smaller than its log: the sweep counts the log's oldest event, so a
+# later boot with the default budget cannot refill the rings below a removed tombstone.
+tombstone_budget_cases() {
+  local p="$1" env="$2" a x e0 out
+  say "[$p] (8) a tombstone is kept while the durable log, not only the rings, holds an event it withholds"
+  start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  a="$p/ba"; x="$p/ba/x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  e0="$(pubid "$AH" "$x" B0)"; pub "$AH" "$x" B1-secret >/dev/null
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$p/bnoise"
+  for i in $(seq 1 40); do pub "$AH" "$p/bnoise" "n$i" >/dev/null; done
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
+  sleep 2
+  on_disk "@replay-floor/$a" && ok "[$p] the small-budget boot keeps the tombstone" || bad "[$p] the sweep read only the rings and removed a tombstone the log still needs"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  pub "$AH" "$x" B3-after >/dev/null
+  out="$(sse "$CH" "$x" - hdr)"
+  has "[$p] a default-budget boot: carol's fresh subscribe gets the live tail" B3-after "$out"
+  lacks "[$p] ...and nothing the deleted anchor withheld" B1-secret "$out"
 }
 
 durable_toggle_cases() {

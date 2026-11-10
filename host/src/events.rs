@@ -754,8 +754,9 @@ impl EventBus {
     }
 
     /// What a tombstone sweep needs (ADR-0158 D4): `(epoch, trimmed_to, boot_seq)`, where `trimmed_to` is the
-    /// highest seq no longer retained, one below the oldest event any ring still holds (the current seq when
-    /// none is held). `None` in capture mode and when a transport cannot say.
+    /// highest seq no longer retained anywhere, one below the oldest event a ring or the durable log still
+    /// holds (the current seq when none is held). The log keeps events the rings evicted, and a later boot
+    /// refills the rings from it. `None` in capture mode and when a transport cannot say.
     pub fn retention(&self) -> Option<(String, u64, u64)> {
         if self.is_capturing() {
             return None;
@@ -763,9 +764,13 @@ impl EventBus {
         match self.transport.get() {
             Some(t) => Some((t.epoch()?, t.trimmed_to()?, u64::MAX)),
             None => {
-                // The seq first: an event published after it carries a larger one, so it cannot be mistaken for trimmed.
-                let current = self.seq.load(Ordering::SeqCst);
-                let oldest = self.topics.lock_safe().map.values().flat_map(|t| t.ring.iter().map(|e| e.seq)).min();
+                // Both under the rings' lock, where a seq is allocated: every seq up to `current` is in a ring.
+                let (current, ring_oldest) = {
+                    let rings = self.topics.lock_safe();
+                    (self.seq.load(Ordering::SeqCst), rings.map.values().flat_map(|t| t.ring.iter().map(|e| e.seq)).min())
+                };
+                let log_oldest = self.durable.as_ref().and_then(|d| d.recent.lock_safe().0.iter().map(|e| e.seq).min());
+                let oldest = [ring_oldest, log_oldest].into_iter().flatten().min();
                 Some((self.epoch.clone(), oldest.map_or(current, |o| o.saturating_sub(1)), self.boot_seq))
             }
         }
@@ -878,17 +883,15 @@ impl EventBus {
                 delete_pre_attrs,
             };
         }
-        // In-process: a local monotonic seq + immediate fan-out.
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let ev = Event {
-            seq,
+        // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
+        // so `retention` never sees one that is allocated but not yet in a ring.
+        self.fan_out_with(|| Event {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
             topic: topic.to_string(),
             name: name.to_string(),
             data: data.to_string(),
             delete_pre_attrs,
-        };
-        self.fan_out(ev.clone());
-        ev
+        })
     }
 
     /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
@@ -904,9 +907,18 @@ impl EventBus {
     /// (when durable) persist, and — ADR-0083 half 2 — walk `ev.topic`'s ancestors
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
+    #[cfg(any(test, feature = "postgres"))]
     fn fan_out(&self, ev: Event) {
+        self.fan_out_with(|| ev);
+    }
+
+    /// [`Self::fan_out`] for an event built inside the rings' lock (so a seq it allocates is in a ring before
+    /// any reader of the rings can see the counter move); returns the event.
+    fn fan_out_with(&self, make: impl FnOnce() -> Event) -> Event {
+        let ev;
         {
             let mut rings = self.topics.lock_safe();
+            ev = make();
             rings.push(&ev, self.limits());
             if let Some(tx) = rings.map.get(&ev.topic).and_then(|t| t.tx.as_ref()) {
                 let _ = tx.send(ev.clone());
@@ -946,6 +958,7 @@ impl EventBus {
                 }
             }
         }
+        ev
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -1139,6 +1152,12 @@ fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
     if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
         tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
     }
+}
+
+/// The epoch recorded beside the durable log, which a later durable boot resumes (ADR-0158 D2, D4). `None`
+/// when no log record exists. Read only: a boot that keeps no log never writes the record.
+pub(crate) fn logged_epoch(store: &dyn Store) -> std::io::Result<Option<String>> {
+    Ok(store.get_attrs(DURABLE_KEY)?.str_of("epoch").filter(|e| !e.is_empty()).map(str::to_string))
 }
 
 /// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
@@ -1907,5 +1926,48 @@ mod tests {
         let mut attrs = Attrs::new();
         crate::replay_floor::stamp(&mut attrs, &("elsewhere".to_string(), 3));
         assert_eq!(crate::replay_floor::mark_seq(&attrs, &epoch, boot), u64::MAX);
+    }
+
+    /// The oldest retained event counts wherever it is held. The durable log keeps events a ring evicted (a
+    /// smaller budget, a dropped topic), and the next boot refills the rings from it, so a sweep that read
+    /// only the rings would remove a tombstone that boot needs. Kills: `retention` reading the rings alone.
+    #[test]
+    fn retention_counts_the_durable_log_the_rings_evicted() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store);
+        for i in 0..3 {
+            bus.publish("ret/t", "n", &format!("{{\"i\":{i}}}"));
+        }
+        assert_eq!(bus.retention().map(|r| r.1), Some(0), "all three are held");
+        *bus.topics.lock_safe() = Rings::new();
+        let (epoch, trimmed_to, boot_seq) = bus.retention().expect("a readable bus");
+        assert_eq!(epoch, bus.floor_basis().expect("basis").0);
+        assert_eq!(trimmed_to, 0, "the log still holds seq 1, so nothing at or above it is trimmed");
+        assert_eq!(boot_seq, 0);
+    }
+
+    /// A bus with no log and nothing in its rings holds nothing: `trimmed_to` is the current seq, so a
+    /// tombstone of this epoch ages out (a host serving with events off publishes nothing).
+    #[test]
+    fn retention_of_an_empty_in_process_bus_is_its_current_seq() {
+        let bus = EventBus::new();
+        assert_eq!(bus.retention().map(|r| (r.1, r.2)), Some((0, 0)));
+        bus.publish("ret/t", "n", "{}");
+        assert_eq!(bus.retention().map(|r| r.1), Some(0), "one below the oldest ring entry");
+    }
+
+    /// A durable boot's pre-boot events keep `trimmed_to` below `boot_seq` until they are gone, which is
+    /// what holds a foreign tombstone. Kills: `trimmed_to` at or above `boot_seq` right after a resume.
+    #[test]
+    fn a_resumed_boot_retains_its_pre_boot_events() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let first = EventBus::with_store(store.clone());
+        for _ in 0..3 {
+            first.publish("ret/t", "n", "{}");
+        }
+        let second = EventBus::with_store(store);
+        let (_, trimmed_to, boot_seq) = second.retention().expect("readable");
+        assert_eq!(boot_seq, 3);
+        assert!(trimmed_to < boot_seq, "trimmed_to {trimmed_to} must stay below boot_seq {boot_seq}");
     }
 }

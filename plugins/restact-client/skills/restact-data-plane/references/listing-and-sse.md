@@ -41,7 +41,8 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
   (or `?after=<id>`) to replay what you missed (replay never includes events from before the object was last deleted); a `gap` event means you fell
   behind the replay window — its data is `{"$publisher":{"kind":"host"},"missed":<n>}`; reconcile with a full `GET`, then resume.
 - Replay also stops at an authorization change: events published before the latest edit of the object's
-  `$policy`, a reown of it, or either on an ancestor that governs it are never replayed, even if you can read the
+  `$policy`, a reown of it, either on an ancestor that governs it, or the deletion of such an ancestor are never
+  replayed, even if you can read the
   object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.

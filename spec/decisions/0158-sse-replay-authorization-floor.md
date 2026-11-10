@@ -170,15 +170,21 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   and before the store delete. This happens whatever `RESTACT_POLICY_INHERITANCE` says, so turning
   inheritance on later still finds the tombstone.
 - **Failure.** If the key cannot be written, the `DELETE` is refused `503` and nothing is deleted,
-  which is ADR-0143 D3's rule.
+  which is ADR-0143 D3's rule. The key is written right after the `onDelete` boundary and before the
+  cascade, a secrets purge or any other removal, so a later failure leaves a tombstone over a live anchor.
+  That only withholds more history, which is safe.
 - **Re-creating the path does not remove it.** A re-created object without a policy no longer governs
   anything, but the tombstone still records when its descendants changed hands.
-- **Sweep.** A tombstone is removed once it can no longer withhold anything: its epoch is not current,
-  or every event at or below its `seq` has left retention (on PostgreSQL the ledger's `trimmed_to` has
-  passed it; in process the bus's oldest retained `seq` is above it). The sweep runs at boot and
-  hourly. A tombstone of another epoch withholds up to the boot high-water (D2), so it goes only once every
-  event at or below that is gone: at once for a boot that resumed nothing, never while a retained event from
-  before the boot remains.
+- **Sweep.** A tombstone is removed only once it can no longer withhold anything. One of the current
+  epoch goes once every event at or below its `seq` has left retention everywhere it is held: the rings
+  and the durable log (on PostgreSQL the ledger's `trimmed_to` has passed it). One of another epoch
+  withholds up to the boot high-water (D2), so it goes only when both hold: its epoch is not the epoch
+  recorded in `@events/log`, which a later durable boot resumes even after a boot that kept no log, and
+  every event at or below the boot high-water is gone. The sweep only reads `@events/log`, and a read
+  fault keeps every tombstone. (maintainer review pending) The sweep runs at boot and hourly on every
+  serving parent, whether or not events are served; it reads the tombstones through a paginated prefix
+  query, never a listing of every object. With events off and no durable log nothing is retained, so a
+  tombstone of that boot is removed at the next sweep.
 - **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
   leaves nothing.
 

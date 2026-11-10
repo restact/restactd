@@ -1,6 +1,5 @@
-//! ADR-0158 (restactd#1278): event replay stops at an authorization change. Written first: every
-//! test that names a behaviour the host lacks fails on it for the reason stated on the test; the
-//! ones marked "guard" pin what must keep holding and pass before the change.
+//! ADR-0158 (restactd#1278): event replay stops at an authorization change, and a deleted marked
+//! anchor leaves a tombstone.
 //!
 //! The executor and `AppState` share one event bus, as `lib.rs` wires them, so a data-plane write
 //! publishes its lifecycle event on the bus the SSE route replays and the write's mark is read from
@@ -260,7 +259,7 @@ fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sentinel: &str
 
 /// Set, change, remove or create-with a `$policy` stamps `$replay-floor` = `<epoch>:<seq>`, `seq` the bus
 /// high-water at the write; an unchanged `$policy` and a member-only write leave it alone; an object with
-/// no policy has none. Fails today: no mark is stored.
+/// no policy has none.
 #[tokio::test]
 async fn a_policy_write_stamps_the_bus_high_water() {
     for b in backends() {
@@ -297,7 +296,7 @@ async fn a_policy_write_stamps_the_bus_high_water() {
     }
 }
 
-/// Two hosts' buses are two epochs: a mark names the sequence space it was taken in. Fails today.
+/// Two hosts' buses are two epochs: a mark names the sequence space it was taken in.
 #[tokio::test]
 async fn each_bus_mints_its_own_epoch() {
     let a = Fx::on(Arc::new(crate::store::MemStore::new()), false);
@@ -312,7 +311,7 @@ async fn each_bus_mints_its_own_epoch() {
 
 /// The mark never shows: not in a GET body, a listing row, `?meta=policy` or `?meta=provenance`; a client
 /// write naming it is `400`; the ETag ignores it. The first assertion proves the mark exists, so the
-/// invisibility checks cannot pass vacuously. Fails today on that precondition.
+/// invisibility checks cannot pass vacuously.
 #[tokio::test]
 async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
     for b in backends() {
@@ -352,13 +351,13 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
 // ---- SSE replay -------------------------------------------------------------------------------
 
 /// The #78 scenario. alice narrows the read list to owner-only and restores it; bob resumes with a cursor
-/// from before. Fails today: the narrowed window's events are replayed and no gap is sent.
+/// from before; the narrowed window's events are withheld and a gap is sent.
 #[tokio::test]
 async fn a_resume_never_replays_what_was_published_while_the_reader_was_out_header() {
     narrow_and_restore(Cur::Header(0)).await;
 }
 
-/// Same through `?after=`. Fails today.
+/// Same through `?after=`.
 #[tokio::test]
 async fn a_resume_never_replays_what_was_published_while_the_reader_was_out_after() {
     narrow_and_restore(Cur::After(0)).await;
@@ -387,7 +386,7 @@ async fn narrow_and_restore(kind: Cur) {
 }
 
 /// A subscribe with no cursor starts after the floor and sends no gap (ADR-0096: nothing to repair).
-/// Fails today: it replays the whole retained history, the secret window included.
+/// The whole retained history, the secret window included, is not replayed.
 #[tokio::test]
 async fn a_fresh_subscribe_starts_after_the_floor_without_a_gap() {
     for b in backends() {
@@ -410,7 +409,6 @@ async fn a_fresh_subscribe_starts_after_the_floor_without_a_gap() {
 }
 
 /// A floor at or below the cursor changes nothing: events the ring evicted still give a `gap` with `missed`.
-/// Guard (passes today).
 #[tokio::test]
 async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
     for b in backends() {
@@ -433,7 +431,7 @@ async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
 }
 
 /// A replay that holds an `onCreate` boundary above the floor sends no gap whatever the ring evicted
-/// (ADR-0143 D1). Guard (passes today).
+/// (ADR-0143 D1).
 #[tokio::test]
 async fn a_held_boundary_above_the_floor_sends_no_gap() {
     for b in backends() {
@@ -460,7 +458,7 @@ async fn a_held_boundary_above_the_floor_sends_no_gap() {
 
 // ---- the walk: inherited policy ---------------------------------------------------------------
 
-/// The governing anchor's policy change withholds its descendant's earlier events. Fails today.
+/// The governing anchor's policy change withholds its descendant's earlier events.
 #[tokio::test]
 async fn an_anchor_policy_change_withholds_a_descendants_earlier_events() {
     for b in backends() {
@@ -478,7 +476,7 @@ async fn an_anchor_policy_change_withholds_a_descendants_earlier_events() {
     }
 }
 
-/// Creating a `$policy` on an intermediate ancestor withholds the descendant's earlier events. Fails today.
+/// Creating a `$policy` on an intermediate ancestor withholds the descendant's earlier events.
 #[tokio::test]
 async fn creating_an_intermediate_policy_withholds_a_descendants_earlier_events() {
     for b in backends() {
@@ -497,7 +495,7 @@ async fn creating_an_intermediate_policy_withholds_a_descendants_earlier_events(
 }
 
 /// Removing an intermediate `$policy` (it unmarks the ancestor, so the governing anchor changes) withholds
-/// the descendant's earlier events. Fails today.
+/// the descendant's earlier events.
 #[tokio::test]
 async fn removing_an_intermediate_policy_withholds_a_descendants_earlier_events() {
     for b in backends() {
@@ -517,7 +515,7 @@ async fn removing_an_intermediate_policy_withholds_a_descendants_earlier_events(
 }
 
 /// Reowning the governing anchor (the operator's online door) withholds the descendant's earlier events and
-/// stamps the anchor. Fails today.
+/// stamps the anchor.
 #[tokio::test]
 async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() {
     for b in backends() {
@@ -538,7 +536,7 @@ async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() 
 }
 
 /// Reowning an object stamps it and withholds its earlier events, for a cursor resume (gap) and a fresh
-/// subscribe (none). Fails today.
+/// subscribe (none).
 #[tokio::test]
 async fn reowning_an_object_withholds_its_earlier_events() {
     for b in backends() {
@@ -565,7 +563,7 @@ async fn reowning_an_object_withholds_its_earlier_events() {
 
 /// A policy change on an unrelated anchor, an ancestor of an object with its own policy, and (inheritance
 /// off) the ancestor of a policy-less object are not authorization changes for the object: its earlier
-/// events are replayed and no gap is sent. Guard (passes today; breaks if the floor reads too much).
+/// events are replayed and no gap is sent. It breaks if the floor reads too much.
 #[tokio::test]
 async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
     for b in backends() {
@@ -608,7 +606,7 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
 }
 
 /// A mark counts only in the epoch that took it. A planted mark of another epoch is ignored; the same
-/// object's real epoch, with a seq above the earlier events, withholds them. Fails today on the second half.
+/// object's real epoch, with a seq above the earlier events, withholds them.
 #[tokio::test]
 async fn a_mark_counts_only_in_its_own_epoch() {
     for b in backends() {
@@ -643,7 +641,7 @@ async fn a_mark_counts_only_in_its_own_epoch() {
 /// the floor: a permanent fault on the anchor is `503` (restact#205: fail closed), and a one-shot fault on
 /// the `n`th read, for each `n`, is a refusal (`503`, or the gate's `404` when only the gate's read failed)
 /// and never `200`. The sweep covers a floor read the walk adds whatever the read order. Asserts the fault
-/// fired. Guard (passes today: only the gate reads); it breaks if the floor swallows a fault and replays.
+/// fired. It breaks if the floor swallows a fault and replays.
 #[tokio::test]
 async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
     for b in backends() {
@@ -739,7 +737,7 @@ async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write
 /// Deleting a marked anchor hands its descendants to the default `read=[public]`, so anyone could replay
 /// their history. The anchor leaves a tombstone, and the descendant's replay stops at it: a cursorless
 /// subscriber (carol, who could not read before) gets none of the earlier events and no gap, a cursor
-/// resume (bob) gets one gap without `missed`. Fails today: no tombstone, the earlier events replay.
+/// resume (bob) gets one gap without `missed`.
 #[tokio::test]
 async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
     for b in backends() {
@@ -770,8 +768,8 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
 /// Re-creating the anchor's path does not lift the tombstone, whatever the new object carries: no policy
 /// (a re-created object without one governs nothing, so only the tombstone remembers), a different marked
 /// policy and an unmarked one. Events published between the deletion and the re-creation are above the
-/// tombstone and replay. The no-policy variant fails today (no tombstone); the other two pass today
-/// because the re-created policy stamps its own mark, so they pin that a tombstone never replaces it.
+/// tombstone and replay. The re-created policy stamps its own mark, so the two policy variants pin that a
+/// tombstone never replaces it.
 #[tokio::test]
 async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
     let variants: [(&str, Option<String>); 3] = [
@@ -806,8 +804,7 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
 
 /// Deleting an object whose `$policy` is NOT marked inherits to no one, so it leaves no tombstone and cuts
 /// nothing; neither does deleting a plain object. A descendant's history replays whole with no gap.
-/// Guard on the replay; the key assertion is a guard too (nothing writes it today) and breaks if a
-/// tombstone is written for an unmarked policy.
+/// The key assertion breaks if a tombstone is written for an unmarked policy.
 #[tokio::test]
 async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
     for b in backends() {
@@ -830,8 +827,7 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
 }
 
 /// The tombstone is written whatever `RESTACT_POLICY_INHERITANCE` says, so turning inheritance on later
-/// finds it (D4); while it is off the walk is not consulted, so the tombstone cuts nothing. Fails today on
-/// the first assertion (no tombstone); the replay half is a guard.
+/// finds it (D4); while it is off the walk is not consulted, so the tombstone cuts nothing.
 #[tokio::test]
 async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off() {
     for b in backends() {
@@ -853,7 +849,7 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
 /// The tombstone reaches the descendant through every walked ancestor path: a deep descendant under an
 /// unmarked-or-absent middle is cut by the deleted anchor, and a deleted marked INTERMEDIATE anchor cuts
 /// what it governed. An unrelated anchor's deletion, and a deletion above a nearer surviving anchor, cut
-/// nothing. Fails today on the two cuts; the two controls are guards.
+/// nothing.
 #[tokio::test]
 async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
     for b in backends() {
@@ -894,7 +890,7 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
 }
 
 /// A descendant with its own `$policy` governs itself, so a deleted ancestor anchor leaves its history alone.
-/// Guard (passes today; breaks if the floor reads tombstones for an object with its own policy).
+/// It breaks if the floor reads tombstones for an object with its own policy.
 #[tokio::test]
 async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
     for b in backends() {
@@ -914,7 +910,7 @@ async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
 
 /// A tombstone write that fails refuses the DELETE `503`, deletes nothing and leaves no tombstone; once the
 /// store heals the same DELETE succeeds and records one (ADR-0143 D3's rule). Asserts the fault fired.
-/// Fails today: the delete does not write one, so it succeeds. The `onDelete` boundary is not asserted:
+/// The `onDelete` boundary is not asserted:
 /// ADR-0143 D2 lets a refusal after it leave the event behind.
 #[tokio::test]
 async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
@@ -943,7 +939,7 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
 }
 
 /// An event sequence that cannot be read refuses the delete of a marked anchor `503` and deletes nothing:
-/// the host never removes an anchor it cannot mark. Fails today (the delete does not read a mark).
+/// the host never removes an anchor it cannot mark.
 #[tokio::test]
 async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
     struct Broken;
@@ -975,7 +971,7 @@ async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
 /// replays without it. It is read at every walked ancestor path, present or not: the anchor's (stored
 /// here) and an intermediate path with nothing stored. A path ABOVE the anchor is not on the walk and is
 /// not read (the fault must not fire, and the stream opens). Asserts each fault fired or, for the control,
-/// did not. The two refusals fail today: no tombstone is read.
+/// did not.
 #[tokio::test]
 async fn an_unreadable_tombstone_on_the_walk_answers_503() {
     for b in backends() {
@@ -1008,7 +1004,7 @@ async fn an_unreadable_tombstone_on_the_walk_answers_503() {
 /// A tombstone is invisible and unwritable: `GET`, `PUT`, `PATCH`, `DELETE` and an event subscription on
 /// `@replay-floor/<path>` are refused (the reserved `@` namespace) and the body never shows the mark; the
 /// listing and a prefix query never name it; it does not count toward the owner's objects; a checkpoint
-/// carries it. Each assertion needs a stored tombstone first, so the test fails today on that.
+/// carries it. Each assertion needs a stored tombstone first.
 #[tokio::test]
 async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
     for b in backends() {
@@ -1055,39 +1051,164 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
     }
 }
 
-/// The sweep removes a tombstone that can no longer withhold anything (ADR-0158 D4): one of another epoch,
-/// and one whose seq is at or below the highest seq no longer retained (`trimmed_to`). It keeps a live
-/// one and touches no object or other `@` key, and a second run removes nothing. Exclusive on PostgreSQL:
-/// the sweep takes every tombstone in the store, other tests' included.
-/// Fails today: the stub removes nothing.
+/// Seed a tombstone-shaped record: `mark` is the `$replay-floor` it holds (none: an object's key shape).
+fn seed(s: &dyn Store, key: &str, mark: Option<&str>) {
+    let mut a = Attrs::new();
+    a.insert("k".to_string(), json!("v"));
+    if let Some(m) = mark {
+        a.insert(FLOOR.to_string(), json!(m));
+    }
+    s.put_attrs(key, &a).expect("seed");
+}
+
+fn kept(s: &dyn Store, key: &str) -> bool {
+    s.get_attrs(key).expect("read").contains_key("k")
+}
+
+fn no_lock(_: &str, body: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    body()
+}
+
+/// The sweep removes a tombstone that can no longer withhold anything (ADR-0158 D4): one of another epoch
+/// once nothing from before the boot is retained, and one whose seq is at or below the highest seq no longer
+/// retained (`trimmed_to`). It keeps a live one and touches no object or other `@` key, and a second run
+/// removes nothing. Exclusive on PostgreSQL: the sweep takes every tombstone in the store, other tests'
+/// included.
 #[tokio::test]
 async fn the_sweep_removes_only_tombstones_that_can_no_longer_withhold() {
+    use crate::replay_floor::{sweep_tombstones_locked, Retention};
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
-        let put = |key: &str, mark: Option<&str>| {
-            let mut a = Attrs::new();
-            a.insert("k".to_string(), json!("v"));
-            if let Some(m) = mark {
-                a.insert(FLOOR.to_string(), json!(m));
-            }
-            s.put_attrs(key, &a).expect("seed");
-        };
-        put("@replay-floor/sw/foreign", Some("some-other-epoch:500"));
-        put("@replay-floor/sw/trimmed", Some("cur:10"));
-        put("@replay-floor/sw/below", Some("cur:3"));
-        put("@replay-floor/sw/live", Some("cur:11"));
-        put("@replay-floor/sw/live/deep", Some("cur:900"));
-        put("@shared/sw-def", None);
-        put("sw/object", Some("cur:1"));
-        let removed = crate::replay_floor::sweep_tombstones(&**s, "cur", 10).expect("sweep");
-        let has = |k: &str| s.get_attrs(k).expect("read").contains_key("k");
-        assert!(!has("@replay-floor/sw/foreign"), "[{n}] a tombstone of another epoch is removed");
-        assert!(!has("@replay-floor/sw/trimmed"), "[{n}] one at the retention floor is removed (every event at or below it is gone)");
-        assert!(!has("@replay-floor/sw/below"), "[{n}] one below it is removed");
-        assert!(has("@replay-floor/sw/live") && has("@replay-floor/sw/live/deep"), "[{n}] a live tombstone is kept");
-        assert!(has("@shared/sw-def") && has("sw/object"), "[{n}] nothing but tombstones is touched (an object's own mark included)");
+        seed(&**s, "@replay-floor/sw/foreign", Some("some-other-epoch:500"));
+        seed(&**s, "@replay-floor/sw/trimmed", Some("cur:10"));
+        seed(&**s, "@replay-floor/sw/below", Some("cur:3"));
+        seed(&**s, "@replay-floor/sw/live", Some("cur:11"));
+        seed(&**s, "@replay-floor/sw/live/deep", Some("cur:900"));
+        seed(&**s, "@shared/sw-def", None);
+        seed(&**s, "sw/object", Some("cur:1"));
+        let r = Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None };
+        let removed = sweep_tombstones_locked(&**s, &r, &no_lock).expect("sweep");
+        assert!(!kept(&**s, "@replay-floor/sw/foreign"), "[{n}] a tombstone of another epoch is removed");
+        assert!(!kept(&**s, "@replay-floor/sw/trimmed"), "[{n}] one at the retention floor is removed (every event at or below it is gone)");
+        assert!(!kept(&**s, "@replay-floor/sw/below"), "[{n}] one below it is removed");
+        assert!(kept(&**s, "@replay-floor/sw/live") && kept(&**s, "@replay-floor/sw/live/deep"), "[{n}] a live tombstone is kept");
+        assert!(kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"), "[{n}] nothing but tombstones is touched (an object's own mark included)");
         assert!(removed >= 3, "[{n}] the sweep reports what it removed ({removed})");
-        assert_eq!(crate::replay_floor::sweep_tombstones(&**s, "cur", 10).expect("second sweep"), 0, "[{n}] idempotent");
+        assert_eq!(sweep_tombstones_locked(&**s, &r, &no_lock).expect("second sweep"), 0, "[{n}] idempotent");
+        for k in ["@replay-floor/sw/live", "@replay-floor/sw/live/deep", "@shared/sw-def", "sw/object"] {
+            s.delete_attrs(k).expect("cleanup");
+        }
+    }
+}
+
+/// A tombstone of another epoch is removed only when that epoch can never come back. It withholds up to the
+/// boot high-water, so it stays while an event from before the boot is retained; and an epoch recorded in the
+/// durable log is resumed by a later durable boot even after a boot that kept no log, so it stays whatever
+/// this boot retains. The foreign-epoch cases would be removed by a rule of "the epoch is not current" alone.
+#[tokio::test]
+async fn a_foreign_tombstone_goes_only_when_its_epoch_cannot_return() {
+    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let s = &b.store;
+        let cells: [(&str, Retention<'_>, bool); 5] = [
+            ("durable epoch, nothing pre-boot retained", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: Some("durable") }, true),
+            ("another epoch, nothing pre-boot retained", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: Some("elsewhere") }, false),
+            ("another epoch, no log recorded", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None }, false),
+            ("another epoch, a pre-boot event retained", Retention { epoch: "cur", trimmed_to: 4, boot_seq: 20, resumable: None }, true),
+            ("this epoch's seq above trimmed_to", Retention { epoch: "durable", trimmed_to: 4, boot_seq: 0, resumable: Some("durable") }, true),
+        ];
+        for (what, r, keeps) in cells {
+            seed(&**s, "@replay-floor/fe/t", Some("durable:7"));
+            sweep_tombstones_locked(&**s, &r, &no_lock).expect("sweep");
+            assert_eq!(kept(&**s, "@replay-floor/fe/t"), keeps, "[{n}] {what}");
+            s.delete_attrs("@replay-floor/fe/t").expect("cleanup");
+        }
+    }
+}
+
+/// A delete of the path between the scan and the removal rewrites the tombstone with a fresher mark; the
+/// sweep re-reads under the path's lock and keeps it. Already held by the first implementation; pins the
+/// re-read.
+#[tokio::test]
+async fn the_sweep_rereads_a_tombstone_under_the_lock() {
+    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let s = b.store.clone();
+        seed(&*s, "@replay-floor/rr/a", Some("cur:3"));
+        let r = Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None };
+        let s2 = s.clone();
+        let rewrite = move |_: &str, body: &mut dyn FnMut() -> std::io::Result<()>| {
+            seed(&*s2, "@replay-floor/rr/a", Some("cur:50"));
+            body()
+        };
+        let removed = sweep_tombstones_locked(&*s, &r, &rewrite).expect("sweep");
+        assert_eq!(removed, 0, "[{n}] a tombstone rewritten under the lock is kept");
+        assert!(kept(&*s, "@replay-floor/rr/a"), "[{n}]");
+        s.delete_attrs("@replay-floor/rr/a").expect("cleanup");
+    }
+}
+
+/// The sweep reads tombstones through a paginated prefix query, never a listing of every object, and pages
+/// past one page of them. Kills: `list_objects` (the fault would fail it) and a sweep that stops at page one.
+#[tokio::test]
+async fn the_sweep_pages_through_a_prefix_query() {
+    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let faulty = FaultStore::new(b.store.clone());
+        for i in 0..450 {
+            seed(&*faulty, &format!("@replay-floor/pg/{i:04}"), Some("gone:1"));
+        }
+        seed(&*faulty, "pg-object", Some("gone:1"));
+        faulty.fail_list_objects();
+        let r = Retention { epoch: "cur", trimmed_to: 0, boot_seq: 0, resumable: None };
+        let removed = sweep_tombstones_locked(&*faulty, &r, &no_lock).expect("the sweep does not list every object");
+        assert!(removed >= 450, "[{n}] removed {removed}");
+        faulty.heal();
+        assert!((0..450).all(|i| !kept(&*faulty, &format!("@replay-floor/pg/{i:04}"))), "[{n}] every tombstone, past the first page, is gone");
+        assert!(kept(&*faulty, "pg-object"), "[{n}] an object outside the prefix is untouched");
+        faulty.delete_attrs("pg-object").expect("cleanup");
+    }
+}
+
+/// `sweep_once` end to end on a bus that keeps no log, the state of a boot with `RESTACT_DURABLE_EVENTS` off
+/// and of a host serving with events off (nothing is published, so nothing is retained): a tombstone of this
+/// epoch and one of an epoch no log names go; one whose epoch the durable log records stays, because the
+/// next durable boot resumes it. An unreadable log keeps every foreign tombstone.
+#[tokio::test]
+async fn a_boot_without_a_log_keeps_the_tombstone_of_the_logged_epoch() {
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let faulty = FaultStore::new(b.store.clone());
+        let store: Arc<dyn Store> = faulty.clone();
+        let bus = crate::events::EventBus::new();
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+        let epoch = bus.floor_basis().expect("basis").0;
+        let mut log = Attrs::new();
+        log.insert("log".to_string(), json!("[]"));
+        log.insert("epoch".to_string(), json!("logged-epoch"));
+        store.put_attrs("@events/log", &log).expect("log record");
+        let seed_all = || {
+            seed(&*store, "@replay-floor/so/own", Some(&format!("{epoch}:0")));
+            seed(&*store, "@replay-floor/so/logged", Some("logged-epoch:9"));
+            seed(&*store, "@replay-floor/so/other", Some("other-epoch:9"));
+        };
+        seed_all();
+        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+        assert!(!kept(&*store, "@replay-floor/so/own"), "[{n}] this boot's own tombstone has nothing to withhold");
+        assert!(kept(&*store, "@replay-floor/so/logged"), "[{n}] the logged epoch can return, so its tombstone stays");
+        assert!(!kept(&*store, "@replay-floor/so/other"), "[{n}] an epoch nothing can resume goes");
+        assert_eq!(store.get_attrs("@events/log").expect("read").get("epoch"), Some(&json!("logged-epoch")), "[{n}] the sweep never writes the log");
+        seed_all();
+        faulty.fail_get_attrs("@events/log");
+        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+        faulty.heal();
+        assert!(kept(&*store, "@replay-floor/so/other"), "[{n}] a log that cannot be read keeps every tombstone");
+        for k in ["@replay-floor/so/own", "@replay-floor/so/logged", "@replay-floor/so/other", "@events/log"] {
+            store.delete_attrs(k).expect("cleanup");
+        }
     }
 }

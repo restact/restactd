@@ -483,7 +483,7 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 	./scripts/self-path-test.sh
 
 .PHONY: replay-floor-test
-replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
+replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy (changed or deleted) and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
 	./scripts/replay-floor-test.sh
 
 .PHONY: remove-test

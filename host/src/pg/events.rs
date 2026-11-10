@@ -357,16 +357,10 @@ impl EventTransport for PgEventTransport {
 
     fn trimmed_to(&self) -> Option<u64> {
         let pool = self.backend.pool();
-        // One below the oldest retained row; with none retained, the sequence's high-water (the same
-        // expression as `sequence_mark`).
+        // The ledger's committed value, moved under its lock with every trim. The sequence's last value is not
+        // used: it counts a seq an in-flight append has allocated and not yet committed.
         let r: io::Result<i64> = self.backend.block(async move {
-            sqlx::query_scalar(
-                "SELECT COALESCE((SELECT min(seq) - 1 FROM event_log), \
-                        (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq))",
-            )
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)
+            sqlx::query_scalar("SELECT trimmed_to FROM event_log_ledger WHERE id = 1").fetch_one(&pool).await.map_err(to_io)
         });
         r.ok().map(|n| n.max(0) as u64)
     }
@@ -1095,6 +1089,37 @@ mod tests {
             tx.commit().await.expect("release");
             let second = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(second > first);
+        })
+        .await;
+    }
+
+    /// The sweep's `trimmed_to` is the ledger's committed value: one below the oldest retained row while rows are
+    /// held, and, with the log emptied, not the sequence's last value, which counts a seq an in-flight append
+    /// has allocated and not committed.
+    /// Kills: a `trimmed_to` read from the sequence's last value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_trimmed_to_reads_the_ledger() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 2));
+            let mut c = conn(&url).await;
+            for i in 0..4 {
+                pg.event_transport.publish("pgev/trim", "n", &format!("{{\"i\":{i}}}"));
+            }
+            async fn ledger(c: &mut sqlx::PgConnection) -> i64 {
+                sqlx::query_scalar("SELECT trimmed_to FROM event_log_ledger WHERE id = 1").fetch_one(c).await.expect("ledger")
+            }
+            let oldest: i64 = sqlx::query_scalar("SELECT min(seq) FROM event_log").fetch_one(&mut c).await.expect("oldest");
+            let t = pg.event_transport.clone();
+            let got = tokio::task::spawn_blocking(move || t.trimmed_to()).await.expect("join");
+            assert_eq!(got, Some((oldest - 1) as u64), "rows held: one below the oldest retained row");
+            assert_eq!(got, Some(ledger(&mut c).await as u64), "and the ledger's column");
+            // Emptied log, and a seq allocated by an append that has not committed.
+            sqlx::query("DELETE FROM event_log").execute(&mut c).await.expect("empty the log");
+            let in_flight: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("allocate");
+            let t = pg.event_transport.clone();
+            let got = tokio::task::spawn_blocking(move || t.trimmed_to()).await.expect("join");
+            assert_eq!(got, Some(ledger(&mut c).await as u64), "an emptied log answers the ledger's value");
+            assert!(got.is_some_and(|g| (g as i64) < in_flight), "never the uncommitted seq {in_flight}: {got:?}");
         })
         .await;
     }
