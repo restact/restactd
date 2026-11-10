@@ -5,7 +5,7 @@ summary: >-
   Every restact_code the host sends is a registered code or a documented host-only one. Store faults
   and capacity refusals answer 503 unavailable, other host faults 500 internal, a missing setting 501
   unsupported-feature, request content over a cap 413 payload-too-large. host-error, store-error,
-  egress-busy and the other names in D1 are retired; route-error stays host-only; quota-exceeded maps to quota.
+  egress-busy and the other D1 names are retired; route-error stays host-only; quota-exceeded is quota.
 ---
 # ADR-0150 — The host's error codes are registered or mapped (restactd#1088)
 
