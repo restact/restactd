@@ -14930,6 +14930,7 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         created_at_unix: 0,
         last_fired_unix: 0,
         grant: None,
+        outcome: Default::default(),
     };
     st.regs.store.put_registration(&rec).unwrap();
     st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -15582,6 +15583,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         };
         st.regs.store.put_registration(&rec).unwrap();
         st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -19119,6 +19121,7 @@ fn rg_insert_pre_gate(
         created_at_unix: crate::store::now_unix(),
         last_fired_unix: crate::store::now_unix(),
         grant: None,
+        outcome: Default::default(),
     };
     st.regs.live.write().unwrap().insert(id.into(), rec);
 }
