@@ -817,30 +817,33 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
     }
 }
 
-/// React to a successful write to `object_path` (ADR-0035/0039), from EITHER write
-/// path — the data plane (`object_put`) or the `object` capability
-/// (`persist_object_data`). Two effects: (1) the host AUTO-PUBLISHES the event to
-/// the bus (when events are enabled) so SSE subscribers see object mutations even
-/// when no guest hook exists, and (2) it fires the object's guest `on<Event>` verb
-/// if one is deployed (registrant authority, via `fire_hook`).
-///
-/// `created` selects `onCreate` vs `onChange`. `subject` is the triggering caller,
-/// carried in the payload for information only. These three are the GENERAL,
-/// domain-agnostic data-plane lifecycle events; any domain-specific semantics (a
-/// MOO's room enter/leave, a "look" reaction, etc.) is built ON TOP at the verb
-/// layer with ordinary verbs + the gated `event.publish` capability, not baked
-/// into the host.
-fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
+/// The payload a write's lifecycle event and hook share (ADR-0035/0039); `created` selects `onCreate` vs `onChange`.
+fn write_event_payload(object_path: &str, created: bool, subject: Option<&str>) -> (&'static str, serde_json::Value) {
     let kind = if created { "onCreate" } else { "onChange" };
     let payload = with_actor(
         serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
     );
-    if ctx.events_enabled {
-        // The hook below gets the payload without the stamp.
-        let stamped = crate::events::with_host_publisher(payload.clone());
-        ctx.event_bus
-            .publish(object_path, kind, &stamped.to_string());
+    (kind, payload)
+}
+
+/// Auto-publish a successful write's `onCreate`/`onChange` to the bus (ADR-0035/0039) so SSE subscribers
+/// see it even with no guest hook. Called INSIDE the write's critical section, after the store write
+/// succeeded: a racing delete's `onDelete` boundary then cannot be recorded ahead of it (ADR-0156, the
+/// write-side twin of ADR-0143's delete boundary). Best-effort, and a no-op when events are disabled.
+fn publish_write_event(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
+    if !ctx.events_enabled {
+        return;
     }
+    let (kind, payload) = write_event_payload(object_path, created, subject);
+    let stamped = crate::events::with_host_publisher(payload);
+    ctx.event_bus
+        .publish(object_path, kind, &stamped.to_string());
+}
+
+/// Fire the object's guest `on<Event>` hook for a successful write, after the object lock is released
+/// (a hook may write the same object). The bus event was already recorded by [`publish_write_event`].
+fn fire_write_hook(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
+    let (kind, payload) = write_event_payload(object_path, created, subject);
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
     // back from the thread by the hook's own writes.
@@ -1501,6 +1504,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     );
                     claim = Some(commit_fault("write", &e));
                 } else if !blob_only {
+                    publish_write_event(ctx, &d.object_path, created, principal.subject.as_deref());
                     instance_change = Some(created);
                 }
             }
@@ -1526,10 +1530,10 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         let key = format!("@shared/{}", d.def_path);
         claim = merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
-    // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
-    // publish + fire guest hooks. Done after the lock is released (see above).
+    // Lifecycle hook (ADR-0035/0039) for the `object.set` write path, fired after the lock is
+    // released; its bus event was already recorded under the lock (ADR-0156).
     if let Some(created) = instance_change {
-        on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
+        fire_write_hook(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
 }
@@ -1615,6 +1619,12 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
         key_esc
     );
     InvokeError::Trap("atomic-invocation over size caps".into())
+}
+
+/// Whether an atomic commit's change to one object fires a lifecycle event: a commit that changed only
+/// the binary reference fires none, as a binary PUT fires none (#227; whether it should is #1099).
+fn write_fires_event(written: &HashSet<String>, effective: bool) -> bool {
+    effective && !written.iter().all(|n| data::is_blob_ref_key(n))
 }
 
 fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
@@ -1887,23 +1897,20 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             );
             return Err(commit_fault("write", &e));
         }
+        // The events are recorded under the sorted locks, with the set (ADR-0156).
+        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
+            if let (Some(op), true) = (p.object_path, write_fires_event(p.written, *effective)) {
+                publish_write_event(ctx, op, *created, principal.subject.as_deref());
+            }
+        }
         Ok(())
     });
-    // Phase C — lifecycle reactions per changed object, locks released (a hook may
-    // write via `object.set`/`set-at` and re-enter the lock). Only when the whole set
-    // actually persisted (Phase A validation passed AND Phase B committed).
+    // Phase C — the hooks per changed object, locks released (a hook may write via
+    // `object.set`/`set-at` and re-enter the lock). Only when the whole set persisted.
     if committed.is_ok() {
         for (p, (_, created, effective)) in pending.iter().zip(&staged) {
-            if !*effective {
-                continue;
-            }
-            // A commit that changed only the binary reference fires no event, as a binary PUT
-            // fires none (#227; whether it should is #1099).
-            if p.written.iter().all(|n| data::is_blob_ref_key(n)) {
-                continue;
-            }
-            if let Some(op) = p.object_path {
-                on_object_write(ctx, op, *created, principal.subject.as_deref());
+            if let (Some(op), true) = (p.object_path, write_fires_event(p.written, *effective)) {
+                fire_write_hook(ctx, op, *created, principal.subject.as_deref());
             }
         }
     }

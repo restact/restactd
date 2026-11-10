@@ -19,7 +19,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade (`Store::deployments_anchored_under`, built on `Store::deployments_where`, refined by `registry::anchored_at`: every definition anchored at the object, read from the store, so one another node deployed counts before this node has loaded it) are ADR-0030/0118; after a successful mutation the
-  engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
+  engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features

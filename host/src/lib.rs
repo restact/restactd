@@ -4902,7 +4902,7 @@ async fn handle_v1_inner(
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
-                        // `on_object_write`/`on_object_delete`) is bypassed, so the HTTP
+                        // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
                         // request itself fires no lifecycle hook (ADR-0039). Hooks DO
                         // fire on an accessor's own `object.set`/`set-at` writes; the
                         // hook→write→hook recursion is bounded by `MAX_HOOK_DEPTH`.

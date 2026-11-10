@@ -153,6 +153,8 @@ pub(crate) trait Executor: Send + Sync {
     /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
     /// the object's lock is released.
     fn object_fire_created(&self, object_path: &str, principal: &Principal);
+    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
+    fn object_publish_created(&self, object_path: &str, principal: &Principal);
 
     /// Remove an object [`Self::object_create_held`] just created, because the work it
     /// was created for failed. The caller still holds the object's lock.

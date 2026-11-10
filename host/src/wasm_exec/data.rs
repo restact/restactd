@@ -286,7 +286,14 @@ impl WasmtimeExecutor {
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
     /// once the object's lock is released.
     pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        on_object_write(&self.ctx, object_path, true, principal.subject.as_deref());
+        fire_write_hook(&self.ctx, object_path, true, principal.subject.as_deref());
+    }
+
+    /// The bus event of a creation made by [`Self::object_create_held`], recorded by the caller inside its
+    /// critical section once the work the object was created for committed (ADR-0156): a failed deploy
+    /// discards the object without an `onDelete`, so a publish at creation would leave a phantom `onCreate`.
+    pub fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        publish_write_event(&self.ctx, object_path, true, principal.subject.as_deref());
     }
 
     /// Remove an object that [`Self::object_create_held`] just created, when the work
@@ -970,6 +977,7 @@ filled: delete and recreate the slot as the anchor owner"
                 return Err(store_fault(object_path, "write", &e));
             }
             restamp_done = restamp;
+            publish_write_event(&self.ctx, object_path, was_created, principal.subject.as_deref());
             Ok(())
         });
         // D8: every mediated operation — including denials — gets a
@@ -989,7 +997,7 @@ filled: delete and recreate the slot as the anchor owner"
         result?;
         // The lock is released BEFORE firing hooks — the same ordering
         // `write_object_props_pre` uses, for the same reentrancy reason.
-        on_object_write(&self.ctx, object_path, was_created, principal.subject.as_deref());
+        fire_write_hook(&self.ctx, object_path, was_created, principal.subject.as_deref());
         Ok(was_created)
     }
 
@@ -1943,20 +1951,23 @@ impl ExecCtx {
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
             (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending)?;
+            if wrote {
+                publish_write_event(self, object_path, was_created, principal.subject.as_deref());
+            }
             Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
         // write this same object via `object.set`/`set-at`, which re-acquires the
         // lock (a non-reentrant std mutex) — holding it across the synchronous hook
         // would self-deadlock.
-        // Lifecycle reaction (ADR-0035/0039), after the write persisted: auto-publish
-        // to the bus (so SSE subscribers see the mutation) and fire any guest
+        // Lifecycle hook (ADR-0035/0039), after the write persisted (the bus event is
+        // already recorded under the lock, ADR-0156): fire any guest
         // `on<Event>` hook under registrant authority. Synchronous, fire-and-observe —
         // a hook failure is logged, never failing this write; a no-op when no hook is
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
         if wrote {
-            on_object_write(self, object_path, was_created, principal.subject.as_deref());
+            fire_write_hook(self, object_path, was_created, principal.subject.as_deref());
         }
         Ok(was_created)
     }

@@ -4900,7 +4900,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// real data-plane write's auto-publish: this in-process harness's `AppState`
 /// deliberately builds its OWN `event_bus` (`mk_state_bound` above, "this
 /// in-process helper just needs a bus to satisfy the struct"), separate from the
-/// `WasmtimeExecutor`'s internal bus that a real write's `on_object_write`/
+/// `WasmtimeExecutor`'s internal bus that a real write's `publish_write_event`/
 /// `on_object_delete` publish to. In PRODUCTION (`lib.rs`'s `run()`) they are the
 /// SAME `Arc` (`let event_bus = wexec.event_bus(); … event_bus,` on `AppState`) —
 /// every pre-existing SSE test in this file (`sse_delivers_replay_and_honors_

@@ -1400,7 +1400,13 @@ async fn upload_module_inner(
             }
         }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => Ok((info, created, req_actor)),
+            Ok(info) => {
+                // Recorded inside the section, once the deploy committed (ADR-0156).
+                if let Some(obj) = &created {
+                    crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
+                }
+                Ok((info, created, req_actor))
+            }
             Err(e) => {
                 if let Some(obj) = &created {
                     exec.object_discard_created(obj);
