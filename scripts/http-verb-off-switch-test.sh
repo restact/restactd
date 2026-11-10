@@ -85,7 +85,7 @@ matrix() {
   case "$r" in *'"restact_code":"unsupported-feature"'*) ok "[$p] 501 is unsupported-feature";; *) bad "[$p] 501 lacks unsupported-feature: $r";; esac
   case "$r" in *verb-http-handler*) ok "[$p] 501 names verb-http-handler";; *) bad "[$p] 501 does not name the token: $r";; esac
   marker_seen MARK-off && bad "[$p] the refused verb ran" || ok "[$p] the refused verb did not run"
-  code "[$p] GET $run -> 501" 501 "$B/v1/$run"
+  code "[$p] GET $run (an action) -> 405, as with the switch on" 405 "$B/v1/$run"
 
   code "[$p] PUT hk/2 still -> 201 (the write is kept)" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/2"
   marker_seen 'hk/2' && bad "[$p] the hook fired with the switch off" || ok "[$p] the hook did not fire"
