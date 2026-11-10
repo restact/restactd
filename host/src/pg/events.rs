@@ -21,9 +21,9 @@ use crate::events::{Event, EventBus, EventTransport};
 
 use super::{to_io, EventLogBounds, PgBackend};
 
-/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data)`
-/// (all `None` when the log is empty).
-type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>);
+/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data,
+/// pre_delete_read)` (all `None` when the log is empty).
+type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
 
 pub struct PgEventTransport {
     backend: Arc<PgBackend>,
@@ -280,7 +280,7 @@ impl PgEventTransport {
 /// was empty when the node connected, with nobody waiting on what came before.
 async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64) {
     let rows: Result<Vec<CatchUpRow>, _> = sqlx::query_as(
-        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data FROM event_log_ledger l \
+        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data, e.pre_delete_read FROM event_log_ledger l \
          LEFT JOIN event_log e ON e.seq > $1 ORDER BY e.seq",
     )
     .bind(*last_seen)
@@ -293,9 +293,20 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                 bus.signal_gap((trimmed_to - *last_seen) as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
-            for (_, seq, topic, name, data) in rows {
+            for (_, seq, topic, name, data, read) in rows {
                 if let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) {
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
+                    // A missing, cleared or malformed column is no set, which the read gate withholds.
+                    let pre_delete_read = read.and_then(|raw| {
+                        let set = crate::policy::PreDeleteRead::decode(&raw);
+                        if set.is_none() {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "event log row seq={seq} holds an undecodable pre_delete_read; its onDelete is withheld"
+                            );
+                        }
+                        set.map(Arc::new)
+                    });
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read });
                     *last_seen = seq;
                 }
             }
@@ -312,18 +323,20 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
 const SEQUENCE_EPOCH: &str = "pg";
 
 impl EventTransport for PgEventTransport {
-    fn publish(&self, topic: &str, name: &str, data: &str) -> u64 {
+    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64 {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
-        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let encoded = pre_delete_read.map(|s| s.encode().to_string());
+        // The set counts against the log's byte bound like the data it travels with.
+        let charge = (crate::events::event_charge(topic, name, data) + encoded.as_ref().map_or(0, String::len)) as i64;
         let key = crate::events::topic_key(topic).to_vec();
         let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
         let r: io::Result<u64> = self.backend.block(async move {
             // One statement: lock the ledger, trim the oldest rows until this event fits, INSERT it (the
             // bigserial allocates the cluster seq under the lock) and NOTIFY the seq pointer, so
             // arbitrary-size `data` is fine.
-            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8)")
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, $9)")
                 .bind(&t)
                 .bind(&n)
                 .bind(&d)
@@ -332,6 +345,7 @@ impl EventTransport for PgEventTransport {
                 .bind(&key[..])
                 .bind(max_bytes)
                 .bind(max_rows)
+                .bind(&encoded)
                 .fetch_one(&pool)
                 .await
                 .map_err(to_io)?;
@@ -513,10 +527,10 @@ mod tests {
         let Some(pg) = connect() else { return };
         let t = &pg.event_transport;
         let topic = unique_topic("failed-append");
-        assert_eq!(t.publish(&topic, "onDelete", "a\0b"), 0, "a rejected append reports 0");
+        assert_eq!(t.publish(&topic, "onDelete", "a\0b", None), 0, "a rejected append reports 0");
         let (rows, _missed) = t.replay(&topic, 0, 16, 1024 * 1024);
         assert!(rows.is_empty(), "nothing was recorded: {rows:?}");
-        assert!(t.publish(&topic, "onChange", "{}") > 0, "the transport still works afterwards");
+        assert!(t.publish(&topic, "onChange", "{}", None) > 0, "the transport still works afterwards");
     }
 
     /// restact#645: a subscribe reads at most the newest `max_events` rows within `max_bytes`, oldest first,
@@ -527,7 +541,7 @@ mod tests {
         let t = &pg.event_transport;
         let topic = unique_topic("bounded");
         let data = format!(r#"{{"p":"{}"}}"#, "r".repeat(20 * 1024));
-        let seqs: Vec<u64> = (0..300).map(|i| t.publish(&topic, &format!("e{i}"), &data)).collect();
+        let seqs: Vec<u64> = (0..300).map(|i| t.publish(&topic, &format!("e{i}"), &data, None)).collect();
         assert!(seqs.iter().all(|s| *s > 0));
 
         // Count cap: 300 rows, the newest 256 within a roomy byte budget.
@@ -729,7 +743,7 @@ mod tests {
             let data = "d".repeat(20 * 1024);
             let mut seqs = Vec::new();
             for i in 0..200 {
-                seqs.push(pg.event_transport.publish("pgev/budget", &format!("e{i}"), &data));
+                seqs.push(pg.event_transport.publish("pgev/budget", &format!("e{i}"), &data, None));
                 let (sum, n) = log_totals(&mut c).await;
                 assert!(sum as u64 <= B, "publish {i}: the log holds {sum} bytes, the bound is {B}");
                 let _ = n;
@@ -748,9 +762,9 @@ mod tests {
         let c1 = charge("pgev/fit", "e0", &data) as u64;
         with_scratch_db(bounds(5 * c1, 10_000), |pg, url| async move {
             let mut c = conn(&url).await;
-            let seqs: Vec<u64> = (0..5).map(|i| pg.event_transport.publish("pgev/fit", &format!("e{i}"), &data)).collect();
+            let seqs: Vec<u64> = (0..5).map(|i| pg.event_transport.publish("pgev/fit", &format!("e{i}"), &data, None)).collect();
             assert_eq!(retained_seqs(&mut c).await, seqs, "an event that lands exactly on the bound trims nothing");
-            let sixth = pg.event_transport.publish("pgev/fit", "e5", &data);
+            let sixth = pg.event_transport.publish("pgev/fit", "e5", &data, None);
             let mut want = seqs[1..].to_vec();
             want.push(sixth);
             assert_eq!(retained_seqs(&mut c).await, want, "one over the bound trims exactly the oldest");
@@ -765,11 +779,11 @@ mod tests {
         with_scratch_db(bounds(10_000, 10_000), |pg, url| async move {
             let mut c = conn(&url).await;
             let t = &pg.event_transport;
-            let small = t.publish("pgev/big", "s", "{}");
-            let big = t.publish("pgev/big", "b", &"B".repeat(50_000));
+            let small = t.publish("pgev/big", "s", "{}", None);
+            let big = t.publish("pgev/big", "b", &"B".repeat(50_000), None);
             assert!(small > 0 && big > small);
             assert_eq!(retained_seqs(&mut c).await, vec![big], "only the oversized newest event remains");
-            let after = t.publish("pgev/big", "s", "{}");
+            let after = t.publish("pgev/big", "s", "{}", None);
             assert_eq!(retained_seqs(&mut c).await, vec![after]);
             let l = ledger(&mut c).await;
             assert_eq!((l.bytes, l.n_rows), (charge("pgev/big", "s", "{}"), 1));
@@ -785,7 +799,7 @@ mod tests {
             let mut c = conn(&url).await;
             let mut seqs = Vec::new();
             for i in 0..120 {
-                seqs.push(pg.event_transport.publish("pgev/rows", &format!("e{i}"), "{}"));
+                seqs.push(pg.event_transport.publish("pgev/rows", &format!("e{i}"), "{}", None));
                 let n = log_totals(&mut c).await.1;
                 assert!(n <= 50, "publish {i}: {n} rows against a cap of 50");
             }
@@ -826,7 +840,7 @@ mod tests {
                             let mut st = 0x9E37_79B9_7F4A_7C15u64 ^ (i + 1);
                             for k in 0..40 {
                                 let len = 1 + (xorshift(&mut st) % 40_000) as usize;
-                                assert!(t.publish(&format!("pgev/two/{i}"), &format!("e{k}"), &"z".repeat(len)) > 0);
+                                assert!(t.publish(&format!("pgev/two/{i}"), &format!("e{k}"), &"z".repeat(len), None) > 0);
                             }
                         })
                     })
@@ -864,7 +878,7 @@ mod tests {
                         let t = if i % 2 == 0 { ta.clone() } else { tb.clone() };
                         std::thread::spawn(move || {
                             let topic = format!("pgev/all/{i}");
-                            let seqs: Vec<u64> = (0..60).map(|k| t.publish(&topic, &format!("e{k}"), "{}")).collect();
+                            let seqs: Vec<u64> = (0..60).map(|k| t.publish(&topic, &format!("e{k}"), "{}", None)).collect();
                             (topic, seqs)
                         })
                     })
@@ -904,15 +918,15 @@ mod tests {
             let mut c = conn(&url).await;
             let mut tx = c.begin().await.expect("begin");
             let s1: i64 = sqlx::query_scalar(
-                "SELECT restact_event_append($1, 'held', '{}', 0, $2, sha256(convert_to($1, 'UTF8')), 1073741824, 100000)",
+                "SELECT restact_event_append($1, 'held', '{}', 0, $2, sha256(convert_to($1, 'UTF8')), 1073741824, 100000, NULL)",
             )
             .bind(topic)
             .bind(charge(topic, "held", "{}"))
             .fetch_one(&mut *tx)
             .await
-            .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows)");
+            .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows, pre_delete_read)");
             let t = b.event_transport.clone();
-            let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}"));
+            let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}", None));
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!h.is_finished(), "the second publish must wait for the first transaction, or seq order is not commit order");
             tx.commit().await.expect("commit");
@@ -939,15 +953,15 @@ mod tests {
     async fn pg_quiet_topic_resume_has_no_false_gap() {
         with_scratch_db(bounds(1 << 30, 5), |pg, _url| async move {
             let t = &pg.event_transport;
-            let q1 = t.publish("pgev/q", "q1", "{}");
-            let q2 = t.publish("pgev/q", "q2", "{}");
-            let t1 = t.publish("pgev/t", "t1", "{}");
-            let _x1 = t.publish("pgev/x", "x1", "{}");
-            let _t2 = t.publish("pgev/t", "t2", "{}");
-            let _x2 = t.publish("pgev/x", "x2", "{}");
-            let t3 = t.publish("pgev/t", "t3", "{}");
+            let q1 = t.publish("pgev/q", "q1", "{}", None);
+            let q2 = t.publish("pgev/q", "q2", "{}", None);
+            let t1 = t.publish("pgev/t", "t1", "{}", None);
+            let _x1 = t.publish("pgev/x", "x1", "{}", None);
+            let _t2 = t.publish("pgev/t", "t2", "{}", None);
+            let _x2 = t.publish("pgev/x", "x2", "{}", None);
+            let t3 = t.publish("pgev/t", "t3", "{}", None);
             for i in 0..10 {
-                t.publish("pgev/flood", &format!("f{i}"), "{}");
+                t.publish("pgev/flood", &format!("f{i}"), "{}", None);
             }
             // Q's own events are gone (cap 5), and so are the others'.
             let (rows, missed) = t.replay("pgev/q", q2, 256, 1 << 20);
@@ -973,8 +987,8 @@ mod tests {
     async fn pg_replay_signals_a_gap_for_rows_the_bound_removed() {
         with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
             let t = &pg.event_transport;
-            let a: Vec<u64> = (0..5).map(|i| t.publish("pgev/a", &format!("e{i}"), "{}")).collect();
-            let b: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}")).collect();
+            let a: Vec<u64> = (0..5).map(|i| t.publish("pgev/a", &format!("e{i}"), "{}", None)).collect();
+            let b: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}", None)).collect();
             let (rows, missed) = t.replay("pgev/a", a[0], 256, 1 << 20);
             assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![a[4]]);
             assert_eq!(missed, 3, "a1..a3 were trimmed");
@@ -995,7 +1009,7 @@ mod tests {
             let mut c = conn(&url).await;
             let mut seqs: Vec<u64> = Vec::new();
             for i in 0..40usize {
-                seqs.push(pg.event_transport.publish(&format!("pgev/m{i}"), "e", "{}"));
+                seqs.push(pg.event_transport.publish(&format!("pgev/m{i}"), "e", "{}", None));
                 let trimmed: Vec<u64> = seqs[..(i + 1).saturating_sub(8)].to_vec();
                 let marks = mark_seqs(&mut c).await;
                 let l = ledger(&mut c).await;
@@ -1028,9 +1042,9 @@ mod tests {
         with_scratch_db(bounds(100_000, 100), |pg, url| async move {
             let mut c = conn(&url).await;
             let t = &pg.event_transport;
-            let a1 = t.publish("pgev/w", "a1", &"a".repeat(40_000));
-            let a2 = t.publish("pgev/w", "a2", &"a".repeat(40_000));
-            let a3 = t.publish("pgev/w", "a3", &"a".repeat(40_000));
+            let a1 = t.publish("pgev/w", "a1", &"a".repeat(40_000), None);
+            let a2 = t.publish("pgev/w", "a2", &"a".repeat(40_000), None);
+            let a3 = t.publish("pgev/w", "a3", &"a".repeat(40_000), None);
             assert!(!retained_seqs(&mut c).await.contains(&a1), "the fixture trimmed");
             pg.store.wipe_all().expect("wipe");
             assert_eq!(log_totals(&mut c).await, (0, 0));
@@ -1041,7 +1055,7 @@ mod tests {
             assert!(rows.is_empty() && missed > 0, "a cursor at the NEWEST pre-reset event is told of the reset too");
             let l = ledger(&mut c).await;
             assert_eq!((l.bytes, l.n_rows, l.n_marks), (0, 0, 0));
-            let fresh = t.publish("pgev/w", "fresh", &"f".repeat(50_000));
+            let fresh = t.publish("pgev/w", "fresh", &"f".repeat(50_000), None);
             assert!(fresh > a3, "the seq survives a reset");
             assert_eq!(retained_seqs(&mut c).await, vec![fresh], "the first publish after a reset trims nothing");
             let l = ledger(&mut c).await;
@@ -1067,7 +1081,7 @@ mod tests {
             let mut tap = bus.tap_subscribe();
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
-            let newest = *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
+            let newest = *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
             let (gap, _) = drain(&mut rx, newest).await;
@@ -1093,13 +1107,13 @@ mod tests {
             let pg = node(&url, bounds(1 << 30, 100_000));
             let mut holder = conn(&url).await;
             let mut probe = conn(&url).await;
-            let first = pg.event_transport.publish("pgev/lock", "first", "{}");
+            let first = pg.event_transport.publish("pgev/lock", "first", "{}", None);
             let before = seq_state(&mut probe).await;
             assert_eq!(before.0, first as i64);
             let mut tx = holder.begin().await.expect("begin");
             sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.expect("lock the ledger");
             let t = pg.event_transport.clone();
-            let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}"));
+            let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}", None));
             tokio::time::sleep(Duration::from_millis(700)).await;
             assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
             assert_eq!(seq_state(&mut probe).await, before, "the publish allocated a seq before it held the ledger lock");
@@ -1118,8 +1132,8 @@ mod tests {
         scratch(|url| async move {
             let pg = node(&url, bounds(1 << 30, 3));
             let t = pg.event_transport.clone();
-            let s1 = t.publish("ru/a/x", "n", "{}");
-            let s2 = t.publish("ru/ab", "n", "{}");
+            let s1 = t.publish("ru/a/x", "n", "{}", None);
+            let s2 = t.publish("ru/ab", "n", "{}", None);
             let ask = |p: &'static str, b: u64| {
                 let t = t.clone();
                 async move { tokio::task::spawn_blocking(move || t.retains_under(p, b)).await.expect("join") }
@@ -1133,7 +1147,7 @@ mod tests {
             assert_eq!(ask("r", u64::MAX).await, Some(false), "a bare prefix of the first segment is not a path");
             // Trim ru/a/x out of the log (3 rows kept).
             for i in 0..3 {
-                t.publish("ru/other", "n", &format!("{{\"i\":{i}}}"));
+                t.publish("ru/other", "n", &format!("{{\"i\":{i}}}"), None);
             }
             assert_eq!(ask("ru/a", u64::MAX).await, Some(false), "a trimmed row is not retained");
         })
@@ -1162,9 +1176,9 @@ mod tests {
             let base = format!("lt/{seg}");
             let child = format!("{base}/x");
             let sib = format!("{base}y");
-            let s1 = t.publish(&child, "n", "{}");
+            let s1 = t.publish(&child, "n", "{}", None);
             assert!(s1 > 0, "a topic of {} bytes is logged", child.len());
-            let s2 = t.publish(&sib, "n", "{}");
+            let s2 = t.publish(&sib, "n", "{}", None);
             let ask = |p: String, b: u64| {
                 let t = t.clone();
                 async move { tokio::task::spawn_blocking(move || t.retains_under(&p, b)).await.expect("join") }
@@ -1192,10 +1206,10 @@ mod tests {
             let store = pg.store.clone();
             let t = pg.event_transport.clone();
             let epoch = bus.floor_basis().expect("basis").0;
-            let row = t.publish("sw/a/x", "n", "{}");
-            t.publish("sw/f/x", "n", "{}");
-            t.publish("sw/other", "n", "{}");
-            let head = t.publish("sw/other", "n", "{}");
+            let row = t.publish("sw/a/x", "n", "{}", None);
+            t.publish("sw/f/x", "n", "{}", None);
+            t.publish("sw/other", "n", "{}", None);
+            let head = t.publish("sw/other", "n", "{}", None);
             let mark = |key: &str, e: &str, seq: u64| {
                 let mut a = crate::store::Attrs::new();
                 crate::replay_floor::stamp(&mut a, &(e.to_string(), seq));
@@ -1223,7 +1237,7 @@ mod tests {
             assert!(has("@replay-floor/sw/f"), "another epoch's tombstone stays while any row is under its path");
             assert!(!has("@replay-floor/sw/g"), "...and goes when none is");
             for i in 0..4 {
-                t.publish("sw/other", "n", &format!("{{\"i\":{i}}}"));
+                t.publish("sw/other", "n", &format!("{{\"i\":{i}}}"), None);
             }
             sweep().await;
             assert!(!has("@replay-floor/sw/a"), "the log trimmed the row, so nothing under the path remains");
@@ -1255,10 +1269,10 @@ mod tests {
         scratch(|url| async move {
             let pg = node(&url, bounds(1 << 30, 100));
             let mut c = conn(&url).await;
-            assert!(pg.event_transport.publish("pgev/nl", "ok", "{}") > 0);
+            assert!(pg.event_transport.publish("pgev/nl", "ok", "{}", None) > 0);
             sqlx::query("DELETE FROM event_log_ledger").execute(&mut c).await.expect("remove the ledger row");
             let r = sqlx::query(
-                "SELECT restact_event_append('pgev/nl', 'x', '{}', 0, 70, sha256(convert_to('pgev/nl', 'UTF8')), 1073741824, 100)",
+                "SELECT restact_event_append('pgev/nl', 'x', '{}', 0, 70, sha256(convert_to('pgev/nl', 'UTF8')), 1073741824, 100, NULL)",
             )
             .execute(&mut c)
             .await;
@@ -1559,15 +1573,15 @@ mod tests {
     async fn pg_subscription_cursor_starts_at_the_log_head() {
         with_scratch_db(big_bounds(), |pg, url| async move {
             let t = &pg.event_transport;
-            let _a = t.publish("pgev/c4", "a", "{}");
-            let b = t.publish("pgev/c4", "b", "{}");
-            let cc = t.publish("pgev/c4", "c", "{}");
+            let _a = t.publish("pgev/c4", "a", "{}", None);
+            let b = t.publish("pgev/c4", "b", "{}", None);
+            let cc = t.publish("pgev/c4", "c", "{}", None);
             pg.store.put_registration(&sub_rec("s683h", "pgev/c4")).expect("put");
             let mut c = conn(&url).await;
             assert_eq!(cursor(&mut c, "s683h").await, Some(cc as i64), "the cursor is created with the registration, at the head");
             assert!(!claim(&pg, "s683h", cc), "the newest event before registration loses");
             assert!(!claim(&pg, "s683h", b), "an older one loses");
-            let d = t.publish("pgev/c4", "d", "{}");
+            let d = t.publish("pgev/c4", "d", "{}", None);
             assert!(claim(&pg, "s683h", d), "an event published after the registration wins");
         })
         .await;
@@ -1579,11 +1593,11 @@ mod tests {
     async fn pg_registration_rewrite_keeps_the_cursor() {
         with_scratch_db(big_bounds(), |pg, _url| async move {
             let t = &pg.event_transport;
-            let a = t.publish("pgev/c5", "a", "{}");
+            let a = t.publish("pgev/c5", "a", "{}", None);
             pg.store.put_registration(&sub_rec("s683r", "pgev/c5")).expect("put");
-            let d = t.publish("pgev/c5", "d", "{}");
+            let d = t.publish("pgev/c5", "d", "{}", None);
             assert!(claim(&pg, "s683r", d));
-            let e = t.publish("pgev/c5", "e", "{}");
+            let e = t.publish("pgev/c5", "e", "{}", None);
             let mut changed = sub_rec("s683r", "pgev/c5");
             changed.target = "root:other".into();
             pg.store.put_registration(&changed).expect("re-put");
@@ -1645,7 +1659,7 @@ mod tests {
             let mut c = conn(&url).await;
             pg.store.put_registration(&sub_rec("s683p", "pgev/c8")).expect("put");
             assert!(claim(&pg, "s683p", 1));
-            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/c8", &format!("e{i}"), "{}")).collect();
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/c8", &format!("e{i}"), "{}", None)).collect();
             assert!(ledger(&mut c).await.trimmed_to as u64 >= seqs[2], "the fixture trimmed past the cursor");
             let before = retained_seqs(&mut c).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
@@ -1669,17 +1683,17 @@ mod tests {
             let mut c = conn(&url).await;
             let t = &pg.event_transport;
             pg.store.put_registration(&sub_rec("s683x", "pgev/c9")).expect("put");
-            t.publish("pgev/c9", "a", "{}");
+            t.publish("pgev/c9", "a", "{}", None);
             assert!(claim(&pg, "s683x", 99));
             pg.store.wipe_all().expect("wipe_all must succeed with the cursor table present");
             assert!(pg.store.registrations().expect("registrations").is_empty());
             assert_eq!(count_cursors(&mut c).await, 0, "no cursor outlives the reset");
             // Publish first so the head is non-trivial: after a wipe the log is empty, and a head of 0 would not tell a cursor at the head from one at 0.
-            let x = t.publish("pgev/c9", "x", "{}");
+            let x = t.publish("pgev/c9", "x", "{}", None);
             pg.store.put_registration(&sub_rec("s683y", "pgev/c9")).expect("put again");
             assert_eq!(cursor(&mut c, "s683y").await, Some(x as i64), "a new registration starts at the head");
             assert!(!claim(&pg, "s683y", x), "the event before it loses");
-            let y = t.publish("pgev/c9", "y", "{}");
+            let y = t.publish("pgev/c9", "y", "{}", None);
             assert!(claim(&pg, "s683y", y), "the next one wins");
         })
         .await;
@@ -1770,15 +1784,15 @@ mod tests {
         with_scratch_db(big_bounds(), |pg, url| async move {
             let mut c = conn(&url).await;
             let t = &pg.event_transport;
-            t.publish("pgev/head", "a", "{}");
-            let b = t.publish("pgev/head", "b", "{}");
+            t.publish("pgev/head", "a", "{}", None);
+            let b = t.publish("pgev/head", "b", "{}", None);
             pg.store.wipe_all().expect("wipe");
             let floor = ledger(&mut c).await.trimmed_to;
             assert!(floor as u64 > b, "fixture: the reset spent a seq above every old event ({floor} vs {b})");
             pg.store.put_registration(&sub_rec("s683f", "pgev/head")).expect("put");
             assert_eq!(cursor(&mut c, "s683f").await, Some(floor), "the cursor starts at the floor, with no publish since the reset");
             assert!(!claim(&pg, "s683f", b), "a pre-reset event loses");
-            let x = t.publish("pgev/head", "x", "{}");
+            let x = t.publish("pgev/head", "x", "{}", None);
             assert!(claim(&pg, "s683f", x), "a post-reset event wins");
         })
         .await;
@@ -1963,15 +1977,15 @@ mod tests {
         scratch_nodes(2, |url| async move {
             let a = node(&url, big_bounds());
             let topic = "pgev/c11";
-            let e1 = a.event_transport.publish(topic, "e1", "{}");
-            let e2 = a.event_transport.publish(topic, "e2", "{}");
+            let e1 = a.event_transport.publish(topic, "e1", "{}", None);
+            let e2 = a.event_transport.publish(topic, "e2", "{}", None);
             let b = node(&url, big_bounds());
             let bus = Arc::new(EventBus::new());
             bus.set_transport(b.event_transport.clone());
             let mut tap = bus.tap_subscribe();
-            let e3 = a.event_transport.publish(topic, "e3", "{}");
+            let e3 = a.event_transport.publish(topic, "e3", "{}", None);
             b.event_transport.spawn_listener(bus.clone());
-            let e4 = a.event_transport.publish(topic, "e4", "{}");
+            let e4 = a.event_transport.publish(topic, "e4", "{}", None);
             let (gap, seen) = drain(&mut tap, e4).await;
             assert!(!gap, "no gap was signalled");
             assert_eq!(seen, vec![e3, e4], "the tap yields what committed after the node connected, and nothing older");
@@ -1991,7 +2005,7 @@ mod tests {
     async fn pg_prune_tick_never_deletes_from_the_event_log() {
         with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
             let mut c = conn(&url).await;
-            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}")).collect();
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}", None)).collect();
             {
                 // Set, run and restore under one hold of the lock, so no other pg test connects
                 // while the variable is set. The guard is synchronous, so the await is driven
@@ -2064,12 +2078,12 @@ mod tests {
             let mut tap = bus.tap_subscribe();
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
-            let first = t.publish(topic, "first", "{}");
+            let first = t.publish(topic, "first", "{}", None);
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, first as i64);
             let (gap, seen) = drain(&mut rx, first).await;
             assert!(!gap && seen == vec![first], "the first read of a log with nothing trimmed signals nothing");
-            let last = *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
+            let last = *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}", None)).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, last as i64);
             let (gap, seen) = drain(&mut rx, last).await;
@@ -2077,7 +2091,7 @@ mod tests {
             let (gap, _) = drain(&mut tap, last).await;
             assert!(gap, "the tap is told too");
             // Caught up: the next drain is quiet.
-            let next = t.publish(topic, "next", "{}");
+            let next = t.publish(topic, "next", "{}", None);
             deliver_since(&pool, &bus, &mut last_seen).await;
             let (gap, seen) = drain(&mut rx, next).await;
             assert!(!gap && seen == vec![next], "a node that kept up gets no gap ({seen:?})");
@@ -2092,8 +2106,8 @@ mod tests {
         with_scratch_db(bounds(1 << 30, 100), |pg, url| async move {
             let mut c = conn(&url).await;
             let t = &pg.event_transport;
-            let e1 = t.publish("pgev/err", "e1", "{}");
-            let e2 = t.publish("pgev/err", "e2", "{}");
+            let e1 = t.publish("pgev/err", "e1", "{}", None);
+            let e2 = t.publish("pgev/err", "e2", "{}", None);
             sqlx::query("ALTER TABLE event_log RENAME TO event_log_renamed").execute(&mut c).await.expect("break the table");
             assert!(sqlx::query("SELECT 1 FROM event_log").execute(&mut c).await.is_err(), "the replay query will fail");
             let (rows, missed) = t.replay("pgev/err", e1, 256, 1 << 20);
@@ -2101,6 +2115,270 @@ mod tests {
             assert!(missed > 0, "a failed replay with a cursor must report a gap, not silence");
             sqlx::query("ALTER TABLE event_log_renamed RENAME TO event_log").execute(&mut c).await.expect("restore");
             assert_eq!(t.replay("pgev/err", e1, 256, 1 << 20).0.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e2]);
+        })
+        .await;
+    }
+
+    // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
+
+    fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {
+        crate::policy::PreDeleteRead::from_atoms(atoms)
+    }
+
+    fn sample_set() -> crate::policy::PreDeleteRead {
+        use crate::policy::ReadAtom::*;
+        rset(vec![Sub("alice".into()), Role("r".into()), Claim("k".into(), "v".into())])
+    }
+
+    /// Every event this node's `deliver_since` hands its local bus, as a peer's subscriber sees them.
+    async fn drained(pg: &crate::pg::PgBackends) -> Vec<Event> {
+        let bus = EventBus::new();
+        let mut tap = bus.tap_subscribe();
+        let pool = pg.event_transport.backend.pool();
+        let mut last = 0i64;
+        deliver_since(&pool, &bus, &mut last).await;
+        let mut out = Vec::new();
+        while let Ok(ev) = tap.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// A set published on node A reaches node B's local bus (and A's own) attached to its `onDelete`, and
+    /// an `onChange` or a set-less `onDelete` published beside it carries none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_ondelete_carries_its_read_set_to_every_node() {
+        scratch_nodes(2, |url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            let topic = "pgev/rs/obj";
+            let set = sample_set();
+            let with_set = a.event_transport.publish(topic, "onDelete", "{}", Some(&set));
+            let change = a.event_transport.publish(topic, "onChange", "{}", None);
+            let bare = a.event_transport.publish(topic, "onDelete", "{}", None);
+            assert!(with_set > 0 && change > 0 && bare > 0, "fixture: the appends committed");
+            for (who, pg) in [("B", &b), ("A", &a)] {
+                let evs = drained(pg).await;
+                let find = |seq: u64| evs.iter().find(|e| e.seq == seq).unwrap_or_else(|| panic!("node {who} did not drain seq {seq}"));
+                assert_eq!(find(with_set).pre_delete_read.as_deref(), Some(&set), "node {who}: the onDelete carries its set");
+                assert!(find(change).pre_delete_read.is_none(), "node {who}: an onChange carries none");
+                assert!(find(bare).pre_delete_read.is_none(), "node {who}: an onDelete published without a set carries none");
+            }
+        })
+        .await;
+    }
+
+    /// Replay serves the log's history and never the set: it holds no `onDelete` the gate must decide
+    /// (ADR-0143's incarnation rule), so it does not select the column.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_carries_no_read_set() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let topic = "pgev/rs/replay";
+            let seq = pg.event_transport.publish(topic, "onDelete", "{}", Some(&sample_set()));
+            assert!(seq > 0);
+            let (rows, _missed) = pg.event_transport.replay(topic, 0, 16, 1 << 20);
+            assert!(rows.iter().any(|e| e.seq == seq && e.name == "onDelete"), "control: the onDelete is in the replay");
+            assert!(rows.iter().all(|e| e.pre_delete_read.is_none()), "a replayed event carries no set");
+        })
+        .await;
+    }
+
+    /// Only an `onDelete` row may hold the column (the CHECK), whatever writes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_only_an_ondelete_row_may_hold_a_read_set() {
+        with_scratch_db(big_bounds(), |_pg, url| async move {
+            let mut c = conn(&url).await;
+            let insert = |name: &'static str| {
+                sqlx::query(
+                    "INSERT INTO event_log (topic, name, data, created_at, bytes, topic_key, pre_delete_read) \
+                     VALUES ('pgev/rs/ck', $1, '{}', 0, 70, sha256(convert_to('pgev/rs/ck', 'UTF8')), '[]')",
+                )
+                .bind(name)
+            };
+            insert("onDelete").execute(&mut c).await.expect("an onDelete row may hold a set");
+            let err = insert("onChange").execute(&mut c).await.expect_err("any other event may not");
+            let code = err.as_database_error().and_then(|d| d.code()).map(|c| c.to_string());
+            assert_eq!(code.as_deref(), Some("23514"), "refused by the CHECK constraint, not for another reason: {err}");
+        })
+        .await;
+    }
+
+    /// The row's byte charge includes the encoded set, and the ledger counts it, so the bound on the log
+    /// holds with sets in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_the_charge_of_an_ondelete_includes_its_read_set() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let (topic, data) = ("pgev/rs/charge", r#"{"event":"onDelete"}"#);
+            let set = sample_set();
+            let encoded = set.encode().len() as i64;
+            assert!(encoded > 0, "fixture: a set encodes to something");
+            let before = ledger(&mut c).await.bytes;
+            let del = pg.event_transport.publish(topic, "onDelete", data, Some(&set));
+            let mid = ledger(&mut c).await.bytes;
+            let chg = pg.event_transport.publish(topic, "onChange", data, None);
+            let after = ledger(&mut c).await.bytes;
+            let row_bytes = |seq: u64| {
+                let url = url.clone();
+                async move {
+                    let mut c = conn(&url).await;
+                    sqlx::query_scalar::<_, i64>("SELECT bytes FROM event_log WHERE seq = $1").bind(seq as i64).fetch_one(&mut c).await.expect("row")
+                }
+            };
+            assert_eq!(row_bytes(del).await, charge(topic, "onDelete", data) + encoded, "the row's charge is the event's plus the set's");
+            assert_eq!(mid - before, charge(topic, "onDelete", data) + encoded, "the ledger moved by the same");
+            assert_eq!(row_bytes(chg).await, charge(topic, "onChange", data), "an onChange pays for no set");
+            assert_eq!(after - mid, charge(topic, "onChange", data));
+        })
+        .await;
+    }
+
+    /// A malformed column decodes to no set, with one log line naming the seq, and the gate then withholds
+    /// the event: it never reads as an empty (deny) or a full set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_malformed_read_set_column_is_withheld_with_one_log_line() {
+        use crate::telemetry::test_capture::CaptureLayer;
+        use tracing_subscriber::layer::SubscriberExt;
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let set = sample_set();
+            let good = pg.event_transport.publish("pgev/rs/bad", "onDelete", "{}", Some(&set));
+            let bogus = pg.event_transport.publish("pgev/rs/bad", "onDelete", "{}", Some(&set));
+            let junk = pg.event_transport.publish("pgev/rs/bad", "onDelete", "{}", Some(&set));
+            for (seq, raw) in [(bogus, r#"{"t":"bogus"}"#), (junk, "not json")] {
+                sqlx::query("UPDATE event_log SET pre_delete_read = $1 WHERE seq = $2").bind(raw).bind(seq as i64).execute(&mut c).await.expect("corrupt");
+            }
+            let layer = CaptureLayer::new();
+            let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            let evs = drained(&pg).await;
+            let get = |seq: u64| evs.iter().find(|e| e.seq == seq).expect("drained");
+            assert_eq!(get(good).pre_delete_read.as_deref(), Some(&set), "control: the intact row decodes");
+            assert!(get(bogus).pre_delete_read.is_none() && get(junk).pre_delete_read.is_none(), "a malformed column is no set");
+            let warns: Vec<String> = layer
+                .events()
+                .into_iter()
+                .filter(|e| e.level == "WARN")
+                .map(|e| e.fields.values().cloned().collect::<Vec<_>>().join(" "))
+                .collect();
+            for seq in [bogus, junk] {
+                let n = warns.iter().filter(|l| l.contains(&seq.to_string())).count();
+                assert_eq!(n, 1, "exactly one log line names seq {seq}: {warns:?}");
+            }
+            assert!(!warns.iter().any(|l| l.contains(&good.to_string())), "the intact row logs nothing: {warns:?}");
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
+            let who = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+            assert_eq!(crate::registrations::event_read_gate(&exec, get(good), &who), Ok(()), "control: the intact set admits alice");
+            for seq in [bogus, junk] {
+                assert_eq!(
+                    crate::registrations::event_read_gate(&exec, get(seq), &who),
+                    Err("no-pre-delete-snapshot"),
+                    "a malformed column is withheld as no snapshot"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// The leader prune clears the set from rows older than the cutoff and nothing else: the rows stay for
+    /// replay and gap accounting, and the ledger does not move.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_tick_clears_old_read_sets_and_keeps_the_rows() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            let (topic, set) = ("pgev/rs/clear", sample_set());
+            let old1 = t.publish(topic, "onDelete", "{}", Some(&set));
+            let old2 = t.publish(topic, "onDelete", "{}", Some(&set));
+            let old_change = t.publish(topic, "onChange", "{}", None);
+            let fresh = t.publish(topic, "onDelete", "{}", Some(&set));
+            let now = crate::store::now_unix() as i64;
+            sqlx::query("UPDATE event_log SET created_at = $1 WHERE seq = ANY($2)")
+                .bind(now - 7200)
+                .bind(vec![old1 as i64, old2 as i64, old_change as i64])
+                .execute(&mut c)
+                .await
+                .expect("age the rows");
+            // One connection serves every read: a test's raw connections are budgeted up front.
+            async fn held(c: &mut sqlx::PgConnection, seq: u64) -> Option<String> {
+                sqlx::query_scalar::<_, Option<String>>("SELECT pre_delete_read FROM event_log WHERE seq = $1")
+                    .bind(seq as i64)
+                    .fetch_one(c)
+                    .await
+                    .expect("row")
+            }
+            assert!(held(&mut c, old1).await.is_some() && held(&mut c, fresh).await.is_some(), "fixture: the sets are stored");
+            let ledger_before = ledger(&mut c).await;
+            crate::pg::prune_tick(&mut c, now - 3600).await;
+            assert!(held(&mut c, old1).await.is_none() && held(&mut c, old2).await.is_none(), "an old row's set is cleared");
+            assert!(held(&mut c, fresh).await.is_some(), "a row inside the window keeps its set");
+            assert_eq!(retained_seqs(&mut c).await, vec![old1, old2, old_change, fresh], "every row stays");
+            assert_eq!(ledger(&mut c).await, ledger_before, "n_rows and bytes are unchanged (the ledger stays an upper bound)");
+            // A node draining after the clear sees no set, so the gate withholds.
+            let evs = drained(&pg).await;
+            assert!(evs.iter().find(|e| e.seq == old1).expect("drained").pre_delete_read.is_none(), "cleared means withheld");
+            assert!(evs.iter().find(|e| e.seq == fresh).expect("drained").pre_delete_read.is_some());
+        })
+        .await;
+    }
+
+    /// The clear does not wait on a row another transaction holds (it skips it and takes the rest).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_the_read_set_clear_does_not_wait_on_locked_rows() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let t = &pg.event_transport;
+            let set = sample_set();
+            let seqs: Vec<i64> = (0..4).map(|_| t.publish("pgev/rs/lock", "onDelete", "{}", Some(&set)) as i64).collect();
+            let mut c = conn(&url).await;
+            sqlx::query("UPDATE event_log SET created_at = 0 WHERE seq = ANY($1)").bind(&seqs).execute(&mut c).await.expect("age");
+            let (locked, free) = (seqs[..2].to_vec(), seqs[2..].to_vec());
+            let mut other = conn(&url).await;
+            let mut held = other.begin().await.expect("begin");
+            let got: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log WHERE seq = ANY($1) FOR UPDATE")
+                .bind(&locked)
+                .fetch_all(&mut *held)
+                .await
+                .expect("lock the rows");
+            assert_eq!(got.len(), 2, "fixture: the rows are held");
+            let mut pc = conn(&url).await;
+            let now = crate::store::now_unix() as i64;
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 3600).await });
+            let waited = tokio::time::timeout(Duration::from_secs(2), &mut prune).await;
+            held.rollback().await.expect("release");
+            if waited.is_err() {
+                prune.await.expect("prune task");
+            }
+            assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
+            let cleared: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq")
+                .bind(&free)
+                .fetch_all(&mut c)
+                .await
+                .expect("cleared");
+            assert_eq!(cleared, free, "the rows that were free are cleared");
+        })
+        .await;
+    }
+
+    /// The append function takes the set as its ninth parameter, with no 8-argument overload left behind
+    /// (a stale caller must fail, not silently drop the set).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_append_function_takes_the_read_set_and_leaves_no_old_overload() {
+        scratch(|url| async move {
+            let _pg = node(&url, bounds(1 << 30, 100));
+            let mut c = conn(&url).await;
+            let sigs: Vec<(i16, String)> = sqlx::query_as(
+                "SELECT pronargs, pg_get_function_identity_arguments(oid) FROM pg_proc WHERE proname = 'restact_event_append'",
+            )
+            .fetch_all(&mut c)
+            .await
+            .expect("pg_proc");
+            assert_eq!(sigs.len(), 1, "one signature only: {sigs:?}");
+            assert_eq!(sigs[0].0, 9, "the nine-argument form: {sigs:?}");
+            assert!(sigs[0].1.contains("p_pre_delete_read text"), "the set is a text parameter: {sigs:?}");
+            let old = sqlx::query(
+                "SELECT restact_event_append('pgev/old', 'x', '{}', 0, 70, sha256(convert_to('pgev/old', 'UTF8')), 1073741824, 100)",
+            )
+            .execute(&mut c)
+            .await;
+            assert!(old.is_err(), "the old eight-argument call no longer exists");
         })
         .await;
     }
