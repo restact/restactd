@@ -94,8 +94,8 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   `inline: true` returns base64 (at most 64 KiB) instead of writing a file;
   `put_blob` needs `RESTACT_MCP_ALLOW_DATA_WRITES` and refuses a file over
   `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) before sending. The same cap bounds a body
-  `get_object`, `resources/read` and a verb tool return inline; a larger one is refused with a
-  pointer to `get_blob`. `put_blob` also refuses a
+  `get_object`, `resources/read` and a verb tool return inline; a larger one is refused naming
+  that variable (an object read also points at `get_blob`). `put_blob` also refuses a
   JSON-family `content_type` (`application/json`, `text/json`, any `+json`): the
   host would merge that body into the object's properties, not store a blob, so
   use `put_object` for properties. The object `path`

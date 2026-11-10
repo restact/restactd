@@ -302,7 +302,7 @@ pub enum Invocation {
         status: u16,
         body: Value,
         // True iff the raw response bytes actually parsed as JSON; false when `body`
-        // is the synthesized `$raw` fallback below. Callers of `invoke` can ignore this
+        // is the synthesized `$raw` fallback below (or `null` for a non-UTF-8 body). Callers of `invoke` can ignore this
         // via `..`; it exists for callers of `read_object`, which need to know whether
         // the object read genuinely produced JSON before deciding how to present it.
         is_json: bool,
@@ -1491,11 +1491,13 @@ mod tests {
             .unwrap();
         match result {
             Invocation::Ok {
+                body: parsed,
                 bytes,
                 content_type,
                 is_json,
                 ..
             } => {
+                assert!(parsed.is_null());
                 assert_eq!(bytes, body);
                 assert_eq!(content_type.as_deref(), Some("image/png"));
                 assert!(!is_json);
@@ -2372,6 +2374,55 @@ mod tests {
             }
             BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
         }
+    }
+
+    /// `with_max_body(cap)` against a chunked body (no `Content-Length`) of `len` bytes that
+    /// ends cleanly, so the boundary is decided by the byte count alone.
+    async fn invoke_with_cap(len: usize, cap: usize) -> anyhow::Result<Invocation> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for piece in vec![7u8; len].chunks(300) {
+                let _ = sock.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await;
+                let _ = sock.write_all(piece).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None)
+                .with_max_body(cap)
+                .invoke("docs:thumbnail", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        outcome.expect("a success body was read past the cap")
+    }
+
+    #[tokio::test]
+    async fn a_success_body_of_exactly_the_cap_is_returned_whole() {
+        match invoke_with_cap(1000, 1000).await.unwrap() {
+            Invocation::Ok { bytes, .. } => assert_eq!(bytes.len(), 1000),
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_body_one_byte_over_the_cap_is_refused() {
+        let err = match invoke_with_cap(1001, 1000).await {
+            Err(err) => err,
+            Ok(_) => panic!("an over-cap body must be refused"),
+        };
+        assert_eq!(err.downcast_ref::<BodyTooLarge>().map(|e| e.cap), Some(1000));
     }
 
     #[tokio::test]

@@ -912,7 +912,7 @@ impl BridgeServer {
                 None,
             )),
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::host_err_text(&err)),
+                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
                 None,
             )),
         }
@@ -1023,10 +1023,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        let call = host
-            .with_bearer(bearer)
-            .with_options(options)
-            .with_max_body(self.max_blob_bytes);
+        let call = host.with_bearer(bearer).with_options(options);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
@@ -1056,7 +1053,7 @@ impl BridgeServer {
             tools::list_objects_impl(&call, args, server_prefix).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
             let args = tools::parse_object_path_args(arguments, name)?;
-            tools::get_object_impl(&call, args).await
+            tools::get_object_impl(&call.with_max_body(self.max_blob_bytes), args).await
         } else if name == tools::PUT_OBJECT_TOOL_NAME {
             let args = tools::parse_put_object_args(arguments)?;
             tools::put_object_impl(&call, args).await
@@ -1243,7 +1240,7 @@ impl BridgeServer {
             }
             Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
                 .unwrap_or_else(|| problem.into_tool_error())),
-            Err(err) => tools::host_failure(err),
+            Err(err) => tools::inline_failure(err, false),
         }
     }
 
@@ -1361,7 +1358,7 @@ impl BridgeServer {
             // The bridge itself stays healthy; only this one call is reported failed.
             Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
                 .unwrap_or_else(|| problem.into_tool_error())),
-            Err(err) => tools::host_failure(err),
+            Err(err) => tools::inline_failure(err, false),
         }
     }
 }
@@ -9334,13 +9331,28 @@ mod success_body_cap_tests {
             .await
             .expect("invoke_verb did not return: the body was read past the cap"),
         );
-        vec![("get_object", get_object), ("resources/read", resource), ("invoke_verb", verb)]
+        let discovered = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_discovered_verb_impl(&tools::tool_name_for_route("demo:shout"), None, None),
+            )
+                .await
+                .expect("the discovered verb tool did not return: the body was read past the cap"),
+        );
+        vec![
+            ("get_object", get_object),
+            ("resources/read", resource),
+            ("invoke_verb", verb),
+            ("discovered verb", discovered),
+        ]
     }
 
-    fn assert_refused_pointing_at_get_blob(name: &str, r: &Result<String, String>) {
+    fn assert_refused_naming_the_knob(name: &str, r: &Result<String, String>) {
         let msg = r.as_ref().expect_err(&format!("{name}: an over-cap body must be refused"));
         assert!(msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"), "{name}: names the knob: {msg}");
-        assert!(msg.contains("get_blob"), "{name}: points at get_blob: {msg}");
+        // get_blob addresses data paths only, so a verb path must not point at it.
+        let object_path = name == "get_object" || name == "resources/read";
+        assert_eq!(msg.contains("get_blob"), object_path, "{name}: get_blob advice: {msg}");
     }
 
     #[tokio::test]
@@ -9349,7 +9361,7 @@ mod success_body_cap_tests {
         let srv = capped_server(&host.url);
         let encoded = restact::cmdargs::base64_encode(&octets(CAP + 1));
         for (name, r) in paths(&srv, &host.url).await {
-            assert_refused_pointing_at_get_blob(name, &r);
+            assert_refused_naming_the_knob(name, &r);
             assert!(
                 !r.as_ref().unwrap_err().contains(&encoded[..64]),
                 "{name}: the refusal must not carry the body"
@@ -9364,7 +9376,7 @@ mod success_body_cap_tests {
         let host = host_serving("application/json", json_body(CAP * 3)).await;
         let srv = capped_server(&host.url);
         for (name, r) in paths(&srv, &host.url).await {
-            assert_refused_pointing_at_get_blob(name, &r);
+            assert_refused_naming_the_knob(name, &r);
         }
     }
 
@@ -9381,7 +9393,7 @@ mod success_body_cap_tests {
 
     #[tokio::test]
     async fn a_body_that_never_ends_is_cut_at_the_cap() {
-        // No Content-Length and no end: only a bounded read returns.
+        // No Content-Length, a body far over the cap, and no close: only a bounded read returns.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = tokio::spawn(async move {
@@ -9400,7 +9412,7 @@ mod success_body_cap_tests {
                         let _ = sock.write_all(reply.as_bytes()).await;
                         return;
                     } else {
-                        ("application/octet-stream", vec![0xabu8; 16 * 1024])
+                        ("application/octet-stream", vec![0xabu8; 1024 * 1024])
                     };
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n"
@@ -9408,13 +9420,17 @@ mod success_body_cap_tests {
                     if sock.write_all(head.as_bytes()).await.is_err() {
                         return;
                     }
-                    while sock.write_all(&body).await.is_ok() {}
+                    if sock.write_all(&body).await.is_err() {
+                        return;
+                    }
+                    // Hold the connection open: no more bytes, no close.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 });
             }
         });
         let srv = capped_server(&url);
         for (name, r) in paths(&srv, &url).await {
-            assert_refused_pointing_at_get_blob(name, &r);
+            assert_refused_naming_the_knob(name, &r);
         }
         served.abort();
     }
