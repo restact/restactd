@@ -2905,6 +2905,27 @@ mod tests {
         assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
     }
 
+    /// restact#1117: a fault on a nearer ancestor of the inherited-value walk fails the read over the
+    /// PostgreSQL store too, never answering the farther holder's value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503() {
+        use crate::wasm_exec::store_read_fault_tests::{inherit_exec_on, invoke_status, run};
+        let Some(url) = oc_url("pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503") else { return };
+        let family = ancestry_tag("sfi");
+        let (store, exec) = inherit_exec_on(oc_store(&url, None), &family, false);
+        let obj = format!("{family}/g1/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "red");
+        store.fail_get_attrs(&format!("{family}/g1"));
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error on a nearer ancestor must fail the invocation, got {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected ancestor fault never fired");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "red");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_sf_bound_snapshot_store_fault_fails_the_invocation_503() {
         use crate::wasm_exec::store_read_fault_tests::{invoke_status, run, snapshot_exec_on};

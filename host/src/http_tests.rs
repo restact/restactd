@@ -23639,6 +23639,71 @@ async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
     }
 }
 
+/// restact#1117: a ONE-SHOT fault on the object's own record (the first read errors, the next
+/// succeeds) is still a fault on the `?meta=` facets: 503, not the 404 an absent record answers.
+#[tokio::test]
+async fn meta_facets_with_a_one_shot_own_record_fault_are_503_not_404() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    for facet in ["provenance", "policy"] {
+        let uri = format!("/v1/ws/p1?meta={facet}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
+        fs.fail_get_attrs_nth("ws/p1", 1);
+        let before = fs.injected();
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert_eq!(fs.injected(), before + 1, "{facet}: the one-shot get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a one-shot store error is a fault, not absent: {b}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "{facet}: the next read succeeds");
+    }
+}
+
+/// restact#1117: the inherited-value walk of a plain `GET` fails closed. A store error on the nearer
+/// ancestor answers 503 `unavailable`, never `200` with the farther holder's value.
+#[tokio::test]
+async fn inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value() {
+    use crate::policy::{PropAcl, Subject};
+    use crate::policy::{PropScope, PropertyDef};
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (path, body) in [
+        ("inh", r#"{"color":"red"}"#),
+        ("inh/g1", r#"{"note":"near"}"#),
+        ("inh/g1/o1", r#"{"title":"t"}"#),
+    ] {
+        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    }
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(s == StatusCode::OK && b.contains("\"color\":\"red\""), "control: the far holder's value inherits: {s} {b}");
+
+    fs.fail_get_attrs("inh/g1");
+    let before = fs.injected();
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(fs.injected() > before, "the injected ancestor fault never fired");
+    assert!(!b.contains("red"), "the farther holder's value must not answer: {b}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;

@@ -771,3 +771,165 @@ fn find_state_file(root: &std::path::Path, needle: &str) -> std::path::PathBuf {
     walk(root, needle, &mut out);
     out.expect("the seeded object's state file")
 }
+
+// =====================================================================================
+// restact#1117: lenient reads on the inherited-value walk and the policy walk
+// =====================================================================================
+
+/// Route family `inh/{g}/{id}`: `color` is declared `inherit`, public to read. `inh` (the far holder)
+/// stores `color=red`; `inh/g1` (the nearer ancestor) stores no `color`; `inh/g1/o1` is the object.
+/// The handler reads `color` through the bound `get`.
+fn inherit_exec(policy_inheritance: bool) -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+    inherit_exec_on(Arc::new(MemStore::new()), "inh", policy_inheritance)
+}
+
+/// [`inherit_exec`] over any store, under the route family `<family>/{g}/{id}` (the PostgreSQL leg).
+pub(crate) fn inherit_exec_on(
+    inner: Arc<dyn Store>,
+    family: &str,
+    policy_inheritance: bool,
+) -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+    let store = FaultStore::new(inner);
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+    exec.set_policy_inheritance(policy_inheritance);
+    let exec = Arc::new(exec);
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    let handler: NativeHandler =
+        Arc::new(|ctx: &mut NativeCtx| Ok(ctx.get("color")?.unwrap_or_else(|| "<none>".into()).into_bytes()));
+    exec.register_native_verb(&format!("{family}/{{g}}/{{id}}:run"), spec, handler);
+    seed(&exec, family, "alice", &[("color", "red")]);
+    seed(&exec, &format!("{family}/g1"), "alice", &[("note", "near")]);
+    seed(&exec, &format!("{family}/g1/o1"), "alice", &[("title", "t")]);
+    (store, exec)
+}
+
+/// A store fault on a NEARER ancestor of the inherited-value walk fails `get-at` as unavailable; the
+/// walk never continues to the farther holder (whose value is the wrong answer, not a fallback).
+#[test]
+fn get_at_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value() {
+    let (store, exec) = inherit_exec(false);
+    let mut st = frame(&exec, "alice");
+    let v = st.get_at("inh/g1/o1".into(), "color".into()).out().expect("control");
+    assert_eq!(v.as_ref().map(text).as_deref(), Some("red"), "control: the far holder's value inherits");
+
+    store.fail_get_attrs("inh/g1");
+    let before = store.injected();
+    match st.get_at("inh/g1/o1".into(), "color".into()).out() {
+        Err(e) => assert_eq!(status_of(e), 503),
+        Ok(v) => panic!("a store error on a nearer ancestor must fail the read, got {v:?}"),
+    }
+    assert!(store.injected() > before, "the injected ancestor fault never fired");
+    store.heal();
+    let v = st.get_at("inh/g1/o1".into(), "color".into()).out().expect("healed");
+    assert_eq!(v.as_ref().map(text).as_deref(), Some("red"));
+}
+
+/// The bound `get` of an inherited property takes the same fail-closed rule.
+#[test]
+fn bound_get_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value() {
+    let (store, exec) = inherit_exec(false);
+    assert_eq!(run(&exec, "inh/g1/o1").expect("control"), "red");
+
+    store.fail_get_attrs("inh/g1");
+    let before = store.injected();
+    match run(&exec, "inh/g1/o1") {
+        Err(e) => assert_eq!(invoke_status(e), 503),
+        Ok(v) => panic!("a store error on a nearer ancestor must fail the invocation, got {v:?}"),
+    }
+    assert!(store.injected() > before, "the injected ancestor fault never fired");
+}
+
+/// A fault that hits once (a flapping connection) is still a fault: the walk does not retry past it.
+#[test]
+fn get_at_inherited_walk_one_shot_fault_fails_503() {
+    let (store, exec) = inherit_exec(false);
+    let mut st = frame(&exec, "alice");
+    store.fail_get_attrs_nth("inh/g1", 1);
+    match st.get_at("inh/g1/o1".into(), "color".into()).out() {
+        Err(e) => assert_eq!(status_of(e), 503),
+        Ok(v) => panic!("a one-shot ancestor fault must fail the read, got {v:?}"),
+    }
+    assert_eq!(store.injected(), 1, "the one-shot fault never fired");
+}
+
+/// Seed the policy fixture: `ws` an owner-only marked anchor, `ws/p1` alice's policy-less child.
+fn policy_walk_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+    let (store, exec) = inherit_exec(true);
+    let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    store
+        .put_attrs("ws", &attrs(&[("$owner", "alice"), ("$policy", anchor)]))
+        .unwrap();
+    seed(&exec, "ws/p1", "alice", &[("body", "v")]);
+    (store, exec)
+}
+
+/// `get-at` whose governing policy cannot be resolved because the anchor walk hit a STORE error is a
+/// fault (503), as `get-bytes` is since #999, not "no value".
+#[test]
+fn get_at_governing_policy_store_fault_fails_503_not_no_value() {
+    let (store, exec) = policy_walk_exec();
+    let mut st = frame(&exec, "alice");
+    let v = st.get_at("ws/p1".into(), "body".into()).out().expect("control");
+    assert_eq!(v.as_ref().map(text).as_deref(), Some("v"), "control: the owner reads it");
+    // Pin: a denial is still "no value", not a fault.
+    let mut bob = frame(&exec, "bob");
+    assert!(bob.get_at("ws/p1".into(), "body".into()).out().expect("a denial is not a fault").is_none());
+
+    for who in ["alice", "bob"] {
+        let mut f = frame(&exec, who);
+        store.fail_get_attrs("ws");
+        let before = store.injected();
+        match f.get_at("ws/p1".into(), "body".into()).out() {
+            Err(e) => assert_eq!(status_of(e), 503, "{who}"),
+            Ok(v) => panic!("{who}: a store error on the policy walk must fail the read, got {v:?}"),
+        }
+        assert!(store.injected() > before, "{who}: the injected anchor fault never fired");
+        store.heal();
+    }
+    // A one-shot fault on the walk is a fault too.
+    store.fail_get_attrs_nth("ws", 1);
+    match st.get_at("ws/p1".into(), "body".into()).out() {
+        Err(e) => assert_eq!(status_of(e), 503),
+        Ok(v) => panic!("a one-shot policy-walk fault must fail the read, got {v:?}"),
+    }
+    assert_eq!(store.injected(), 1, "the one-shot fault never fired");
+}
+
+/// A MALFORMED policy record is data a record's owner controls, not a store fault: `get-at` answers
+/// "no value" (deny-all) and the parent's `shape-at` stays available, so a child's owner cannot make
+/// the parent unavailable for everyone.
+#[test]
+fn get_at_and_shape_at_malformed_policy_record_is_no_value_never_a_trap() {
+    // A malformed record on the governing anchor.
+    let (store, exec) = policy_walk_exec();
+    store.put_attrs("ws", &attrs(&[("$owner", "alice"), ("$policy", "{not json")])).unwrap();
+    for who in ["alice", "bob"] {
+        let mut f = frame(&exec, who);
+        let v = f.get_at("ws/p1".into(), "body".into()).out().expect("a malformed anchor is not a fault");
+        assert!(v.is_none(), "{who}: a malformed anchor policy denies: {v:?}");
+    }
+
+    // A malformed record on a child: the child reads as no value, the parent's shape stays available.
+    let (store, exec) = policy_walk_exec();
+    store.put_attrs("ws/bad", &attrs(&[("$owner", "mallory"), ("body", "x"), ("$policy", "{not json")])).unwrap();
+    for who in ["alice", "bob", "mallory"] {
+        let mut f = frame(&exec, who);
+        let v = f.get_at("ws/bad".into(), "body".into()).out().expect("a malformed child policy is not a fault");
+        assert!(v.is_none(), "{who}: a malformed child policy denies: {v:?}");
+        let shape = f.shape_at("ws".into()).out().expect("a child's malformed policy must not trap the parent's shape-at");
+        if who == "alice" {
+            assert!(shape.children.iter().any(|c| c == "ws/p1"), "the healthy child still lists: {:?}", shape.children);
+        }
+    }
+    assert_eq!(store.injected(), 0, "no store fault is involved in the malformed-record pins");
+}
