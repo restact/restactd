@@ -219,12 +219,32 @@ else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
 scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }
 mkdir -p "$T/gp/scripts/ci" "$T/gp/scripts/lib"
-printf 'A|x|./scripts/x-test.sh\n' >"$T/gp/scripts/ci/lanes.txt"
-printf '#!/usr/bin/env bash\n( cd examples/demo && cargo component build --release )\n' >"$T/gp/scripts/x-test.sh"
-if scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1; then echo "FAIL guests-prebuilt check accepted a direct cargo component build"; fail=1
-else echo "ok   guests-prebuilt check rejects a direct build"; fi
-printf '#!/usr/bin/env bash\nbuild_guest component demo\n' >"$T/gp/scripts/x-test.sh"
-scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1 || { echo "FAIL guests-prebuilt check rejected build_guest"; fail=1; }
+# gp_case want DESC SUITE-BODY [LANES-COMMAND]: a scratch tree whose one lane suite has this body
+gp_case() {
+  local want="$1" desc="$2" body="$3" cmd="${4:-./scripts/x-test.sh}" rc
+  rm -f "$T"/gp/scripts/*.sh "$T"/gp/scripts/lib/*.sh
+  printf 'A|x|%s\n' "$cmd" >"$T/gp/scripts/ci/lanes.txt"
+  printf '#!/usr/bin/env bash\n%s\n' "$body" >"$T/gp/scripts/x-test.sh"
+  [ -n "${GP_LIB:-}" ] && printf '#!/usr/bin/env bash\n%s\n' "$GP_LIB" >"$T/gp/scripts/lib/build.sh"
+  scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1; rc=$?
+  if [ "$want" = reject ] && [ "$rc" -ne 0 ]; then echo "ok   guests-prebuilt check rejects $desc"
+  elif [ "$want" = accept ] && [ "$rc" -eq 0 ]; then echo "ok   guests-prebuilt check accepts $desc"
+  else echo "FAIL guests-prebuilt check: $desc (want $want, rc=$rc)"; fail=1; fi
+}
+gp_case reject "a direct cargo component build" '( cd examples/demo && cargo component build --release )'
+gp_case accept "build_guest" 'build_guest component demo'
+gp_case accept "a build on a guests_prebuilt line" 'guests_prebuilt || ( cd examples/demo && cargo component build --release )'
+GP_LIB='( cd examples/demo && cargo component build --release )' gp_case reject "a build in a sourced scripts/lib helper" '. "$(dirname "$0")/lib/build.sh"'
+GP_LIB='( cd examples/demo && cargo component build --release )' gp_case reject "a build in a scripts/lib file nothing sources" 'true'
+gp_case reject "a guests_prebuilt comment on the line above" $'# guests_prebuilt\n( cd examples/demo && cargo component build --release )'
+gp_case reject "a trailing guests_prebuilt comment" '( cd examples/demo && cargo component build --release )  # guests_prebuilt'
+gp_case reject "a build-js-runner.sh path under \$ROOT" '"$ROOT/scripts/build-js-runner.sh"'
+gp_case reject "--target=wasm32-wasip2" '( cd examples/demo && cargo build --release --target=wasm32-wasip2 )'
+gp_case reject "a backslash-continued build" $'( cd examples/demo && cargo component \\\n  build --release )'
+gp_case reject "make build-examples" 'make build-examples'
+gp_case reject "make build-all" 'make -j2 build-all'
+gp_case reject "a build typed into a lanes.txt command" 'true' 'cargo component build --release'
+gp_case accept "a skip message naming a build script" 'echo "skip: runner not built (scripts/build-js-runner.sh)"'
 
 if [ "$fail" -eq 0 ]; then echo "test-lanes: all ok"; else echo "test-lanes: FAILED"; fi
 exit "$fail"
