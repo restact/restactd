@@ -19465,6 +19465,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.inner.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
     fn with_locks(
         &self,
         keys: &[&str],
@@ -27596,6 +27597,7 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.inner.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
     fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
     }
