@@ -338,12 +338,15 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// The detail of the host-saturated refusal, shared with the embedder seam.
+pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry later";
+
 /// 503 `unavailable` + `Retry-After`: the host is at its in-flight wasm cap.
 pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
     let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
-        "too many verbs executing; retry later".to_string(),
+        WASM_SATURATED_DETAIL.to_string(),
         verb,
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -438,8 +441,10 @@ pub(crate) fn media_base(ct: &str) -> String {
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
 /// the host's own origin may frame the response (the built-in site's docs page frames
 /// `docs:renderHTML` output in a sandboxed iframe), and every other origin is refused.
+/// The bare `sandbox` gives the response an opaque origin (no same-origin storage or cookies)
+/// and blocks `<meta http-equiv=refresh>` navigation, which no other directive covers (ADR-0023).
 pub(crate) const STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; \
-     base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+     base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox";
 
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML, or a
 /// `multipart/x-mixed-replace` stream whose parts can be any of them)?
@@ -582,7 +587,7 @@ mod tests {
     fn strict_csp_is_pinned_exactly_with_frame_ancestors_self() {
         assert_eq!(
             STRICT_CSP,
-            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox",
         );
     }
 
