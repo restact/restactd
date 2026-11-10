@@ -63,9 +63,9 @@ fn have_runner() -> Option<String> {
     None
 }
 
-/// The probe component. When the other example verbs are built but the probe is not, the probe
-/// cannot be built (it imports `remove` and `remove-at`, which `wit/` does not declare yet), and
-/// that must fail, not skip. A checkout with no example verbs at all skips, as every example test does.
+/// The probe component. When the other example verbs are built but the probe is not, the build was
+/// partial, and that must fail, not skip. A checkout with no example verbs at all skips, as every
+/// example test does.
 fn have_probe() -> Option<Vec<u8>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Ok(b) = std::fs::read(root.join(PROBE_REL)) {
@@ -73,8 +73,8 @@ fn have_probe() -> Option<Vec<u8>> {
     }
     if root.join(SIBLING_REL).exists() {
         panic!(
-            "examples/obj-remove-probe is not built although the other example verbs are: it needs \
-             `object.remove` and `object.remove-at` in wit/object.wit (run scripts/build-examples.sh)"
+            "examples/obj-remove-probe is not built although the other example verbs are \
+             (run scripts/build-examples.sh)"
         );
     }
     crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_remove_probe.wasm");
