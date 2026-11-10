@@ -114,6 +114,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -165,6 +166,7 @@ impl BootVerb {
             granted_llm,
             produces,
             description,
+            requires,
             input_schema,
             output_schema,
             source_sha256,
@@ -200,6 +202,7 @@ impl BootVerb {
             && (*granted_llm == llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
+            && *requires == o.requires
             && input_schema.as_ref() == o.schemas.input.as_deref()
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
@@ -656,6 +659,14 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
+    // Taken first so a hook the seeding writes fire sees the set, and again once the runners
+    // have registered, since they change `source-languages`.
+    crate::discovery::refresh_advertised_features(state);
+    bootstrap_content(state);
+    crate::discovery::refresh_advertised_features(state);
+}
+
+fn bootstrap_content(state: &AppState) {
     let paths = BootPaths::from_env();
     let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
     // The scripting-tier runners are not example content: they register whenever built.

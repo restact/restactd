@@ -24,7 +24,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 
 | What | Request | Notes |
 |---|---|---|
-| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=` (body wins) |
+| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below |
@@ -43,7 +43,7 @@ discovery descriptor.
 | Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
-| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over) |
+| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |

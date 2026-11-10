@@ -152,7 +152,7 @@ fn unlinkable() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     ]
 }
 
-fn opts(kind: VerbKind, grant_compose: bool, grant_data: bool) -> DeployOptions {
+pub(crate) fn opts(kind: VerbKind, grant_compose: bool, grant_data: bool) -> DeployOptions {
     DeployOptions {
         kind,
         limits: Limits::default(),
@@ -165,6 +165,7 @@ fn opts(kind: VerbKind, grant_compose: bool, grant_data: bool) -> DeployOptions 
         grant_llm: false,
         produces: None,
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,

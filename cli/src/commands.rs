@@ -62,6 +62,9 @@ pub struct DeployArgs {
     /// Verbs this one composes (repeat, or comma-separated)
     #[arg(long, value_name = "ROUTE:VERB", value_delimiter = ',')]
     pub calls: Vec<String>,
+    /// Feature tokens the verb needs (repeat, or comma-separated); an empty value clears the list
+    #[arg(long, value_name = "TOKEN,...", value_delimiter = ',')]
+    pub requires: Option<Vec<String>>,
     /// The media type of the verb's output
     #[arg(long, value_name = "TYPE")]
     pub produces: Option<String>,
@@ -302,6 +305,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     })?;
     let has_options = a.kind.is_some()
         || !a.calls.is_empty()
+        || a.requires.is_some()
         || a.produces.is_some()
         || a.description.is_some()
         || a.input_schema.is_some()
@@ -414,6 +418,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         if !a.calls.is_empty() {
             q.push(("calls".into(), a.calls.join(",")));
+        }
+        if let Some(r) = &a.requires {
+            // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty
+            // token among others reaches the host, which refuses the list.
+            q.push(("requires".into(), r.join(",")));
         }
         if let Some(p) = &a.produces {
             q.push(("produces".into(), p.clone()));
