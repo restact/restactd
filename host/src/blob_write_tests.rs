@@ -1098,8 +1098,14 @@ async fn sb6_the_debit_equals_the_length_and_a_runs_as_owner_verb_charges_its_ow
     assert!(fx.exec.quota_storage_exceeded("alice", 30).is_none(), "alice was debited 70");
     assert!(fx.exec.quota_storage_exceeded("alice", 31).is_some(), "the runs-as-owner write is charged to the owner");
     assert!(fx.exec.quota_storage_exceeded("bob", 40).is_none(), "and not to the caller: bob is still at 60");
+    // A `set-bytes-at` of another object is charged once to the frame principal.
+    let other = fx.p("d-other");
+    fx.seed(&other, json!({"a":"1"}), OPEN).await;
+    assert_eq!(fx.run("bob", "run", &home, &format!("setbytesat {other} text/plain {}", "c".repeat(30))), ["ok"]);
+    assert!(fx.exec.quota_storage_exceeded("bob", 10).is_none(), "bob was debited 30 more (90), not skipped");
+    assert!(fx.exec.quota_storage_exceeded("bob", 11).is_some(), "and not twice: 90, not 120");
     // A dedup'd write is still charged (as on the data plane).
-    assert_eq!(fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(40))), ["ok"]);
+    assert_eq!(fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(10))), ["ok"]);
     assert!(fx.exec.quota_storage_exceeded("bob", 1).is_some(), "bob is now at 100");
 }
 

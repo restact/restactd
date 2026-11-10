@@ -294,6 +294,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
+    "OPT/EVENT-BINARY" Objects "Binary values";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";
@@ -307,6 +308,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
     "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
+    "OPT/HOOK-BINARY" Objects "Binary values";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";

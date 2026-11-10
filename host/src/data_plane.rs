@@ -290,6 +290,7 @@ pub(crate) fn data_plane_op(
                 {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
+                // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob_origin(
                     object_path,
@@ -301,7 +302,6 @@ pub(crate) fn data_plane_op(
                 ) {
                     Ok(created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
-                        state.exec.quota_debit_storage(tenant, n); // the stored bytes
                         put_success(created)
                     }
                     Err(e) => write_error_to_problem(object_path, e),

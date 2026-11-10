@@ -637,6 +637,45 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
+    // A binary write is an object write (ADR-0157): its lifecycle event reaches a subscriber with the JSON write's payload.
+    if gate(r, "OPT/EVENT-BINARY", "event-subscriptions") && gate(r, "OPT/EVENT-BINARY", "binary-values") {
+        r.run("OPT/EVENT-BINARY", Level::Optional("event-subscriptions"), |c| {
+            let topic = format!("conf-evtbin/t{}", run_uid());
+            let put = |bytes: &'static [u8]| -> Result<(), String> {
+                let r = c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "image/png")], Some(bytes))?;
+                if matches!(r.status, 200 | 201 | 204) {
+                    Ok(())
+                } else {
+                    Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                }
+            };
+            // A stream needs an object to subscribe to, so the creating write comes first and the
+            // stream replays from the start of the object's life, then sees the live overwrite.
+            put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+            let frames = evt_stream(
+                c,
+                &topic,
+                &[("last-event-id", "0")],
+                |fs| evt_has(fs, "onCreate") && evt_has(fs, "onChange"),
+                || put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff]),
+            )?;
+            let names: Vec<&str> = frames.iter().map(|f| f.event.as_str()).filter(|n| matches!(*n, "onCreate" | "onChange")).collect();
+            if names != ["onCreate", "onChange"] {
+                return Err(format!("two binary PUTs must publish onCreate then onChange, the stream carried {names:?}"));
+            }
+            for f in &frames {
+                let p = evt_publisher(f)?;
+                if pub_kind(&p) != "host" {
+                    return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
+                }
+                if f.data.contains("$blob") {
+                    return Err(format!("the event of a binary write must not describe the value: {}", truncate(&f.data)));
+                }
+            }
+            Ok(())
+        });
+    }
+
     // The verb half: a verb's event carries kind verb and the route of the verb DEFINITION (its
     // `{id}` pattern), never the concrete path it was invoked on.
     if js_gate(r, has_js, "OPT/EVENT-PUBLISHER-VERB-SSE", "event-subscriptions") {
@@ -2526,6 +2565,49 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
+        // A binary write fires the hooks as a JSON write does (restactd#1099, ADR-0157): onCreate for
+        // the first write, onChange for the next. The hooks record on a log object outside their own
+        // pattern, so the firing is observable on a GET.
+        if gate(r, "OPT/HOOK-BINARY", "lifecycle-hooks") && gate(r, "OPT/HOOK-BINARY", "binary-values") {
+            r.run("OPT/HOOK-BINARY", Optional("lifecycle-hooks"), |c| {
+                let uid = run_uid();
+                let log = format!("confhookbinlog/{uid}");
+                for (hook, prop) in [("onCreate", "created"), ("onChange", "changed")] {
+                    let src = format!(r#"function invoke(i){{ obj.setAt("{log}","{prop}",i); return "ok"; }}"#);
+                    dp_deploy(c, &format!("confhookbin{uid}/%7Bid%7D:{hook}"), src.as_bytes())?;
+                }
+                let put = |bytes: &[u8]| -> Result<(), String> {
+                    let r = c.send("PUT", &format!("/v1/confhookbin{uid}/1"), &[("content-type", "image/png")], Some(bytes))?;
+                    if matches!(r.status, 200 | 201 | 204) {
+                        Ok(())
+                    } else {
+                        Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                    }
+                };
+                let saw = |prop: &str, event: &str| -> Result<bool, String> {
+                    for _ in 0..50 {
+                        let got = c.send("GET", &format!("/v1/{log}"), &[], None)?;
+                        if got.status == 200 {
+                            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+                            if v[prop].as_str().is_some_and(|s| s.contains(event)) {
+                                return Ok(true);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(false)
+                };
+                put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+                if !saw("created", "onCreate")? {
+                    return Err("a binary create did not fire the onCreate hook".into());
+                }
+                put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff])?;
+                if !saw("changed", "onChange")? {
+                    return Err("a binary overwrite did not fire the onChange hook".into());
+                }
+                Ok(())
+            });
+        }
         // Guest event.publish (ADR-0039) via a source runner: a granted verb may
         // publish (200); the same source with ?event=deny is forbidden at publish
         // (403), proving the gated capability + the deny knob end to end. Requires
@@ -2543,7 +2625,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // MOD-T10: the hook/publish fixtures are JS source. On a host without a
         // source runtime, RECORD a SKIP for each so they appear in the report rather
         // than silently vanishing (consistent with every other gated check).
-        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER"] {
+        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER", "OPT/HOOK-BINARY"] {
             r.skip(id, "no source runtime for the JS hook fixture");
         }
         r.skip("OPT/EVENT-PUBLISH", "no source runtime for the JS publish fixture");
