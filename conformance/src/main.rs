@@ -637,9 +637,7 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
-    // A binary write is an object write (restactd#1099, ADR-0157): its lifecycle event reaches a subscriber
-    // with the JSON write's payload, onCreate for the first write and onChange for the next. The subscriber
-    // resumes from the start of the object's life, since a stream cannot open on an object that is not there yet.
+    // A binary write is an object write (ADR-0157): its lifecycle event reaches a subscriber with the JSON write's payload.
     if gate(r, "OPT/EVENT-BINARY", "event-subscriptions") && gate(r, "OPT/EVENT-BINARY", "binary-values") {
         r.run("OPT/EVENT-BINARY", Level::Optional("event-subscriptions"), |c| {
             let topic = format!("conf-evtbin/t{}", run_uid());

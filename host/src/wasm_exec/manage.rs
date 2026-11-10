@@ -689,11 +689,6 @@ impl WasmtimeExecutor {
         self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
     }
 
-    /// Record `bytes` of stored blob against `principal`'s storage quota (ADR-0053).
-    pub fn quota_debit_storage(&self, principal: &str, bytes: u64) {
-        self.ctx.quotas.debit_storage(principal, bytes);
-    }
-
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
     /// about to run?
     pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {

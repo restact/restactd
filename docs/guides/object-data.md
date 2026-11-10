@@ -107,6 +107,8 @@ etag: "10410a90…"
 
 The body is byte-identical to what you stored. The `ETag` is opaque (it also covers the stored type, owner and policy), and `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A store error while reading the value is `503`, and a stored reference whose bytes are missing or corrupt is `500`; neither is a `404`. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
+A binary `PUT` is a write like any other: it publishes `onCreate` or `onChange` and runs the object's hooks, with the same payload as a JSON write ([Lifecycle hooks](lifecycle-hooks.md)). A refused write does neither.
+
 An object holds either a binary value or JSON properties; a JSON content type (`application/json`, `application/*+json`) is the property form. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb.
 
 ## Inherited values

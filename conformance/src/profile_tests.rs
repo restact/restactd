@@ -26,7 +26,8 @@
 //! The headings below were generated once from the split drafts at stackumi/restact-specs commit
 //! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
-//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
+//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
+//! later is added here with the check that maps to it.
 
 use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
@@ -727,10 +728,7 @@ fn the_limit_checks_are_core_limits() {
 
 /// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
 /// The section is the feature token the check is gated on in `main.rs`.
-const RESTACTD_ROWS: [(&str, &str); 2] = [
-    ("OPT/ADMIN-RESET-01", "admin-reset"),
-    ("OPT/OPS-LIST-01", "operations-listing"),
-];
+const RESTACTD_ROWS: [(&str, &str); 2] = [("OPT/ADMIN-RESET-01", "admin-reset"), ("OPT/OPS-LIST-01", "operations-listing")];
 
 #[test]
 fn the_restactd_document_has_the_slug_restactd() {

@@ -4623,7 +4623,7 @@ async fn sse_replay_does_not_cross_an_objects_deletion() {
     }
 }
 
-/// restact#983 (round 2): a BINARY re-create publishes mallory's own `onCreate` (data plane, non-JSON PUT); alice's
+/// restact#983: a BINARY re-create publishes mallory's own `onCreate` (data plane, non-JSON PUT); alice's
 /// `onDelete` boundary is what separates mallory's object from alice's history. Her replay must show
 /// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
 #[tokio::test]

@@ -1271,9 +1271,6 @@ impl Executor for ProcessExecutor {
         // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
         self.inner.quota_storage_exceeded(tenant, additional)
     }
-    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
-        self.inner.quota_debit_storage(tenant, bytes)
-    }
 
     // Execution is delegated to an isolated worker process.
     fn invoke(

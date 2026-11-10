@@ -2631,8 +2631,11 @@ impl HostState {
             // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
             // object's buffered create is not in the owner's count yet; the count check adds it.
             let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
-            ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending)
-                .map_err(object_write_error_to_ie)?;
+            // Debited inside the call, before the reaction runs.
+            return ctx
+                .object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending, true)
+                .map(|_| ())
+                .map_err(object_write_error_to_ie);
         }
         ctx.quotas.debit_storage(&tenant, len as u64);
         Ok(())
@@ -5071,6 +5074,13 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_hooks_enabled(&mut self, enabled: bool) {
         self.ctx.hooks_enabled = enabled;
+    }
+
+    /// Override the event-bus publishing switch (`RESTACT_DISABLE_EVENTS`) without touching
+    /// process-global env.
+    #[cfg(test)]
+    pub fn set_events_enabled(&mut self, enabled: bool) {
+        self.ctx.events_enabled = enabled;
     }
 
     /// Override the consistency level (ADR-0046). Production derives it from

@@ -130,10 +130,11 @@ impl WasmtimeExecutor {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST, false)
     }
 
-    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
+    /// entry: the stored bytes are charged to the writer's storage quota before the reaction runs.
     pub fn object_put_blob_origin(
         &self,
         path: &str,
@@ -143,7 +144,7 @@ impl WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin, true)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated. A store fault (503)
@@ -2223,7 +2224,9 @@ impl ExecCtx {
     /// object size cap and whole-map rewrite apply only to the tiny reference, not the
     /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
     /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
-    /// whether the object was newly created.
+    /// whether the object was newly created. `debit_storage` charges the bytes to the writer's
+    /// storage quota before the lifecycle reaction.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob(
         &self,
         path: &str,
@@ -2232,8 +2235,9 @@ impl ExecCtx {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
+        debit_storage: bool,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0)
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, debit_storage)
     }
 
     /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
@@ -2248,8 +2252,10 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
         pending: u64,
+        debit_storage: bool,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
+        let len = bytes.len() as u64;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
         write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
         let caller = principal.label().to_string();
@@ -2292,6 +2298,11 @@ impl ExecCtx {
             );
         }
         written?;
+        // The bytes are charged before the reaction: a hook that writes bytes checks the quota
+        // against a tally that already holds this write.
+        if debit_storage {
+            self.quotas.debit_storage(principal.label(), len);
+        }
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         on_object_write(self, path, created, principal.subject.as_deref());
@@ -10631,6 +10642,7 @@ mod tests {
             None,
             CreateOrigin::VerbFrame,
             0,
+            false,
         );
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
     }

@@ -624,10 +624,6 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
-    /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
-    /// no-op; the in-process executor tallies it.
-    fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
-
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
     /// is `If-None-Match: *` (restact#182): an existing slot is refused
     /// `PreconditionFailed` before the backend is touched. `value`

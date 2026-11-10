@@ -664,12 +664,8 @@ gc_matrix "in-process"
 gc_matrix "in-process atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
 gc_matrix "process-isolation" RESTACT_ISOLATION=process
 
-# Binary writes publish the lifecycle event a JSON write does (ADR-0157, restactd#1099): onCreate for the
-# first write, onChange for the next, with the plain payload (no $blob-type/$blob-size), to an
-# exact-topic subscriber and a `?scope=subtree` subscriber on the parent; and a verb's set-bytes and
-# set-bytes-at publish too (under process isolation the worker's event is republished by the parent).
-# Subscriptions are curl -N in the background, so the stream is open (and its replay read) before
-# the write under test.
+# Binary writes publish the lifecycle event a JSON write does (ADR-0157), to an exact-topic and a
+# `?scope=subtree` subscriber; a verb's set-bytes and set-bytes-at too (the parent republishes a worker's).
 sse_start() {  # sse_start <outfile> <secs> <url> [curl args...]: a background event-stream reader
   local out="$1" secs="$2" url="$3"; shift 3
   curl -gsN -m "$secs" -H 'Accept: text/event-stream' "$@" "$url" >"$out" 2>/dev/null &

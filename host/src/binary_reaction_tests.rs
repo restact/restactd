@@ -5,8 +5,8 @@
 //! member), once per object per commit at either consistency level. A refused write fires nothing,
 //! and DELETE of a binary object is an ordinary delete.
 //!
-//! Written before the implementation. The write-path tests fail today because no event is
-//! published and no hook runs; the tests marked "pins" describe behaviour that already holds.
+//! Tests marked "pins" check delete, refusal and JSON-member behaviour that a binary write must not
+//! change.
 //!
 //! Fixture. The verb under test is `examples/obj-probe` (`scripts/build-examples.sh`), deployed at
 //! `{root}/{id}:run` (action) and `:frun` (function). The hooks are JS verbs (the js-runner
@@ -117,8 +117,14 @@ struct Fx {
 
 impl Fx {
     async fn new(store: Arc<dyn Store>, probe: &[u8], runner: &str, atomic: bool) -> Fx {
+        Fx::new_with(store, probe, runner, atomic, |_| {}).await
+    }
+
+    /// [`Fx::new`] with a hook to configure the executor before it is shared.
+    async fn new_with(store: Arc<dyn Store>, probe: &[u8], runner: &str, atomic: bool, cfg: impl FnOnce(&mut WasmtimeExecutor)) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
+        cfg(&mut exec);
         let exec = Arc::new(exec);
         let st = crate::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -492,8 +498,8 @@ async fn br8_verb_set_bytes_on_the_bound_object_publishes_and_fires() {
 }
 
 /// One reaction per object per commit: `set` and `set-bytes` on the bound object in one frame fire
-/// once, and a second `set-bytes` in the same frame does not add one. Holds today through the JSON
-/// member, so it pins that the change adds no second reaction for the bytes.
+/// once, and a second `set-bytes` in the same frame adds none: the bytes do not add a reaction
+/// beside the JSON member's.
 #[tokio::test]
 async fn br9_a_frame_with_set_and_set_bytes_reacts_once() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
@@ -657,5 +663,131 @@ async fn br13_refused_verb_binary_writes_fire_nothing() {
                 assert_eq!(d.hooks(), (0, 0, 0), "[{n}] {path}");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hook recursion, quota ordering, and the switches
+// ---------------------------------------------------------------------------------------------
+
+impl Fx {
+    /// `obj-probe` as an `onChange` hook (bob's) on `{root}d/{id}`. The probe runs the hooked
+    /// object's `hook-ops`, so an object that holds `setbytes ...` rewrites its own bytes each time
+    /// it changes.
+    async fn probe_hook(&self, probe: &[u8], who: &str) -> String {
+        let pattern = format!("{}d", self.root);
+        let q = format!("verb={pattern}/{{id}}:onChange&kind=action&exec=public&object=allow&wall_ms=30000");
+        let t = if who == "alice" { &self.alice } else { &self.bob };
+        let r = self.call("POST", &format!("modules?{q}"), Some(t), Some("application/wasm"), probe.to_vec(), &[]).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy the probe hook: {}", r.body);
+        pattern
+    }
+}
+
+/// A hook that rewrites its own object's bytes re-enters itself, and `MAX_HOOK_DEPTH` ends the
+/// chain: one binary PUT runs the hook four times and publishes five `onChange` events (the PUT's
+/// and one per run). A JSON write by the same hook has the same bound.
+#[tokio::test]
+async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), &probe, &runner, false).await;
+        let pattern = fx.probe_hook(&probe, "bob").await;
+        let (bin, json) = (format!("{pattern}/bin"), format!("{pattern}/json"));
+        for (path, ops) in [(&bin, "setbytes text/plain again"), (&json, "set k again")] {
+            let body = format!(r#"{{"hook-ops":"{ops}","$policy":{OPEN}}}"#);
+            fx.must_put_json(&fx.alice, path, &body).await;
+        }
+        let (mb, mj) = (fx.events(&bin).len(), fx.events(&json).len());
+        let r = fx.put_bin(&fx.alice, &bin, "image/png", PNG).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        fx.must_put_json(&fx.alice, &json, &format!(r#"{{"hook-ops":"set k again","k":"first","$policy":{OPEN}}}"#)).await;
+        let eb: Vec<String> = fx.events(&bin).split_off(mb).into_iter().map(|e| e.0).collect();
+        let ej: Vec<String> = fx.events(&json).split_off(mj).into_iter().map(|e| e.0).collect();
+        assert_eq!(eb, ["onChange"; 5], "[{n}] one PUT, four hook runs, five events");
+        assert_eq!(ej, eb, "[{n}] the JSON write has the same bound");
+    }
+}
+
+/// The storage quota is charged before the reaction runs, so a hook that writes bytes checks it
+/// against a tally that already holds the write that fired it.
+#[tokio::test]
+async fn br15_the_storage_debit_precedes_the_reaction() {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| e.set_storage_quota(Some(100))).await;
+        let pattern = fx.probe_hook(&probe, "alice").await;
+        let o = format!("{pattern}/q");
+        let sixty = "z".repeat(60);
+        let body = format!(r#"{{"hook-ops":"setbytes text/plain {sixty}","$policy":{OPEN}}}"#);
+        fx.must_put_json(&fx.alice, &o, &body).await;
+        let m = fx.events(&o).len();
+        let r = fx.put_bin(&fx.alice, &o, "image/png", &[7u8; 60]).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        let names: Vec<String> = fx.events(&o).split_off(m).into_iter().map(|e| e.0).collect();
+        assert_eq!(names, ["onChange"], "[{n}] the hook's own 60 bytes do not fit beside the PUT's 60, so its write is refused");
+        assert!(fx.exec.quota_storage_exceeded("alice", 41).is_some(), "[{n}] the PUT's 60 bytes are on the tally");
+    }
+}
+
+/// Refusals that precede the write fire nothing for a binary write: the storage quota (`429`, data
+/// plane and verb) and the governed-creation gate.
+#[tokio::test]
+async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| {
+            e.set_storage_quota(Some(100));
+            e.set_governed_creation(true);
+        })
+        .await;
+        let o = fx.p("quota");
+        fx.seed(&o, OPEN).await;
+        let m = fx.mark(&o).await;
+        fx.must_put_bin(&fx.alice, &o, PNG).await;
+        assert_eq!(fx.since(&o, &m).await.names(), ["onChange"], "[{n}] control: a write under the cap publishes");
+
+        let m = fx.mark(&o).await;
+        let r = fx.put_bin(&fx.alice, &o, "image/png", &[1u8; 200]).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] {}", r.body);
+        let out = fx.run("alice", "run", &o, "setbytesn image/png 200");
+        assert!(out[0].starts_with("ERR:quota"), "[{n}] a verb's write is refused too: {out:?}");
+        let d = fx.since(&o, &m).await;
+        assert!(d.events.is_empty() && d.hooks() == (0, 0, 0), "[{n}] a quota refusal fires nothing: {:?}", d.names());
+
+        let free = fx.p("free");
+        let m = fx.mark(&free).await;
+        let r = fx.put_bin(&fx.bob, &free, "image/png", PNG).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] a binary write cannot create under governed creation: {}", r.body);
+        let d = fx.since(&free, &m).await;
+        assert!(d.events.is_empty() && d.hooks() == (0, 0, 0), "[{n}] a governed-creation refusal fires nothing: {:?}", d.names());
+    }
+}
+
+/// `RESTACT_LIFECYCLE_HOOKS=off` keeps the events and runs no hook; `RESTACT_DISABLE_EVENTS`
+/// publishes nothing and still runs the hook. A binary write follows both as a JSON write does.
+#[tokio::test]
+async fn br17_the_hook_and_event_switches_apply_to_binary_writes() {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    for b in backends() {
+        let n = b.name;
+        let off = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| e.set_hooks_enabled(false)).await;
+        let o = off.p("hooks-off");
+        let m = off.mark(&o).await;
+        assert_eq!(off.put_bin(&off.alice, &o, "image/png", PNG).await.status, StatusCode::CREATED, "[{n}]");
+        let d = off.since(&o, &m).await;
+        assert_eq!(d.names(), ["onCreate"], "[{n}] hooks off: the event is still published");
+        assert_eq!(d.hooks(), (0, 0, 0), "[{n}] hooks off: no hook runs");
+
+        let quiet = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| e.set_events_enabled(false)).await;
+        let o = quiet.p("events-off");
+        let m = quiet.mark(&o).await;
+        assert_eq!(quiet.put_bin(&quiet.alice, &o, "image/png", PNG).await.status, StatusCode::CREATED, "[{n}]");
+        let d = quiet.since(&o, &m).await;
+        assert!(d.events.is_empty(), "[{n}] events off: nothing is published: {:?}", d.names());
+        assert_eq!(d.hooks(), (1, 0, 0), "[{n}] events off: the hook still runs");
     }
 }
