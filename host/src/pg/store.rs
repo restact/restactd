@@ -2161,12 +2161,18 @@ mod tests {
         assert_eq!(none.binds.len(), highest_placeholder(&none.sql), "{}", none.sql);
     }
 
-    /// Connect with the plaintext opt-out set under the same lock `pg::tests` holds, so the
-    /// process-global env var never races its `connect_options` tests.
     fn lp_connect(url: &str) -> crate::pg::PgBackends {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::connect(url).expect("connect postgres")
+        crate::pg::test_support::connect(url).expect("connect postgres")
+    }
+
+    /// Reserve two backends up front for a two-node test.
+    fn two_nodes() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(2, 0)
+    }
+
+    /// Reserve a backend plus the locker allowance for a test that also opens raw connections.
+    fn with_lockers() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     /// Every node of a `FORMAT JSON` plan tree, depth first.
@@ -2240,7 +2246,6 @@ mod tests {
     /// key with a `Filter`.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_prefix_range_keeps_the_index_under_a_generic_plan() {
-        use sqlx::Connection;
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
         else {
             assert!(
@@ -2254,6 +2259,7 @@ mod tests {
             return;
         };
         // Run the migrations once (creates the table and its indexes).
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = format!(
             "lp{}x{}",
@@ -2283,7 +2289,7 @@ mod tests {
                 "({label}) LIMIT must be bound as $n, never inlined"
             );
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let result = lp_plans(&mut conn, &tag, &[qa, qb, qc]).await;
         // Always roll back: the shared CI database must not keep these rows.
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
@@ -2630,14 +2636,15 @@ mod tests {
     /// `Index Cond`, both as a literal execution and under a generic plan.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_ancestry_plan_is_the_pattern_index_range() {
-        use sqlx::{Connection, Row};
+        use sqlx::Row;
         let Some(url) = ancestry_url("pg_a_ancestry_plan_is_the_pattern_index_range") else {
             return;
         };
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = ancestry_tag("anp");
         let x = format!("{tag}/ws");
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
             // 2,000 rows inside the prefix and ~20k outside, with `$4 = 100`: the walk that stops
@@ -2715,11 +2722,7 @@ mod tests {
     }
 
     fn oc_store(url: &str, cap: Option<u64>) -> Arc<dyn crate::store::Store> {
-        let backend = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            super::PgBackend::connect(url).expect("connect postgres")
-        };
+        let backend = crate::pg::test_support::backend(url).expect("connect postgres");
         Arc::new(super::PgStore::from_backend_with_object_cap(backend, cap))
     }
 
@@ -2758,6 +2761,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_last_slot_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_last_slot_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 5, 4, &ancestry_tag("oc6a"));
     }
 
@@ -2765,12 +2769,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s10_delete_race_two_nodes() {
         let Some(url) = oc_url("pg_oc_s10_delete_race_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s10_delete_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), &ancestry_tag("oc10"));
     }
 
@@ -2783,8 +2789,9 @@ mod tests {
     /// A recount rebuilds the tally from the rows: drift in either direction is repaired.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_recount_repairs_drift() {
-        use sqlx::{Connection, Executor};
+        use sqlx::Executor;
         let Some(url) = oc_url("pg_oc_recount_repairs_drift") else { return };
+        let _lockers = with_lockers();
         let tag = ancestry_tag("oc13");
         let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
         let s = oc_store(&url, None);
@@ -2793,7 +2800,7 @@ mod tests {
         for p in &paths {
             s.put_attrs(p, &row(&alice)).unwrap();
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::query("UPDATE object_counts SET n = 99 WHERE owner = $1").bind(&alice)).await.unwrap();
         conn.execute(sqlx::query("INSERT INTO object_counts (owner, n) VALUES ($1, 7)").bind(&ghost)).await.unwrap();
         s.recount_owner_objects().unwrap();
@@ -2809,7 +2816,7 @@ mod tests {
     /// it creates, not by its number, and run in a scratch schema over seeded rows.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s9_migration_seeds_counts_from_existing_rows() {
-        use sqlx::{Connection, Executor, Row};
+        use sqlx::{Executor, Row};
         let Some(url) = oc_url("pg_oc_s9_migration_seeds_counts_from_existing_rows") else { return };
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
         let migration = std::fs::read_dir(&dir)
@@ -2819,8 +2826,9 @@ mod tests {
             .map(|p| std::fs::read_to_string(p).unwrap())
             .find(|sql| sql.contains("object_counts"))
             .expect("a migration under src/pg/migrations creates and seeds object_counts");
+        let _lockers = with_lockers();
         let schema = format!("oc9_{}", ancestry_tag("s"));
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
             .await
             .unwrap();
