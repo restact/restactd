@@ -28,6 +28,7 @@
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
 //!   wasm_exec/data.rs    x1  object-DELETE cascade `write` precheck
+//!   (since added: x2 in `accessor_read_advisory`, the read-or-manage gate on the verb's policy)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -42,7 +43,8 @@ const PINNED: [(&str, usize); 5] = [
     ("process_exec.rs", 1),
     ("registrations.rs", 1),
     ("wasm_exec.rs", 2),
-    ("wasm_exec/data.rs", 1),
+    // +2: the accessor read-advisory's policy-read gate (read or manage), both through the resolver.
+    ("wasm_exec/data.rs", 3),
 ];
 
 fn src_dir() -> PathBuf {
