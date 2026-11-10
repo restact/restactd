@@ -9219,3 +9219,193 @@ mod discovery_http_failure_tests {
         }
     }
 }
+
+// A 2xx body is bounded by `RESTACT_MCP_MAX_BLOB_BYTES` on every inline result path
+// (`get_object`, `resources/read`, `invoke_verb`): an over-limit body is refused with a tool
+// error that names the knob and points at `get_blob`, and the read stops at the cap instead of
+// buffering the rest.
+#[cfg(test)]
+mod success_body_cap_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    use restact::testing::{json_reply, mock_router, MockHost};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const CAP: usize = 1000;
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    fn octets(len: usize) -> Vec<u8> {
+        (0..len).map(|i| 0x80 | (i % 0x7f) as u8).collect()
+    }
+
+    fn json_body(len: usize) -> Vec<u8> {
+        let mut v = format!("{{\"pad\":\"{}\"}}", "a".repeat(len.saturating_sub(10))).into_bytes();
+        v.truncate(len);
+        v
+    }
+
+    fn discovery() -> Value {
+        json!({
+            "service": {"features": ["data-plane", "binary-values"]},
+            "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]
+        })
+    }
+
+    /// Serves `body` for every non-discovery request.
+    async fn host_serving(content_type: &'static str, body: Vec<u8>) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(200, &discovery());
+            }
+            (200, format!("content-type: {content_type}\r\n"), body.clone())
+        })
+        .await
+    }
+
+    fn capped_server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_max_blob_bytes(CAP)
+    }
+
+    fn args(v: Value) -> Option<rmcp::model::JsonObject> {
+        match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The three inline paths, each as `Ok(whole serialized result)` or `Err(message)`: a
+    /// refusal is either a tool error result or an `McpError`.
+    async fn paths(srv: &BridgeServer, url: &str) -> Vec<(&'static str, Result<String, String>)> {
+        let tool = |r: Result<CallToolResult, McpError>| match r {
+            Ok(r) if r.is_error != Some(true) => Ok(serde_json::to_string(&r).unwrap()),
+            Ok(r) => Err(serde_json::to_string(&r).unwrap()),
+            Err(e) => Err(e.message.to_string()),
+        };
+        let get_object = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_builtin_data_tool_impl(
+                    tools::GET_OBJECT_TOOL_NAME,
+                    args(json!({"path": "art/thing"})),
+                    None,
+                ),
+            )
+            .await
+            .expect("get_object did not return: the body was read past the cap"),
+        );
+        let resource = match tokio::time::timeout(
+            PROMPT,
+            srv.read_resource_impl(&format!("{url}/v1/art/thing"), None),
+        )
+        .await
+        .expect("resources/read did not return: the body was read past the cap")
+        {
+            Ok(r) => Ok(serde_json::to_string(&r).unwrap()),
+            Err(e) => Err(e.message.to_string()),
+        };
+        let verb = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None),
+            )
+            .await
+            .expect("invoke_verb did not return: the body was read past the cap"),
+        );
+        vec![("get_object", get_object), ("resources/read", resource), ("invoke_verb", verb)]
+    }
+
+    fn assert_refused_pointing_at_get_blob(name: &str, r: &Result<String, String>) {
+        let msg = r.as_ref().expect_err(&format!("{name}: an over-cap body must be refused"));
+        assert!(msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"), "{name}: names the knob: {msg}");
+        assert!(msg.contains("get_blob"), "{name}: points at get_blob: {msg}");
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_over_the_cap_is_refused_on_every_inline_path() {
+        let host = host_serving("application/octet-stream", octets(CAP + 1)).await;
+        let srv = capped_server(&host.url);
+        let encoded = restact::cmdargs::base64_encode(&octets(CAP + 1));
+        for (name, r) in paths(&srv, &host.url).await {
+            assert_refused_pointing_at_get_blob(name, &r);
+            assert!(
+                !r.as_ref().unwrap_err().contains(&encoded[..64]),
+                "{name}: the refusal must not carry the body"
+            );
+        }
+        let hit_object = host.requests().iter().any(|q| q.path == "/v1/art/thing");
+        assert!(hit_object, "the object was requested, so the cap was exercised");
+    }
+
+    #[tokio::test]
+    async fn a_json_body_over_the_cap_is_refused_too() {
+        let host = host_serving("application/json", json_body(CAP * 3)).await;
+        let srv = capped_server(&host.url);
+        for (name, r) in paths(&srv, &host.url).await {
+            assert_refused_pointing_at_get_blob(name, &r);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_at_the_cap_still_returns_inline_and_unchanged() {
+        let host = host_serving("application/octet-stream", octets(CAP)).await;
+        let srv = capped_server(&host.url);
+        let encoded = restact::cmdargs::base64_encode(&octets(CAP));
+        for (name, r) in paths(&srv, &host.url).await {
+            let out = r.unwrap_or_else(|e| panic!("{name}: a body at the cap is allowed: {e}"));
+            assert!(out.contains(&encoded), "{name}: the bytes come back whole");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_never_ends_is_cut_at_the_cap() {
+        // No Content-Length and no end: only a bounded read returns.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (ctype, body) = if head.starts_with("GET /.well-known/restact") {
+                        let doc = discovery().to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{doc}",
+                            doc.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                        return;
+                    } else {
+                        ("application/octet-stream", vec![0xabu8; 16 * 1024])
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n"
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    while sock.write_all(&body).await.is_ok() {}
+                });
+            }
+        });
+        let srv = capped_server(&url);
+        for (name, r) in paths(&srv, &url).await {
+            assert_refused_pointing_at_get_blob(name, &r);
+        }
+        served.abort();
+    }
+}
