@@ -249,9 +249,7 @@ mod per_principal {
     use super::{ck, PENDING_SUB_CAP};
     use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState};
 
-    /// The outcome the implementer adds as `IdemOutcome::PrincipalSaturated`: a principal at its
-    /// own share, distinct from `Saturated` (the whole table full). Matched by exclusion so the
-    /// tests compile, and fail on behaviour, before the variant exists.
+    /// A principal at its own share, as distinct from `Saturated` (the whole table full).
     fn principal_saturated(o: &IdemOutcome) -> bool {
         matches!(o, IdemOutcome::PrincipalSaturated)
     }
