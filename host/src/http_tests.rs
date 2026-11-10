@@ -30843,3 +30843,141 @@ async fn accessor_advisory_under_process_isolation() {
     let w = adv_put_policy(&st, "py/%7Bid%7D:get", a, r#"{"execute":"owner"}"#).await;
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "policy write under RESTACT_ISOLATION=process");
 }
+
+/// The embedding seam charges the principal an embedder passes to `RouteExecutor`, under the
+/// data plane's rules: a write over the storage cap or past the call cap is refused `quota`
+/// before anything is stored, and an invocation counts as a call.
+mod route_executor_quota {
+    use super::*;
+    use crate::wasm_exec::VerbKind;
+
+    fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal) -> crate::RouteExecutor {
+        crate::RouteExecutor::new(&mk_state(Arc::new(exec), None, Default::default()), requester)
+    }
+
+    fn with_storage_cap(cap: u64) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_storage_quota(Some(cap));
+        route_for(exec, crate::auth::Principal::anonymous())
+    }
+
+    fn with_call_cap(calls: u64) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(calls));
+        route_for(exec, crate::auth::Principal::anonymous())
+    }
+
+    fn props() -> crate::store::Attrs {
+        std::collections::BTreeMap::from([("k".to_string(), serde_json::json!("v"))])
+    }
+
+    fn blob(re: &crate::RouteExecutor, who: &str, path: &str, n: usize) -> Result<bool, crate::InvocationError> {
+        re.object_put_blob(path, &subj(who), "application/octet-stream", vec![7u8; n])
+    }
+
+    fn assert_quota<T: std::fmt::Debug>(r: Result<T, crate::InvocationError>, what: &str) {
+        match r {
+            Err(e) => assert_eq!(e.code, "quota", "{what}: {e:?}"),
+            Ok(v) => panic!("{what}: expected a quota refusal, got Ok({v:?})"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_put_over_the_storage_cap_is_refused_and_stores_nothing() {
+        let re = with_storage_cap(10);
+        assert_quota(blob(&re, "alice", "q/big", 11), "11 bytes against a 10-byte cap");
+        assert!(re.object_get_blob("q/big", &subj("alice")).unwrap().is_none(), "a refused blob stores nothing");
+    }
+
+    #[tokio::test]
+    async fn blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused() {
+        let re = with_storage_cap(10);
+        assert!(blob(&re, "alice", "q/one", 6).is_ok(), "under the cap");
+        assert_quota(blob(&re, "alice", "q/two", 6), "6 + 6 bytes against a 10-byte cap");
+        assert!(re.object_get_blob("q/two", &subj("alice")).unwrap().is_none(), "the refused write stores nothing");
+        assert!(re.object_get_blob("q/one", &subj("alice")).unwrap().is_some(), "the first write stands");
+        assert!(blob(&re, "alice", "q/three", 4).is_ok(), "exactly filling the cap still fits");
+    }
+
+    #[tokio::test]
+    async fn blob_storage_is_charged_to_the_passed_principal_only() {
+        let re = with_storage_cap(10);
+        assert!(blob(&re, "alice", "q/a1", 10).is_ok());
+        assert_quota(blob(&re, "alice", "q/a2", 1), "alice is at her cap");
+        assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "bob's own budget is untouched by alice's writes");
+    }
+
+    #[tokio::test]
+    async fn blob_storage_follows_the_passed_principal_not_the_requester() {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_storage_quota(Some(10));
+        let re = route_for(exec, subj("bob"));
+        assert!(blob(&re, "alice", "q/a1", 10).is_ok());
+        assert_quota(blob(&re, "alice", "q/a2", 1), "the passed principal pays");
+        assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "the requester was not charged for alice's write");
+    }
+
+    #[tokio::test]
+    async fn blob_put_past_the_call_cap_is_refused_and_counts_per_principal() {
+        let re = with_call_cap(2);
+        assert!(blob(&re, "alice", "q/c1", 1).is_ok());
+        assert!(blob(&re, "alice", "q/c2", 1).is_ok());
+        assert_quota(blob(&re, "alice", "q/c3", 1), "the third metered write");
+        assert!(re.object_get_blob("q/c3", &subj("alice")).unwrap().is_none(), "the refused write stores nothing");
+        assert!(blob(&re, "bob", "q/c4", 1).is_ok(), "bob has his own call budget");
+    }
+
+    #[tokio::test]
+    async fn json_put_past_the_call_cap_is_refused_and_stores_nothing() {
+        let re = with_call_cap(2);
+        assert!(re.object_put("q/j1", &subj("alice"), props()).is_ok());
+        assert!(re.object_put("q/j2", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/j3", &subj("alice"), props()), "the third metered write");
+        assert!(re.object_get("q/j3", &subj("alice")).is_none(), "the refused write stores nothing");
+        assert!(re.object_put("q/j4", &subj("bob"), props()).is_ok(), "the charge is per passed principal");
+    }
+
+    #[tokio::test]
+    async fn json_put_follows_the_passed_principal_not_the_requester() {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(1));
+        let re = route_for(exec, subj("bob"));
+        assert!(re.object_put("q/a1", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/a2", &subj("alice"), props()), "alice paid for her own write");
+        assert!(re.object_put("q/b1", &subj("bob"), props()).is_ok(), "the requester was not charged");
+    }
+
+    /// A native verb answers without a wasm build, so the call counts are the only variable.
+    fn ping_route(calls: u64, requester: crate::auth::Principal) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(calls));
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"pong".to_vec()));
+        exec.register_native_verb(
+            "q1287:ping",
+            crate::wasm_exec::NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous")),
+            handler,
+        );
+        route_for(exec, requester)
+    }
+
+    fn ping(re: &crate::RouteExecutor, who: &str) -> Result<Vec<u8>, crate::InvocationError> {
+        re.invoke("q1287:ping", Some(VerbKind::Function), &subj(who), Vec::new())
+    }
+
+    #[tokio::test]
+    async fn invoke_counts_against_the_passed_principals_call_quota() {
+        let re = ping_route(2, crate::auth::Principal::anonymous());
+        assert_eq!(ping(&re, "alice").unwrap(), b"pong");
+        assert_eq!(ping(&re, "alice").unwrap(), b"pong");
+        assert_quota(ping(&re, "alice"), "the third call");
+        assert!(ping(&re, "bob").is_ok(), "bob has his own call budget");
+    }
+
+    #[tokio::test]
+    async fn invoke_follows_the_passed_principal_not_the_requester() {
+        let re = ping_route(1, subj("bob"));
+        assert!(ping(&re, "alice").is_ok());
+        assert_quota(ping(&re, "alice"), "alice paid for her own call");
+        assert!(ping(&re, "bob").is_ok(), "the requester was not charged for alice's call");
+    }
+}
