@@ -149,7 +149,7 @@ pub(crate) fn list_objects_op(
             );
         }
         Err(e) => {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, "host-error", e.to_string(), "");
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string(), "");
         }
     };
 

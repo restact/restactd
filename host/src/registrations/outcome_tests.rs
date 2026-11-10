@@ -777,10 +777,10 @@ fn the_classifier_skips_only_pre_run_quota_and_delegation_bound() {
     assert_eq!(super::outcome_of_error(E::Quota(gate)), ("skipped", "quota"));
     assert_eq!(super::outcome_of_error(E::Quota(hit())), ("error", "quota"), "a quota met while running counts");
     assert_eq!(super::outcome_of_error(E::Guest { code: "quota".into(), message: "m".into() }), ("error", "quota"));
-    assert_eq!(super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into() }), ("error", "quota"));
+    assert_eq!(super::outcome_of_error(E::Remote { status: 429, code: "quota".into(), detail: "d".into(), over_limit: false }), ("error", "quota"));
     assert_eq!(super::outcome_of_error(E::Guest { code: "delegation-bound".into(), message: "m".into() }), ("skipped", "delegation-bound"));
     assert_eq!(
-        super::outcome_of_error(E::Remote { status: 403, code: "delegation-bound".into(), detail: "d".into() }),
+        super::outcome_of_error(E::Remote { status: 403, code: "delegation-bound".into(), detail: "d".into(), over_limit: false }),
         ("skipped", "delegation-bound")
     );
     assert_eq!(super::outcome_of_error(E::Trap("t".into())), ("error", "trap"));

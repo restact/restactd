@@ -595,14 +595,14 @@ async fn create_registration(
         state.regs.max_subscriptions
     };
     if count_owned(&state, kind, &owner) >= cap {
-        // The cap does not reset with time, so no `Retry-After` (problem() adds one to every 429).
+        // Only a delete frees a slot, so unlike a compute-budget 429 there is no retry hint.
         let mut resp = problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
             format!("'{owner}' already holds {cap} {noun}; delete one first"),
             noun,
         );
-        resp.headers_mut().remove(header::RETRY_AFTER);
+        resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
         return resp;
     }
 
@@ -1608,6 +1608,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
+mod cap_tests;
+
+#[cfg(test)]
 mod fairness_tests;
 
 #[cfg(test)]
@@ -1712,8 +1715,8 @@ mod r3_i1_tests {
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
 
         let (status, body) = call_create_schedule(&state, br#"{"target":"thing:poke","intervalSeconds":60}"#).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("\"unavailable\""), "expected restact_code=unavailable, got: {body}");
         assert!(
             !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
             "the data-dir path must never reach the response body: {body}"
@@ -1738,8 +1741,8 @@ mod r3_i1_tests {
         fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
 
         let (status, body) = call_delete_schedule(&state, &id).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("\"unavailable\""), "expected restact_code=unavailable, got: {body}");
         assert!(
             !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
             "the data-dir path must never reach the response body: {body}"

@@ -237,7 +237,7 @@ pub(crate) async fn invoke_op(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -305,7 +305,7 @@ pub(crate) async fn invoke_action(
                     tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         "the stored result for this Idempotency-Key is unreadable".to_string(),
                         route,
                     )
@@ -372,7 +372,7 @@ pub(crate) async fn invoke_action(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -456,7 +456,7 @@ pub(crate) fn start_async(
                 }
                 Err(join) => Err(problem_value(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("execution task failed: {join}"),
                     &route_s,
                 )),
