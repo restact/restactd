@@ -183,6 +183,8 @@ pub(crate) struct InProcessSharedState {
     idempotency: Mutex<BoundedMap<IdemEntry>>,
     operations: Mutex<BoundedMap<Operation>>,
     op_counter: AtomicU64,
+    replay: Mutex<crate::webhook_replay::ReplayTable>,
+    replay_clock: std::sync::Arc<dyn ReplayClock>,
 }
 
 impl Default for InProcessSharedState {
@@ -193,17 +195,23 @@ impl Default for InProcessSharedState {
 
 impl InProcessSharedState {
     pub(crate) fn new() -> Self {
+        let caps = crate::webhook_replay::ReplayCaps {
+            host: crate::webhook_replay::DEFAULT_HOST_CAP,
+            per_owner: Some(crate::webhook_replay::DEFAULT_HOST_CAP / 4),
+        };
+        let cfg = ReplayConfig { caps, lease_secs: 0, count_refresh_secs: 0 };
+        Self::with_replay(cfg, std::sync::Arc::new(crate::webhook_replay::SystemClock))
+    }
+
+    /// A state whose replay guard is in memory, aged by `clock`.
+    pub(crate) fn with_replay(cfg: ReplayConfig, clock: std::sync::Arc<dyn ReplayClock>) -> Self {
         Self {
             idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
             operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
             op_counter: AtomicU64::new(0),
+            replay: Mutex::new(crate::webhook_replay::ReplayTable::new(cfg.caps)),
+            replay_clock: clock,
         }
-    }
-
-    #[allow(dead_code)]
-    /// A state whose replay guard is in memory, aged by `clock`.
-    pub(crate) fn with_replay(_cfg: ReplayConfig, _clock: std::sync::Arc<dyn ReplayClock>) -> Self {
-        unimplemented!("T17: Mem guard")
     }
 
     #[allow(dead_code)]
@@ -333,6 +341,41 @@ impl SharedState for InProcessSharedState {
         // async op ids stay unique (the admin-reset contract, ADR-0047).
         *self.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
         *self.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+        // The replay guard is deliberately kept: forgetting accepted identities would reopen replay.
+    }
+
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        let now = self.replay_clock.now_secs();
+        let (claim, warn) = self.replay.lock_safe().claim(now, id, owner, retention);
+        if let Some(w) = warn {
+            crate::webhook_replay::audit_near_full(&w);
+        }
+        claim
+    }
+
+    fn webhook_start(&self, _id: &ReplayId, _token: &HolderToken) -> WebhookStart {
+        // A pending claim never lapses here, so the holder always still holds it.
+        WebhookStart::Run
+    }
+
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = self.replay.lock_safe().accept(id, token);
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("accept");
+        }
+        ok
+    }
+
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = self.replay.lock_safe().release(id, token);
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("release");
+        }
+        ok
+    }
+
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        self.replay.lock_safe().fill(self.replay_clock.now_secs(), owner)
     }
 }
 
