@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
 
 - Feature token: `object-policy-inheritance`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
