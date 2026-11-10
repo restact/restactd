@@ -198,10 +198,13 @@ if [ -n "$RELEASE" ]; then
   gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
   for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
     gvar="${pair%%:*}"; gconst="${pair##*:}"
-    # Skipped only when the gate is deleted (the constant is gone) or the token is finished; an unreadable constant fails.
+    # Skipped only when the gate is deleted (the constant is gone) or the token is finished; a constant that is present but unreadable fails.
     if [ ! -f "$gate_src" ]; then bad "[gate] cannot read $gate_src to decide whether $gvar is unfinished"; continue; fi
-    gline="$(grep -E "const $gconst: bool = (true|false);" "$gate_src")"
-    case "$gline" in *"= true;"*) continue ;; "") continue ;; esac
+    gline="$(grep -E "const[[:space:]]+$gconst[[:space:]]*:[[:space:]]*bool[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*;" "$gate_src")"
+    case "$gline" in
+      *true*) continue ;;
+      "") if grep -Eq "const[[:space:]]+$gconst\b" "$gate_src"; then bad "[gate] cannot parse $gconst in $gate_src"; fi; continue ;;
+    esac
     CG="$TAG-gate"
     GL="$(timeout 60 docker run --rm --name "$CG" -e RESTACT_JWT_SECRET="$SECRET" -e "$gvar=on" "$IMAGE" 2>&1 </dev/null)"; grc=$?
     docker rm -f "$CG" >/dev/null 2>&1
