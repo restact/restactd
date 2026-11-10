@@ -298,11 +298,14 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";

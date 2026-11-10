@@ -157,6 +157,16 @@ Boundaries:
   deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
   such a path as they refuse an `@` segment, and a compose target with one answers `not-found`; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
+- **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
+  character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at` and `remove-at`; the detail
+  names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
+  stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
+  an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
+  `target` or `topic` over it is `400 invalid-input` naming the cap. A deploy refuses a route whose
+  object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
+  cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
+  longer be read or deleted over HTTP.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
@@ -285,7 +295,10 @@ object's events instead of its representation:
 curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 ```
 
-- **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
+- **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
+  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events.
+  The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
+  store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
   last deleted. A subscriber that falls behind receives a `gap` event
@@ -297,6 +310,21 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
+- **Authorization floor:** an event published before the latest change to the authority that governs reads of
+  its object is never replayed, even to a subscriber who can read the object now. That change is any edit of
+  the object's `$policy` (set, changed, removed, or present at creation), a reown of the object, or either of
+  those on an ancestor whose policy governs it under inheritance. The host cannot tell a narrowing from a
+  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
+  without `missed` (the count would include events the subscriber never had), then the events after the
+  change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
+  a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
+  Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
+  that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
+  earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
+  internal store key that no request can address, list or write (`400`), and a delete that cannot record it
+  is refused `503`.
+  Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
+  marked.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
@@ -482,7 +510,7 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
 methods. The conventional (RECOMMENDED, not required) names are below.
 
-`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback are not length-checked.
+`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback of a stored route are not checked against that bound, but no route's object part can exceed the 1024-byte object-path cap.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
@@ -657,11 +685,11 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`) |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full, including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table among them), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
 | `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
@@ -774,6 +802,10 @@ For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same a
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
+A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
+meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
+new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
+`quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
 
 ### Async operations
 
@@ -868,8 +900,8 @@ the caller can read but the subscription's subject-only registrant cannot (reada
 role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-checked against the
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
-An `onDelete` is checked against the pre-delete snapshot and skipped without one (on PostgreSQL
-every `onDelete` delivery is skipped). Advertised as `verb-subscriptions-read-gate`
+An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
+with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.
 
 ### Operator clean-reset (`POST /admin/reset`)
@@ -950,7 +982,9 @@ What moves, and what does not:
 - A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.
-- A moved object changes only its owner. No hook fires and no event is published.
+- A moved object changes only its owner. No hook fires and no event is published. Its event replay
+  starts after the move, so a subscriber who could read the topic as the old owner's reader does not
+  replay what was published before it.
 - **Not moved:** schedules and subscriptions (they keep firing as their registrant), grants and
   sub-tokens (the subject's own credentials), and secret-mount slots (skipped and counted in
   `skipped.secretSlots`).

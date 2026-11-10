@@ -80,7 +80,7 @@ tokens `401`).
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
-| `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
+| `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`; an object last marked outside the log gets no pre-restart replay until its next policy or owner change. Ignored under Postgres (always durable). |
 | `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `payload-too-large`. Zero or non-numeric refuses boot. |
 | `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` | Per-topic replay-ring (and global durable-log) byte budget, oldest first; also the most one invocation, hooks it fires included, may publish in total (`413`). A resume behind it (or behind a dropped topic or pruned PostgreSQL rows) gets a `gap` event with `missed` on every backend. |
 | `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` | Byte budget across all topics' rings; the globally oldest events go first. Each topic entry also costs a fixed amount; subscriber channel memory is bounded by `RESTACT_MAX_SSE_STREAMS`, not by this. Zero or non-numeric refuses boot. |
@@ -167,7 +167,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence (idempotency, operations) / settled-row age; also a blob pin's expiry, so keep it above the longest invocation wall time. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence (idempotency, operations) / settled-row age; also the age at which an `onDelete` event's stored read set is cleared, and a blob pin's expiry, so keep it above the longest invocation wall time. |
 | `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. Schedules and subscriptions reload on the same interval and on every LISTEN reconnect, and each firing re-reads its registration row, so one deleted on a peer node never fires after the `204`. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` | Most bytes the event_log holds; every insert trims the oldest. Refused at boot below the largest verb event, or if junk, `0` or above `i64::MAX`. Same value on every node. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Hard global most-recent-N event_log row cap for SSE replay, enforced on every insert; same refusals. |

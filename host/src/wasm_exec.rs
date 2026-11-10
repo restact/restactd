@@ -164,6 +164,9 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
     if path.is_some_and(|p| p.contains('\0')) {
         return Err(ie("invalid-input", "an object path contains U+0000, which is not allowed".into()));
     }
+    if path.is_some_and(|p| p.len() > MAX_OBJECT_PATH_BYTES) {
+        return Err(ie("invalid-input", path_cap_detail()));
+    }
     if name.contains('\0') {
         return Err(ie("invalid-input", "a property name contains U+0000, which is not allowed".into()));
     }
@@ -888,14 +891,15 @@ pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
 /// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
 /// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
-/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
-/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+/// `read_set` (ADR-0159) is the read policy the object had at this delete; it rides the event (in memory
+/// in process, in the `event_log` column on PostgreSQL) so every delivery gate decides without a store
+/// read. A set that would push the event past the per-event data cap is replaced by the empty set, which
+/// admits no one: the delete still succeeds and its notifications are withheld.
 fn publish_delete_boundary(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+    read_set: std::sync::Arc<crate::policy::PreDeleteRead>,
 ) -> std::result::Result<(), InvokeError> {
     if !ctx.events_enabled {
         return Ok(());
@@ -904,8 +908,20 @@ fn publish_delete_boundary(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
     let stamped = crate::events::with_host_publisher(payload);
+    let data = stamped.to_string();
+    let size = read_set.encode().len().saturating_add(data.len());
+    let read_set = if size > crate::events::max_event_data_bytes() {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[object {}] onDelete read set is {size} bytes with its event, over the event data cap; the event is withheld from every subscriber",
+            crate::egress::escape_field(object_path)
+        );
+        std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all())
+    } else {
+        read_set
+    };
     ctx.event_bus
-        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .publish_delete_checked(object_path, "onDelete", &data, read_set)
         .map(|_| ())
         .map_err(|()| {
             InvokeError::Unavailable(format!(
@@ -2319,7 +2335,7 @@ impl HostState {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)?
                 {
                     d.inherit_checked.insert(name.clone());
                     if let Some(hv) = found {
@@ -4843,7 +4859,7 @@ fn try_load_object_snapshot(
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
                     inherited.insert(p.name.clone(), (hv.0, hv.1));
                 }
             }

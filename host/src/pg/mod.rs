@@ -447,18 +447,29 @@ pub enum ReownConnectError {
     Io(String),
 }
 
+/// What `restactd reown` runs on: the worker backends, and the cluster's event sequence for the
+/// authorization mark an owner move records (ADR-0158 D3).
+pub struct PgReownBackends {
+    pub store: Arc<dyn crate::store::Store>,
+    pub coordinator: Arc<dyn crate::coordinator::Coordinator>,
+    /// Reads the cluster's `(epoch, high-water)`; `None` when the sequence cannot be read.
+    pub sequence: Arc<crate::replay_floor::SequenceMark>,
+}
+
 /// Connect as one more node for `restactd reown` (ADR-0131 D4): the worker connection (no
 /// migrations, small lazy pools, no prune loop and no listener), after the schema check. The
 /// command never migrates.
-pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
+pub fn connect_reown(url: &str) -> Result<PgReownBackends, ReownConnectError> {
     let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
     // The server's TLS rule and URL parsing, before anything connects.
     connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
     check_schema(&backend, url)?;
-    Ok(PgWorkerBackends {
+    let seq_backend = backend.clone();
+    Ok(PgReownBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
+        sequence: Arc::new(move || events::sequence_mark(&seq_backend)),
     })
 }
 
@@ -538,8 +549,9 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped. The event_log is not pruned here: every publish bounds it by bytes and rows
-/// (`restact_event_append`). A subscription's claim cursor is one row that lives as long as the subscription.
+/// dropped, and an `onDelete` row's read set is cleared once that old (ADR-0159). The event_log's rows are not pruned
+/// here: every publish bounds them by bytes and rows (`restact_event_append`). A subscription's claim cursor is
+/// one row that lives as long as the subscription.
 fn spawn_prune_loop(backend: &PgBackend) {
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
@@ -587,8 +599,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
 }
 
 /// One leader prune tick on the held connection: idempotency keys, settled operations and blob pins older than
-/// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
-/// never pruned: a cursor lives as long as its subscription.
+/// `cutoff`, and the read set of every `onDelete` row that old. The event log's rows are bounded on every insert,
+/// never here, and the subscription cursors are never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(
         conn,
@@ -603,6 +615,16 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         conn,
         "DELETE FROM operations WHERE id = ANY(ARRAY(\
          SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // The set is needed only until every node has drained its row; a row past the window keeps its place
+    // in the log and loses the set (a late reader withholds it). SKIP LOCKED, so a tick never waits on an
+    // append or a reader.
+    prune(
+        conn,
+        "UPDATE event_log SET pre_delete_read = NULL WHERE seq = ANY(ARRAY(\
+         SELECT seq FROM event_log WHERE pre_delete_read IS NOT NULL AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
     )
     .await;

@@ -697,6 +697,44 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
+    // ADR-0158: a resume never replays events published before the latest change to the object's `$policy`;
+    // it gets one `gap` without `missed`. Needs the server's automatic `onChange`, so `targeted-invalidation` gates it too.
+    if gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "object-policy")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "targeted-invalidation")
+    {
+        r.run("OPT/EVENT-REPLAY-AUTHZ-FLOOR", Level::Optional("event-subscriptions"), |c| {
+            let topic = evt_topic(c, "confevtf")?;
+            let json = [("content-type", "application/json")];
+            let put = |body: &[u8]| status(&c.send("PUT", &format!("/v1/{topic}"), &json, Some(body))?, 204);
+            // Two onChange events before the change; the first frame's id is the resume cursor.
+            let before = evt_stream(c, &topic, &[], |fs| fs.iter().filter(|f| f.event == "onChange").count() >= 2, || {
+                put(br#"{"k":"a"}"#)?;
+                put(br#"{"k":"b"}"#)
+            })?;
+            let first = before.first().and_then(|f| f.id.clone()).ok_or("the first frame carries no id, so a resume cursor cannot be formed")?;
+            let old_ids: Vec<String> = before.iter().filter(|f| f.event == "onChange").filter_map(|f| f.id.clone()).collect();
+            if old_ids.len() < 2 {
+                return Err(format!("{UNAVAILABLE}the server delivered fewer than two onChange events"));
+            }
+            put(br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#)?;
+            put(br#"{"k":"c"}"#)?;
+            let frames = c.sse_frames(&format!("/v1/{topic}"), &[("last-event-id", first.as_str())], Duration::from_secs(10), || {}, |fs| fs.iter().any(|f| f.event == "onChange" && f.data.contains("\"c\"")) || fs.iter().filter(|f| f.event == "onChange").count() >= 3)?;
+            if let Some(f) = frames.iter().find(|f| f.id.as_ref().is_some_and(|i| old_ids.contains(i))) {
+                return Err(format!("an event published before the policy change was replayed ('{}', id {:?})", f.event, f.id));
+            }
+            let gap = frames.iter().find(|f| f.event == "gap").ok_or("a resume that lost events to the policy change got no gap frame")?;
+            let v: serde_json::Value = serde_json::from_str(&gap.data).map_err(|e| e.to_string())?;
+            if v.get("missed").is_some() {
+                return Err(format!("the gap must carry no 'missed' (withheld events are not counted): {}", gap.data));
+            }
+            if !frames.iter().any(|f| f.event == "onChange") {
+                return Err("the events after the change did not arrive".into());
+            }
+            Ok(())
+        });
+    }
+
     // Draft §Publishing events ("The publisher"): the route travels as an escaped JSON string,
     // never pasted into the payload. A route whose object path holds `"` and `\` would break
     // out of the string or add a second `kind` if it were pasted.
@@ -5448,6 +5486,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     }
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
+    ondelete_stream_gate_checks(r, &ah, &bh);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
@@ -5648,11 +5687,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         Ok(())
     });
 
-    // Deletion is gated on the authorization the object had BEFORE removal. On a
-    // multi-node PostgreSQL host this case fails closed (ADR-0110 residual 1:
-    // the pre-delete snapshot does not cross the event transport); the
-    // conformance runner targets one node, so it asserts the single-node
-    // behaviour.
+    // Deletion is gated on the authorization the object had BEFORE removal.
     r.run("AUTHZ/SUBDELIVER-DELETE", opt, |c| {
         for t in ["confrg/d1", "confrg/d2"] {
             put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{GRANT}}}"#))?;
@@ -5680,6 +5715,118 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         }
         Ok(())
     });
+}
+
+/// ADR-0159: an `onDelete` on a client's event stream is gated on who could read the object BEFORE it was
+/// deleted. The stream opens first, so the event can only arrive live: the owner and a non-owner who can
+/// still read are delivered; a principal whose read was revoked before the delete is not. A negative arm
+/// ends on a sentinel the server publishes after the delete, so it proves the stream was live and drained
+/// past the delete instead of timing out on silence.
+fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
+    let opt = Level::Optional("event-subscriptions");
+    const READ_BOB: &str = r#""$policy":{"read":["owner","sub:bob"]}"#;
+    const OWNER_ONLY: &str = r#""$policy":{"read":["owner"]}"#;
+    // Open `stream_path` as `who`, run `act` once it is open (its failure fails the check), and read
+    // until `stop` holds or the deadline passes.
+    fn stream_run(
+        c: &Client,
+        who: &str,
+        stream_path: &str,
+        act: impl FnOnce() -> Result<(), String>,
+        stop: impl Fn(&[client::SseFrame]) -> bool,
+    ) -> Result<Vec<client::SseFrame>, String> {
+        let failed = std::cell::RefCell::new(None);
+        let frames = c.sse_frames(
+            stream_path,
+            &[("authorization", who)],
+            Duration::from_secs(8),
+            || {
+                if let Err(e) = act() {
+                    *failed.borrow_mut() = Some(e);
+                }
+            },
+            stop,
+        )?;
+        match failed.into_inner() {
+            Some(e) => Err(format!("the step run while the stream was open failed: {e}")),
+            None => Ok(frames),
+        }
+    }
+    let del = |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
+    // Delete `p` and require the owner's stream to carry its onDelete.
+    let delivered = |c: &Client, who: &str, stream: &str, p: &str, who_label: &str| -> Result<(), String> {
+        let frames = stream_run(c, who, stream, || del(c, p), |fs| evt_has(fs, "onDelete"))?;
+        if evt_has(&frames, "onDelete") {
+            Ok(())
+        } else {
+            Err(format!("{who_label}'s stream on {stream} did not receive the onDelete of {p}, a deletion she may read"))
+        }
+    };
+    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions") && gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "object-policy") {
+        r.run("OPT/EVENT-ONDELETE-TOPIC-GATE", opt, |c| {
+            put_obj_as(c, ah, "confod/t1", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            delivered(c, ah, "/v1/confod/t1", "confod/t1", "the owner")?;
+            // A non-owner who may read the object when it is deleted receives the event too.
+            put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, "/v1/confod/t2", "confod/t2", "a non-owner reader")?;
+            // Negative: bob may read t3 when his stream opens, then loses the read BEFORE the delete (the set
+            // is captured at the delete, not at his subscription). Bob then creates the freed path himself:
+            // his onCreate (the only one whose subject is bob) follows the delete on the bus, so seeing it
+            // proves the stream was live and drained past the delete.
+            put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let revoke_delete_recreate = || {
+                put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/t3")?;
+                put_obj_as(c, bh, "confod/t3", r#"{"v":"2"}"#)
+            };
+            let recreated = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", r#""subject":"bob""#);
+            let frames = stream_run(c, bh, "/v1/confod/t3", revoke_delete_recreate, recreated)?;
+            if !recreated(&frames) {
+                return Err("bob's own onCreate of the freed path never reached the stream, so the delete was not shown to have drained".into());
+            }
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached a stream whose principal lost read before the delete".into());
+            }
+            // Leave the path free for a rerun against the same server.
+            let _ = c.send("DELETE", "/v1/confod/t3", &[("authorization", bh)], None);
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "event-subscriptions")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "targeted-invalidation")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "object-policy")
+    {
+        r.run("OPT/EVENT-ONDELETE-SUBTREE-GATE", opt, |c| {
+            // The subtree anchor is an object both may read; the streams open on it.
+            put_obj_as(c, ah, "confod/s", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let sub = "/v1/confod/s?scope=subtree";
+            // The owner's subtree stream receives the delete of an owner-only object under it.
+            put_obj_as(c, ah, "confod/s/2", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            delivered(c, ah, sub, "confod/s/2", "the owner")?;
+            // A non-owner who may read the object under the anchor receives its delete too.
+            put_obj_as(c, ah, "confod/s/3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, sub, "confod/s/3", "a non-owner reader")?;
+            // Negative: bob reads s/1 when his stream opens, loses it, and s/1 is deleted. A fresh object he
+            // can read, created after the delete, is the sentinel; its onCreate can only arrive live.
+            put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let sentinel = format!("confod/s/z{nonce}");
+            let revoke_delete_sentinel = || {
+                put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/s/1")?;
+                put_obj_as(c, ah, &sentinel, &format!(r#"{{"v":"0",{READ_BOB}}}"#))
+            };
+            let seen = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", &sentinel);
+            let frames = stream_run(c, bh, sub, revoke_delete_sentinel, seen)?;
+            if !seen(&frames) {
+                return Err("the sentinel object's onCreate never reached bob's subtree stream, so the delete was not shown to have drained".into());
+            }
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached bob's subtree stream after his read of the object was revoked".into());
+            }
+            Ok(())
+        });
+    }
 }
 
 // ---- ADR-0109 D1/D2: delegation grants API -------------------------------

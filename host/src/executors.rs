@@ -415,19 +415,10 @@ pub(crate) trait Executor: Send + Sync {
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
-    /// write lock after the write authorization gate. Does not charge the storage quota.
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
-    /// entry: on the in-process executor it charges the bytes to `principal`'s storage quota
-    /// before the lifecycle reaction.
+    /// write lock after the write authorization gate. `origin` is the request's
+    /// creation-exemption status. Every implementation charges the stored bytes to
+    /// `principal`'s storage quota before the lifecycle reaction; the caller makes the
+    /// pre-check and the call debit (the data plane and `RouteExecutor` both do).
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -436,10 +427,7 @@ pub(crate) trait Executor: Send + Sync {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated against `principal`.
     /// `Ok(None)` if absent, not binary, or read-denied; a store fault (`Unavailable`, 503) or a dangling or
@@ -466,6 +454,12 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError>;
 
+    /// The authorization floor of `topic`'s event replay (ADR-0158 D5): events at or below it were published
+    /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
+    /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
+    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,
@@ -481,24 +475,6 @@ pub(crate) trait Executor: Send + Sync {
     /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
-
-    /// ADR-0083 half 2's `onDelete` read-gate pin: would
-    /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
-    /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
-    /// live store (which no longer holds the object by the time a subtree delivery
-    /// renders). Resolves the standard ADR-0062 ladder over the snapshot: the
-    /// object's OWN `$policy` if `attrs` carries one; else the nearest marked
-    /// governing anchor AS OF NOW (the anchor is a separate, non-deleted object, so
-    /// a live lookup here is the same benign point-in-time TOCTOU every other gate
-    /// already tolerates); else the global default. A policy check only — no verb
-    /// code runs — so `ProcessExecutor` answers in-process, exactly like
-    /// `object_directly_readable` above.
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool;
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
@@ -532,12 +508,15 @@ pub(crate) trait Executor: Send + Sync {
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
     /// policy inheritance is enabled, `None` when the feature is off (so the handler
     /// omits the field and `?meta=policy` output stays byte-identical).
+    ///
+    /// `Err` is a store fault on the object's own record or its governing-policy walk
+    /// (`Unavailable`), never the `None` of an absent or denied object. Required, with no default.
     fn object_policy(
         &self,
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
+    ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError>;
 
     /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
@@ -558,8 +537,11 @@ pub(crate) trait Executor: Send + Sync {
     /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
     /// `GET` of it applies -- so a denial and an absent object are indistinguishable
     /// (`404`). A legacy object (written before the feature) answers `Some({})`.
+    ///
+    /// `Err` is a store fault (`Unavailable`), never the `None` of an absent or denied object.
+    /// Required, with no default.
     fn object_provenance(&self, object_path: &str, principal: &Principal)
-        -> Option<serde_json::Value>;
+        -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
