@@ -33,7 +33,7 @@ answer a caller as if the host had refused the request.
   the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
   forgery never reaches its caller.
 - The JS and Python runners honour a hand-built tag for the codes they mint themselves
-  (`cpu-budget`, `memory-limit`, `script-runtime`, `script-frame`) only when they raised that exact
+  (`cpu-budget`, `memory-limit`, `internal`) only when they raised that exact
   message, and answer a forged one `invalid-input` naming it; a runner-raised code from a script
   frame is recorded as the host's.
 - Under process isolation the worker runs the same gate, and the parent takes the status from the
@@ -49,3 +49,5 @@ answer a caller as if the host had refused the request.
 - A new reserved code needs a column value: a unit test walks the table.
 - The record is keyed by code, so a verb can pass up a refusal the host raised elsewhere in its
   tree, which is the intended propagation.
+
+Amended 2026-11-05: the runners' engine and frame faults are `internal`.

@@ -501,5 +501,98 @@ else
   echo "  (skip) fairness cell: openssl unavailable"
 fi
 
+# ---------------------------------------------------------------------------
+# restact#1002: a schedule or subscription records its last firing outcome. A target that throws gives
+# `lastOutcome:"error"`, a `lastError.code` from the fixed vocabulary (a guest's own failure is stored under
+# a reserved code, never its text) and a counting `consecutiveFailures`, read back from GET /v1/schedules/{id}
+# and /v1/subscriptions/{id}; a schedule also carries a computed `nextFireAt`. A caller cannot set the members
+# on POST. Read through python3 so the JSON, not a regex, is what is asserted.
+jfield() { # $1 = json, $2 = python expression over `v`
+  printf '%s' "$1" | python3 -c "import sys,json
+v=json.load(sys.stdin)
+try:
+  print($2)
+except Exception:
+  print('')" 2>/dev/null
+}
+outcome_check() {
+  local p="$1" i REG ID V SUB SIDV BOOM='function invoke(i){ throw new Error("SECRET-BOOM-TEXT-9c1e"); }'
+  code "[$p] deploy outc:boom (a target that throws)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$BOOM" "$B/v1/modules?verb=outc:boom&kind=action&lang=text/javascript&$WALL"
+  # The caller-supplied members are ignored or refused, never stored.
+  REG="$(curl -gs -X POST -H "$JA" -d '{"target":"outc:boom","intervalSeconds":1,"lastOutcome":"ok","lastError":{"code":"trap","at":1},"consecutiveFailures":0,"nextFireAt":1}' "$B/v1/schedules")"
+  ID="$(jfield "$REG" "v['id']")"
+  [ -n "$ID" ] || { case "$REG" in *'"status":4'*) ok "[$p] a body naming host-written members was refused";; *) bad "[$p] schedule registration failed: $REG";; esac; REG="$(curl -gs -X POST -H "$JA" -d '{"target":"outc:boom","intervalSeconds":1}' "$B/v1/schedules")"; ID="$(jfield "$REG" "v['id']")"; }
+  [ -n "$ID" ] || { bad "[$p] no schedule to read"; return; }
+  # Assert the caller's value was not taken: either never fired (no outcome yet) or the outcome is the real one.
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/schedules/$ID")"; [ -n "$(jfield "$V" "v['lastOutcome']")" ] && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && ok "[$p] a throwing schedule target records lastOutcome=error" \
+    || bad "[$p] lastOutcome is '$(jfield "$V" "v.get('lastOutcome')")', want error (a caller-supplied ok must not stick): $V"
+  case "$(jfield "$V" "v['lastError']['code']")" in
+    application-error|trap) ok "[$p] lastError.code comes from the fixed vocabulary ($(jfield "$V" "v['lastError']['code']"))";;
+    *) bad "[$p] lastError.code is '$(jfield "$V" "v['lastError']['code']")', want application-error or trap: $V";; esac
+  [ -n "$(jfield "$V" "v['lastError']['at']")" ] && [ "$(jfield "$V" "v['lastError']['at']")" != 1 ] \
+    && ok "[$p] lastError.at is the host's firing time" || bad "[$p] lastError.at missing or caller-set: $V"
+  case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the schedule record: $V";; *) ok "[$p] the guest's message text is not in the record";; esac
+  # Counting streak: keeps climbing while the target keeps failing.
+  local N1 N2; N1="$(jfield "$V" "v['consecutiveFailures']")"
+  sleep 3; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+  [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && ok "[$p] consecutiveFailures counts up ($N1 -> $N2)" \
+    || bad "[$p] consecutiveFailures did not climb ($N1 -> $N2): $V"
+  local LF NF; LF="$(jfield "$V" "v['lastFiredAt']")"; NF="$(jfield "$V" "v['nextFireAt']")"
+  [ -n "$LF" ] && [ "$NF" = "$((LF + 1))" ] && ok "[$p] nextFireAt = lastFiredAt + intervalSeconds ($LF + 1)" || bad "[$p] nextFireAt='$NF' lastFiredAt='$LF'"
+  # The listing renders the same members.
+  case "$(curl -gs "$B/v1/schedules")" in *'"lastOutcome":"error"'*) ok "[$p] the schedule listing carries lastOutcome";; *) bad "[$p] the listing lacks lastOutcome";; esac
+  code "[$p] delete the failing schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
+
+  # The subscription twin: a write to the topic object delivers onChange to the throwing target.
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/outctopic/1"
+  SUB="$(curl -gs -X POST -H "$JA" -d '{"topic":"outctopic/1","target":"outc:boom","event":"onChange"}' "$B/v1/subscriptions")"
+  SIDV="$(jfield "$SUB" "v['id']")"
+  [ -n "$SIDV" ] || { bad "[$p] subscription registration failed: $SUB"; return; }
+  for i in 1 2; do code "[$p] publish onChange $i" 204 -X PUT -H "$JA" -d "{\"k\":\"$((i+1))\"}" "$B/v1/outctopic/1"; sleep 1.2; done
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/subscriptions/$SIDV")"; [ "$(jfield "$V" "v['consecutiveFailures']")" = 2 ] && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && [ "$(jfield "$V" "v['consecutiveFailures']")" = 2 ] \
+    && ok "[$p] a throwing subscription target records lastOutcome=error, consecutiveFailures=2" || bad "[$p] subscription outcome wrong: $V"
+  case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the subscription record: $V";; *) ok "[$p] no guest text in the subscription record";; esac
+  [ -z "$(jfield "$V" "v['nextFireAt']")" ] && ok "[$p] a subscription has no nextFireAt" || bad "[$p] a subscription rendered nextFireAt: $V"
+  code "[$p] delete the failing subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDV"
+}
+say "restact#1002: schedules and subscriptions record their last firing outcome (in-process)"
+start_host || exit 1
+outcome_check "outcomes"
+say "restact#1002: schedules and subscriptions record their last firing outcome (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+outcome_check "outcomes-isolation"
+
+# A quota the target meets WHILE running is an error that counts; only a refusal before the target started skips
+# (ADR-0146 D2). The host's per-owner object cap refuses a write mid-run, the guest sees it as a thrown `quota`, and
+# the firing must record error/quota on both backends.
+objcap_check() {
+  local p="$1" MIN="$2" i REG ID V N=0 C
+  local GROW='function invoke(i){ for (var k=0;k<20;k++) obj.setAt("qcap/o"+k,"k","v"); return "done"; }'
+  code "[$p] deploy qcap:grow (creates 20 objects)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$GROW" "$B/v1/modules?verb=qcap:grow&kind=action&lang=text/javascript&$WALL"
+  REG="$(curl -gs -X POST -H "$JA" -d '{"target":"qcap:grow","intervalSeconds":1}' "$B/v1/schedules")"
+  ID="$(jfield "$REG" "v['id']")"
+  [ -n "$ID" ] || { bad "[$p] schedule registration failed: $REG"; return; }
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/schedules/$ID")"; [ "$(jfield "$V" "v.get('consecutiveFailures') or 0")" -ge 1 ] 2>/dev/null && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && ok "[$p] a target that hits the object cap while running records lastOutcome=error" \
+    || bad "[$p] lastOutcome is '$(jfield "$V" "v.get('lastOutcome')")', want error (not skipped): $V"
+  [ "$(jfield "$V" "v['lastError']['code']")" = "quota" ] && ok "[$p] lastError.code is quota" \
+    || bad "[$p] lastError.code is '$(jfield "$V" "v.get('lastError')")', want quota: $V"
+  [ "$(jfield "$V" "v['consecutiveFailures']")" -ge 1 ] 2>/dev/null && ok "[$p] the in-run quota counts as a failure" || bad "[$p] consecutiveFailures did not count: $V"
+  # Control: the cap really stopped the target part-way.
+  for i in $(seq 0 19); do C="$(curl -gs -o /dev/null -w '%{http_code}' "$B/v1/qcap/o$i")"; [ "$C" = 200 ] && N=$((N+1)); done
+  [ "$N" -ge "$MIN" ] && [ "$N" -lt 20 ] && ok "[$p] control: the cap stopped the target after $N of 20 objects" || bad "[$p] control: $N of 20 objects exist, the cap did not trigger"
+  code "[$p] delete the capped schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
+}
+say "restact#1002: an in-run object-cap quota is an error that counts (in-process)"
+start_host RESTACT_QUOTA_OBJECTS=6 || exit 1
+objcap_check "objcap" 1
+say "restact#1002: an in-run object-cap quota is an error that counts (process isolation)"
+start_host RESTACT_QUOTA_OBJECTS=6 RESTACT_ISOLATION=process || exit 1
+objcap_check "objcap-isolation" 1
+
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

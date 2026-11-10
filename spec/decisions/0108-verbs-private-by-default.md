@@ -240,9 +240,51 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   canonical (path pattern, verb name) of the request's own route (an instance path of a wildcard
   verb is its own key, because that is the key a write lands on), so it exists before any registration does, covers the check and the write for every
   facet, and covers **every** `POST /v1/modules` to the key: the replacement gate, the
-  create-only check and the deploy (`with_verb_key` in `management.rs`). The section is per process: on a multi-node PostgreSQL deployment, create-only and the section do
-  not span nodes (registrations propagate eventually, ADR-0050), so the draft's atomic create-only
-  requirement is not met across nodes. The token stays advertised; the gap is restact#204.
+  create-only check and the deploy (`verb_section` in `management.rs`). *Amended 2026-11-04
+  (restact#204, approved by Nathan):* on a coordinator that spans nodes (the PostgreSQL one) the
+  section is cluster-wide. It takes a `verb:`-namespaced advisory lock on the same canonical key,
+  in the same `with_locks` call as any anchor object lock, and re-reads the route from the store
+  before the gate, the precondition and the write, so every node decides on committed state and a
+  failed re-read, or a stored verb this node cannot load, refuses the write (`503`). Create-only is therefore atomic across nodes, as the
+  draft requires. The in-process and filesystem backends are unchanged (one process, no extra lock
+  or read). The token stays advertised.
+
+  *Amended 2026-11-07 (restact#1177, #1167, #1168, #1169, follow-ups of #204; approved by Nathan,
+  with the `props:` lock on every backend):*
+  - **The held key is re-read without the reconcile mutex.** Inside the section, a PostgreSQL write
+    re-reads its own `verb:` key with `refresh_held`: one indexed read, applied unconditionally (a
+    present row is indexed with no floor, an absent one removes the entry), taking no reconcile
+    mutex. A floored read would be unsafe: a reconcile that read before this write could insert the
+    stale record after the floor was taken. The section holds `verb:<key>`, so no writer can change
+    that row, and the value read is the newest any reconcile can read. The LISTEN reload and
+    `reload_all` keep the mutex. No management write waits on a resync while it holds a cluster lock.
+  - **The definition refresh runs before the section.** `refresh_definitions` (the wildcard
+    definitions a write could resolve against) runs outside every cluster lock, under the mutex, so a
+    wait behind a resync costs only that request's latency. A definition row is not held by the
+    section, so reading it before or after the locks gives the same guarantee.
+    Amended 2026-11-08 (Nathan): the store route scans run outside the registry reconcile mutex, so a
+    write that waits cannot stall resyncs (#1197). The per-record re-reads and applies, and the local
+    candidate list, run under it. A route a peer adds between the scan and the mutex is missed, like a
+    definition created during the lock wait (#1196).
+  - **An instance-path write resolves its definition from the store.** On PostgreSQL such a write
+    first reads its exact key. If the key is absent it refreshes every stored definition that could
+    resolve the path (`Store::deployment_routes`: an index-only range scan by first segment, `{id}`
+    and `:`), so a definition a peer deployed or removed decides the authorization. If the exact key
+    vanished while the write waited for the section, the answer is `503` and nothing is written. A
+    stored definition this node cannot load fails the write only if it could be the one that resolves
+    (at least as specific as the definition resolved after the refresh); then the `503` says an operator
+    must repair it, without "retry", since a retry cannot clear it. A blob read error keeps "retry". The
+    scan runs before the caller is authorized, so an authenticated caller can trigger it; its cost
+    grows with the routes under the first segment.
+  - **`PUT …:verb/props` takes a `props:<object pattern>` lock on every backend**, in the same
+    `with_locks` call as the verb key, so the declaration check and the insert are one step. On
+    PostgreSQL the declarations are checked against the stored sibling routes of that pattern
+    (`409` on a clash; `503` "declarations could not be read" when the store errors) plus the native
+    verbs of the registry; on the in-process and filesystem backends the registry check runs inside
+    the lock. The PostgreSQL check reads uploaded siblings from the store but native siblings from the
+    local registry, so it assumes every node registers the same native verbs. A peer's declaration or its removal is therefore seen, and two nodes declaring one name
+    on one object at once yield one `204` and one `409`.
+  - **Reown** takes the coupled anchor's lock; see ADR-0111 D3 and consequence 7.
 
 ### D12 — Feature token `verb-conditional-requests`
 

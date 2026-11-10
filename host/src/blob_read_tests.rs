@@ -366,3 +366,151 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
     }
     assert_eq!(totals[0], totals[1], "blob reads per load must not grow with the script verb count: {totals:?}");
 }
+
+/// restact#204: `refresh_held` (the multi-node verb section's re-read) reports a blob READ error
+/// instead of leaving the route unregistered and answering Ok; `reload_route` stays best-effort.
+#[test]
+fn refresh_route_reports_a_blob_read_error() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap(); // B starts empty and stale
+    let a = WasmtimeExecutor::new(store).unwrap();
+    let info = a.deploy("blob:peer", &component(0), opts("application/wasm")).unwrap();
+    faulty.fail_get_blob(&info.sha256);
+    assert!(b.refresh_held("blob:peer").is_err(), "a failed blob read must not read as a clean refresh");
+    assert!(b.verb_info("blob:peer").is_none());
+    b.reload_route("blob:peer"); // log-and-ignore, never panics
+    faulty.heal();
+    b.refresh_held("blob:peer").unwrap();
+    assert!(b.verb_info("blob:peer").is_some());
+}
+
+/// restact#204: a stored record this node cannot load (here: its blob is absent) is an error from
+/// `refresh_held`, never "no such route", so a create-only or a first-deployer POST cannot win.
+#[test]
+fn refresh_route_refuses_a_stored_record_it_cannot_load() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap();
+    let a = WasmtimeExecutor::new(store).unwrap();
+    let info = a.deploy("blob:hidden", &component(1), opts("application/wasm")).unwrap();
+    faulty.hide_blob(&info.sha256);
+    assert!(b.refresh_held("blob:hidden").is_err(), "a present but unloadable record must fail closed");
+    assert!(b.verb_registration_at("blob:hidden").is_none());
+    faulty.heal();
+    b.refresh_held("blob:hidden").unwrap();
+    assert!(b.verb_registration_at("blob:hidden").is_some());
+}
+
+/// restact#204: `refresh_definitions(instance_path)` refreshes the defining wildcard pattern too,
+/// under one reconcile guard (a second `begin_reconcile` on this thread would self-deadlock).
+#[test]
+fn refresh_route_with_pattern_does_not_self_deadlock() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let b = Arc::new(WasmtimeExecutor::new(store.clone()).unwrap()); // B starts empty and stale
+    let a = WasmtimeExecutor::new(store).unwrap();
+    a.deploy("wild/{id}:go", &component(2), opts("application/wasm")).unwrap();
+    b.refresh_held("wild/{id}:go").unwrap(); // B now knows the pattern, so the instance path resolves to it
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bb = b.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(bb.refresh_definitions("wild/7:go"));
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_definitions hung (reconcile guard re-entered)");
+    r.unwrap();
+    // A peer redeploys the pattern; only a pattern-refreshing re-read of the INSTANCE path sees it.
+    a.deploy("wild/{id}:go", &component(3), opts("application/wasm")).unwrap();
+    b.refresh_held("wild/7:go").unwrap();
+    assert_ne!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "an exact-only refresh must not touch the pattern");
+    b.refresh_definitions("wild/7:go").unwrap();
+    assert_eq!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "the defining pattern was refreshed");
+}
+
+/// restact#204: B holds an OLDER entry and the peer's newer record is unloadable here: the refresh
+/// fails closed instead of keeping the stale entry (whose owner and policy a decision would read).
+#[test]
+fn refresh_route_refuses_to_keep_a_stale_entry_over_an_unloadable_record() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let faulty = crate::fault_store_tests::FaultStore::new(store.clone());
+    let b = WasmtimeExecutor::new(faulty.clone()).unwrap();
+    let a = WasmtimeExecutor::new(store).unwrap();
+    a.deploy("blob:stale", &component(1), opts("application/wasm")).unwrap();
+    b.refresh_held("blob:stale").unwrap();
+    let newer = a.deploy("blob:stale", &component(2), opts("application/wasm")).unwrap();
+    faulty.hide_blob(&newer.sha256);
+    assert!(b.refresh_held("blob:stale").is_err(), "a stale entry must not stand in for an unloadable newer record");
+    faulty.heal();
+    b.refresh_held("blob:stale").unwrap();
+    assert_eq!(b.verb_code("blob:stale").unwrap().1, newer.sha256);
+}
+
+// ---- restact#1177: `refresh_held` re-reads a route under the caller's cluster lock WITHOUT the
+// registry-wide reconcile mutex. Every wait is bounded, so a red run fails cleanly instead of
+// hanging; a thread still blocked is freed when the unwinding test drops its reconcile guard.
+
+/// Run `refresh_held` on its own thread and wait at most `within` for it.
+fn refresh_held_within(b: &Arc<WasmtimeExecutor>, route: &str, within: std::time::Duration) -> io::Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (bb, r) = (b.clone(), route.to_string());
+    std::thread::spawn(move || {
+        let _ = tx.send(bb.refresh_held(&r));
+    });
+    rx.recv_timeout(within).expect("refresh_held waited on the reconcile mutex held by a running reconcile (restact#1177)")
+}
+
+/// A peer node's registry (`b`) starts stale; `a` deploys `route` as `component(i)`.
+fn held_pair(route: &str, i: usize) -> (WasmtimeExecutor, Arc<WasmtimeExecutor>, Arc<dyn Store>) {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let b = Arc::new(WasmtimeExecutor::new(store.clone()).unwrap());
+    let a = WasmtimeExecutor::new(store.clone()).unwrap();
+    a.deploy(route, &component(i), opts("application/wasm")).unwrap();
+    (a, b, store)
+}
+
+#[test]
+fn refresh_held_does_not_wait_for_a_running_reconcile() {
+    let (_a, b, _store) = held_pair("held:nowait", 20);
+    // A helper thread plays `reload_all`: it owns the reconcile mutex until released (or until the
+    // test unwinds and drops `release`).
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let bb = b.clone();
+    let holder = std::thread::spawn(move || {
+        let (_g, _floor) = bb.registry().begin_reconcile();
+        ready_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    ready_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the reconcile guard was taken (intercept fired)");
+    refresh_held_within(&b, "held:nowait", std::time::Duration::from_secs(2)).unwrap();
+    assert!(b.verb_registration_at("held:nowait").is_some(), "the held refresh indexed the stored row");
+    drop(release);
+    holder.join().unwrap();
+}
+
+#[test]
+fn refresh_held_wins_over_an_older_reconcile_snapshot() {
+    let (a, b, store) = held_pair("held:wins", 21);
+    b.refresh_held("held:wins").unwrap();
+    // R: a reconcile that began (floor taken) and read v1.
+    let (_r, floor) = b.registry().begin_reconcile();
+    let v1 = store.deployment("held:wins").unwrap().unwrap();
+    a.deploy("held:wins", &component(22), opts("application/wasm")).unwrap();
+    refresh_held_within(&b, "held:wins", std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(b.verb_code("held:wins").unwrap().0, component(22), "the held refresh applied the newer stored row");
+    b.reconcile_insert_at_floor(&v1, floor); // R finishes with its stale v1 snapshot
+    assert_eq!(b.verb_code("held:wins").unwrap().0, component(22), "R's older snapshot must not undo the held refresh");
+}
+
+#[test]
+fn refresh_held_removal_survives_a_running_reconcile() {
+    let (_a, b, store) = held_pair("held:gone", 23);
+    b.refresh_held("held:gone").unwrap();
+    let (_r, floor) = b.registry().begin_reconcile();
+    let old = store.deployment("held:gone").unwrap().unwrap();
+    store.delete_deployment("held:gone").unwrap();
+    refresh_held_within(&b, "held:gone", std::time::Duration::from_secs(2)).unwrap();
+    assert!(b.verb_registration_at("held:gone").is_none(), "the held refresh dropped the removed route");
+    assert_eq!(b.registry().tombstone_count(), 1, "the removal is tombstoned while a reconcile runs");
+    b.reconcile_insert_at_floor(&old, floor); // R finishes with its stale snapshot
+    assert!(b.verb_registration_at("held:gone").is_none(), "R's older snapshot must not resurrect the removed route");
+}

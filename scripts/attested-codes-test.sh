@@ -55,7 +55,7 @@ AH="Authorization: Bearer $(mint alice)"
 JA='Content-Type: application/json'
 
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect host-error invalid-component payload-too-large module-too-large invalid-source application-error"
+RESERVED="internal unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect host-error invalid-component payload-too-large module-too-large invalid-source application-error"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.

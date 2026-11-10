@@ -42,10 +42,11 @@ pub const DAMAGED_VALUE: &str = "the stored value is damaged";
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
 pub enum ObjectRepr {
-    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)`.
-    Binary { content_type: String, bytes: Vec<u8> },
+    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)` and its ADR-0148 tag.
+    Binary { content_type: String, bytes: Vec<u8>, etag: String },
     /// The caller-readable JSON properties (per-property ACL applied).
-    Json(crate::store::Attrs),
+    /// The properties and the ADR-0148 tag of the same snapshot.
+    Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
     /// The object store failed (own record unreadable, or the governing-policy
@@ -277,7 +278,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
-    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::with_verb_key`).
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL).
     /// `None` when the route has no stored deployment or its owner is no longer `from`.
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
@@ -315,6 +316,17 @@ pub(crate) trait Executor: Send + Sync {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     fn reload_route(&self, route: &str);
 
+    /// Like [`reload_route`](Self::reload_route) but returns the store error, for the multi-node verb
+    /// critical section (restact#204, #1177): re-read the route the caller holds the cluster lock
+    /// on, taking neither the reconcile mutex nor a floor. A failed re-read must refuse the write, not decide on
+    /// stale local state. It also fails when a record IS stored but this node cannot build its
+    /// registry entry from it. No default: a silent no-op would fail open.
+    fn refresh_held(&self, route: &str) -> std::io::Result<()>;
+
+    /// Re-read every stored definition that could resolve for the instance path (and drop local
+    /// ones the store lacks), for a caller holding no cluster lock (restact#1167, #1177). No default: a silent no-op would fail open.
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()>;
+
     /// Full registry reconcile from the durable store (ADR-0050): re-index every
     /// stored deployment and drop any in-memory entry the store no longer has. Run by
     /// the deployment listener on each (re)connect so a signal missed during a
@@ -349,8 +361,8 @@ pub(crate) trait Executor: Send + Sync {
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
     /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
-    /// feature `atomic-conditional`; restact#182), evaluated against the object's
-    /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
+    /// feature `atomic-conditional`; restact#182), evaluated against the
+    /// object's tag (ADR-0148) INSIDE the write lock and AFTER the write authorization
     /// gate (RFC 9110 13.2.1: a caller who may not write gets `403`, never `412`), so
     /// two racing conditional writers resolve to exactly one success + one
     /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
@@ -399,7 +411,7 @@ pub(crate) trait Executor: Send + Sync {
     /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
-    /// the current ETag (a blob's is its content hash, as `GET` serves) under the
+    /// the object's current tag (ADR-0148, as `GET` serves) under the
     /// write lock after the write authorization gate.
     fn object_put_blob(
         &self,

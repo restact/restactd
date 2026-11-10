@@ -1049,6 +1049,12 @@ impl Executor for ProcessExecutor {
         // invocation), so cross-node reload targets `inner` (ADR-0050).
         self.inner.reload_route(route)
     }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
+    }
     fn reload_all(&self) {
         self.inner.reload_all()
     }
@@ -1318,7 +1324,8 @@ impl Executor for ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+            hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
                 crate::telemetry::facade::record_invoke_outcome(
@@ -2598,7 +2605,7 @@ mod tests {
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
         pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
         let mut attrs = crate::store::Attrs::new();
-        attrs.insert("$policy".into(), serde_json::json!({"read":["public"],"write":["public"],"delete":["public"]}));
+        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
         store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
 
         let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
@@ -3609,6 +3616,20 @@ mod tests {
             pe.quota_exceeded("mallory").is_none(),
             "usage naming a principal who registered no hook must debit nothing"
         );
+    }
+
+    /// The parent-side root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
+    #[test]
+    fn the_process_parent_root_quota_gate_marks_its_refusal_pre_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(None, Some(0));
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a zero calls cap refuses before dispatch");
+        assert!(matches!(&err, InvokeError::Quota(h) if h.pre_run), "got {err:?}");
     }
 
     // ---- restact#1014: the response type is the ran definition's, carried back by the worker ----

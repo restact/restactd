@@ -127,7 +127,7 @@ pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
 /// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
 /// `detail`) so a refused caller learns what to do: wait out the window, free
 /// stored bytes, or contact the operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
     /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
@@ -135,21 +135,34 @@ pub struct QuotaHit {
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
     /// help (lifetime caps, the storage dimension).
     pub retry_after_secs: Option<u64>,
+    /// Set only by the parent-side gate that refuses an invocation before its target starts. A
+    /// quota met while the target runs leaves it false, on every backend.
+    pub pre_run: bool,
+}
+
+// `pre_run` is a classification marker, not part of the logged form, which operators and tests pin.
+impl std::fmt::Debug for QuotaHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaHit")
+            .field("dimension", &self.dimension)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .finish()
+    }
 }
 
 impl QuotaHit {
     pub(crate) fn storage() -> Self {
-        Self { dimension: "storage", retry_after_secs: None }
+        Self { dimension: "storage", retry_after_secs: None, pre_run: false }
     }
 
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
-        Self { dimension: "objects", retry_after_secs: None }
+        Self { dimension: "objects", retry_after_secs: None, pre_run: false }
     }
 
     /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
     pub(crate) fn verbs() -> Self {
-        Self { dimension: "verbs", retry_after_secs: None }
+        Self { dimension: "verbs", retry_after_secs: None, pre_run: false }
     }
 
     /// The problem-details `detail` line (shared by the HTTP mapping, the
@@ -498,7 +511,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1)), // round up; never advise 0
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// Record one invocation's compute against `principal`.
@@ -568,7 +581,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1))
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// ADR-0094 D6: record one mediated call's MEASURED facts against
