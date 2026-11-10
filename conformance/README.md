@@ -94,7 +94,7 @@ builds the host + runner + fixtures and runs the suite against **both** Executor
 in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
-Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
+Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
 and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs
 and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns a
 skipped feature into a failure when the server does not advertise it. The authorization checks need

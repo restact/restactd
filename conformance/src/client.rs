@@ -25,6 +25,37 @@ pub fn is_setup_route(path: &str) -> bool {
     })
 }
 
+/// Joins `path` to `base` as text, so a base with a path prefix keeps it; a trailing `/` on the
+/// base is dropped so the join never doubles the slash.
+pub fn join_base(base: &str, path: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// Resolves an RFC 3986 reference (a `Location`, a discovery member) against the URL of the
+/// request that returned it. An absolute-path reference replaces the whole path, so a server
+/// that already carries its prefix in the reference is not prefixed twice.
+pub fn resolve_ref(request_url: &str, reference: &str) -> String {
+    if let Some((scheme, _)) = reference.split_once("://") {
+        if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            return reference.to_string();
+        }
+    }
+    let Some((scheme, rest)) = request_url.split_once("://") else { return reference.to_string() };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if let Some(r) = reference.strip_prefix("//") {
+        return format!("{scheme}://{r}");
+    }
+    if reference.starts_with('/') {
+        return format!("{scheme}://{authority}{reference}");
+    }
+    let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+    format!("{scheme}://{authority}{dir}{reference}")
+}
+
 pub struct Client {
     agent: ureq::Agent,
     base: String,
@@ -175,7 +206,7 @@ impl Client {
     /// The request builder `send` and `sse_frames` share: URL (a path or an absolute URL), bearer
     /// token, and the extra headers with `set` semantics.
     fn request(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> ureq::http::request::Builder {
-        let url = if path.starts_with("http") { path.to_string() } else { format!("{}{}", self.base, path) };
+        let url = if path.starts_with("http") { path.to_string() } else { join_base(&self.base, path) };
         let mut req = ureq::http::Request::builder().method(method).uri(url.as_str());
         if let Some(t) = &self.token {
             req = req.header("authorization", format!("Bearer {t}"));
@@ -188,6 +219,20 @@ impl Client {
             req = req.header(*k, *v);
         }
         req
+    }
+
+    /// Send to `reference` (a `Location` or a discovery member) resolved against the URL of the
+    /// request made to `from_path`, so a prefixed base is not applied to it a second time.
+    pub fn send_ref(
+        &self,
+        method: &str,
+        reference: &str,
+        from_path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
+        let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
+        self.send(method, &resolve_ref(&from, reference), headers, body)
     }
 
     /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for

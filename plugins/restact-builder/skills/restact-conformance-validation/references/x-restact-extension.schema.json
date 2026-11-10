@@ -530,17 +530,17 @@
           "default": "0.1.0"
         },
         "discovery": {
-          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact.",
+          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact. A URI reference; behind a path prefix it is relative to the base URL and carries that prefix.",
           "type": "string",
           "format": "uri-reference"
         },
         "openapi": {
-          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. Resolved relative to the discovery document's URL. Advertised together with the openapi-document feature.",
+          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. A URI reference resolved relative to the discovery document's URL; behind a path prefix it carries the base URL's prefix. The advertised OpenAPI document of a prefixed server has a `servers` entry naming the base URL and writes its paths without the prefix. Advertised together with the openapi-document feature.",
           "type": "string",
           "format": "uri-reference"
         },
         "asyncStatusPath": {
-          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations.",
+          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations. A URI reference; behind a path prefix it is relative to the base URL and carries that prefix.",
           "type": "string",
           "format": "uri-reference",
           "default": "/operations"
@@ -643,7 +643,7 @@
           "type": "string"
         },
         "statusUrl": {
-          "description": "Absolute or relative URL of the operation resource to poll (under asyncStatusPath).",
+          "description": "Absolute or relative URL of the operation resource to poll (under asyncStatusPath). A URI reference; behind a path prefix it carries the base URL's prefix.",
           "type": "string",
           "format": "uri-reference"
         },
