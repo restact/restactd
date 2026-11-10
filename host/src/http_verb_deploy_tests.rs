@@ -111,6 +111,16 @@ fn the_ceiling_is_lowercased_exact_names_in_order() {
     let tail = &c.ceiling[c.ceiling.len() - 3..];
     assert_eq!(tail, ["x-event-type", "x-delivery-id", "x-hook-version"]);
     assert!(DEFAULT_CEILING.iter().all(|d| c.ceiling.iter().any(|n| n == d)), "the defaults stay: {:?}", c.ceiling);
+    assert_eq!(c.ceiling.len(), DEFAULT_CEILING.len() + 3, "no extra or repeated entry: {:?}", c.ceiling);
+}
+
+#[test]
+fn a_default_name_in_the_variable_changes_nothing() {
+    let plain = cfg(&on());
+    let c = cfg(&EnvValues { request_headers: Some("Accept, x-one,content-type"), ..on() });
+    assert_eq!(c.ceiling.len(), plain.ceiling.len() + 1, "only x-one is new: {:?}", c.ceiling);
+    assert_eq!(c.ceiling.iter().filter(|n| *n == "accept").count(), 1, "{:?}", c.ceiling);
+    assert!(c.ceiling.iter().any(|n| n == "x-one"));
 }
 
 #[test]
@@ -697,25 +707,13 @@ fn a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling() {
     assert!(e.contains(ENV_REQUEST_HEADERS), "{e}");
 }
 
-const IDENTITY_ENV: [&str; 5] = [
-    "RESTACT_TRUSTED_IDENTITY_HEADER",
-    "RESTACT_TRUSTED_ROLES_HEADER",
-    "RESTACT_TRUSTED_SCOPES_HEADER",
-    "RESTACT_TRUSTED_GROUPS_HEADER",
-    "RESTACT_OIDC_JWT_HEADER",
-];
-
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Run `f` with exactly these variables set among the HTTP-verb and identity-header ones, then
+/// Run `f` with exactly these variables set among the four HTTP-verb ones, then
 /// restore what was there.
 fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let keys: Vec<&str> = IDENTITY_ENV
-        .iter()
-        .copied()
-        .chain([ENV_HANDLERS, ENV_WEBHOOK, ENV_REQUEST_HEADERS, ENV_REDIRECT_ORIGINS])
-        .collect();
+    let keys = [ENV_HANDLERS, ENV_WEBHOOK, ENV_REQUEST_HEADERS, ENV_REDIRECT_ORIGINS];
     let saved: Vec<(&str, Option<String>)> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
     for k in &keys {
         std::env::remove_var(k);
@@ -733,27 +731,68 @@ fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     out.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-/// Boot reads identity from each of these variables, so a ceiling naming the header any of them
-/// holds is refused, and a configuration without the ceiling entry denies it to deployments.
+/// One resolved authentication configuration per header the auth layer reads: each of the four
+/// trusted-header fields and the OIDC token header. The helper takes the resolved types, so the
+/// deny follows whatever authentication resolves rather than a list of variable names.
+fn auth_cells() -> Vec<(&'static str, crate::auth::TrustedHeaders, Option<crate::oidc::OidcConfig>)> {
+    use crate::auth::TrustedHeaders;
+    let h = || Some("X-From-Auth".to_string());
+    let oidc = |header: &str| crate::oidc::OidcConfig {
+        issuer: "https://issuer.test/".into(),
+        jwks_url: "https://issuer.test/unused".into(),
+        audience: "restact-test".into(),
+        header: header.to_ascii_lowercase(),
+        subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+        ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+    };
+    vec![
+        ("subject_header", TrustedHeaders { subject_header: h(), ..Default::default() }, None),
+        ("roles_header", TrustedHeaders { roles_header: h(), ..Default::default() }, None),
+        ("scopes_header", TrustedHeaders { scopes_header: h(), ..Default::default() }, None),
+        ("groups_header", TrustedHeaders { groups_header: h(), ..Default::default() }, None),
+        ("oidc header", TrustedHeaders::default(), Some(oidc("X-From-Auth"))),
+    ]
+}
+
+/// The names the auth layer reads identity from come out of the resolved configuration, and from
+/// nowhere else: nothing configured gives none, and a name appears once.
 #[test]
-fn every_identity_header_variable_reaches_the_fixed_deny_at_boot() {
-    for var in IDENTITY_ENV {
-        let name = "x-from-the-env";
-        // The control: the same ceiling is fine while no variable names the header.
-        let ok = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, name)], || crate::http_verb::config_from_env(false));
-        assert!(ok.expect("parses").is_some(), "control for {var}");
+fn the_identity_headers_come_from_the_resolved_auth_configuration() {
+    use crate::http_verb::identity_headers;
+    assert!(identity_headers(&crate::auth::TrustedHeaders::default(), None).is_empty(), "no auth, no names");
+    for (cell, trusted, oidc) in auth_cells() {
+        let got: Vec<String> = identity_headers(&trusted, oidc.as_ref()).iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(got, ["x-from-auth"], "{cell}");
+    }
+    let all = crate::auth::TrustedHeaders {
+        subject_header: Some("X-S".into()),
+        roles_header: Some("X-R".into()),
+        scopes_header: Some("X-C".into()),
+        groups_header: Some("X-G".into()),
+    };
+    let oidc = auth_cells().pop().and_then(|c| c.2);
+    let mut got: Vec<String> = identity_headers(&all, oidc.as_ref()).iter().map(|n| n.to_ascii_lowercase()).collect();
+    got.sort();
+    assert_eq!(got, ["x-c", "x-from-auth", "x-g", "x-r", "x-s"]);
+}
 
-        let e = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, name), (var, "X-From-The-Env")], || {
-            crate::http_verb::config_from_env(false)
-        })
-        .expect_err(&format!("{var} names the header, so a ceiling holding it must refuse boot"));
-        assert!(e.contains(ENV_REQUEST_HEADERS), "{var}: {e}");
-
-        let c = with_env(&[(ENV_HANDLERS, "1"), (var, "X-From-The-Env")], || crate::http_verb::config_from_env(false))
-            .expect("parses")
-            .expect("on");
-        assert!(c.deny.contains(name), "{var}: the deny holds the configured header: {:?}", c.deny);
-        assert!(!c.allows_header(name), "{var}: no deployment may declare it");
+/// Each header the auth layer reads reaches the deny: a ceiling naming it refuses boot, and a
+/// configuration without that entry denies it to deployments.
+#[test]
+fn every_resolved_identity_header_reaches_the_fixed_deny_at_boot() {
+    use crate::http_verb::identity_headers;
+    let name = "x-from-auth";
+    // The control: the same ceiling is fine while no auth configuration names the header.
+    let ok = config_from_values(&EnvValues { request_headers: Some(name), ..on() });
+    assert!(ok.expect("parses").is_some(), "control");
+    for (cell, trusted, oidc) in auth_cells() {
+        let ids = identity_headers(&trusted, oidc.as_ref());
+        let e = config_from_values(&EnvValues { request_headers: Some(name), trusted_headers: ids.clone(), ..on() })
+            .expect_err(&format!("{cell} names the header, so a ceiling holding it must refuse boot"));
+        assert!(e.contains(ENV_REQUEST_HEADERS), "{cell}: {e}");
+        let c = cfg(&EnvValues { trusted_headers: ids, ..on() });
+        assert!(c.deny.contains(name), "{cell}: the deny holds the configured header: {:?}", c.deny);
+        assert!(!c.allows_header(name), "{cell}: no deployment may declare it");
     }
 }
 
@@ -778,17 +817,17 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
 /// A deployment may not declare the header the OIDC token travels in, said in the shared words.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declared_oidc_token_header_is_refused_like_an_unlisted_name() {
-    let cfg = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, "x-a"), ("RESTACT_OIDC_JWT_HEADER", "X-Id-Token")], || {
-        crate::http_verb::config_from_env(false)
-    })
-    .expect("parses")
-    .expect("on");
+    let (_, trusted, oidc) = auth_cells().pop().expect("the oidc cell");
+    let ids = crate::http_verb::identity_headers(&trusted, oidc.as_ref());
+    let cfg = config_from_values(&EnvValues { request_headers: Some("x-a"), trusted_headers: ids, ..on() })
+        .expect("parses")
+        .expect("on");
     let st = http_state(Some(cfg));
     let tok = token("alice");
     let ok = deploy(&st, &tok, &format!("verb={}:okh&kind=function&http=true&request_headers=x-a", uniq("t3"))).await;
     assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
     let route = format!("{}:oidc", uniq("t3"));
-    let r = assert_refused(&st, &tok, &route, "kind=function&http=true&request_headers=X-Id-Token", "request_headers").await;
+    let r = assert_refused(&st, &tok, &route, "kind=function&http=true&request_headers=X-From-Auth", "request_headers").await;
     assert!(r.json["detail"].as_str().unwrap_or("").contains(NOT_ALLOWED), "{}", r.text);
 }
 
