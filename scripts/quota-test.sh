@@ -491,6 +491,37 @@ say "Per-principal in-flight cap: junk values refuse boot"
 pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
 pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
 
+# --- Idempotency-Key claim outlives a dropped request (restactd#1306) ----------------------
+# A client that times out while its keyed verb still runs and retries at once must be refused
+# 409, not start a second run; once the run ends the key replays the first result. Keys are
+# honoured only for an authenticated caller, so this runs under HS256. Each cell asserts the 409,
+# so a claim that was released on disconnect cannot pass as a vacuous no-op.
+idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  pi_start "$p" "$@" || return 1
+  local A; A="$(mint alice)"
+  code "[$p] alice deploys the public sleeper" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep&kind=action&exec=public&wall_ms=10000"
+  curl -gs -o /dev/null -m 0.4 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:2000' "$B/v1/ik:sleep"
+  code "[$p] an immediate retry while the dropped run still executes -> 409" 409 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  local i c=409 g=
+  for i in $(seq 1 100); do
+    g="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ik-drop' --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+    c="${g##*$'\n'}"
+    [ "$c" != 409 ] && break
+    sleep 0.1
+  done
+  [ "$c" = 200 ] && ok "[$p] once the run ended the key settled (HTTP 200)" || bad "[$p] the key never settled: HTTP $c"
+  # A fresh run would answer slept:10; only a replay of the dropped run says slept:2000.
+  case "${g%$'\n'*}" in slept:2000) ok "[$p] the retry replayed the first run's result" ;; *) bad "[$p] wanted a replay of slept:2000, got '${g%$'\n'*}'" ;; esac
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$PI_DATA"
+}
+say "Idempotency-Key claim of a dropped request: in-process backend"
+idem_matrix "idem-inproc"
+say "Idempotency-Key claim of a dropped request: process isolation"
+idem_matrix "idem-iso" RESTACT_ISOLATION=process
+
 # --- Per-owner deployed-verb cap (restactd#988) -------------------------------------------
 # RESTACT_QUOTA_VERBS=2 caps the verbs one owner has deployed. A deploy that CREATES a route past
 # the cap is 429 quota (a detail naming verbs, no Retry-After) and stores nothing; a replace, a

@@ -4,8 +4,8 @@
 //!
 //! The verb is `examples/clock-probe-sdk` in `sleep:<ms>` mode: it parks inside the blocking
 //! task for a known wall time, so "the request future is gone but the verb is still running" is
-//! a fixed window rather than a race. Dropping the future is `tokio::time::timeout` around the
-//! router call.
+//! a fixed window rather than a race. The request future is dropped by aborting its task once the
+//! verb holds a wasm permit.
 use crate::app_state::AppState;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -17,8 +17,8 @@ const SECRET: &[u8] = b"idem-claim-secret";
 const CLOCK: &str = "examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm";
 /// How long the first run keeps executing after its request future is dropped.
 const RUN_MS: u64 = 2_000;
-/// How long the first request is allowed to live before it is dropped.
-const DROP_AFTER: Duration = Duration::from_millis(400);
+/// Upper bound for every poll, so a hung run fails the test instead of hanging it.
+const DEADLINE: Duration = Duration::from_secs(10);
 
 fn clock() -> Option<Vec<u8>> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(CLOCK);
@@ -78,13 +78,32 @@ async fn deploy(st: &Arc<AppState>, verb: &str, extra: &str, wasm: &[u8]) {
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {}", String::from_utf8_lossy(&body));
 }
 
-/// Start a keyed run, drop its request future while the verb is still executing, and return once
-/// the future is verifiably gone (the timeout fired) with the verb still running.
+/// Start a keyed run, wait until its verb holds a wasm permit (so it is past the claim and
+/// executing), then drop the request future. The verb keeps running; the future is verifiably gone.
 async fn start_and_drop(st: &Arc<AppState>, uri: &str, key: &str) -> Instant {
+    let idle = st.wasm_limiter.available_permits();
     let started = Instant::now();
-    let r = tokio::time::timeout(DROP_AFTER, call(st, "POST", uri, Some(key), None, &format!("sleep:{RUN_MS}"))).await;
-    assert!(r.is_err(), "the first request must still be running when it is dropped: {r:?}");
+    let h = tokio::spawn(call(st, "POST", uri, Some(key), None, &format!("sleep:{RUN_MS}")));
+    while st.wasm_limiter.available_permits() >= idle {
+        assert!(started.elapsed() < DEADLINE, "the keyed verb never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.abort();
+    assert!(h.await.unwrap_err().is_cancelled(), "the first request must be dropped while its verb runs");
     started
+}
+
+/// Retry until the key stops answering 409, returning that answer.
+async fn retry_until_settled(st: &Arc<AppState>, uri: &str, key: &str) -> (StatusCode, String) {
+    let t = Instant::now();
+    loop {
+        let (status, body) = call(st, "POST", uri, Some(key), None, "sleep:10").await;
+        if status != StatusCode::CONFLICT {
+            return (status, body);
+        }
+        assert!(t.elapsed() < DEADLINE, "the key never settled after the run ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -94,8 +113,7 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
     deploy(&st, "idem:drop", "&wall_ms=30000", &wasm).await;
 
     let started = start_and_drop(&st, "/v1/idem:drop", "k-drop").await;
-    // The retry arrives while the first run has about RUN_MS - DROP_AFTER left. A second run
-    // would sleep RUN_MS again and answer 200; a held claim refuses it at once.
+    // A second run would sleep RUN_MS again and answer 200; a held claim refuses it at once.
     let (status, body) = call(&st, "POST", "/v1/idem:drop", Some("k-drop"), None, &format!("sleep:{RUN_MS}")).await;
     assert_eq!(
         status,
@@ -106,22 +124,22 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
     assert!(started.elapsed() < Duration::from_millis(RUN_MS), "the refusal came after the first run ended, so it proves nothing: {:?}", started.elapsed());
 
     // Let the orphaned run finish so the blocking pool is idle when the test ends.
-    tokio::time::sleep(Duration::from_millis(RUN_MS)).await;
+    retry_until_settled(&st, "/v1/idem:drop", "k-drop").await;
 }
 
-/// Once the orphaned run has ended, the key is not wedged: a retry is either the first run's
-/// result replayed or a fresh run, never a stuck 409.
+/// Once the orphaned run has ended, its result is what the key replays: the run's commit is not
+/// tied to the request that started it, so a retry never runs the side effect a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_claim_of_a_dropped_request_is_settled_once_the_verb_has_ended() {
+async fn the_dropped_runs_result_is_replayed_once_the_verb_has_ended() {
     let Some(wasm) = clock() else { return };
     let st = state();
     deploy(&st, "idem:settle", "&wall_ms=30000", &wasm).await;
 
     start_and_drop(&st, "/v1/idem:settle", "k-settle").await;
-    tokio::time::sleep(Duration::from_millis(RUN_MS + 500)).await;
-    let (status, body) = call(&st, "POST", "/v1/idem:settle", Some("k-settle"), None, "sleep:10").await;
+    // The retry asks for sleep:10; a fresh run would answer slept:10, only a replay slept:RUN_MS.
+    let (status, body) = retry_until_settled(&st, "/v1/idem:settle", "k-settle").await;
     assert_eq!(status, StatusCode::OK, "after the first run ended the key must be usable: {body}");
-    assert!(body.starts_with("slept:"), "{body}");
+    assert_eq!(body, format!("slept:{RUN_MS}"), "the retry must replay the dropped run's result, not run again");
 }
 
 /// Pin: a verb that ends in error releases its claim, so a retry with the same key runs.
@@ -154,4 +172,71 @@ async fn a_successful_run_is_replayed_for_the_same_key_without_running() {
     let (status, body) = call(&st, "POST", "/v1/idem:ok", Some("k-ok"), None, "sleep:1500").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "replay of the stored result: {body}");
     assert!(t.elapsed() < Duration::from_millis(1000), "a replay runs no guest code: {:?}", t.elapsed());
+}
+
+// ---- the in-process cache never evicts a claim that is still held ----
+
+mod bounded {
+    use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState, MAX_IDEMPOTENCY_ENTRIES};
+
+    fn refused(o: &IdemOutcome) -> bool {
+        !matches!(o, IdemOutcome::Claimed | IdemOutcome::Replay(_) | IdemOutcome::InProgress)
+    }
+
+    /// A flood of settled entries from other keys must not push out a victim's in-flight claim:
+    /// its retry would claim the key afresh and run the side effect twice.
+    #[test]
+    fn a_pending_claim_survives_a_flood_of_other_entries() {
+        let s = InProcessSharedState::new();
+        assert!(matches!(s.idem_claim("victim"), IdemOutcome::Claimed));
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES * 2 {
+            let k = format!("flood-{i}");
+            assert!(matches!(s.idem_claim(&k), IdemOutcome::Claimed));
+            s.idem_commit(&k, b"x".to_vec());
+        }
+        assert!(matches!(s.idem_claim("victim"), IdemOutcome::InProgress), "the in-flight claim was evicted");
+    }
+
+    /// A cache full of in-flight claims refuses a new claim (the HTTP layer answers 503) and keeps
+    /// every held claim; settling or releasing one makes room again.
+    #[test]
+    fn a_cache_full_of_pending_claims_refuses_a_new_one() {
+        let s = InProcessSharedState::new();
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+            assert!(matches!(s.idem_claim(&format!("held-{i}")), IdemOutcome::Claimed));
+        }
+        assert!(refused(&s.idem_claim("one-more")), "a claim past the cap of in-flight claims must be refused");
+        assert!(matches!(s.idem_claim("held-0"), IdemOutcome::InProgress), "the oldest held claim was evicted");
+        assert!(matches!(s.idem_claim("held-1"), IdemOutcome::InProgress));
+        s.idem_release("held-1");
+        assert!(matches!(s.idem_claim("one-more"), IdemOutcome::Claimed), "a released claim frees a slot");
+    }
+
+    /// Settled results stay best-effort: the oldest is evicted first.
+    #[test]
+    fn settled_entries_are_evicted_oldest_first() {
+        let s = InProcessSharedState::new();
+        for i in 0..=MAX_IDEMPOTENCY_ENTRIES {
+            let k = format!("done-{i}");
+            assert!(matches!(s.idem_claim(&k), IdemOutcome::Claimed));
+            s.idem_commit(&k, b"x".to_vec());
+        }
+        assert!(matches!(s.idem_claim("done-1"), IdemOutcome::Replay(_)), "a newer settled entry is kept");
+        assert!(matches!(s.idem_claim("done-0"), IdemOutcome::Claimed), "the oldest settled entry is evicted");
+    }
+}
+
+/// End to end: with the cache full of held claims a keyed call is refused 503, not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
+    use crate::shared_state::{IdemOutcome, MAX_IDEMPOTENCY_ENTRIES};
+    let Some(wasm) = clock() else { return };
+    let st = state();
+    deploy(&st, "idem:full", "&wall_ms=30000", &wasm).await;
+    for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+        assert!(matches!(st.shared.idem_claim(&format!("held-{i}")), IdemOutcome::Claimed));
+    }
+    let (status, body) = call(&st, "POST", "/v1/idem:full", Some("k-new"), None, "sleep:10").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(matches!(st.shared.idem_claim("held-0"), IdemOutcome::InProgress), "a held claim was evicted");
 }
