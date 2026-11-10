@@ -42,7 +42,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - The delivered `data` carries the event's `$publisher` stamp, but anyone who may execute the target can
   call it with forged data, so it is only as trustworthy as the target's execute policy.
 - `event` (optional): filter to one event name; omit for all. A data-plane
-  write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
+  write (JSON or binary) publishes `onCreate` or `onChange` and a delete publishes `onDelete`
   (the names a lifecycle hook verb uses); a name nothing publishes,
   such as `change`, registers fine and never fires.
 - Read-gated (feature `verb-subscriptions-read-gate`, advertised with `verb-subscriptions`): the

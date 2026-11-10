@@ -97,3 +97,9 @@ own ruling.
   runaway verb stopped by the wall-clock limit, so that a host without fuel passes (restactd#811).
 - A client that checks for `query-input` keeps working, because every server advertises it. A
   client that deploys checks for `code-management` and `verb-reference-deployment` first.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for the wall-clock bound as `504`.
+
+Retry-After on `504` (Chris Byrd, 2026-11-10): none. A deadline the server enforced recurs on retry. The body-cut `408` and the `429` keep their advisory `Retry-After: 1`.

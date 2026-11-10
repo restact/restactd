@@ -208,7 +208,7 @@
           "uniqueItems": true
         },
         "maxDurationSeconds": {
-          "description": "Wall-clock deadline; exceeding it yields restact_code=timeout (408).",
+          "description": "Wall-clock deadline; exceeding it yields restact_code=timeout (504).",
           "type": "number",
           "exclusiveMinimum": 0
         },

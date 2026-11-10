@@ -91,7 +91,7 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
 pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
     use InvokeError::*;
     match e {
-        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
+        Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
         OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
         OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
         // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
@@ -190,7 +190,7 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
 /// status is 422 (the status of a handler-only code is a placeholder). A verb may return only the
 /// raisable rows (ADR-0147).
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
-    ("timeout", 408, false),
+    ("timeout", 504, false),
     ("cpu-budget", 429, false),
     ("quota", 429, false),
     ("memory-limit", 507, false),
@@ -316,8 +316,8 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
             HeaderValue::from_static("Bearer"),
         );
     }
-    // MIN-8: a rate/budget rejection (`429`) and a server-side timeout (`408`) carry
-    // an advisory `Retry-After` (RFC 9110 §10.2.3) so a client backs off.
+    // A rate/budget rejection (`429`) and a body-read cut (`408`) carry an advisory `Retry-After`
+    // (RFC 9110 §10.2.3). A `504` does not: a deadline the server enforced recurs on retry.
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
         resp.headers_mut()
             .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -663,9 +663,32 @@ mod tests {
         assert_eq!(restact_status("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// A server-side deadline is a gateway-style timeout (504), never the 408 that reports a client
+    /// too slow to send its request; the status table and the invoke mapping agree.
+    #[test]
+    fn a_server_deadline_timeout_answers_504_on_every_mapping() {
+        assert_eq!(restact_status("timeout"), StatusCode::GATEWAY_TIMEOUT);
+        let (s, code, _) = invoke_error_parts(InvokeError::Timeout);
+        assert_eq!((s, code.as_str()), (StatusCode::GATEWAY_TIMEOUT, "timeout"));
+        let row = CODES.iter().find(|(c, ..)| *c == "timeout").expect("timeout is a reserved code");
+        assert_eq!(row.1, 504);
+        // A composed callee's `timeout` passed up the tree keeps its code and so its status.
+        let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "timeout".into(), message: "x".into() });
+        assert_eq!(code, "timeout");
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+        // No Retry-After on a 504 (a deadline the server enforced recurs on retry); the body-cut 408 keeps it.
+        let r = problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "x".into(), "/v1");
+        assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        let r = invoke_error_to_problem("v", InvokeError::Timeout);
+        assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        let r = problem(StatusCode::REQUEST_TIMEOUT, "timeout", "x".into(), "/v1");
+        assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
+    }
+
     #[test]
     fn restact_status_maps_reserved_codes_and_defaults_to_422() {
-        assert_eq!(restact_status("timeout"), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(restact_status("timeout"), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(restact_status("cpu-budget"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("quota"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("forbidden"), StatusCode::FORBIDDEN);

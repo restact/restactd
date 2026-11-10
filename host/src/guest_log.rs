@@ -86,7 +86,7 @@
 //!
 //! **Residual, documented not fixed (ADR-0100 D6 residual (d)):** a worker
 //! child killed on its wall-clock deadline (`RESTACT_ISOLATION=process`)
-//! flushes nothing — the parent's `408` is the only signal for that
+//! flushes nothing — the parent's `504` is the only signal for that
 //! invocation.
 
 use std::collections::HashMap;

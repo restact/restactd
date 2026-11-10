@@ -1285,9 +1285,6 @@ impl Executor for ProcessExecutor {
         // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
         self.inner.quota_storage_exceeded(tenant, additional)
     }
-    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
-        self.inner.quota_debit_storage(tenant, bytes)
-    }
 
     // Execution is delegated to an isolated worker process.
     fn invoke(
@@ -1408,7 +1405,7 @@ impl Executor for ProcessExecutor {
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
         let result = match result {
-            Err(InvokeError::Remote { status: 408, .. })
+            Err(InvokeError::Remote { .. })
                 if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
             {
                 Err(InvokeError::Timeout)
@@ -2239,10 +2236,10 @@ mod tests {
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (408) that consumed no fuel. Drives the real worker binary with a raw request, so
+    /// timeout (504) that consumed no fuel. Drives the real worker binary with a raw request, so
     /// it pins the call site in `invoke_core`, not only the deadline helper.
     #[test]
-    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_408_with_no_fuel() {
+    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
             crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -2268,7 +2265,7 @@ mod tests {
         req["deadline_unix_ms"] = serde_json::json!(1);
         let late = run(&req);
         assert!(!late.ok);
-        assert_eq!(late.status, Some(408), "{:?}", late.detail);
+        assert_eq!(late.status, Some(504), "{:?}", late.detail);
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 
@@ -2403,7 +2400,7 @@ mod tests {
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
@@ -3263,7 +3260,7 @@ mod tests {
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),

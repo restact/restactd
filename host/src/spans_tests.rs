@@ -195,7 +195,7 @@ async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (
 }
 
 /// Deploy a `text/javascript` source verb (asserts 201). `wall_ms=30000`:
-/// no test here asserts timing, and the 2 s default 408s on a loaded runner (restact#342).
+/// no test here asserts timing, and the 2 s default 504s on a loaded runner (restact#342).
 async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
     let req = Request::builder()
         .method("POST")

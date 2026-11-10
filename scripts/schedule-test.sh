@@ -38,7 +38,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-schedule.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -669,6 +669,40 @@ objcap_check "objcap" 1
 say "restact#1002: an in-run object-cap quota is an error that counts (process isolation)"
 start_host RESTACT_QUOTA_OBJECTS=6 RESTACT_ISOLATION=process || exit 1
 objcap_check "objcap-isolation" 1
+
+# A binary write is an object write (ADR-0157, restactd#1099): a verb subscription on the object's topic is
+# delivered for it. The JSON write is the control that the subscription fires at all, so a missing delivery
+# for the binary write cannot be a harness fault.
+binsub_check() {
+  local p="$1" REG ID C0 C1 C2 i
+  bsub_count() { local c; c="$(curl -gs "$B/v1/bsubt" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; echo "${c:-0}"; }
+  code "[$p] deploy bsubt:tick (action)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$TICK" "$B/v1/modules?verb=bsubt:tick&kind=action&lang=text/javascript&$WALL"
+  code "[$p] PUT bsubw/1 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/bsubw/1"
+  REG="$(curl -gs -X POST -H "$JA" -d '{"topic":"bsubw/1","target":"bsubt:tick"}' "$B/v1/subscriptions")"
+  ID="$(printf '%s' "$REG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  [ -n "$ID" ] && ok "[$p] subscription registered ($ID)" || { bad "[$p] subscription registration failed: $REG"; return; }
+  code "[$p] control: a JSON PUT publishes onChange" 204 -X PUT -H "$JA" -d '{"color":"teal"}' "$B/v1/bsubw/1"
+  C0=0; for i in $(seq 1 60); do C0="$(bsub_count)"; [ "$C0" -ge 1 ] && break; sleep 0.25; done
+  [ "$C0" -ge 1 ] && ok "[$p] control: the subscription fired for the JSON write (count=$C0)" || { bad "[$p] control: the subscription never fired for the JSON write"; return; }
+  sleep 1.3   # beyond the default 1000ms min gap
+  code "[$p] a binary PUT overwrites bsubw/1" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-bsub' "$B/v1/bsubw/1"
+  C1="$C0"; for i in $(seq 1 60); do C1="$(bsub_count)"; [ "$C1" -gt "$C0" ] && break; sleep 0.25; done
+  [ "$C1" -gt "$C0" ] && ok "[$p] the subscription fired for the binary write ($C0 -> $C1)" || bad "[$p] the subscription did not fire for the binary write (count stays $C1)"
+  # A binary write refused before it commits is not delivered.
+  sleep 1.3
+  code "[$p] a binary PUT with no Content-Type is refused (415)" 415 -X PUT -H 'Content-Type:' --data-binary 'PNGDATA-bsub' "$B/v1/bsubw/1"
+  sleep 2
+  C2="$(bsub_count)"
+  [ "$C2" = "$C1" ] && ok "[$p] the refused binary write was not delivered (count stays $C2)" || bad "[$p] the refused binary write was delivered ($C1 -> $C2)"
+  code "[$p] delete the subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$ID"
+}
+say "restactd#1099: a verb subscription is delivered for a binary write (in-process)"
+start_host || exit 1
+binsub_check "binsub"
+say "restactd#1099: a verb subscription is delivered for a binary write (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+binsub_check "binsub-isolation"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

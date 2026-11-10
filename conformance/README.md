@@ -56,7 +56,7 @@ or flag is a usage error: the runner exits 2, naming the text, before it sends a
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
   deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
-  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `408`,
+  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result; a compute limit in a deterministic
