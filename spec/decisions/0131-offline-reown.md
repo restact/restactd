@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0131 — Offline reown: `restactd reown` (restact#392)
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): an offline reown records the replay mark from the store.
+
 Proposed 2026-10-27; accepted 2026-10-27, with residual risk 2 made a refusal (D5). Not
 implemented. Driven by restact#392, the offline half; the audit half is
 ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door to D3's recovery that

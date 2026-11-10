@@ -1,0 +1,358 @@
+---
+status: proposed
+amends: [62, 83, 96, 110, 111, 131, 143]
+summary: >-
+  An event published before the latest change to the authority governing reads of its object is never
+  replayed, counted in missed, or delivered late. A $policy or $owner change on the object or its
+  governing ancestors, or a marked anchor's deletion, records the event sequence's epoch and high-water
+  mark. A cursor resume that loses events gets a gap without missed.
+---
+# ADR-0158 — Event replay stops at an authorization change (restactd#1278)
+
+Proposed 2026-11-10, from the design for restactd#1278. Chris Byrd approved the behaviour on 2026-11-10
+(stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
+and replay decided at open). Amends:
+
+- ADR-0143: replay also stops at an authorization change, and the gap rule changes;
+- ADR-0096: a cursorless replay starts after that change;
+- ADR-0062: deleting a marked anchor leaves a tombstone and can now be refused `503`;
+- ADR-0111 and ADR-0131: the one object owner write records the mark, online and offline;
+- ADR-0083 and ADR-0110: subtree and verb-subscription deliveries that arrive late are held to the
+  same floor.
+
+The draft text is stackumi/restact#112, which needs a maintainer's approval like any change to the
+standard. It composes with ADR-0156, the deletion floor of restactd#1020, which is in flight. **No
+feature token and no `wit/`, x-restact schema or discovery change.**
+
+## Context
+
+ADR-0143's residual: a reader who is revoked and then re-granted can replay what was published while
+they were out. The SSE read gate decides once, at open, against the object's current state, and replay
+then returns every retained event after the cursor. So:
+
+1. An owner narrows `$policy.read` from `[sub:bob]` to `[owner]`.
+2. A verb publishes private data on the topic.
+3. The owner restores `[sub:bob]`.
+4. Bob reconnects with his old `Last-Event-ID` and receives step 2's events.
+
+The same holds for every input to the read decision the host controls:
+
+- a marked anchor's policy, which governs its descendants (ADR-0062);
+- a reown, which changes what the `owner` matcher means (ADR-0111, ADR-0131);
+- the deletion of a marked anchor, which hands its descendants to the default `read=[public]`, so
+  anyone can replay their history.
+
+Two delivery paths have the same flaw for live events:
+
+- **PostgreSQL drain.** On PostgreSQL every event reaches a node through the LISTEN-driven drain
+  (`deliver_since`, `host/src/pg/events.rs`). After a reconnect, that drain can deliver events minutes
+  old to SSE streams and to verb subscriptions.
+- **Isolation republish.** Under process isolation, the parent republishes a worker's events after the
+  run.
+
+Both decide authorization at delivery time, about events produced earlier.
+
+## Decisions
+
+### D1. The rule
+
+A server never replays, counts in a gap's `missed`, or delivers late an event published at or before
+the most recent **authorization change** for the event's object. That point is the object's floor. An
+authorization change is any of these:
+
+- **(a)** A change of the object's stored `$policy`. This covers setting, changing and removing it,
+  and creating the object with one.
+- **(b)** A change of the object's `$owner` on an object that already existed. Only reown does this,
+  online or offline. The data plane can only restate the current owner (ADR-0111 D1), which changes
+  nothing.
+- **(c)** Either change on an ancestor that the object's governance walk reads. When the object has no
+  `$policy` of its own and inheritance is on, the walk reads every ancestor, nearest first, up to and
+  including the nearest marked anchor, or every ancestor when none is marked. So the rule covers:
+  - creating or removing a `$policy` on an intermediate ancestor, which can mark or unmark it;
+  - changing the policy of the governing anchor;
+  - reowning the governing anchor.
+- **(d)** The deletion of a marked anchor anywhere on that walk (D4).
+
+The host cannot tell a narrowing from a widening when matchers name roles, groups, claims or
+properties, so every change counts, harmless ones included. The cost is replay lost across a harmless
+edit. A creation that stamps `$owner` is not a change. ADR-0143's incarnation boundary already covers
+creation.
+
+### D2. The mark
+
+The mark is the pair `(epoch, seq)`. It is read inside the change's critical section, just before the
+write.
+
+`seq` is the largest event sequence number allocated so far:
+
+- **In-process bus:** the bus counter (`EventBus.seq`).
+- **PostgreSQL:** the `event_log` sequence's `last_value`, or 0 when `is_called` is false. This is an
+  upper bound on every allocated number, committed or not. An append that races the change therefore
+  either sits at or below the mark, and is withheld (the safe side), or was allocated after the read.
+  `max(seq)` over the table would miss an append still in flight below the head.
+
+"Published at or before the change" means `event.seq <= seq`.
+
+`epoch` names the sequence space:
+
+- **Non-durable bus.** It mints a random epoch at boot, because its counter restarts at 0.
+- **Durable bus** (`RESTACT_DURABLE_EVENTS=1`). It stores its epoch with the log under `@events/log`
+  and keeps it when it resumes the counter. If the log is missing, it mints a new one.
+- **PostgreSQL.** The epoch is a constant. The sequence never restarts, because the clean reset
+  truncates without `RESTART IDENTITY`.
+
+The host ignores a mark from another epoch. Every event retained now was published in the current
+epoch, so after the boot that started it, and so after that change.
+
+Marks are recorded whether or not events are enabled. A durable log written before
+`RESTACT_DISABLE_EVENTS` was set can still be replayed once events are back on.
+
+### D3. Where the mark lives
+
+The mark is a reserved attribute, `$replay-floor`, holding the string `"<epoch>:<seq>"`. It sits on
+the object whose `$policy` or `$owner` changed and is written by the same `put_attrs` as the change.
+That makes it atomic with the change on every store, the same way `$provenance` is (ADR-0109 D10):
+one map rewrite on Mem and Fs, one row on PostgreSQL.
+
+Like every `$` name, it never appears in:
+
+- a readable map, a listing, a query row or `shape`;
+- `?meta=policy` or provenance.
+
+A client write that names it is refused `400`, and a verb's `set`, `set-at` or `remove` refuses it.
+It is outside the ETag basis, which names only `$owner`, `$policy` and the blob reference (ADR-0148 D1),
+and a mark only changes alongside one of those.
+
+Two code paths write it:
+
+- the data-plane `PUT` or `PATCH` that changes `$policy` (a `null` removal included);
+- `move_object_owner` (`host/src/reown.rs`), the one owner write, for both the online and offline
+  reown.
+
+Both run in the server process that owns the bus. A verb cannot write a `$` name, so an isolation
+worker never records a mark.
+
+**Offline reown** has no running bus, so it takes the mark from the store:
+
+- **PostgreSQL:** the sequence and the constant epoch. The command runs as one more node (ADR-0131).
+- **Filesystem with a durable log:** the epoch and highest `seq` in `@events/log`.
+- **Filesystem without one:** no mark. Nothing is retained across the restart that follows.
+
+### D4. A deleted marked anchor leaves a tombstone
+
+Deleting an object whose stored `$policy` carries `inherit: true` writes the store key
+`@replay-floor/<path>`, holding the mark taken at the deletion. The `@` namespace is reserved: a key
+there is never addressable as an object, listed or counted, just like `@shared/`.
+
+- **When it is written.** Inside the delete's critical section, next to ADR-0143's `onDelete` boundary
+  and before the store delete. This happens whatever `RESTACT_POLICY_INHERITANCE` says, so turning
+  inheritance on later still finds the tombstone.
+- **Failure.** If the key cannot be written, the `DELETE` is refused `503` and nothing is deleted,
+  which is ADR-0143 D3's rule.
+- **Re-creating the path does not remove it.** A re-created object without a policy no longer governs
+  anything, but the tombstone still records when its descendants changed hands.
+- **Sweep.** A tombstone is removed once it can no longer withhold anything: its epoch is not current,
+  or every event at or below its `seq` has left retention (on PostgreSQL the ledger's `trimmed_to` has
+  passed it; in process the bus's oldest retained `seq` is above it). The sweep runs at boot and
+  hourly.
+- **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
+  leaves nothing.
+
+### D5. The floor of a topic
+
+`floor(topic)` is the highest current-epoch mark among:
+
+- the object's own `$replay-floor`;
+- when the object has no `$policy` of its own and inheritance is on, the `$replay-floor` of every
+  ancestor the walk reads, plus the tombstone at every ancestor path on that walk, whether something
+  is stored there now or not.
+
+It is one executor method, which `ProcessExecutor` delegates to its inner executor as it does
+`object_get`. It reuses `nearest_marked_anchor`'s walk, whose attribute reads already carry the marks,
+so the floor and the read gate always agree about who governs. The only new reads are the tombstones.
+A host topic (`@host/…`) has no object and no floor.
+
+### D6. SSE replay
+
+At subscribe, after the open read gate passes, the server reads `F = floor(topic)`. Marks only grow,
+so reading after the gate never yields less than the state the gate decided on.
+
+Replay is the retained events with `seq > max(cursor, F, ADR-0156's deletion floor)`, then ADR-0143's
+incarnation rule. Gap frames:
+
+- **A boundary is held** in what remains: no gap, as ADR-0143 D1 says.
+- **The floor withheld events from a cursor resume.** Three things must all hold:
+  - the subscriber sent a cursor, `Last-Event-ID` or `?after=`, greater than 0;
+  - `F` is above that cursor;
+  - a retained event lay between the cursor and `F`, or the bus reports `missed > 0`.
+
+  Then one `gap` frame without `missed` (`gap_data(u64::MAX)`). The count cannot be split at `F`, and
+  it must not include withheld events, so it is left out.
+- **Otherwise** the frame is unchanged.
+- **A cursorless subscribe** starts after `F` and gets no gap. ADR-0096 gives it nothing to repair.
+
+The bus API is unchanged. `subscribe_with_gap(topic, cursor)` returns what it does today, and
+`sse_subscribe` applies the floor.
+
+### D7. Late deliveries
+
+The floor also bounds deliveries decided after the event was produced.
+
+- **PostgreSQL drain.** Every event a node receives through `deliver_since` carries an internal "late"
+  mark, an `Event` field that is never serialized. `event_read_gate` refuses such an event when its
+  `seq <= floor(topic)`. That one gate serves exact-topic SSE live delivery, subtree delivery
+  (ADR-0083) and verb-subscription delivery (ADR-0110). Each consumer handles the refusal its own way:
+
+  | Consumer | On a refusal |
+  |---|---|
+  | Exact-topic SSE | One `gap` frame without `missed` per run of refused events. The subscriber can read the topic, and the gap says only that something was withheld. |
+  | Subtree delivery | Suppressed with no frame (ADR-0083's no-stand-in rule). |
+  | Verb subscription | Skipped and logged as `not-readable`. ADR-0110 D3's closed reason set does not grow. |
+
+  The floor is read in the gate, which already does blocking store reads on the stream's task. It is
+  not read in the drain, which runs on the PostgreSQL runtime, where a blocking store call would stall
+  that runtime.
+- **Isolation republish.** The parent reads the bus high-water `S0` (the same source as D2) before it
+  dispatches a worker. Before republishing each captured event, it reads `floor(topic)`. When the floor
+  is at or above `S0`, the event is dropped and the topic's live subscribers get one seq-0 `gap`. A
+  floor that high means an authorization change committed during the run, or just before it with no
+  event in between. This is the same site and the same shape as ADR-0156's deletion check
+  (restactd#1020, #1259), so the two share one predicate.
+- **In-process live delivery** fans out at publish, so no later change can precede it except by the
+  race in residual 5. It gets no check. Verb subscriptions on Mem and Fs read the same in-process tap.
+
+### D8. Composing with ADR-0143 and ADR-0156
+
+Replay starts after `max(cursor, deletion floor, authorization floor)` and then applies ADR-0143's
+incarnation rule. Late deliveries test both floors at the same sites: the gate for drained events and
+the republish predicate. Neither floor's withheld events are counted. Whichever change lands first
+introduces the shared helper, and the other adds its term.
+
+### D9. Optional-feature contract
+
+There is no feature token, because the response shapes do not change. A gap without `missed` is
+already valid: `missed` is optional, and `gap_data` already sends that form for an unknown count. There
+is also no off-switch, since this is an authorization fix. `RESTACT_DISABLE_EVENTS` still turns
+eventing off.
+
+A host without the floor replays across authorization changes, as before. The conformance check is
+gated on `event-subscriptions` and `object-policy`. Until stackumi/restact#112 merges, it maps to the
+reference host's own behaviour (`Doc::Restactd`).
+
+### D10. Parity
+
+The mark is stored with the object, and the floor is computed above the `Store` trait, so Mem, Fs and
+PostgreSQL behave alike. Only where the high-water mark is read differs (D2).
+
+The in-process and isolation backends also behave alike:
+
+- every mark writer runs in the parent;
+- the floor is computed in the parent;
+- the republish check runs in the parent.
+
+Isolation needs Fs or PostgreSQL, so Mem never meets a worker.
+
+## Threat model
+
+- **A subscriber who regains read** cannot replay, or receive late, an event published before the
+  change, or see it counted. It learns only that a gap exists between its cursor and the change, with
+  no content and no count, which is what the standard's SHOULD-gap rule accepts.
+- **A verb author** cannot write `$replay-floor` (verbs refuse `$` names) or a tombstone (`@` paths are
+  not addressable), and cannot forge the lifecycle events (ADR-0120).
+- **A caller who controls a request** that names `$replay-floor` gets `400`. Moving an object's floor
+  takes owner authority over its `$policy`, or delete authority over a marked anchor, and those already
+  govern that object's replay. A floor only reaches the object and the subtree that inherits from it,
+  so no one can cut replay outside what they govern.
+- **Tombstone growth.** Each tombstone costs creating a marked anchor, which counts against the object
+  quota, and deleting it. D4's sweep keeps them only while events they could withhold are retained.
+- **Lowering a floor.** Nothing can. Marks only move forward within an epoch, and only a
+  maintainer-run restore can bring back older ones.
+- **Object values** cannot reach a mark. A value named by a `prop:` matcher does change who can read
+  without moving the floor: see open question Q1.
+
+## Alternatives considered
+
+1. **A boundary event in the stream**, like ADR-0143's `onCreate` and `onDelete`. It works for the
+   object's own policy but fails for inherited policy. Rings are per topic, so the anchor's boundary can
+   be evicted while a descendant keeps older events. Copying the boundary to every descendant topic is
+   unbounded, and it needs a new reserved name.
+2. **A side key for every mark**, with no attribute. It is uniform and survives deletion by itself,
+   but it costs two writes per change, which are not atomic on Fs, and one more read per walked path.
+   The attribute rides the write and the walk that already happen. The side key is used only where a
+   mark must outlive its object.
+3. **A policy version stamped on each event.** It costs a governance walk at every publish, because a
+   custom event's publisher does not hold the governing record. It also grows every retained event and
+   still needs the walk at replay.
+4. **Re-gating each retained event against the authority at its publish time.** The host keeps no
+   history of policy states to do this with.
+5. **One host-wide floor.** It needs a single read, but any user's policy edit would cut every
+   subscriber's replay. That is a lever an attacker can pull at will.
+6. **Wall-clock marks.** Events carry no time, and PostgreSQL nodes' clocks drift apart. A sequence
+   mark compares in the space replay already uses.
+7. **Bumping the surviving anchor instead of leaving a tombstone.** It needs the ancestor's lock while
+   holding the deleted object's, which inverts the lock order. It also withholds that anchor's whole
+   subtree, and with no surviving anchor it falls back to alternative 5.
+8. **Purging retained events on a change.** This is not atomic across nodes, the reason ADR-0143
+   rejected it too.
+9. **Counting only widenings.** Role, group, claim and `prop:` matchers cannot be compared.
+
+## Consequences
+
+- A cursor resume after any policy or owner edit gets a gap without `missed`, then the events after
+  the edit. A client handles it like any gap and refetches. A cursorless subscribe loses the events
+  from before the edit.
+- **Storage.** Objects whose policy or owner changed carry one more reserved attribute. Each deleted
+  marked anchor keeps a small key for as long as its events are retained.
+- **PostgreSQL cost.** Each `$policy` or `$owner` change costs one sequence read, and so does each
+  isolated invocation. The gate reads floors for drained events.
+- **CLI.** `restact events tail` needs no change. `cli/src/sse.rs` keeps only `id`, `event` and
+  `data`, and never reads `missed`. A gap has no `id:`, so the resume cursor stays where it was, and
+  the gap prints like any event.
+- **Tests.** Cargo unit tests, a new `scripts/replay-floor-test.sh` on both backends, PostgreSQL legs,
+  and `OPT/EVENT-REPLAY-AUTHZ-FLOOR` in the conformance suite.
+- **Docs.** The SSE section of `docs/http-api.md`, the events and lifecycle guides, the object-policy
+  and reown pages, and the schedules-events cheat-sheet.
+
+## Channel reach
+
+- **HTTP API:** directly, through SSE replay, the gap frame and late delivery.
+- **`restact mcp` bridge:** no change. It has no SSE surface, and the subscriptions it registers follow
+  D7.
+- **`restact events tail`:** prints the gap and needs no change.
+- **`plugins/`:** the schedules-events cheat-sheet carries the replay rule and the gap.
+
+## Residual risk
+
+1. A property named by a `prop:` read matcher changes who can read without moving the floor (Q1).
+2. Changes at the identity provider (roles, groups, claims) and operator changes are outside what the
+   host can mark. The operator changes are `RESTACT_POLICY_INHERITANCE`, the trusted-header mapping
+   and the auth configuration.
+3. A write committed before the change but published after the mark is read is replayed. This is
+   `on_object_write` publishing after the lock is released. restactd#1020 closes it by publishing
+   inside the critical section.
+4. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
+   is a maintainer action the host does not mark.
+5. An in-process event allocated before a change but fanned out after it reaches streams opened
+   earlier. The per-event gate admits it under the new state. The window is the fan-out itself.
+6. A durable Fs log that lost its last persists resumes its counter below existing marks, and a floor
+   read that fails on a late path withholds. Both lose events and never leak them.
+7. The delegation-grant re-issue residual on the subscriber side stays as it is.
+
+## Open questions
+
+- **Q1. `prop:` matchers.** Should the standard, and the host, count a write that changes a property
+  named by a `prop:` matcher in the object's own `$policy.read` as an authorization change?
+  - *Recommendation:* yes, named in stackumi/restact#112 and built as a separate task after this one.
+  - *Design:* the parent records a mark on such a write. An isolation worker cannot read the parent's
+    counter, so its commit stores the mark as `pending`. The floor treats `pending` as above every
+    retained event, and the parent replaces it after the run.
+  - *If the maintainer defers it,* it becomes an issue and stays residual 1.
+- **Q2. Tombstones or bumping the surviving anchor** for a deleted anchor. *Recommendation:*
+  tombstones (alternative 7).
+- **Q3. Order with ADR-0156.** *Recommendation:* whichever lands first owns the shared floor helper and
+  the republish predicate, and the other adds its term (D8). Agree this with Nathan on restactd#1020.
+
+## References
+
+restactd#1278, #1020, #1259, #983; stackumi/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
+ADR-0096, ADR-0109, ADR-0110, ADR-0111, ADR-0120, ADR-0131, ADR-0143, ADR-0148, ADR-0156.

@@ -6,6 +6,7 @@ summary: >-
 # ADR-0053 — Data-plane enablers: ordered query primitive, representation negotiation, binary object values, striped per-key locks
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): binary values are now reference counted and deleted when nothing references them, so the blob store is no longer write-once.
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md) (proposed): a binary write fires onCreate or onChange and publishes the lifecycle event.
 
 
 ## Context

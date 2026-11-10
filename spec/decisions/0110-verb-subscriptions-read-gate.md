@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): a late PostgreSQL delivery behind the authorization floor is skipped as `not-readable`.
+
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft
 requires every server that advertises `verb-subscriptions` to advertise it (D6). No env flag: the gate cannot
 be turned off; `RESTACT_DISABLE_EVENTS` withdraws both tokens together. `RegistrationRecord` gains no field, so

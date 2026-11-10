@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0143 — SSE replay stops at a deletion (restactd#983)
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): replay also stops at an authorization change, and a cursor resume that loses events to it gets a gap without `missed`.
+
 Proposed 2026-11-04; accepted 2026-11-04 by Chris Byrd. Amends ADR-0050 (the best-effort publish
 rule, for the deletion boundary only), ADR-0096 (what a replay contains) and ADR-0039 (when onDelete
 is recorded). No feature token. **No `wit/` change.**

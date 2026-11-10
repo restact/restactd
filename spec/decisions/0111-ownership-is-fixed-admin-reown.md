@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): the object owner write records a replay mark.
+
 Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:

@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md) (proposed): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): a late PostgreSQL delivery behind the authorization floor is suppressed.
+
 ## Context
 
 A client rendering a live view needs **block-scoped repaint**: when object X changes, repaint only
