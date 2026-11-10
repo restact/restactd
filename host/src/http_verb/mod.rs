@@ -6,6 +6,13 @@
 
 use std::collections::BTreeSet;
 
+// Consumers: the engine, the edge and the isolation parent (ADR-0161 D11).
+#[allow(dead_code)]
+pub(crate) mod response;
+
+#[cfg(test)]
+mod response_tests;
+
 /// The names are one edit away from a rename while the maintainers confirm them.
 pub(crate) const ENV_HANDLERS: &str = "RESTACT_VERB_HTTP_HANDLERS";
 pub(crate) const ENV_WEBHOOK: &str = "RESTACT_WEBHOOK_VERIFICATION";
