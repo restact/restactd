@@ -26,7 +26,8 @@
 //! The headings below were generated once from the split drafts at stackumi/restact-specs commit
 //! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
-//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
+//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. The events draft's
+//! "Registration resources" and "Firing outcomes" headings (stackumi/restact#86) were added by hand.
 
 use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
@@ -99,6 +100,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The read set of an invocation",
         "Delivering events to clients (SSE)",
         "Verb subscriptions",
+        "Registration resources",
+        "Firing outcomes",
         "Security Considerations",
         "IANA Considerations",
     ]),
