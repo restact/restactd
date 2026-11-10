@@ -67,10 +67,25 @@ fn a_bad_boolean_refuses_boot_naming_the_variable() {
     }
 }
 
+/// The reference host's default ceiling (draft, "Reference-host defaults"; ADR-0161 D12).
+const DEFAULT_CEILING: [&str; 14] = [
+    "accept", "accept-language", "content-type", "x-hub-signature-256", "x-github-event",
+    "x-github-delivery", "x-github-hook-id", "stripe-signature", "x-slack-signature",
+    "x-slack-request-timestamp", "x-slack-retry-num", "webhook-id", "webhook-timestamp",
+    "webhook-signature",
+];
+
 #[test]
-fn switched_on_alone_has_an_empty_ceiling_and_no_origins_or_webhooks() {
+fn switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks() {
     let c = cfg(&on());
-    assert!(c.ceiling.is_empty(), "the operator names every readable header: {:?}", c.ceiling);
+    let mut got: Vec<&str> = c.ceiling.iter().map(String::as_str).collect();
+    got.sort_unstable();
+    let mut want = DEFAULT_CEILING.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want, "the draft's default list, nothing else");
+    for left_out in ["user-agent", "referer", "x-forwarded-for", "forwarded", "x-real-ip"] {
+        assert!(!c.ceiling.iter().any(|n| n == left_out), "{left_out} is not a default");
+    }
     assert!(c.redirect_origins.is_empty());
     assert!(c.webhooks.is_none());
 }
@@ -92,7 +107,10 @@ fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
 #[test]
 fn the_ceiling_is_lowercased_exact_names_in_order() {
     let c = cfg(&EnvValues { request_headers: Some("X-Event-Type, x-delivery-id ,X-Hook-Version"), ..on() });
-    assert_eq!(c.ceiling, ["x-event-type", "x-delivery-id", "x-hook-version"]);
+    // The variable adds to the defaults; its own names keep their order after them.
+    let tail = &c.ceiling[c.ceiling.len() - 3..];
+    assert_eq!(tail, ["x-event-type", "x-delivery-id", "x-hook-version"]);
+    assert!(DEFAULT_CEILING.iter().all(|d| c.ceiling.iter().any(|n| n == d)), "the defaults stay: {:?}", c.ceiling);
 }
 
 #[test]
@@ -127,7 +145,7 @@ fn the_configured_identity_headers_join_the_deny() {
     }
     // The same names are ordinary when this server reads no identity from them.
     let c = cfg(&EnvValues { request_headers: Some("x-forwarded-user"), ..on() });
-    assert_eq!(c.ceiling, ["x-forwarded-user"]);
+    assert!(c.ceiling.iter().any(|n| n == "x-forwarded-user"), "{:?}", c.ceiling);
 }
 
 #[test]
@@ -659,4 +677,270 @@ async fn a_profile_deployment_declares_http_again() {
     assert_eq!(http.request_headers, ["x-b"]);
     assert!(http.produces.is_empty(), "the earlier http_produces did not carry over");
     assert_eq!(http.redirects, Redirects::None, "the earlier redirects did not carry over");
+}
+
+// ---- review fixes: the identity-header deny, defaults, bounds ------------------------------
+
+/// The default ceiling when a configured identity header equals one of its members: the member
+/// leaves the ceiling (the operator never wrote it), while a ceiling entry the operator writes
+/// for that name still refuses boot.
+#[test]
+fn a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling() {
+    let trusted = vec!["Accept-Language".to_string()];
+    let c = cfg(&EnvValues { trusted_headers: trusted.clone(), ..on() });
+    assert!(!c.ceiling.iter().any(|n| n == "accept-language"), "now an identity field: {:?}", c.ceiling);
+    assert!(!c.allows_header("accept-language"));
+    assert!(c.allows_header("accept"), "the other defaults stay");
+    assert!(c.allows_header("content-type"));
+    let e = config_from_values(&EnvValues { trusted_headers: trusted, request_headers: Some("accept-language"), ..on() })
+        .expect_err("a ceiling entry that names an identity header refuses boot");
+    assert!(e.contains(ENV_REQUEST_HEADERS), "{e}");
+}
+
+const IDENTITY_ENV: [&str; 5] = [
+    "RESTACT_TRUSTED_IDENTITY_HEADER",
+    "RESTACT_TRUSTED_ROLES_HEADER",
+    "RESTACT_TRUSTED_SCOPES_HEADER",
+    "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_OIDC_JWT_HEADER",
+];
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` with exactly these variables set among the HTTP-verb and identity-header ones, then
+/// restore what was there.
+fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<&str> = IDENTITY_ENV
+        .iter()
+        .copied()
+        .chain([ENV_HANDLERS, ENV_WEBHOOK, ENV_REQUEST_HEADERS, ENV_REDIRECT_ORIGINS])
+        .collect();
+    let saved: Vec<(&str, Option<String>)> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+    for k in &keys {
+        std::env::remove_var(k);
+    }
+    for (k, v) in set {
+        std::env::set_var(k, v);
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    for (k, v) in saved {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Boot reads identity from each of these variables, so a ceiling naming the header any of them
+/// holds is refused, and a configuration without the ceiling entry denies it to deployments.
+#[test]
+fn every_identity_header_variable_reaches_the_fixed_deny_at_boot() {
+    for var in IDENTITY_ENV {
+        let name = "x-from-the-env";
+        // The control: the same ceiling is fine while no variable names the header.
+        let ok = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, name)], || crate::http_verb::config_from_env(false));
+        assert!(ok.expect("parses").is_some(), "control for {var}");
+
+        let e = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, name), (var, "X-From-The-Env")], || {
+            crate::http_verb::config_from_env(false)
+        })
+        .expect_err(&format!("{var} names the header, so a ceiling holding it must refuse boot"));
+        assert!(e.contains(ENV_REQUEST_HEADERS), "{var}: {e}");
+
+        let c = with_env(&[(ENV_HANDLERS, "1"), (var, "X-From-The-Env")], || crate::http_verb::config_from_env(false))
+            .expect("parses")
+            .expect("on");
+        assert!(c.deny.contains(name), "{var}: the deny holds the configured header: {:?}", c.deny);
+        assert!(!c.allows_header(name), "{var}: no deployment may declare it");
+    }
+}
+
+#[test]
+fn the_switches_and_lists_are_read_from_their_own_variables() {
+    let c = with_env(
+        &[(ENV_HANDLERS, "1"), (ENV_WEBHOOK, "1"), (ENV_REQUEST_HEADERS, "x-one"), (ENV_REDIRECT_ORIGINS, "https://r.example")],
+        || crate::http_verb::config_from_env(true),
+    )
+    .expect("parses")
+    .expect("on");
+    assert!(c.ceiling.iter().any(|n| n == "x-one"));
+    assert_eq!(c.redirect_origins, ["https://r.example"]);
+    assert!(c.webhooks.is_some());
+    assert_eq!(ENV_HANDLERS, "RESTACT_VERB_HTTP_HANDLERS");
+    assert_eq!(ENV_WEBHOOK, "RESTACT_WEBHOOK_VERIFICATION");
+    assert_eq!(ENV_REQUEST_HEADERS, "RESTACT_VERB_HTTP_REQUEST_HEADERS");
+    assert_eq!(ENV_REDIRECT_ORIGINS, "RESTACT_VERB_HTTP_REDIRECT_ORIGINS");
+    assert!(with_env(&[], || crate::http_verb::config_from_env(true)).expect("parses").is_none(), "unset is off");
+}
+
+/// A deployment may not declare the header the OIDC token travels in, said in the shared words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_oidc_token_header_is_refused_like_an_unlisted_name() {
+    let cfg = with_env(&[(ENV_HANDLERS, "1"), (ENV_REQUEST_HEADERS, "x-a"), ("RESTACT_OIDC_JWT_HEADER", "X-Id-Token")], || {
+        crate::http_verb::config_from_env(false)
+    })
+    .expect("parses")
+    .expect("on");
+    let st = http_state(Some(cfg));
+    let tok = token("alice");
+    let ok = deploy(&st, &tok, &format!("verb={}:okh&kind=function&http=true&request_headers=x-a", uniq("t3"))).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
+    let route = format!("{}:oidc", uniq("t3"));
+    let r = assert_refused(&st, &tok, &route, "kind=function&http=true&request_headers=X-Id-Token", "request_headers").await;
+    assert!(r.json["detail"].as_str().unwrap_or("").contains(NOT_ALLOWED), "{}", r.text);
+}
+
+/// Every `UploadParams` field outside the token-gated names is a core parameter, so a gated name
+/// cannot hide behind the all-tokens list.
+#[test]
+fn every_ungated_upload_params_field_is_a_core_parameter() {
+    let src = include_str!("management.rs");
+    let start = src.find("pub(crate) struct UploadParams {").expect("struct");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("end")];
+    let fields: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("    "))
+        .filter(|l| !l.starts_with(' ') && !l.starts_with("//"))
+        .filter_map(|l| l.split_once(':').map(|(n, _)| n.trim()))
+        .collect();
+    assert!(fields.len() >= 15, "parsed the struct: {fields:?}");
+    for f in fields.iter().filter(|f| !HTTP_PARAMS.contains(f) && !WEBHOOK_PARAMS.contains(f)) {
+        assert!(DEPLOY_PARAMS.contains(f), "`{f}` is missing from DEPLOY_PARAMS");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_verb_may_not_declare_a_server_only_produces_type() {
+    let st = token_on();
+    let tok = token("alice");
+    // Encoded: a bare `+` in a query decodes to a space.
+    for (i, bad) in [
+        "application%2Fproblem%2Bjson",
+        "application%2Fproblem%2Bxml",
+        "text%2Fevent-stream",
+        "Application%2FProblem%2BJSON",
+        "text%2Fevent-stream%3B%20charset%3Dutf-8",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let route = format!("{}:sp{i}", uniq("t3"));
+        let r = assert_refused(&st, &tok, &route, &format!("kind=function&http=true&produces={bad}"), "produces").await;
+        assert!(!r.text.contains("http_produces"), "{bad}: names produces, not the http list: {}", r.text);
+    }
+    let route = format!("{}:okpr", uniq("t3"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&http=true&produces=text%2Fcsv")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "an ordinary produces type deploys: {}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_produces_is_bounded_like_the_other_declared_lists() {
+    let st = token_on();
+    let tok = token("alice");
+    let list = |n: usize| (1..=n).map(|i| format!("text/t{i:02}")).collect::<Vec<_>>().join(",");
+    let route = format!("{}:p16", uniq("t3"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&http=true&http_produces={}", list(16))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "sixteen types fit: {}", r.text);
+    let route = format!("{}:p17", uniq("t3"));
+    assert_refused(&st, &tok, &route, &format!("kind=function&http=true&http_produces={}", list(17)), "http_produces").await;
+
+    // Each entry is bounded like `produces` (256 bytes).
+    let entry = |n: usize| format!("text/{}", "a".repeat(n - 5));
+    let route = format!("{}:e256", uniq("t3"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&http=true&http_produces={}", entry(256))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "a 256-byte entry fits: {}", r.text);
+    let route = format!("{}:e257", uniq("t3"));
+    assert_refused(&st, &tok, &route, &format!("kind=function&http=true&http_produces={}", entry(257)), "http_produces").await;
+}
+
+/// The stored declaration holds only values the response setter accepts as declared types, and
+/// holds each once (`request_headers` de-duplicates the same way).
+#[tokio::test(flavor = "multi_thread")]
+async fn http_produces_follows_the_setters_grammar_and_is_deduplicated() {
+    let st = token_on();
+    let tok = token("alice");
+    for (i, bad) in ["text/csv;charset", "text/csv;", "text/csv;charset=", "text/c%09sv", "text/csv;charset=a%09b", "text/csv;=utf-8"]
+        .iter()
+        .enumerate()
+    {
+        let decoded = bad.replace("%09", "\t");
+        assert!(
+            crate::http_verb::response::check_content_type(&decoded, &[decoded.as_str()]).is_err(),
+            "{bad}: the setter refuses it, so a declaration must too"
+        );
+        let route = format!("{}:g{i}", uniq("t3"));
+        assert_refused(&st, &tok, &route, &format!("kind=function&http=true&http_produces={bad}"), "http_produces").await;
+    }
+    let route = format!("{}:gok", uniq("t3"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=function&http=true&http_produces=text/csv;charset%3Dutf-8,text/xml,text/xml")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let http = record(&st, &route).expect("record").http.expect("declared");
+    assert_eq!(http.produces, ["text/csv;charset=utf-8", "text/xml"], "parameters kept, duplicates once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accessor_set_verb_may_not_redirect() {
+    let st = token_on();
+    let tok = token("alice");
+    let ok = deploy(&st, &tok, &format!("verb={}/%7Bid%7D:set&kind=action", uniq("t3"))).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "control: {}", ok.text);
+    for grant in ["same-origin", "listed-origins"] {
+        let route = format!("{}/%7Bid%7D:set", uniq("t3"));
+        assert_refused(&st, &tok, &route, &format!("kind=action&http=true&redirects={grant}"), "redirects").await;
+    }
+    let route = format!("{}/%7Bid%7D:set", uniq("t3"));
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=action&http=true&redirects=none")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+}
+
+// ---- a policy write keeps the declaration -----------------------------------------------------
+
+async fn rewrite_policy(st: &Arc<AppState>, tok: &str, route: &str) {
+    let got = send(st, "GET", &format!("/v1/{route}/policy"), tok, "application/json", Vec::new()).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text);
+    let r = send(st, "PUT", &format!("/v1/{route}/policy"), tok, "application/json", got.json.to_string().into_bytes()).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "policy write: {}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_keeps_the_declaration_of_a_wasm_verb() {
+    for be in backends() {
+        let st = state_on(be.store.clone(), http_ceiling(&["x-a"], &[]));
+        let tok = token("alice");
+        let route = format!("{}:pol", uniq("t3"));
+        http_deploy(&st, &tok, &route).await;
+        let before = record(&st, &route).expect("record").http.expect("declared");
+        rewrite_policy(&st, &tok, &route).await;
+        let after = record(&st, &route).expect("record");
+        assert_eq!(after.http, Some(before), "[{}] PUT :policy keeps the declaration", be.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
+    let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if !runner.exists() {
+        assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but js-runner unavailable");
+        eprintln!("  (skip) js-runner unavailable");
+        return;
+    }
+    for be in backends() {
+        let st = crate::grants_tests::state_on(be.store.clone());
+        crate::bootstrap::bootstrap_js_runner(&st, runner.to_str().expect("utf8 path"));
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = http_ceiling(&["x-a"], &[]);
+        let st = Arc::new(st);
+        let tok = token("alice");
+        let route = format!("{}:spol", uniq("t3"));
+        let q = format!("verb={route}&lang=text/javascript&kind=function&http=true&request_headers=x-a&http_produces=text/csv&redirects=same-origin");
+        let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", b"function invoke(i){ return 'A'; }".to_vec()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup: {}", be.name, r.text);
+        let before = record(&st, &route).expect("record").http.expect("declared");
+        rewrite_policy(&st, &tok, &route).await;
+        assert_eq!(record(&st, &route).expect("record").http, Some(before), "[{}] PUT :policy keeps a script verb's declaration", be.name);
+    }
 }

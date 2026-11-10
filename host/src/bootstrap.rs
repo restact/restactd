@@ -725,6 +725,16 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_declares_http_is_not_the_hosts_own_verb() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let mut rec = stored_like(&v, "h");
+        assert!(v.matches_record("h", &rec), "control: the record the bootstrap deploy writes");
+        rec.http = Some(crate::http_verb::HttpDecl::default());
+        assert!(!v.matches_record("h", &rec), "a bootstrap route someone redeclared as an HTTP verb is not the host's own");
+    }
+
+    #[test]
     fn matches_record_is_exact_on_what_the_deploy_writes() {
         let paths = BootPaths::from_env();
         let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
