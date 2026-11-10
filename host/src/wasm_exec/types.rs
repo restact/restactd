@@ -359,6 +359,9 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Feature tokens the verb needs, declared at deploy (`?requires=`); already validated
+    /// against the advertised features at the management plane.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
     /// validated at the management plane.
     pub schemas: crate::registry::VerbSchemas,
@@ -610,8 +613,9 @@ pub enum InvokeError {
     /// action") → 403 `forbidden-side-effect` (C2).
     FunctionSideEffect(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
-    /// status + restact_code + detail the worker already computed).
-    Remote { status: u16, code: String, detail: String },
+    /// status + restact_code + detail the worker already computed). `over_limit` is set only by
+    /// the parent, when it refused a worker reply for its size; nothing a worker sends reaches it.
+    Remote { status: u16, code: String, detail: String, over_limit: bool },
     /// The guest trapped, or instantiation failed.
     Trap(String),
     /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
@@ -652,7 +656,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
-            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),

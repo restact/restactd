@@ -75,11 +75,7 @@ fn pg_url() -> Option<String> {
 
 #[cfg(feature = "postgres")]
 fn pg_store(url: &str, cap: Option<u64>) -> Arc<dyn Store> {
-    let backend = {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::PgBackend::connect(url).expect("connect the PostgreSQL test backend")
-    };
+    let backend = crate::pg::test_support::backend(url).expect("connect the PostgreSQL test backend");
     Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, cap))
 }
 
@@ -581,6 +577,10 @@ impl Spy {
 
 impl Store for Spy {
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
@@ -1154,6 +1154,7 @@ async fn h14b_counts_kept_without_a_cap_bind_when_a_cap_is_set_later() {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url() {
         let _g = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _nodes = crate::pg::test_support::scope_for(2, 0);
         let first = plain(pg_store(&url, None), Cfg::PLAIN, None);
         for p in &paths {
             assert_created(&put_json(&first, &alice, p).await, "[postgres] created with no cap in force");

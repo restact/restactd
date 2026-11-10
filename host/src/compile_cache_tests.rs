@@ -69,6 +69,7 @@ fn opts() -> DeployOptions {
         grant_llm: true,
         produces: Some("text/plain".to_string()),
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,

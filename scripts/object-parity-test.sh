@@ -19,7 +19,9 @@
 #       configured here; that path is covered by the host's unit tests;
 #   (7) a declared `default` is read only for an `inherit` instance member with no stored value: a
 #       non-inherit member and a `shared` member read absent on the bound `get` and on `get-at`, and the
-#       data plane agrees (ADR-0040).
+#       data plane agrees (ADR-0040);
+#   (8) an absent object (none of its own data) yields no inherited value and no declared default on the bound `get`,
+#       `get-at` and the data plane (404) alike; the verb's own buffered write makes it exist (restact#539).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,7 +30,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; BLOB=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 UIJSON=application/vnd.restact.ui%2Bjson
@@ -38,6 +40,7 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+exact_body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
@@ -84,6 +87,7 @@ TWO='function invoke(i){ var out=[]; if (String(i)!=="solo") { try { obj.set("ed
   try { obj.set("doc", String(i)==="solo" ? "by-alice" : "x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); } return out.join(","); }'
 P451='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
 RD='function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }'
+RW='function invoke(i){ obj.set("rwnote","1"); return String(obj.get("pub")); }'
 PPUB='[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
 VIEW='function invoke(i){ return JSON.stringify({v: obj.get("pub")}); }'
 
@@ -115,7 +119,15 @@ matrix() {
   code "[$p] alice seeds the child ih/7" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"1"}' "$B/v1/ih/7"
   body  "[$p] vacuity: the data plane shows bob the public inherited value" 'OPEN' "${BH[@]}" "$B/v1/ih/7"
   body  "[$p] bob's bound get inherits the public member (existing child)" 'OPEN' "${BH[@]}" -X POST "$B/v1/ih/7:rd"
-  body  "[$p] bob's bound get inherits the public member (absent child)"   'OPEN' "${BH[@]}" -X POST "$B/v1/ih/8:rd"
+  # An absent child inherits nothing (restact#539); the verb must have run (200), so the negatives are not vacuous.
+  code  "[$p] bob's verb on the absent child runs" 200 "${BH[@]}" -X POST "$B/v1/ih/8:rd"
+  nbody "[$p] bob's bound get on an absent child inherits nothing" 'OPEN' "${BH[@]}" -X POST "$B/v1/ih/8:rd"
+  nbody "[$p] alice's bound get on an absent child inherits nothing" 'S3CRET' "${AH[@]}" -X POST "$B/v1/ih/8:rd"
+  code  "[$p] the data plane reads the absent child as 404" 404 "${BH[@]}" "$B/v1/ih/8"
+  # Read-your-writes: the verb's own set makes ih/9 exist for the rest of the invocation.
+  deploy "$A" 'ih/{id}:rw' action "$RW" '[{"name":"rwnote"}]'
+  body  "[$p] after its own set, bob's bound get inherits the public member" 'OPEN' "${BH[@]}" -X POST "$B/v1/ih/9:rw"
+  body  "[$p] the committed child shows the inherited value" 'OPEN' "${BH[@]}" "$B/v1/ih/9"
   nbody "[$p] bob never reads the owner-only holder member" 'S3CRET' "${BH[@]}" -X POST "$B/v1/ih/7:rd"
   body  "[$p] alice reads the owner-only holder member" 'S3CRET' "${AH[@]}" -X POST "$B/v1/ih/7:rd"
 
@@ -371,6 +383,16 @@ default_matrix() {
   local G; G="$(curl -gs "${AH[@]}" "$B/v1/w/1")"
   case "$G" in *'"tint":"blue"'*) ok "[$p] control: the data plane shows the inherit default";; *) bad "[$p] data plane lacks the inherit default: '$G'";; esac
   case "$G" in *'"color"'*) bad "[$p] the data plane shows a non-inherit default: '$G'";; *) ok "[$p] the data plane shows no non-inherit default";; esac
+
+  # An absent object reads no default either (restact#539); its own write makes it exist.
+  local R2; R2="$(curl -gs "${AH[@]}" -X POST "$B/v1/w/2:dflt")"
+  case "$R2" in *tint=*) ok "[$p] vacuity: the verb ran on absent w/2 ($R2)";; *) bad "[$p] the verb did not answer on absent w/2: '$R2'";; esac
+  case "$R2" in *'tint=none/'*) ok "[$p] an absent object's inherit default reads absent on the bound get";; *) bad "[$p] absent w/2 bound get read a default: '$R2'";; esac
+  deploy "$A" 'w/{id}:gat' action 'function invoke(i){ var v=obj.getAt("w/3","tint"); return (v===null||v===undefined)?"none":JSON.stringify(v); }' '[{"name":"gatnote"}]'
+  exact_body "[$p] get-at of an absent path's inherit default reads absent" 'none' "${AH[@]}" -X POST "$B/v1/w/1:gat"
+  code "[$p] the data plane reads absent w/2 as 404" 404 "${AH[@]}" "$B/v1/w/2"
+  deploy "$A" 'w/{id}:rwd' action 'function invoke(i){ obj.set("rwnote","1"); return JSON.stringify(obj.get("tint")); }' '[{"name":"rwnote"}]'
+  exact_body "[$p] after its own set the bound get reads the inherit default" '"blue"' "${AH[@]}" -X POST "$B/v1/w/4:rwd"
 }
 
 # restart_host <env...>: start a host on the existing data directory (start_host would wipe it).

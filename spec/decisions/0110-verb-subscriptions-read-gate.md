@@ -10,6 +10,8 @@ summary: >-
 
 Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 gains a third skip reason (`pre-delete`, name open) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a late PostgreSQL delivery behind the authorization floor is skipped as `not-readable`.
+
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft
 requires every server that advertises `verb-subscriptions` to advertise it (D6). No env flag: the gate cannot
 be turned off; `RESTACT_DISABLE_EVENTS` withdraws both tokens together. `RegistrationRecord` gains no field, so

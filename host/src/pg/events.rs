@@ -41,6 +41,12 @@ impl PgEventTransport {
         Self { backend, resync_interval, bounds, start_head }
     }
 
+    /// The shared backend, for the test connection budget.
+    #[cfg(test)]
+    pub(super) fn backend(&self) -> &Arc<PgBackend> {
+        &self.backend
+    }
+
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
     /// new `event_log` rows onto `event_bus` (`publish_local`). Reconnects on error and
     /// catches up via the `seq > last_seen` drain (covers the reconnect gap), so a
@@ -432,9 +438,7 @@ mod tests {
             eprintln!("SKIP pg event replay: RESTACT_DATABASE_URL unset");
             return None;
         };
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        Some(crate::pg::connect(&url).expect("connect postgres"))
+        Some(crate::pg::test_support::connect(&url).expect("connect postgres"))
     }
 
     /// `<pid>x<nanos>x<seq>`: the counter keeps parallel tests apart, since macOS clocks tick in microseconds (restact#1209).
@@ -535,6 +539,16 @@ mod tests {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        scratch_nodes(1, body).await
+    }
+
+    /// [`scratch`] for a test that runs `nodes` nodes: their connections and the admin and probe
+    /// connections are reserved together before any opens.
+    async fn scratch_nodes<F, Fut>(nodes: u32, body: F)
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
             assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
             eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
@@ -544,7 +558,8 @@ mod tests {
         let slash = base.rfind('/').expect("database url has a database name");
         let name = format!("evlog{}", unique_suffix());
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-        let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
+        let _budget = crate::pg::test_support::scope_for(nodes, crate::pg::test_support::MAX_EXTRA_LOCKERS);
+        let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
         body(scratch_url).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await;
@@ -552,9 +567,7 @@ mod tests {
 
     /// One node on `url` with the given bounds. Several calls on one URL are several nodes of one cluster.
     fn node(url: &str, b: EventLogBounds) -> crate::pg::PgBackends {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::connect_with_event_bounds(url, b).expect("connect scratch database")
+        crate::pg::test_support::connect_with_bounds(url, b).expect("connect scratch database")
     }
 
     async fn with_scratch_db<F, Fut>(b: EventLogBounds, body: F)
@@ -562,7 +575,15 @@ mod tests {
         F: FnOnce(crate::pg::PgBackends, String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        scratch(|url| async move {
+        with_scratch_db_nodes(1, b, body).await
+    }
+
+    async fn with_scratch_db_nodes<F, Fut>(nodes: u32, b: EventLogBounds, body: F)
+    where
+        F: FnOnce(crate::pg::PgBackends, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        scratch_nodes(nodes, |url| async move {
             let pg = node(&url, b);
             body(pg, url).await;
         })
@@ -570,7 +591,7 @@ mod tests {
     }
 
     async fn conn(url: &str) -> sqlx::PgConnection {
-        sqlx::PgConnection::connect(url).await.expect("connect")
+        crate::pg::test_support::raw_connect(url).await.expect("connect")
     }
 
     /// `(Σ charge, row count)` of the rows actually in `event_log`.
@@ -726,16 +747,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_event_log_bound_holds_across_two_nodes() {
         const B: u64 = 512 * 1024;
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, bounds(B, 10_000)), node(&url, bounds(B, 10_000)));
             let done = Arc::new(AtomicBool::new(false));
+            // Opened here, not in the task: a worker thread has no budget scope and would wait on the gate.
+            let mut sampler_conn = conn(&url).await;
             let sampler = {
-                let (done, url) = (done.clone(), url.clone());
+                let done = done.clone();
                 tokio::spawn(async move {
-                    let mut c = conn(&url).await;
+                    let c = &mut sampler_conn;
                     let (mut worst, mut reads) = (0i64, 0u32);
                     while !done.load(Ordering::SeqCst) {
-                        worst = worst.max(log_totals(&mut c).await.0);
+                        worst = worst.max(log_totals(c).await.0);
                         reads += 1;
                     }
                     (worst, reads)
@@ -775,7 +798,7 @@ mod tests {
     /// bound, nothing trimmed). Regression guard for restact#681; the deterministic case is the next test.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_concurrent_publishers_reach_every_node() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, bounds(1 << 30, 100_000)), node(&url, bounds(1 << 30, 100_000)));
             let (bus_a, bus_b) = (Arc::new(EventBus::new()), Arc::new(EventBus::new()));
             a.event_transport.spawn_listener(bus_a.clone());
@@ -819,7 +842,7 @@ mod tests {
     /// Kills: allocating the seq before taking the lock; a `seq > last_seen` drain over out-of-order commits.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_late_commit_is_never_skipped_by_deliver_since_681() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, bounds(1 << 30, 100_000)), node(&url, bounds(1 << 30, 100_000)));
             let bus = Arc::new(EventBus::new());
             a.event_transport.spawn_listener(bus.clone());
@@ -1079,7 +1102,7 @@ mod tests {
     /// Kills: `reset_at = max(seq)` (a peer at the newest seq sees `trimmed_to == last_seen`).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_signals_a_gap_to_a_peer_caught_up_to_the_newest_event() {
-        with_scratch_db(bounds(1 << 30, 100), |pg, url| async move {
+        with_scratch_db_nodes(2, bounds(1 << 30, 100), |pg, url| async move {
             let t = &pg.event_transport;
             let bus = EventBus::new();
             let topic = "pgev/wp";
@@ -1181,6 +1204,7 @@ mod tests {
             created_at_unix: 1_700_000_000,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         }
     }
 
@@ -1242,7 +1266,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_subscription_claim_has_one_winner_across_two_nodes() {
         const ROUNDS: usize = 200;
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             a.store.put_registration(&sub_rec("s683w", "pgev/c2")).expect("put");
             let coords: Vec<_> = (0..16).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
@@ -1315,7 +1339,7 @@ mod tests {
     async fn pg_batched_subscription_claim_has_one_winner_across_two_nodes() {
         const ROUNDS: usize = 100;
         const IDS: [&str; 3] = ["s691x", "s691y", "s691z"];
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             for id in IDS {
                 a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
@@ -1393,6 +1417,7 @@ mod tests {
                 created_at_unix: 1_700_000_000,
                 last_fired_unix: 1_700_000_000,
                 grant: None,
+                outcome: Default::default(),
             };
             pg.store.put_registration(&sched).expect("put schedule");
             let before: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
@@ -1406,6 +1431,45 @@ mod tests {
                 .await
                 .expect("schedule row");
             assert_eq!(before, after, "the schedule row is unchanged");
+        })
+        .await;
+    }
+
+    fn sched_rec(id: &str, interval: Option<u64>, last_fired: u64) -> crate::store::RegistrationRecord {
+        crate::store::RegistrationRecord {
+            id: id.into(),
+            kind: "schedule".into(),
+            owner: "alice".into(),
+            target: "root:act".into(),
+            interval_seconds: interval,
+            topic: None,
+            event: None,
+            created_at_unix: 1_700_000_000,
+            last_fired_unix: last_fired,
+            grant: None,
+            outcome: Default::default(),
+        }
+    }
+
+    /// The claim for a schedule `rec` at `now`: the caller has advanced `last_fired` to `now`.
+    fn claim_sched(pg: &crate::pg::PgBackends, rec: &crate::store::RegistrationRecord, now: u64) -> Option<u64> {
+        let mut r = rec.clone();
+        r.last_fired_unix = now;
+        pg.coordinator.claim_schedule(&r, 0).expect("claim")
+    }
+
+    /// An interval claim reports the row's previous `last_fired`, whatever the claiming node believed, so the
+    /// firing's due time is the row's.
+    /// Kills: returning the caller's `prev`; returning the new value; a bool-only result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_interval_claim_reports_the_rows_previous_last_fired() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let every = sched_rec("s1004i", Some(60), 1_000);
+            pg.store.put_registration(&every).expect("put");
+            assert_eq!(claim_sched(&pg, &every, 1_059), None, "not yet due");
+            assert_eq!(claim_sched(&pg, &every, 1_100), Some(1_000), "wins, reporting the stored last-fired");
+            assert_eq!(claim_sched(&pg, &every, 1_130), None, "a stale node's claim 30 s later loses");
+            assert_eq!(claim_sched(&pg, &every, 1_160), Some(1_100), "the next winner reports the row's 1100, not 1000");
         })
         .await;
     }
@@ -1661,6 +1725,97 @@ mod tests {
         .await;
     }
 
+    // ---- restact#1002: registration firing outcomes ---------------------------------------------------
+
+    /// An AppState whose registration registry is `store` (a node of the cluster), holding `rec`.
+    fn node_state(store: Arc<dyn crate::store::Store>, rec: &crate::store::RegistrationRecord) -> Arc<crate::app_state::AppState> {
+        let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
+        let st = crate::http_tests::mk_state(exec, None, Default::default());
+        let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
+        regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
+        crate::http_tests::with_regs(st, regs)
+    }
+
+    async fn outcome_row(c: &mut sqlx::PgConnection, id: &str) -> (Option<String>, Option<String>, i64, i64) {
+        sqlx::query_as("SELECT last_outcome, last_error_code, consecutive_failures, last_error_at FROM registrations WHERE id = $1")
+            .bind(id)
+            .fetch_one(c)
+            .await
+            .expect("row")
+    }
+
+    /// Two nodes over one database: B records ok, A records an error, B records ok again. B's own copy still
+    /// says ok, so deciding locally would write nothing and leave the row at error for good. The row decides.
+    /// Kills: a node skipping the write from its own stale copy; an ok that does not reset the streak.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_an_ok_after_a_peers_error_is_recorded_though_this_nodes_copy_says_ok() {
+        scratch_nodes(2, |url| async move {
+            let mut c = conn(&url).await;
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            let rec = sub_rec("s1002c", "pgev/outc");
+            a.store.put_registration(&rec).expect("put");
+            let (sa, sb) = (node_state(a.store.clone(), &rec), node_state(b.store.clone(), &rec));
+            crate::registrations::record_outcome(&sb, "s1002c", 100, "ok", None);
+            crate::registrations::record_outcome(&sa, "s1002c", 200, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002c").await, (Some("error".into()), Some("trap".into()), 1, 200));
+            crate::registrations::record_outcome(&sb, "s1002c", 300, "ok", None);
+            let row = outcome_row(&mut c, "s1002c").await;
+            assert_eq!((row.0.as_deref(), row.2), (Some("ok"), 0), "the ok after the peer's error was lost: {row:?}");
+            assert_eq!(row.1.as_deref(), Some("trap"), "an ok keeps the last error");
+            let live = sb.regs.live.read().unwrap().get("s1002c").cloned().expect("live");
+            assert_eq!(live.outcome.last.as_deref(), Some("ok"), "the node's copy caught up with the row");
+            // Write on change still holds across nodes: an ok over a stored ok is not written.
+            let before: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            crate::registrations::record_outcome(&sa, "s1002c", 400, "ok", None);
+            let after: i64 = sqlx::query_scalar("SELECT last_outcome_at FROM registrations WHERE id = 's1002c'").fetch_one(&mut c).await.expect("at");
+            assert_eq!(before, after, "an ok over an ok wrote the row");
+        })
+        .await;
+    }
+
+    /// Migration 0012 adds the outcome columns to an existing row, and the store applies the outcome rules to it.
+    /// Kills: a missing column default; a count that moves on a skip; an ok that clears the error; a stale
+    /// outcome that lands; a repeated skip that rewrites; a deleted id that is inserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_migration_0012_adds_the_outcome_columns_and_the_store_applies_the_rules() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            crate::pg::MIGRATOR.run_to(11, &mut c).await.expect("migrate through 0011");
+            sqlx::query("INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('s1002m', '{\"id\":\"s1002m\",\"kind\":\"subscription\",\"owner\":\"alice\",\"target\":\"root:act\",\"topic\":\"t\"}'::jsonb, 'subscription', NULL, 0)")
+                .execute(&mut c)
+                .await
+                .expect("seed");
+            crate::pg::MIGRATOR.run(&mut c).await.expect("migrate to the latest");
+            let pg = node(&url, big_bounds());
+            let seeded = pg.store.registrations().expect("load").into_iter().find(|r| r.id == "s1002m").expect("row");
+            assert_eq!(seeded.outcome, crate::store::RegOutcome::default(), "an old row has no outcome");
+            let rec = sub_rec("s1002m", "t");
+            // A row that has never fired takes its first outcome whatever it is (the NULL column must not block it).
+            for (id, o, code) in [("s1002f1", "ok", None), ("s1002f2", "skipped", Some("quota"))] {
+                pg.store.put_registration(&sub_rec(id, "t")).expect("put");
+                pg.store.record_registration_outcome(&sub_rec(id, "t"), 50, o, code).expect("first outcome");
+                assert_eq!(outcome_row(&mut c, id).await.0.as_deref(), Some(o), "the first outcome ({o}) was not recorded");
+            }
+            let rec_out = |at: u64, o: &str, code: Option<&str>| pg.store.record_registration_outcome(&rec, at, o, code).expect("record");
+            rec_out(100, "error", Some("trap"));
+            rec_out(200, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("error".into()), Some("trap".into()), 2, 200));
+            rec_out(300, "skipped", Some("quota"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("skipped".into()), Some("quota".into()), 2, 300), "a skip leaves the count");
+            rec_out(400, "skipped", Some("quota"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await.3, 300, "an identical skip is not rewritten");
+            rec_out(500, "ok", None);
+            assert_eq!(outcome_row(&mut c, "s1002m").await, (Some("ok".into()), Some("quota".into()), 0, 300), "ok resets the count and keeps the code");
+            rec_out(450, "error", Some("trap"));
+            assert_eq!(outcome_row(&mut c, "s1002m").await.0.as_deref(), Some("ok"), "a stale error is refused");
+            let gone = pg.store.record_registration_outcome(&sub_rec("s1002gone", "t"), 100, "error", Some("trap")).expect("no-op");
+            assert!(gone.is_none(), "a deleted id answers nothing");
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM registrations WHERE id = 's1002gone'").fetch_one(&mut c).await.expect("count");
+            assert_eq!(n, 0, "a deleted id is never inserted");
+        })
+        .await;
+    }
+
     /// A live subscription whose cursor row is missing (an out-of-band edit) still claims: the claim recreates
     /// the row at the claimed seq instead of silently never firing.
     /// Kills: an UPDATE-only claim.
@@ -1727,7 +1882,7 @@ mod tests {
     /// the listener spawns instead of when the node connected (e3 is lost); a change that also moves replay.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_listener_starts_at_the_log_head() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let a = node(&url, big_bounds());
             let topic = "pgev/c11";
             let e1 = a.event_transport.publish(topic, "e1", "{}");
@@ -1804,21 +1959,13 @@ mod tests {
             assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
             return;
         };
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
         for (var, val) in [
             ("RESTACT_PG_EVENT_LOG_CAP", "0"),
             ("RESTACT_PG_EVENT_LOG_CAP", "junk"),
             ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000"),
             ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "0"),
         ] {
-            let saved = std::env::var_os(var);
-            std::env::set_var(var, val);
-            let r = crate::pg::connect(&url);
-            match saved {
-                Some(v) => std::env::set_var(var, v),
-                None => std::env::remove_var(var),
-            }
+            let r = crate::pg::test_support::connect_with_env(&url, &[(var, val)]);
             let e = r.err().unwrap_or_else(|| panic!("{var}={val} must be refused at connect"));
             assert!(e.to_string().contains(var), "{var}={val}: {e}");
         }

@@ -75,7 +75,7 @@ check_header() {
 
 # check_code_any <desc> <code1|code2|...> <curl-args...> — passes if the status
 # is ANY of the pipe-separated codes (used where >1 outcome is correct, e.g. a
-# runaway script may trip the fuel cap (429) OR the wall-clock deadline (408)).
+# runaway script may trip the fuel cap (429) OR the wall-clock deadline (504)).
 check_code_any() {
   local desc="$1" want="$2"; shift 2
   local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
@@ -353,9 +353,10 @@ check_code "If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $ETAG" --d
 check_code "POST a function -> 405"  405    -X POST --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' "$B/v1/text:wc"
 # Query-string function input (ADR-0021): browsers can't put a body on a GET, so
-# `?input=` carries it; a present body still wins (a non-browser GET-with-body).
+# `?input=` carries it; both `?input=` and a body is refused 400 (draft, Verb invocation).
 check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
-check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+check_code "?input= plus a body -> 400" 400 -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+check_body "?input= plus a body is invalid-input" "invalid-input" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
 # Hook names (#1092): `on` + an ASCII uppercase letter names a hook, and a verb under such a name is
 # accepted only as an ACTION (`onCreate`/`onChange`/`onDelete` are the defined hooks; `onFoo` is a hook
 # name this server defines no behaviour for). `on`, `online`, `onboardUser` are ordinary names.
@@ -452,7 +453,7 @@ check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-bin
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"
-check_code "epoch deadline kills loop" 408 -X POST --data-binary 'loop'    "$B/v1/slow:op"
+check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/v1/slow:op"
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/v1/demo:run"
@@ -629,9 +630,9 @@ if [ -f "$RUNNER" ]; then
 
   # Resource bounds: the host fuel/epoch/stack limits bound a hostile script the
   # same as any wasm verb (the compile-only upload check does NOT run the script).
-  # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
-  check_code_any "js infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/jb:loop?input=x"
+  check_code_any "js infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/jb:loop?input=x"
   # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
   # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
   # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
@@ -738,11 +739,11 @@ if [ -f "$PYRUNNER" ]; then
   check_body "the foreign object got the value (py)" "hi" "$B/v1/ptgt"
 
   # Resource bounds: the host fuel/epoch limits bound a hostile script. A tight
-  # infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  # infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy pb:loop (while True)"           201 -X POST -H "$PY" --data-binary 'def invoke(i):
     while True:
         pass' "$M?verb=pb:loop&kind=function&lang=text/x-python"
-  check_code_any "py infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/pb:loop?input=x"
+  check_code_any "py infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/pb:loop?input=x"
   # Unbounded recursion is bounded and CONTAINED. Unlike the JS runner (a wasm
   # StackOverflow trap -> 507), monty's own recursion limit raises a catchable
   # RecursionError first, so this surfaces as script-error (422) — still 422|507.
@@ -910,6 +911,25 @@ check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1
 # Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
 python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json"
 check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+# Request content over a size cap is ONE refusal: 413 `payload-too-large` as a problem document, whether
+# the module cap (10 MiB, the host's own check) or the 12 MiB request-body ceiling (axum's) cut it.
+# The object cap above keeps its own code, `object-too-large`.
+check_body "oversized object keeps object-too-large" 'object-too-large' -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+CAPMOD="${TMPDIR:-/tmp}/restact-capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="${TMPDIR:-/tmp}/restact-capbody-$RESTACT_TEST_PORT.bin"
+head -c $((10 * 1024 * 1024 + 1)) /dev/zero > "$CAPMOD"
+head -c $((12 * 1024 * 1024 + 1)) /dev/zero > "$CAPBODY"
+head -c $((10 * 1024 * 1024)) /dev/zero > "$CAPMOD.at"
+check_code   "module over the module cap -> 413"            413 -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_body   "module over the cap is payload-too-large"     '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_nbody  "module-too-large is retired"                  'module-too-large' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_header "module over the cap is a problem document"    'application/problem+json' -X POST --data-binary @"$CAPMOD" "$B/v1/modules?verb=cap:mod&$WALL"
+check_code   "upload over the body ceiling -> 413"          413 -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_body   "upload over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_header "upload over the ceiling is a problem document" 'application/problem+json' -X POST --data-binary @"$CAPBODY" "$B/v1/modules?verb=cap:body&$WALL"
+check_code   "data-plane PUT over the body ceiling -> 413"  413 -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/v1/things/capbody"
+check_body   "data-plane PUT over the ceiling is payload-too-large" '"restact_code":"payload-too-large"' -gX PUT -H "$JA" --data-binary @"$CAPBODY" "$B/v1/things/capbody"
+check_code   "control: a module at the cap is not refused for size" 400 -X POST --data-binary @"$CAPMOD.at" "$B/v1/modules?verb=cap:at&$WALL"
+rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
@@ -1046,7 +1066,7 @@ check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.w
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
 # #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
 # download; text/html in any case stays inline. Same word-count component, different `produces`.
-CSP977='default-src '"'"'none'"'"'; style-src '"'"'unsafe-inline'"'"'; img-src http: https:; base-uri '"'"'none'"'"'; form-action '"'"'none'"'"'; frame-ancestors '"'"'self'"'"'
+CSP977="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"
 csp977_cell() { # <route-suffix> <produces (url-encoded)> <want-attachment: yes|no> <label>
   local r="csp977:$1" q="$2" att="$3" label="$4" hdrs
   check_code "deploy $r ($label) -> 201" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=$r&kind=function&produces=$q&$WALL"

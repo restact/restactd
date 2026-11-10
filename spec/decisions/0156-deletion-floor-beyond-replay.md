@@ -266,4 +266,4 @@ object). The PostgreSQL unit tests run against a live database.
 ## References
 
 restactd#1020, #983, #1099; stackumi/restact#78; ADR-0039, ADR-0045, ADR-0050, ADR-0052, ADR-0096,
-ADR-0110, ADR-0120, ADR-0143, ADR-0146; `draft-byrd-restact-events-00` (`gap`).
+ADR-0110, ADR-0120, ADR-0143, ADR-0146, ADR-0158 (D8 composes its authorization floor with this one); `draft-byrd-restact-events-00` (`gap`).

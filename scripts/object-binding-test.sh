@@ -24,7 +24,7 @@ OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-objbind.log"
 
@@ -248,6 +248,43 @@ auto_create_hidden_gate() {
   same "[$L] hidden PUT :policy equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/policy" ac/pub/zz "$B/v1/ac/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
   code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/priv:a/code"
   code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/pub:a/code"
+  stop_host
+}
+
+# store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
+# object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
+# for the owner and a stranger alike, in both coupled modes, and registers and creates nothing.
+# The suite cannot inject a fault into a live host's code, so it makes a real one: the object's
+# state file on the durable store is damaged (it no longer parses), which is exactly the read
+# error a failing PostgreSQL connection would give. The file is put back afterwards to prove the
+# fault was the only thing stopping the deploy (a transient fault), and that nothing changed.
+store_fault_gate() {
+  local m="$1" L="$2"; shift 2
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] store-fault gate needs openssl to mint JWTs"; return 0; }
+  start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH sha f
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice creates and owns sf/one"        201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/sf/one"
+  sha="$(printf '%s' 'sf/one' | openssl dgst -sha256 -r | cut -d' ' -f1)"
+  f="$DATA/state/$sha.json"
+  if [ ! -f "$f" ]; then bad "[$L] the state file of sf/one is not at $f (the fault cannot be injected)"; stop_host; return 0; fi
+  cp "$f" "$f.keep"
+  # Control: before the fault a stranger is refused 403 and the owner deploys.
+  code "[$L] control: bob (non-owner) -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  printf '{ this is not json' >"$f"
+  # The intercept: the object itself now answers 503 (the fault is live, not a changed route).
+  code "[$L] the damaged object reads 503"         503 -H "$AH" -X GET "$B/v1/sf/one"
+  code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  body "[$L] bob's 503 is the gate's own (ownership cannot be checked)"   'ownership cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  body "[$L] alice's 503 is the gate's own (ownership cannot be checked)" 'ownership cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  cp "$f.keep" "$f"
+  code "[$L] nothing was registered (evil) -> 404" 404 -X GET "$B/v1/sf/one:evil/code"
+  code "[$L] nothing was registered (ok) -> 404"   404 -X GET "$B/v1/sf/one:ok/code"
+  code "[$L] alice still owns sf/one, data intact" 200 -H "$AH" -X GET "$B/v1/sf/one"
+  code "[$L] healed: bob is a non-owner again -> 403"      403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  code "[$L] healed: the owner deploys -> 201"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
   stop_host
 }
 
@@ -653,6 +690,9 @@ done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
+say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
+store_fault_gate strict "strict/store-fault"
+store_fault_gate auto-create "auto-create/store-fault"
 say "Hidden objects under auto-create, two principals"
 auto_create_hidden_gate "auto-create/auth"
 
@@ -737,6 +777,8 @@ done
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
 auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
+say "Store-fault gate under process isolation"
+store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"

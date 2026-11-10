@@ -385,7 +385,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    ledger so the owner cannot create rows there) is `budget-ungoverned`, and the host **releases the
    reservation with a compensating conditional write before refusing**, so a misgoverned ledger
    cannot leak headroom. A reserve that cannot win its CAS within the call's wall budget is
-   `egress-busy` ([ADR-0094] D9): under the object write lock the two writers serialize, so this is
+   `unavailable` ([ADR-0094] D9, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): under the object write lock the two writers serialize, so this is
    starvation, not a new failure class.
 2. **Perform** (§8 item 2) the call ([ADR-0094] D5/D6/D7 machinery; the D3 adapter).
 3. **Reconcile** (§8 item 3). Before touching totals, read the row; if it is already terminal, return
@@ -545,11 +545,17 @@ ledger row is the durable accounting record and likewise carries no content.
 A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
-its `llm.complete` is refused `forbidden` (not granted) rather than `mediated-egress-unavailable`. A
+its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
 connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
 `llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
 keeps reporting it after a restart without the connector, and so does a script verb deployed while the
 connector was present; both are refused at call time.
+
+**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the budget plane's faults.**
+A budget-plane fault answers `internal` (500), or `unavailable` (503) when the store failed or the ledger is
+contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
+`501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
+answers `501`.
 
 ## What is NOT asked
 

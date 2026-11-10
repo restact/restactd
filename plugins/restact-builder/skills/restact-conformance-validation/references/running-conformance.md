@@ -38,7 +38,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_BASE_URL` | `http://127.0.0.1:8080` | The server under test. |
-| `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. |
+| `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. Without it, `OPT/ASYNC-01..03` SKIP when the server declines `Prefer: respond-async` for the anonymous principal. |
 | `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
@@ -51,7 +51,10 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
+| `RESTACT_CONFORMANCE_TIMING` | *(unset)* | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
+
+The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
 `run-conformance.sh` additionally reads `RESTACT_REPO` (an explicit repo path) and passes every
 `RESTACT_*` var above through to the suite (they are inherited via the environment).
@@ -89,7 +92,7 @@ profile or flag exits 2 before any request. Two core checks assert the reserved 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`
   bound-verb patterns, literal-entity-overrides-wildcard determinism, unbound `/:verb`; the
   function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
-  required resource limits (wall-clock `408`, memory `507`); discovery + `OPTIONS` +
+  required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result, and a compute limit answers a runaway
   loop with `429 cpu-budget` (`CORE/LIM-02`); each is a WARN if not.

@@ -195,7 +195,7 @@ async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (
 }
 
 /// Deploy a `text/javascript` source verb (asserts 201). `wall_ms=30000`:
-/// no test here asserts timing, and the 2 s default 408s on a loaded runner (restact#342).
+/// no test here asserts timing, and the 2 s default 504s on a loaded runner (restact#342).
 async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
@@ -1258,7 +1258,7 @@ fn egress_probe_app(st: Arc<AppState>, connector: &'static str) -> axum::Router 
             let req = crate::MediatedRequest::new(connector, "GET", "/v1/things")
                 .with_body(rc.body.clone());
             match rc.mediated_call(req) {
-                None => Ok(crate::RouteResponse::status(404, crate::EgressError::UNAVAILABLE)),
+                None => Ok(crate::RouteResponse::status(404, "not-found")),
                 Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
                 Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
             }
@@ -2447,9 +2447,9 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
 }
 
 /// The mint's own attenuation check (`sub_tokens.rs`, "can the CALLER itself
-/// read `prefix`, against LIVE policy") runs `Executor::object_get` off the
+/// read `prefix`, against LIVE policy") runs `Executor::object_directly_readable_checked` off the
 /// reactor via a bare `spawn_blocking` — if that hop carries neither the
-/// span nor the dispatch, the `restact.policy` span `object_read_allowed`
+/// span nor the dispatch, the `restact.policy` span `object_read_allowed_checked`
 /// mints for that read never reaches this request's tree at all: it
 /// resolves the AMBIENT dispatcher on the blocking pool's own OS thread,
 /// which a thread-local-only subscriber (this test's `install_capture()`)

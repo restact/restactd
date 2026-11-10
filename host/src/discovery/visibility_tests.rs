@@ -77,6 +77,7 @@ fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,

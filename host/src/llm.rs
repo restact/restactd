@@ -89,7 +89,7 @@ pub(crate) type LlmError = EgressError;
 // D8 — this module's own codes, beyond ADR-0094 D9's table (reused directly
 // where they apply: `egress::EGRESS_DENIED`, `EGRESS_CONNECTOR_INVALID`,
 // `EGRESS_CONNECTOR_UNGOVERNED`, `EGRESS_NOT_ALLOWED`,
-// `EGRESS_BLOCKED_ADDRESS`, `EGRESS_REDIRECT_REFUSED`, `EGRESS_BUSY`,
+// `EGRESS_BLOCKED_ADDRESS`, `EGRESS_REDIRECT_REFUSED`,
 // `QUOTA`, plus `forbidden-side-effect` and
 // `typed-call-unavailable-under-isolation`, both minted in `wasm_exec.rs`).
 // ---------------------------------------------------------------------------
@@ -223,7 +223,7 @@ pub(crate) fn complete(
         Some(cfg) => cfg.clone(),
         None => {
             return Err(EgressError::new(
-                EgressError::UNAVAILABLE,
+                "unsupported-feature",
                 "the llm typed connector requires the mediated-egress feature \
                  (RESTACT_EGRESS_ALLOW) to be configured on this host"
                     .to_string(),
@@ -262,7 +262,7 @@ pub(crate) fn complete(
             // the estimate, conservative, never zero (D6 point 3).
             Err(_) => budget::ReconcileOutcome::Failed,
         };
-        // Best-effort: a reconcile failure (egress-busy on its own CAS) must
+        // Best-effort: a reconcile failure (unavailable on its own CAS) must
         // never mask the call's own real result — an unreconciled
         // reservation is exactly what §8 step 4's fold exists to recover.
         let _ = budget::reconcile(
@@ -368,7 +368,7 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
 /// variant is a should-never-happen host fault (a reserved-name collision, a
 /// store I/O error surfacing through `write_object_props_pre`) — refused
 /// rather than `unwrap`/`panic`ed (the host's own zero-panic-on-request-paths
-/// rule), under an unregistered code the D8 status-map default (422) covers.
+/// rule), as `internal` (500), or `unavailable` (503) when the store or backend failed.
 fn budget_err(e: InvokeError) -> LlmError {
     match e {
         InvokeError::Refused { code, detail } => {
@@ -376,13 +376,14 @@ fn budget_err(e: InvokeError) -> LlmError {
                 budget::BUDGET_UNCONFIGURED => budget::BUDGET_UNCONFIGURED,
                 budget::BUDGET_UNGOVERNED => budget::BUDGET_UNGOVERNED,
                 budget::BUDGET_EXHAUSTED => budget::BUDGET_EXHAUSTED,
-                egress::EGRESS_BUSY => egress::EGRESS_BUSY,
-                _ => "budget-internal-error",
+                "unavailable" => "unavailable",
+                _ => "internal",
             };
             EgressError::new(static_code, detail)
         }
+        InvokeError::Unavailable(m) => EgressError::new("unavailable", m),
         other => EgressError::new(
-            "budget-internal-error",
+            "internal",
             format!("the budget plane faulted unexpectedly: {other:?}"),
         ),
     }
@@ -560,7 +561,7 @@ fn dispatch(
     // D6: the process-wide in-flight bound, held for the whole round-trip.
     let _slot = cfg.try_acquire_slot().ok_or_else(|| {
         EgressError::new(
-            egress::EGRESS_BUSY,
+            "unavailable",
             format!(
                 "all {} mediated-egress slots are in flight (RESTACT_EGRESS_MAX_INFLIGHT); rule \
                  in-flight",
@@ -575,7 +576,17 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
-    let connector_owner = ctx.object_owner(&req.connector).filter(|o| o != crate::store::UNMATCHABLE_OWNER).ok_or_else(|| {
+    // A store fault refuses the call (fail closed) as `unavailable`; it is not an unowned connector.
+    let connector_owner = ctx
+        .object_owner(&req.connector)
+        .map_err(|_| {
+            EgressError::new(
+                "unavailable",
+                "the connector's record could not be read from the object store".to_string(),
+            )
+        })?
+        .filter(|o| o != crate::store::UNMATCHABLE_OWNER)
+        .ok_or_else(|| {
         EgressError::new(
             budget::BUDGET_UNCONFIGURED,
             format!(
@@ -1619,7 +1630,15 @@ mod tests {
     /// [`executor_with_budget`] over an already-built connector record, so a
     /// test can store a member as a NON-string `Value`.
     fn executor_over(connector: crate::store::Attrs, budget_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
-        let store = Arc::new(MemStore::new());
+        executor_on(Arc::new(MemStore::new()), connector, budget_extra)
+    }
+
+    /// [`executor_over`] on a caller-supplied store, seeded through it.
+    fn executor_on(
+        store: Arc<dyn crate::store::Store>,
+        connector: crate::store::Attrs,
+        budget_extra: &[(&str, &str)],
+    ) -> Arc<WasmtimeExecutor> {
         store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut budget = budget_state();
@@ -1659,6 +1678,23 @@ mod tests {
             role: "user".to_string(),
             content: "hi".to_string(),
         }]
+    }
+
+    /// A store fault while reading the connector's owner refuses the call as 503 `unavailable`,
+    /// never an unowned-connector answer and never a retired code.
+    #[test]
+    fn a_store_fault_reading_the_connector_owner_is_503_unavailable() {
+        use crate::fault_store_tests::FaultStore;
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
+        // The owner read is the third read of the connector's record.
+        store.fail_get_attrs_nth(CONN, 3);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("store fault refuses");
+        assert!(store.injected() >= 1, "the fault fired");
+        assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
+        assert!(err.detail.contains("could not be read"), "{}", err.detail);
+        assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
     // ---- (1) the happy path: credential spliced, appears nowhere ----------
@@ -1963,14 +1999,13 @@ mod tests {
     // covered by `discovery.rs`'s `llm_connector_token_advertised_iff_the_feature_exists`
     // and `deploy.rs`'s own D8 tests). So a JS verb CAN be granted `llm` and
     // reach this call site on a host that never configured
-    // `RESTACT_EGRESS_ALLOW` — this pins that the result is `complete`'s own
-    // pre-existing, already-named, already-mapped `mediated-egress-unavailable`
-    // (404) refusal (`EgressError::UNAVAILABLE`, ADR-0094's own taxonomy),
+    // `RESTACT_EGRESS_ALLOW` — this pins that the result is the core's
+    // 501 `unsupported-feature` refusal,
     // reached via the SAME `ctx.egress_config()` read the D8 predicate itself
     // is defined over (`egress::llm_connector_available`) — never a
     // script-error 500, and never a hang.
     #[test]
-    fn complete_refuses_mediated_egress_unavailable_on_a_token_less_host() {
+    fn complete_refuses_unsupported_feature_on_a_token_less_host() {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         // Deliberately no `set_egress_config` — the exact shape a JS verb
@@ -1979,15 +2014,55 @@ mod tests {
             .expect_err("no egress configured must refuse, never dispatch");
         assert_eq!(
             err.code,
-            EgressError::UNAVAILABLE,
-            "must be the named mediated-egress-unavailable code, not a generic/script-error \
+            "unsupported-feature",
+            "must be the named unsupported-feature code, not a generic/script-error \
              refusal: {err}"
         );
         assert_eq!(
             err.status(),
-            404,
+            501,
             "the caller sees a stable, non-500 problem+json status: {err}"
         );
+    }
+
+    // ---- the host's own faults and the feature-off answer ---------------
+
+    /// A stored llm verb that runs after egress was switched off gets the core's answer for a
+    /// feature the server does not have: 501 `unsupported-feature`. It carries no 404 and no llm-specific code.
+    #[test]
+    fn complete_without_egress_is_501_unsupported_feature() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("no egress configured must refuse, never dispatch");
+        assert_eq!(err.code, "unsupported-feature", "{err}");
+        assert_eq!(err.status(), 501, "{err}");
+    }
+
+    /// The budget plane's own faults. A store fault is `unavailable` (503), anything else the plane
+    /// was not expected to do is `internal` (500). Neither is the unregistered code that fell to 422.
+    #[test]
+    fn a_budget_plane_fault_is_internal_or_unavailable_never_a_422() {
+        let internal = |e: InvokeError| budget_err(e);
+        for e in [
+            InvokeError::Refused { code: "some-unexpected-code".into(), detail: "x".into() },
+            InvokeError::Internal("damaged".into()),
+            InvokeError::Timeout,
+        ] {
+            let got = internal(e);
+            assert_eq!((got.code, got.status()), ("internal", 500), "{got}");
+        }
+        let got = budget_err(InvokeError::Unavailable("store".into()));
+        assert_eq!((got.code, got.status()), ("unavailable", 503), "a store fault: {got}");
+    }
+
+    /// Contention on the ledger is a capacity refusal with the same caller fallback as every other:
+    /// retry later. It is `unavailable`, and it keeps its detail.
+    #[test]
+    fn ledger_contention_reaches_the_verb_as_unavailable() {
+        let got = budget_err(InvokeError::Refused { code: "unavailable".into(), detail: "ledger busy".into() });
+        assert_eq!((got.code, got.status()), ("unavailable", 503), "{got}");
+        assert!(got.detail.contains("ledger busy"), "the detail says which capacity: {got}");
     }
 
     // ---- (2) each D3 cap, at boundary and boundary+1 -----------------------

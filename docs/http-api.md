@@ -51,8 +51,10 @@ The host enforces the method: a `POST` to a function, or a `GET` to an action, r
 GET /v1/<obj>:<fn>
 ```
 
-Input may come from the request body or the `?input=` query string (the body wins if both are
-present):
+Input may come from the request body or the `?input=` query string. A request carrying both is
+refused `400 invalid-input` before the verb runs, whatever the `input` value (even an empty one), so a
+body-derived response never sits under a URL keyed by `?input=`. The same holds for an accessor
+`GET` (`:get`, `:list`) on an object path:
 
 ```sh
 curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # body
@@ -114,6 +116,7 @@ Boundaries:
   the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
+- **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
@@ -165,13 +168,14 @@ An object's value can be **binary** — an avatar, post media — not just JSON 
 object's representation then *is* those bytes:
 
 ```sh
-# store bytes (write-ACL/`final`/size checked like any property write)
+# store bytes (the object's write policy and the size cap apply; property ACLs and `final` do not)
 curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
      localhost:8080/v1/users/alice/avatar
 # GET serves them back, byte-identical, with the stored Content-Type + an opaque ETag
 curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
 ```
 
+- A binary `PUT` fires the same lifecycle hooks and publishes the same events as a JSON `PUT`: `onCreate` for a new object, `onChange` for an existing one, and the payload is unchanged (no content type, size or hash). A refused write fires nothing.
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
   opaque `ETag` so `If-None-Match` → `304`, and `nosniff`; the tag is not the content hash: it also covers the stored content type, any readable JSON members, `$owner` and `$policy`, and is bound to the path) — there is no JSON view of it.
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
@@ -181,28 +185,55 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
   media.
+- A binary value sits beside the object's JSON properties. A binary `PUT` replaces the binary value and
+  leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
+  place. A verb still reads the properties with `get` and `get-at`.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
   **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
-  Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
+  Conversely, a `Content-Type` in the JSON family (`application/json`, `text/json`, or any `+json` suffix, e.g.
   `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
   merge), not a blob.
 - A store error while reading a binary value is never a `404`. An error reading the object's
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
   read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
   check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
-  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  with the escaped path, never sent. A read that loses the race with an overwrite of the same object
+  (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
+  after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
+  verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
+  A verb's `get`, `get-at`, `shape` and `shape-at`, and the load of its bound object before it runs, do the same
+  for a store fault: the invocation fails `503`, and absent or unreadable still reads as no value.
+- Bytes are deleted once no object references them (see [Binary values and reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
+  reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers
+  `503` (`unavailable`, "the object store could not be written: the binary value was reclaimed before it committed; retry") and commits nothing.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
-  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
-  not available.
+  the script heap) — the read-time media-transform pattern.
+- A compiled verb can also write a binary value with `set-bytes(content-type, data)` and
+  `set-bytes-at(path, content-type, data)` (feature `object-binary-write`); the script tiers can only
+  read. A verb's write is authorized as a binary `PUT` of that object by the principal the verb runs as (its caller, or its owner for a `runs_as=owner` verb) would be:
+  the object's `write` policy decides. As with `set-at`, `set-bytes-at` can write only where that
+  principal could have written directly, so a verb is never a confused deputy.
+  A principal who may not read an existing object gets the answer a free
+  path would give. Property ACLs do not apply, and the object's properties are left as they are.
+  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+    stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
+    `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take that
+    principal past the storage quota is refused `quota`.
+  - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
+  - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
+    the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
+  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
+    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
 
 ### Object collection (`GET /v1`) and queries
 
@@ -291,7 +322,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -310,6 +341,20 @@ declaration of behavior; no effect on invocation, authorization, or any other pr
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
 preserve the currently-registered one. The KEY is percent-decoded before it is
 matched, so `%64escription=…` is `description`; decoding the key is lossy, so a key that is not valid UTF-8 matches nothing and is refused `400`.
+
+`requires` declares the feature tokens the verb needs, as a comma-separated list of lowercase
+kebab-case names (`requires=data-plane,event-subscriptions`); an empty value declares none. A value
+that is not such a list, or names more than 256 tokens, is `400 invalid-input`; a repeated
+`requires` key adds its values. A token this host does not advertise in `service.features` is
+`501 unsupported-feature` naming it; either way nothing is deployed. The list is reflected as
+`requiresFeatures` in discovery, `:verb/meta` and `/openapi.json`'s `x-restact-verb`, and omitted
+when none was declared. A POST re-declares it (an omitted value clears it); `PUT :verb/code` and a
+rollback preserve it. While the host does not advertise a token a deployed verb requires, running
+the verb answers `501 unsupported-feature` naming it, and the verb does not run. That holds on
+every path that runs a deployed verb for a caller allowed to execute it: a direct request
+(including one with an `Idempotency-Key`), accessor dispatch, a call composed from another verb, a
+lifecycle hook, and a schedule or subscription firing. An asynchronous start is accepted, and its
+operation ends with the same error.
 
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
@@ -350,6 +395,13 @@ since it never has the grant `deny` would withhold.
 > links/images) — see [`render-html`](../examples/render-html/) for the reference. Don't serve such
 > output same-origin with privileged cookies.
 >
+> The policy ends in a bare `sandbox`, which gives the response an opaque origin (it cannot read or
+> write same-origin storage or cookies) and stops a `<meta http-equiv="refresh">` in verb-authored
+> HTML from navigating the reader, a channel no other directive covers. It also blocks popups
+> (`target="_blank"`), downloads started from the page, and media autoplay, so those links and
+> buttons in a verb's HTML do nothing. It does not stop the page sending data to a remote image URL,
+> including a CSS `url()` in inline style (`img-src` stays open), so the rule above holds.
+>
 > The policy's `frame-ancestors 'self'` lets only a page on the host's own origin frame a verb
 > response or a served blob; an `<iframe>` on any other origin is refused. An app served from a
 > different origin than the host fetches the HTML and shows it in a `srcdoc` or `blob:` frame. The
@@ -359,6 +411,14 @@ since it never has the grant `deny` would withhold.
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
 `201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+
+**`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
+
+```
+Restact-Warning: accessor-read-boundary;verb=get;target=object
+```
+
+`verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only `PUT` or a rollback keeps the policy and sends nothing. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
 
 **Born private (feature `verb-private-default`).** A new verb's policy admits only its
 owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but
@@ -591,17 +651,18 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
+| `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
-| `413` | oversized module or input |
+| `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
-| `500` | the guest trapped (`trap`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), or a stored verb no longer links against this host (`verb-unlinkable`) |
-| `501` | unsupported feature (host can't satisfy a verb's requirement) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
+| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full, including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -758,6 +819,46 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
+### Registration bodies and the schedule firing input
+
+A registration body is strict. `POST /v1/schedules` takes `target` and `intervalSeconds`;
+`POST /v1/subscriptions` takes `target`, `topic` and `event`. An unknown member (host-owned ones such as
+`id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
+nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
+`DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+
+`lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
+members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows
+both. `registration-outcomes` is advertised alongside `schedules` or `verb-subscriptions` and promises the members below.
+
+### Registration firing outcome
+
+A schedule or subscription record carries the outcome of its last firing, as read-only members the
+host writes. A caller cannot set them: a `POST` body naming one is `400 invalid-input`, and `PUT` and `PATCH` on an item are `405`.
+
+| Member | Meaning |
+|---|---|
+| `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
+| `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
+| `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
+| `nextFireAt` | Schedules only: the next due time in unix seconds, one interval after the last firing (after creation, before the first). Computed when read, never stored. |
+
+`error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
+refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota
+the target meets while running, or returns itself, is an `error` and counts.
+
+`lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
+`forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
+its own (a guest's code, or a script runtime error), or `internal` for any other host-side failure
+(a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
+queue is full, or because its registration was deleted while it waited, records nothing, and neither
+does a delivery refused by the read gate below. A record changes only when its outcome does: the first
+firing, any failure, a skip that differs from the last one, and the first `ok` after a non-`ok`. A run of `ok` firings
+writes nothing, and a repeated identical skip leaves `lastError.at` at the first skip of the run.
+When firings of one registration finish out of order, an outcome older than the newest one recorded
+is normally ignored.
+
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
 
 `POST /v1/subscriptions {"topic","target"}` requires `read` on the topic object at registration
@@ -854,7 +955,7 @@ What moves, and what does not:
   sub-tokens (the subject's own credentials), and secret-mount slots (skipped and counted in
   `skipped.secretSlots`).
 - `dryRun: true` validates, selects and reports, and writes nothing.
-- Each item is atomic; the call as a whole is not. A part-way store error is `500` `store-error`
+- Each item is atomic; the call as a whole is not. A part-way store error is `503` `unavailable`
   carrying the `verbs`, `objects` and `skipped` counts already done, and a retry finishes the move.
   A `PUT …/policy` that races a reown of the same verb answers `409 conflict`.
 - Each non-dry-run call writes one operator-log line on `restact.mgmt`. A call that stopped part-way

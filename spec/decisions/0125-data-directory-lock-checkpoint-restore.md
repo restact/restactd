@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
 built. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
@@ -400,3 +402,7 @@ restact#508, restact#522, restact#551, restact#509, restact#392, restact#477, re
 restact#555, restact#223, restact#215. ADR-0024, ADR-0045, ADR-0047, ADR-0048, ADR-0049, ADR-0050,
 ADR-0052, ADR-0071, ADR-0072, ADR-0092, ADR-0109, ADR-0117, ADR-0124. `docs/operate/storage.md`,
 `docs/operate/docker.md`.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

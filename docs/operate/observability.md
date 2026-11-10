@@ -121,6 +121,7 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `restact.llm.calls`, `.tokens` | Calls to configured model connectors. |
 | `restact.auth.decisions`, `restact.policy.decisions` | Authentication and authorization outcomes, including denials. |
 | `restact.guest.log.dropped` | Verb log lines dropped by the rate limiter. |
+| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | Binary values freed because nothing references them any more, by backend and by what found them (`overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry`). PostgreSQL frees a blob on an overwrite or delete in a database trigger, which is not counted. Under `RESTACT_ISOLATION=process` a reclaim that happens inside a worker is not counted either, because workers build no exporter; the parent's release after it reaps the worker is counted. |
 
 The three instruments that carry a verb route label stop adding new label sets after 500; further sets fold into one point with `otel.metric.overflow=true`. Use the access log for per-route accounting on a host with many routes.
 
@@ -132,16 +133,16 @@ Each invocation is metered for fuel (compute), wall-clock time, memory and call 
 |---|---|---|
 | Per-verb fuel exhausted | `429` | `cpu-budget` |
 | Per-tenant call, fuel or storage quota exhausted | `429` | `quota` |
-| Wall-clock deadline | `408` | `timeout` |
+| Wall-clock deadline | `504` | `timeout` |
 | Memory limit | `507` | `memory-limit` |
 | Composition depth, fan-out or cycle | `508` | `composition-cycle` |
 
-Count `429` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
+Count `429`, `504` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
 
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- A rising rate of `5xx`, and of `429` with `restact_code: quota`.
+- A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.
 - On PostgreSQL, the log line `restact.pg.quota read_failed fail_open=true`: quota enforcement is degraded while the database errors.

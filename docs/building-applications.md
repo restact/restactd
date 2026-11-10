@@ -133,7 +133,7 @@ identical capability cores so native and wasm behavior match:
 | `NativeCtx` method | What it does |
 |---|---|
 | `input()` | the request payload bytes |
-| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input` |
+| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`; `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
@@ -184,13 +184,17 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response, so `?` works for failures.
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
 [`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, and a `RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `object_put_blob` refuses a content type that is not exactly one media type with
+construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
+hook), so each takes the request's in-flight slot and a global permit first. A request over its
+per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
+`unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
+the request's own caller, not to the `&Principal` the call runs as. `object_put_blob` refuses a content type that is not exactly one media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
@@ -250,7 +254,7 @@ queryable. The same primitive backs `GET /v1` object listing
 
 ### Binary / media values
 
-A property's value can be binary (an avatar, a header image, post media), stored as a
+An object can hold a binary value beside its properties (an avatar, a header image, post media), stored as a
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
@@ -258,6 +262,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
   `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
+- A binary write fires the same hooks and events as a JSON write: `onCreate` for a new object, `onChange` otherwise, with the payload unchanged. This holds for the data plane and for `object_put_blob`.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the
   additive `object.get-bytes` / `get-bytes-at` methods (SDK: `object::get_bytes()`).
 - A store fault while reading a binary value answers `503`, and a `$blob` reference whose bytes are
@@ -266,8 +271,9 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 
 Because a verb's output is already binary, the canonical pattern is a read-time transform: an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
-the new bytes, with no second stored copy and no write capability needed. (Verb-persisted binary,
-`set-bytes`, and streaming are not available.)
+the new bytes, with no second stored copy and no write capability needed. (An uploaded wasm verb can also persist binary with `set-bytes` / `set-bytes-at`, see
+[Acting on object data](authoring-verbs.md#acting-on-object-data); a native verb has no binary write,
+and a custom route stores one with `rc.exec.object_put_blob`. Streaming is not available.)
 
 ### Representation negotiation
 

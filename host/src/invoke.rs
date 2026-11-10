@@ -63,6 +63,13 @@ pub(crate) async fn acquire_wasm_permit(
     Some(InflightPermit(permit))
 }
 
+/// Take an in-flight wasm permit without waiting; `None` means the host is saturated.
+pub(crate) fn try_acquire_wasm_permit(limiter: &Arc<tokio::sync::Semaphore>) -> Option<InflightPermit> {
+    let permit = limiter.clone().try_acquire_owned().ok()?;
+    crate::telemetry::facade::record_invoke_inflight(1);
+    Some(InflightPermit(Some(permit)))
+}
+
 pub(crate) async fn run_wasm_blocking<F, R>(
     limiter: &Arc<tokio::sync::Semaphore>,
     f: F,
@@ -230,7 +237,7 @@ pub(crate) async fn invoke_op(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -298,7 +305,7 @@ pub(crate) async fn invoke_action(
                     tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         "the stored result for this Idempotency-Key is unreadable".to_string(),
                         route,
                     )
@@ -365,7 +372,7 @@ pub(crate) async fn invoke_action(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -449,7 +456,7 @@ pub(crate) fn start_async(
                 }
                 Err(join) => Err(problem_value(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("execution task failed: {join}"),
                     &route_s,
                 )),

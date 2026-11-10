@@ -26,7 +26,8 @@
 //! The headings below were generated once from the split drafts at stackumi/restact-specs commit
 //! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
-//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
+//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
+//! later is added here with the check that maps to it.
 
 use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
@@ -88,6 +89,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Refusing a caller who may not read",
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
+        "Binary values",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -99,6 +101,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The read set of an invocation",
         "Delivering events to clients (SSE)",
         "Verb subscriptions",
+        "Registration resources",
+        "Firing outcomes",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -235,6 +239,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/DISC-03",
     "CORE/DISC-04",
     "CORE/ERR-01",
+    "CORE/FNCOND-01",
     "CORE/LIM-01",
     "CORE/LIM-02",
     "CORE/LIM-04",
@@ -324,6 +329,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
+    "OPT/EVENT-BINARY",
     "OPT/EVENT-GAP-FRAME",
     "OPT/EVENT-GAP-SIGNAL",
     "OPT/EVENT-NAME-RULE",
@@ -334,6 +340,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-PUBLISHER-VERB-SSE",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FNCOND-ACCESSOR-01",
+    "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
@@ -363,6 +371,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
+    "OPT/PROPDEF-03",
     "OPT/PUTNULL-01",
     "OPT/PUTNULL-02",
     "OPT/PUTNULL-03",
@@ -372,6 +381,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PY-COMPOSE-DENY",
     "OPT/PY-OBJECT-DENY",
     "OPT/QINPUT-ACCESSOR-01",
+    "OPT/REQUIRES-01",
     "OPT/TYPED-01",
     "OPT/TYPED-02",
     "OPT/TYPED-03",
@@ -387,7 +397,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/VND-07",
     "OPT/VND-08",
     "REC/IDEM-01",
+    "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",

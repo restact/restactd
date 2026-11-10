@@ -7,6 +7,8 @@ summary: >-
 # ADR-0039 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): onDelete is recorded inside the delete's critical section, before the store delete.
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires the hooks and the lifecycle event like any other write.
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): replay and late delivery stop at the object's last authorization change.
 
 Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): onCreate and onChange are recorded inside the write's critical section, and with `RESTACT_DISABLE_EVENTS` set a delete still records its onDelete when the event history persists.
 

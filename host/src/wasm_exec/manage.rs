@@ -57,6 +57,16 @@ impl WasmtimeExecutor {
         self.ctx.registry.info(op, v)
     }
 
+    /// Set the feature tokens this server advertises (see `ExecCtx::advertised`).
+    pub fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
+        *self.ctx.advertised.lock_safe() = Some(features);
+    }
+
+    /// The advertised set last given to [`Self::set_advertised_features`].
+    pub fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        self.ctx.advertised.lock_safe().clone()
+    }
+
     /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
     pub fn verb_paused(&self, route: &str) -> bool {
         let (op, v) = split_route(route);
@@ -83,6 +93,7 @@ impl WasmtimeExecutor {
             grant_llm: dv.granted_llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
+            requires: dv.requires.clone(),
             schemas: dv.schemas.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
@@ -233,6 +244,7 @@ impl WasmtimeExecutor {
                         grant_llm: dv.granted_llm,
                         produces: dv.produces.clone(),
                         description: dv.description.clone(),
+                        requires: dv.requires.clone(),
                         schemas: dv.schemas.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
@@ -265,6 +277,7 @@ impl WasmtimeExecutor {
                     grant_llm: dv.granted_llm,
                     produces: dv.produces.clone(),
                     description: dv.description.clone(),
+                    requires: dv.requires.clone(),
                     schemas: dv.schemas.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
@@ -689,11 +702,6 @@ impl WasmtimeExecutor {
         self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
     }
 
-    /// Record `bytes` of stored blob against `principal`'s storage quota (ADR-0053).
-    pub fn quota_debit_storage(&self, principal: &str, bytes: u64) {
-        self.ctx.quotas.debit_storage(principal, bytes);
-    }
-
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
     /// about to run?
     pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
@@ -743,6 +751,7 @@ mod remove_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -842,6 +851,7 @@ mod ownership_fixed_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

@@ -51,16 +51,18 @@ impl NativeCtx {
 
     /// Read a declared property of the bound object `this` (`object.get`). A non-string value
     /// reads as its canonical JSON text; use [`Self::get_value`] for the typed value.
-    pub fn get(&mut self, name: &str) -> Option<String> {
-        self.get_value(name).map(|v| crate::store::value_text(&v))
+    /// A store fault is `unavailable`, never `None`.
+    pub fn get(&mut self, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value(name)?.map(|v| crate::store::value_text(&v)))
     }
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
         self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()))
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
-    pub fn get_at(&mut self, path: &str, name: &str) -> Option<String> {
-        self.get_value_at(path, name).map(|v| crate::store::value_text(&v))
+    /// A store fault is `unavailable`, never `None` (which is absent or not readable).
+    pub fn get_at(&mut self, path: &str, name: &str) -> Result<Option<String>, InvocationError> {
+        Ok(self.get_value_at(path, name)?.map(|v| crate::store::value_text(&v)))
     }
     /// Write a string property on ANOTHER object by path (`object.set-at`), ACL-gated.
     pub fn set_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
@@ -68,8 +70,8 @@ impl NativeCtx {
     }
 
     /// [`Self::get`] with the stored JSON type (ADR-0136): a string is `Value::String`.
-    pub fn get_value(&mut self, name: &str) -> Option<serde_json::Value> {
-        self.inner.get_value(name.to_string())
+    pub fn get_value(&mut self, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner.get_value(name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
@@ -77,8 +79,10 @@ impl NativeCtx {
         self.inner.set_value(name.to_string(), v)
     }
     /// [`Self::get_at`] with the stored JSON type.
-    pub fn get_value_at(&mut self, path: &str, name: &str) -> Option<serde_json::Value> {
-        self.inner.get_at_value(path.to_string(), name.to_string())
+    pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
+        self.inner
+            .get_at_value(path.to_string(), name.to_string())
+            .map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
@@ -211,17 +215,7 @@ impl NativeCtx {
                 cursor,
                 &self.inner.principal,
             )
-            .map_err(|e| match e {
-                crate::PageTokenError::Refused => InvocationError {
-                    code: "invalid-input".into(),
-                    message: e.to_string(),
-                },
-                crate::PageTokenError::StoreUnavailable => InvocationError {
-                    code: "unavailable".into(),
-                    message: e.to_string(),
-                },
-                _ => InvocationError { code: "host-error".into(), message: e.to_string() },
-            })
+            .map_err(page_token_ie)
     }
 
     // ---- binary object values (ADR-0053) -------------------------------
@@ -356,6 +350,7 @@ impl WasmtimeExecutor {
             // the ADR's declared-at-deploy surface is `?description=` on
             // `POST /v1/modules`, which a native verb never goes through.
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
@@ -368,9 +363,26 @@ impl WasmtimeExecutor {
     }
 }
 
+/// The guest-visible form of a query's page-token fault.
+fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
+    match e {
+        crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+        crate::PageTokenError::StoreUnavailable => ie("unavailable", e.to_string()),
+        crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_off_reactor;
+    use super::{page_token_ie, run_off_reactor};
+
+    #[test]
+    fn query_faults_map_to_registered_codes() {
+        use crate::PageTokenError::*;
+        assert_eq!(page_token_ie(Refused).code, "invalid-input");
+        assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
+        assert_eq!(page_token_ie(SealFailed).code, "internal");
+    }
 
     #[test]
     fn run_off_reactor_runs_on_a_plain_thread() {

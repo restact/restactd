@@ -587,10 +587,10 @@
               }
             }
           },
-          "408": {
+          "429": {
             "$ref": "#/components/responses/Problem"
           },
-          "429": {
+          "504": {
             "$ref": "#/components/responses/Problem"
           }
         },
