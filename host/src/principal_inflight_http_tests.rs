@@ -365,3 +365,65 @@ async fn data_plane_delete_at_the_cap_is_429() {
     let del = send(&st, "DELETE", "/v1/pi/del", Some("alice"), None, Vec::new()).await;
     assert!(del.status.is_success(), "released: {} {}", del.status, del.body);
 }
+
+/// An embedder route runs a verb through `RouteExecutor::invoke`; it takes the same permit and
+/// per-principal slot as a built-in invocation (restact#1078).
+mod route_executor_invoke {
+    use super::*;
+    use crate::wasm_exec::VerbKind;
+
+    fn call(st: &Arc<AppState>, who: &str) -> Result<Vec<u8>, crate::InvocationError> {
+        crate::RouteExecutor::new(st).invoke("wcsdk:count", Some(VerbKind::Function), &principal(who), b"alpha beta".to_vec())
+    }
+
+    fn quota(r: Result<Vec<u8>, crate::InvocationError>, what: &str) {
+        match r {
+            Err(e) => assert_eq!(e.code, "quota", "{what}: {}", e.message),
+            Ok(_) => panic!("{what}: expected a quota refusal"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn at_the_global_cap_is_refused_immediately_and_releases_after_a_call() {
+        let wc = need!(WC);
+        let mut st = Arc::try_unwrap(with_caps(true, None, None)).unwrap_or_else(|_| panic!("shared"));
+        st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        let st = Arc::new(st);
+        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+
+        let held = st.wasm_limiter.clone().try_acquire_owned().expect("the one permit");
+        let t = Instant::now();
+        let (s2, r) = (st.clone(), tokio::task::spawn_blocking({
+            let st = st.clone();
+            move || call(&st, "alice")
+        }).await.unwrap());
+        quota(r, "global permit held");
+        assert!(t.elapsed() < Duration::from_secs(1), "refused without queueing: {:?}", t.elapsed());
+        drop(held);
+
+        let s3 = s2.clone();
+        let r = tokio::task::spawn_blocking(move || call(&s3, "alice")).await.unwrap();
+        assert!(r.is_ok(), "a normal call runs: {r:?}");
+        assert_eq!(s2.wasm_limiter.available_permits(), 1, "the permit is released after the call");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn at_the_principal_cap_is_refused_and_the_slot_is_released_after_a_call() {
+        let wc = need!(WC);
+        let st = with_caps(true, Some(1), Some(1));
+        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+
+        let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "x").expect("slot").expect("capped");
+        let s = st.clone();
+        quota(tokio::task::spawn_blocking(move || call(&s, "alice")).await.unwrap(), "alice at her cap");
+        let s = st.clone();
+        let bob = tokio::task::spawn_blocking(move || call(&s, "bob")).await.unwrap();
+        assert!(bob.is_ok(), "another principal is unaffected: {bob:?}");
+        drop(held);
+
+        let s = st.clone();
+        let r = tokio::task::spawn_blocking(move || call(&s, "alice")).await.unwrap();
+        assert!(r.is_ok(), "a normal call runs: {r:?}");
+        assert_eq!(st.principal_inflight.live_keys(), 0, "the slot is released after the call");
+    }
+}

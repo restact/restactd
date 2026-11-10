@@ -696,6 +696,8 @@ fn select_fs_coordinator(
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
+    // The in-flight limiters `invoke` takes, so an embedder route is bounded like a built-in one.
+    state: Arc<AppState>,
 }
 
 /// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
@@ -718,6 +720,9 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
 }
 
 impl RouteExecutor {
+    pub(crate) fn new(state: &Arc<AppState>) -> Self {
+        Self { inner: state.exec.clone(), state: state.clone() }
+    }
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
         &self,
@@ -780,6 +785,7 @@ impl RouteExecutor {
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     /// The route takes no leading slash (`"things/x:verb"`).
+    /// Refused `quota` at once, never queued, when the principal or the host is at its in-flight cap.
     pub fn invoke(
         &self,
         route: &str,
@@ -787,6 +793,20 @@ impl RouteExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        // The same bounds as a built-in invocation, taken without queueing so an embedder
+        // route cannot forget them: the principal's slot first, then the global permit.
+        let _slot = self
+            .state
+            .principal_inflight
+            .try_acquire(&self.state, principal, route)
+            .map_err(|_| InvocationError {
+                code: "quota".into(),
+                message: "too many of this caller's verbs are executing; retry when one finishes".into(),
+            })?;
+        let _permit = invoke::try_acquire_wasm_permit(&self.state.wasm_limiter).ok_or_else(|| InvocationError {
+            code: "quota".into(),
+            message: "the host is at its concurrent verb limit; retry when one finishes".into(),
+        })?;
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
@@ -2966,7 +2986,7 @@ fn custom_route_handler(
                     })
                     .collect();
                 let rc = RouteContext {
-                    exec: RouteExecutor { inner: state.exec.clone() },
+                    exec: RouteExecutor::new(&state),
                     state: state.clone(),
                     principal,
                     method: parts.method.as_str().to_string(),

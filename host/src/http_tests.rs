@@ -28533,7 +28533,7 @@ async fn issue_815_data_plane_stores_non_string_members_typed() {
 #[tokio::test]
 async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
     let st = auth_state();
-    let re = crate::RouteExecutor { inner: st.exec.clone() };
+    let re = crate::RouteExecutor::new(&st);
     let anon = crate::auth::Principal::anonymous();
     for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
         let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
@@ -30243,7 +30243,7 @@ mod issue_999_native_blob_read {
     }
 
     fn route_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
-        let re = crate::RouteExecutor { inner: exec.clone() };
+        let re = crate::RouteExecutor::new(&mk_state(exec.clone(), None, Default::default()));
         code_of(re.object_get_blob(path, &subj(who)))
     }
 
