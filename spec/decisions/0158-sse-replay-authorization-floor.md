@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [62, 83, 96, 110, 111, 131, 143]
 summary: >-
   An event published before the latest change to the authority governing reads of its object is never
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Proposed 2026-11-10, from the design for restactd#1278. Chris Byrd approved the behaviour on 2026-11-10
+Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
@@ -252,6 +252,17 @@ The in-process and isolation backends also behave alike:
 
 Isolation needs Fs or PostgreSQL, so Mem never meets a worker.
 
+### D11. A write to a property a `prop:` matcher reads moves the floor
+
+A `prop:` matcher in the object's own `$policy.read` makes a property's value part of who may read. A
+committed write that changes such a property is an authorization change under D1 and records a mark.
+
+- **In-process:** the write records the mark in the same `put_attrs`, like a `$policy` write.
+- **Isolation:** a worker cannot read the parent's counter, so its commit stores the mark as `pending`.
+  The floor treats `pending` as above every retained event, and the parent replaces it with the real
+  mark after the run.
+- **Order:** this is built as its own task after D1-D6, and stackumi/restact#112 names it.
+
 ## Threat model
 
 - **A subscriber who regains read** cannot replay, or receive late, an event published before the
@@ -267,8 +278,8 @@ Isolation needs Fs or PostgreSQL, so Mem never meets a worker.
   quota, and deleting it. D4's sweep keeps them only while events they could withhold are retained.
 - **Lowering a floor.** Nothing can. Marks only move forward within an epoch, and only a
   maintainer-run restore can bring back older ones.
-- **Object values** cannot reach a mark. A value named by a `prop:` matcher does change who can read
-  without moving the floor: see open question Q1.
+- **Object values** cannot write a mark directly. A write to a property a `prop:` matcher reads moves
+  the floor through D11.
 
 ## Alternatives considered
 
@@ -323,32 +334,22 @@ Isolation needs Fs or PostgreSQL, so Mem never meets a worker.
 
 ## Residual risk
 
-1. A property named by a `prop:` read matcher changes who can read without moving the floor (Q1).
-2. Changes at the identity provider (roles, groups, claims) and operator changes are outside what the
+1. Changes at the identity provider (roles, groups, claims) and operator changes are outside what the
    host can mark. The operator changes are `RESTACT_POLICY_INHERITANCE`, the trusted-header mapping
    and the auth configuration.
-3. A write committed before the change but published after the mark is read is replayed. This is
+2. A write committed before the change but published after the mark is read is replayed. This is
    `on_object_write` publishing after the lock is released. restactd#1020 closes it by publishing
    inside the critical section.
-4. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
+3. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
    is a maintainer action the host does not mark.
-5. An in-process event allocated before a change but fanned out after it reaches streams opened
+4. An in-process event allocated before a change but fanned out after it reaches streams opened
    earlier. The per-event gate admits it under the new state. The window is the fan-out itself.
-6. A durable Fs log that lost its last persists resumes its counter below existing marks, and a floor
+5. A durable Fs log that lost its last persists resumes its counter below existing marks, and a floor
    read that fails on a late path withholds. Both lose events and never leak them.
-7. The delegation-grant re-issue residual on the subscriber side stays as it is.
+6. The delegation-grant re-issue residual on the subscriber side stays as it is.
 
 ## Open questions
 
-- **Q1. `prop:` matchers.** Should the standard, and the host, count a write that changes a property
-  named by a `prop:` matcher in the object's own `$policy.read` as an authorization change?
-  - *Recommendation:* yes, named in stackumi/restact#112 and built as a separate task after this one.
-  - *Design:* the parent records a mark on such a write. An isolation worker cannot read the parent's
-    counter, so its commit stores the mark as `pending`. The floor treats `pending` as above every
-    retained event, and the parent replaces it after the run.
-  - *If the maintainer defers it,* it becomes an issue and stays residual 1.
-- **Q2. Tombstones or bumping the surviving anchor** for a deleted anchor. *Recommendation:*
-  tombstones (alternative 7).
 - **Q3. Order with ADR-0156.** *Recommendation:* whichever lands first owns the shared floor helper and
   the republish predicate, and the other adds its term (D8). Agree this with Nathan on restactd#1020.
 

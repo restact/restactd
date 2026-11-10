@@ -7,7 +7,7 @@ summary: >-
 # ADR-0096 — A cursorless SSE subscribe: say what the server may do
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a replay never crosses an object deletion.
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): a cursorless replay starts after the object's last authorization change.
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a cursorless replay starts after the object's last authorization change.
 
 - Feature token: `event-subscriptions` (unchanged; a wording clarification, not new behavior)
 
