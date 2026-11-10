@@ -4526,6 +4526,20 @@ mod tests {
     }
 
     #[test]
+    fn deploy_verb_schema_declares_requires_as_a_string_array_without_any_gate() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        let requires = props.get("requires").expect("deploy_verb must declare `requires`");
+        assert_eq!(requires["type"], "array", "{requires}");
+        assert_eq!(requires["items"]["type"], "string", "{requires}");
+    }
+
+    #[test]
     fn deploy_verb_gated_arguments_have_the_right_shapes_and_the_d12_hazard_in_runs_as() {
         let doc = rich_doc();
         let gates = Gates {

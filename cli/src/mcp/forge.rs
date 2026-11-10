@@ -3061,4 +3061,69 @@ mod m9_deploy_tests {
         assert!(module_posts(&host).is_empty());
         assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")));
     }
+    // --- `requires` (feature tokens the verb needs) ---------------------------------------
+
+    fn requires_args(json: Value) -> Option<JsonObject> {
+        json.as_object().cloned()
+    }
+
+    fn query_of(args: Value, base: Option<&Value>) -> Vec<(String, String)> {
+        let mut a = json!({"object": "demo", "verb": "v", "kind": "function", "source": "x"});
+        a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        let parsed = parse_deploy_args(requires_args(a)).unwrap();
+        module_params("demo:v", "function", "text/javascript", &parsed, base)
+    }
+
+    fn requires_values(q: &[(String, String)]) -> Vec<&str> {
+        q.iter().filter(|(k, _)| k == "requires").map(|(_, v)| v.as_str()).collect()
+    }
+
+    #[test]
+    fn requires_array_is_forwarded_as_a_comma_list() {
+        let q = query_of(json!({"requires": ["a-one", "b-two"]}), None);
+        assert_eq!(requires_values(&q), vec!["a-one,b-two"], "{q:?}");
+    }
+
+    #[test]
+    fn empty_requires_array_forwards_an_empty_parameter() {
+        let q = query_of(json!({"requires": []}), None);
+        assert_eq!(requires_values(&q), vec![""], "{q:?}");
+    }
+
+    #[test]
+    fn absent_requires_sends_no_parameter_on_a_create() {
+        let q = query_of(json!({}), None);
+        assert!(requires_values(&q).is_empty(), "{q:?}");
+    }
+
+    #[test]
+    fn an_options_redeploy_carries_the_verbs_requires_over_and_an_empty_array_clears_it() {
+        // A POST re-declare that omits `requires` clears it on the host, so the bridge
+        // re-sends what the descriptor shows, like every other declaration.
+        let base = json!({"requiresFeatures": ["object-data-access"], "kind": "function"});
+        let kept = query_of(json!({"wall_ms": 1500}), Some(&base));
+        assert_eq!(requires_values(&kept), vec!["object-data-access"], "{kept:?}");
+        let cleared = query_of(json!({"requires": []}), Some(&base));
+        assert_eq!(requires_values(&cleared), vec![""], "{cleared:?}");
+    }
+
+    #[test]
+    fn requires_alone_makes_a_redeploy_an_options_redeploy() {
+        let parsed = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": ["verb-schemas"]
+        })))
+        .unwrap();
+        assert!(has_option_arguments(&parsed), "a declaration must not be dropped by a bare PUT :code");
+    }
+
+    #[test]
+    fn requires_that_is_not_an_array_of_strings_is_invalid_params() {
+        let err = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": "verb-schemas"
+        })))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
 }
