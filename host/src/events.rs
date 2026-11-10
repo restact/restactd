@@ -18,7 +18,7 @@
 //!   write-heavy).
 
 use std::collections::{HashMap, VecDeque};
-use crate::store::AttrsExt;
+use crate::store::{Attrs, AttrsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -109,21 +109,10 @@ pub struct Event {
     pub name: String,
     /// Opaque payload (JSON by convention) — the SSE `data:` field.
     pub data: String,
-    /// ADR-0083 half 2 (the `onDelete` read-gate pin): for an
-    /// `onDelete` event ONLY, the object's raw attrs immediately before deletion,
-    /// captured under the same lock that performed the delete
-    /// (`wasm_exec/data.rs`'s `object_delete`). A subtree delivery's per-connection
-    /// read-gate (`lib.rs`'s `sse_subscribe`) evaluates the PRE-DELETE effective
-    /// policy against this snapshot rather than a live store lookup — the object is
-    /// already gone by delivery time, and a live lookup would fail-closed for every
-    /// subscriber regardless of what the object's own policy actually allowed
-    /// yesterday. Internal delivery-gate state only: `#[serde(skip)]` so it is
-    /// never persisted to the durable log / replay ring (subtree deliveries are
-    /// never replayed in any case — ADR-0083's `id:`-omission rule) and never
-    /// reaches the wire (the client-visible payload stays `{event, object,
-    /// subject}`, unchanged).
+    /// ADR-0159: for an `onDelete` only, the read policy the object had at deletion, which every delivery
+    /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
-    pub delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
+    pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
 }
 
 struct Topic {
@@ -314,19 +303,14 @@ const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 48;
 /// A fixed charge per retained event, for the ring slot and its queue entry.
 const EVENT_OVERHEAD: usize = 64;
 
-/// What an event costs against a byte budget: its data, name, topic and delete snapshot plus a fixed
-/// charge, measured without serialising. All of it is immutable once stored, so running totals stay exact.
+/// What an event costs against a byte budget: its data, name and topic plus a fixed charge, measured
+/// without serialising. All of it is immutable once stored, so running totals stay exact.
 fn event_bytes(ev: &Event) -> usize {
-    let snapshot = ev
-        .delete_pre_attrs
-        .as_ref()
-        .map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v)).saturating_add(EVENT_OVERHEAD)).fold(0usize, usize::saturating_add))
-        .unwrap_or(0);
-    event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
+    event_charge(&ev.topic, &ev.name, &ev.data)
 }
 
-/// The charge of an event without a delete snapshot (the snapshot is never persisted): what the durable
-/// PostgreSQL log counts against its byte bound, so one figure bounds the ring and the log.
+/// The charge of an event's data, name and topic: the ring's per-event cost, and the part of the durable
+/// PostgreSQL log's charge that does not depend on a read set.
 pub(crate) fn event_charge(topic: &str, name: &str, data: &str) -> usize {
     EVENT_OVERHEAD + data.len() + name.len() + topic.len()
 }
@@ -340,7 +324,7 @@ pub(crate) fn topic_key(topic: &str) -> [u8; 32] {
 }
 
 /// The longest topic a verb may publish to.
-pub const MAX_TOPIC_BYTES: usize = 1024;
+pub const MAX_TOPIC_BYTES: usize = crate::wasm_exec::MAX_OBJECT_PATH_BYTES;
 
 /// The default byte budget across every topic's ring.
 pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -518,7 +502,10 @@ impl Rings {
         self.next_arrival += 1;
         let t = self.topic(&ev.topic);
         let name = t.name.clone();
-        let (evicted_bytes, evicted) = t.push(ev.clone(), arrival, lim.ring_cap, lim.ring_max_bytes);
+        // The ring outlives the delete, so it never keeps the read set (ADR-0159 D2).
+        let mut stored = ev.clone();
+        stored.pre_delete_read = None;
+        let (evicted_bytes, evicted) = t.push(stored, arrival, lim.ring_cap, lim.ring_max_bytes);
         self.bytes = self.bytes + b - evicted_bytes;
         self.live = self.live + 1 - evicted;
         self.fifo.push_back((name, arrival, b));
@@ -560,16 +547,36 @@ impl Rings {
 pub trait EventTransport: Send + Sync {
     /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq. 0 means the event was
     /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
-    fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
+    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
     /// cut to stay in those bounds (zero without a cursor).
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
+    /// The sequence space's `(epoch, high-water)` for an authorization mark (ADR-0158 D2): an upper bound on every
+    /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
+    /// the caller treats as a refusal.
+    fn replay_mark(&self) -> Option<(String, u64)>;
+    /// The epoch alone, for a caller that needs no high-water. A transport whose epoch is a constant answers
+    /// without I/O; the default reads the mark.
+    fn epoch(&self) -> Option<String> {
+        self.replay_mark().map(|(e, _)| e)
+    }
+    /// Whether a retained event at or under `path` (the topic itself or one below it) has `seq <= up_to`: what a
+    /// replay-floor tombstone could withhold (ADR-0158 D4). `None` when the transport cannot say, which keeps
+    /// the tombstone.
+    fn retains_under(&self, _path: &str, _up_to: u64) -> Option<bool> {
+        None
+    }
 }
 
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
+    /// Names this bus's sequence space (ADR-0158 D2): a mark taken in another epoch is ignored.
+    epoch: String,
+    /// The highest seq this bus resumed at boot, which only a durable bus has: the retained events at or below
+    /// it were published before this boot, so a mark of another epoch withholds up to it (ADR-0158 D2).
+    boot_seq: u64,
     /// Cross-node transport (ADR-0050), set once at startup on the PostgreSQL
     /// backend. When present, the cluster seq + fan-out flow through it + the LISTEN
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
@@ -600,6 +607,7 @@ pub type CapturedEvent = (String, String, String, bool);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
+    epoch: String,
     /// The retained events and their running byte total.
     recent: Mutex<(VecDeque<Event>, usize)>,
     cap: usize,
@@ -624,6 +632,8 @@ impl EventBus {
     pub fn with_budgets(ring_max_bytes: usize, total_max_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(0),
+            epoch: mint_epoch(),
+            boot_seq: 0,
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
             ring_cap: 256,
@@ -653,12 +663,28 @@ impl EventBus {
         let cap = bus.ring_cap;
         let max_bytes = bus.ring_max_bytes;
         let mut recent = (VecDeque::new(), 0usize);
-        for ev in load_durable(&*store) {
-            DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
+        // One read gives the log and its epoch together (ADR-0158 D2). A read that fails, or a log that does
+        // not parse, adopts neither and writes nothing: this boot keeps its minted epoch, so every mark made
+        // under the old one is foreign next boot and withholds what predates it.
+        if let Ok(stored) = store.get_attrs(DURABLE_KEY) {
+            let log = match stored.str_of("log") {
+                None => Some(Vec::new()),
+                Some(s) => serde_json::from_str::<Vec<Event>>(s).ok(),
+            };
+            if let Some(log) = log {
+                for ev in log {
+                    DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
+                }
+                match stored.str_of("epoch") {
+                    Some(e) if !e.is_empty() => bus.epoch = e.to_string(),
+                    _ => persist_epoch(&*store, &bus.epoch, stored),
+                }
+            }
         }
         // Resume the seq counter past the highest persisted id (monotonic cursors).
         let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
         bus.seq = AtomicU64::new(max_seq);
+        bus.boot_seq = max_seq;
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
             let lim = bus.limits();
@@ -669,6 +695,7 @@ impl EventBus {
         }
         bus.durable = Some(DurableLog {
             store,
+            epoch: bus.epoch.clone(),
             recent: Mutex::new(recent),
             cap,
             max_bytes,
@@ -680,6 +707,66 @@ impl EventBus {
     /// are recorded for the parent to republish, not fanned out.
     pub fn start_capture(&self) {
         *self.capture.lock_safe() = Some(Vec::new());
+    }
+
+    /// Whether this bus records publishes for a parent instead of fanning them out (the isolation worker).
+    pub fn is_capturing(&self) -> bool {
+        self.capture.lock_safe().is_some()
+    }
+
+    /// The `(epoch, high-water)` an authorization mark records (ADR-0158 D2): the largest seq allocated so far.
+    /// `None` in capture mode, whose seqs are the parent's to assign, and when a transport cannot read its own.
+    pub fn replay_mark(&self) -> Option<(String, u64)> {
+        if self.is_capturing() {
+            return None;
+        }
+        match self.transport.get() {
+            Some(t) => t.replay_mark(),
+            None => Some((self.epoch.clone(), self.seq.load(Ordering::SeqCst))),
+        }
+    }
+
+    /// The `(epoch, boot high-water)` a replay floor is read against (ADR-0158 D2, D5): a mark of this epoch
+    /// withholds up to its own seq, a mark of any other up to the boot high-water (everything, for a transport
+    /// whose epoch is constant). No I/O. `None` in capture
+    /// mode and when a transport cannot name its epoch.
+    pub fn floor_basis(&self) -> Option<(String, u64)> {
+        if self.is_capturing() {
+            return None;
+        }
+        match self.transport.get() {
+            // A constant epoch keeps every boot's events, so a mark of any other epoch withholds them all.
+            Some(t) => t.epoch().map(|e| (e, u64::MAX)),
+            None => Some((self.epoch.clone(), self.boot_seq)),
+        }
+    }
+
+    /// The retained events a tombstone sweep checks (ADR-0158 D4): this bus's rings and durable log, and the
+    /// transport's log. `None` in capture mode and when a transport cannot name its epoch.
+    pub(crate) fn retained(&self) -> Option<Retained> {
+        if self.is_capturing() {
+            return None;
+        }
+        let transport = match self.transport.get() {
+            Some(t) => Some((t.clone(), t.epoch()?)),
+            None => None,
+        };
+        let epoch = transport.as_ref().map_or_else(|| self.epoch.clone(), |t| t.1.clone());
+        let mut rings = RetainedSource::new(Some(epoch));
+        for t in self.topics.lock_safe().map.values() {
+            for e in &t.ring {
+                rings.add(&e.topic, e.seq);
+            }
+        }
+        let mut r = Retained { sources: vec![rings], transport };
+        if let Some(d) = &self.durable {
+            let mut log = RetainedSource::new(Some(d.epoch.clone()));
+            for e in &d.recent.lock_safe().0 {
+                log.add(&e.topic, e.seq);
+            }
+            r.sources.push(log);
+        }
+        Some(r)
     }
 
     /// Drain the captured `(topic, name, data, by_verb)` records (worker → parent forward). `by_verb`
@@ -713,24 +800,21 @@ impl EventBus {
         self.publish_inner(topic, name, data, None, true)
     }
 
-    /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
-    /// (ADR-0083's `onDelete` read-gate pin) — otherwise identical to [`Self::publish`].
-    /// The snapshot travels only in-memory on the returned/fanned-out [`Event`]
-    /// (`delete_pre_attrs` is `#[serde(skip)]`): it is consulted by a subtree
-    /// delivery's per-connection read-gate at render time (`lib.rs`), never
-    /// persisted, and never reaches the wire.
+    /// Publish an `onDelete` event carrying the object's pre-delete read set (ADR-0159), otherwise
+    /// identical to [`Self::publish`]. The set rides only live receivers and the transport; the ring and
+    /// the durable log never hold it.
     #[cfg(test)]
     pub fn publish_delete(
         &self,
         topic: &str,
         name: &str,
         data: &str,
-        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Event {
-        self.publish_inner(topic, name, data, Some(pre_attrs), false)
+        self.publish_inner(topic, name, data, Some(pre_delete_read), false)
     }
 
-    /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
+    /// A deletion-boundary publish carrying the pre-delete read set, for a boundary that must be recorded before the delete proceeds
     /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
     /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
     /// capture mode (a worker) defers to the parent's republish, so neither is an error.
@@ -739,10 +823,10 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Result<Event, ()> {
         let capturing = self.capture.lock_safe().is_some();
-        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), false);
+        let ev = self.publish_inner(topic, name, data, Some(pre_delete_read), false);
         if !capturing && ev.seq == 0 && self.transport.get().is_some() {
             return Err(());
         }
@@ -754,12 +838,12 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
+        pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
         by_verb: bool,
     ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
-        // (the parent persists on republish). NOTE: the delete snapshot does NOT
+        // (the parent persists on republish). NOTE: the read set does NOT
         // survive a worker round-trip (the capture protocol forwards only
         // `(topic, name, data)` triples) — harmless today because `object_delete`
         // always runs in the parent process (never delegated to a worker; see
@@ -772,7 +856,7 @@ impl EventBus {
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
-                delete_pre_attrs,
+                pre_delete_read,
             };
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -780,26 +864,19 @@ impl EventBus {
         // this one — via the LISTEN loop → `publish_local`, so we do NOT fan out here
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
-            let seq = t.publish(topic, name, data);
+            let seq = t.publish(topic, name, data, pre_delete_read.as_deref());
             return Event {
                 seq,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
-                delete_pre_attrs,
+                pre_delete_read,
             };
         }
-        // In-process: a local monotonic seq + immediate fan-out.
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let ev = Event {
-            seq,
-            topic: topic.to_string(),
-            name: name.to_string(),
-            data: data.to_string(),
-            delete_pre_attrs,
-        };
-        self.fan_out(ev.clone());
-        ev
+        // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
+        // so a sweep never sees one that is allocated but not yet in a ring.
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read };
+        self.fan_out_with(ev, true)
     }
 
     /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
@@ -815,9 +892,19 @@ impl EventBus {
     /// (when durable) persist, and — ADR-0083 half 2 — walk `ev.topic`'s ancestors
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
+    #[cfg(any(test, feature = "postgres"))]
     fn fan_out(&self, ev: Event) {
+        self.fan_out_with(ev, false);
+    }
+
+    /// [`Self::fan_out`] that can allocate the seq inside the rings' lock (so it is in a ring before any
+    /// reader of the rings can see the counter move); returns the event.
+    fn fan_out_with(&self, mut ev: Event, allocate: bool) -> Event {
         {
             let mut rings = self.topics.lock_safe();
+            if allocate {
+                ev.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            }
             rings.push(&ev, self.limits());
             if let Some(tx) = rings.map.get(&ev.topic).and_then(|t| t.tx.as_ref()) {
                 let _ = tx.send(ev.clone());
@@ -857,6 +944,7 @@ impl EventBus {
                 }
             }
         }
+        ev
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -981,6 +1069,9 @@ impl EventBus {
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);
+            // The executor reset wipes the objects and their marks; the epoch stays valid because the seq counter
+            // survives, so a mark written after the reset never meets a reused number (ADR-0158 D2).
+            persist_epoch(&*d.store, &d.epoch, Attrs::new());
         }
     }
 }
@@ -1011,6 +1102,7 @@ impl DurableLog {
         };
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
+        attrs.insert("epoch".to_string(), self.epoch.clone().into());
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_EVENTS,
@@ -1030,17 +1122,117 @@ fn ancestors_of(path: &str) -> Vec<String> {
     (1..segs.len()).rev().map(|n| segs[..n].join("/")).collect()
 }
 
-/// Load the persisted global log (opt-in durability), or empty on absence/error.
-fn load_durable(store: &dyn Store) -> VecDeque<Event> {
-    let attrs = match store.get_attrs(DURABLE_KEY) {
-        Ok(m) => m,
-        Err(_) => return VecDeque::new(),
+/// A fresh sequence-space name (ADR-0158 D2): random, so two boots never share one.
+fn mint_epoch() -> String {
+    let mut b = [0u8; 12];
+    // A failing CSPRNG leaves a zero epoch, which still differs from every minted one with overwhelming odds.
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Record `epoch` into `attrs`, the record read from beside the durable log, and write it back, so a log
+/// already there survives. Best effort: a failure only makes the next boot mint a new epoch, which ignores
+/// older marks and so withholds more, never less.
+fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
+    attrs.insert("epoch".to_string(), epoch.to_string().into());
+    if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
+    }
+}
+
+/// The events held in the durable log record on `store`, which a later durable boot serves (ADR-0158 D4), under
+/// the epoch recorded beside them. `Ok(None)` when there is no log. Read only: a boot that keeps no log never
+/// writes the record. `Err` when the record cannot be read or parsed, so the caller keeps every tombstone.
+pub(crate) fn stored_log(store: &dyn Store) -> std::io::Result<Option<RetainedSource>> {
+    let attrs = store.get_attrs(DURABLE_KEY)?;
+    let Some(log) = attrs.str_of("log") else { return Ok(None) };
+    let events: Vec<Event> = serde_json::from_str(log).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut src = RetainedSource::new(attrs.str_of("epoch").filter(|e| !e.is_empty()).map(str::to_string));
+    for e in &events {
+        src.add(&e.topic, e.seq);
+    }
+    Ok(Some(src))
+}
+
+/// The retained events of one epoch, as the lowest seq held on each topic.
+#[derive(Clone)]
+pub(crate) struct RetainedSource {
+    /// The epoch the seqs belong to; `None` when it is not recorded, so no tombstone's seq is comparable.
+    epoch: Option<String>,
+    lowest: std::collections::BTreeMap<String, u64>,
+}
+
+impl RetainedSource {
+    pub(crate) fn new(epoch: Option<String>) -> Self {
+        Self { epoch, lowest: Default::default() }
+    }
+
+    pub(crate) fn add(&mut self, topic: &str, seq: u64) {
+        match self.lowest.get_mut(topic) {
+            Some(s) => *s = (*s).min(seq),
+            None => {
+                self.lowest.insert(topic.to_string(), seq);
+            }
+        }
+    }
+
+    /// Whether an event at or under `path` is held that a tombstone `(mark_epoch, up_to)` withholds: one of the
+    /// mark's epoch at or below its seq, or any of another epoch, whose seqs cannot be compared.
+    fn withholds(&self, path: &str, mark_epoch: &str, up_to: u64) -> bool {
+        let bound = if self.epoch.as_deref() == Some(mark_epoch) { up_to } else { u64::MAX };
+        // `/` + 1 is `0`: the topics strictly under `path` are `path/` up to `path0`.
+        let below = self.lowest.range(format!("{path}/")..format!("{path}0"));
+        self.lowest.get(path).into_iter().chain(below.map(|(_, s)| s)).any(|s| *s <= bound)
+    }
+}
+
+/// Every retained event a replay-floor tombstone could withhold (ADR-0158 D4): the sources held in memory,
+/// and the transport's log when there is one.
+#[derive(Clone)]
+pub(crate) struct Retained {
+    sources: Vec<RetainedSource>,
+    transport: Option<(std::sync::Arc<dyn EventTransport>, String)>,
+}
+
+impl Retained {
+    #[cfg(test)]
+    pub(crate) fn new(sources: Vec<RetainedSource>) -> Self {
+        Self { sources, transport: None }
+    }
+
+    pub(crate) fn add_source(&mut self, s: RetainedSource) {
+        self.sources.push(s);
+    }
+
+    /// Whether any retained event at or under `path` is one the tombstone `(mark_epoch, up_to)` withholds.
+    /// `None` when that cannot be told, which keeps the tombstone.
+    pub(crate) fn withholds(&self, path: &str, mark_epoch: &str, up_to: u64) -> Option<bool> {
+        if self.sources.iter().any(|s| s.withholds(path, mark_epoch, up_to)) {
+            return Some(true);
+        }
+        match &self.transport {
+            Some((t, epoch)) => t.retains_under(path, if epoch == mark_epoch { up_to } else { u64::MAX }),
+            None => Some(false),
+        }
+    }
+}
+
+/// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
+/// the stored epoch and the largest retained seq, from one read. `Ok(None)` when there is no log, so nothing
+/// retained needs a mark; `Err` when the store cannot be read or the log cannot be parsed, so the write stops.
+pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> {
+    let attrs = store.get_attrs(DURABLE_KEY).map_err(|e| format!("the durable event log could not be read: {e}"))?;
+    let Some(epoch) = attrs.str_of("epoch").filter(|e| !e.is_empty()) else { return Ok(None) };
+    let high = match attrs.str_of("log") {
+        None => 0,
+        Some(log) => serde_json::from_str::<Vec<Event>>(log)
+            .map_err(|e| format!("the durable event log could not be parsed: {e}"))?
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0),
     };
-    attrs
-        .str_of("log")
-        .and_then(|s| serde_json::from_str::<Vec<Event>>(s).ok())
-        .map(VecDeque::from)
-        .unwrap_or_default()
+    Ok(Some((epoch.to_string(), high)))
 }
 
 /// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
@@ -1289,27 +1481,56 @@ mod tests {
         assert!(replay.is_empty(), "the ancestor-walk must not fabricate ring entries");
     }
 
+    fn read_set(atoms: Vec<crate::policy::ReadAtom>) -> std::sync::Arc<crate::policy::PreDeleteRead> {
+        std::sync::Arc::new(crate::policy::PreDeleteRead::from_atoms(atoms))
+    }
+
+    /// ADR-0159 D2: the set rides the live topic channel, the subtree channel and the global tap, and
+    /// nothing a replay or the durable log can hand out holds it.
     #[tokio::test]
-    async fn publish_delete_carries_the_pre_delete_snapshot_only_in_memory() {
-        use std::collections::BTreeMap;
+    async fn publish_delete_carries_the_read_set_live_and_never_into_replay() {
+        use crate::policy::ReadAtom::Sub;
         let bus = EventBus::new();
-        let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
-        let snapshot = std::sync::Arc::new(attrs);
-        let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, snapshot.clone());
-        assert!(
-            ev.delete_pre_attrs.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&snapshot)),
-            "the returned event carries the exact snapshot"
-        );
-        // It never reaches (de)serialization — the durable log round-trips as if the
-        // field were never set (an old durable entry deserializes with `None`).
+        let set = read_set(vec![Sub("alice".into())]);
+        let (_replay, mut topic_rx) = bus.subscribe("ws/w1/secret", 0);
+        let mut subtree_rx = bus.subscribe_subtree("ws");
+        let mut tap = bus.tap_subscribe();
+        let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, set.clone());
+        let same = |e: &Event| e.pre_delete_read.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&set));
+        assert!(same(&ev), "the returned event carries the exact set");
+        for (what, got) in
+            [("topic", topic_rx.try_recv()), ("subtree", subtree_rx.try_recv()), ("tap", tap.try_recv())]
+        {
+            let got = got.unwrap_or_else(|e| panic!("the {what} receiver got no event: {e:?}"));
+            assert!(same(&got), "the {what} receiver must get the set, as the gate reads it there");
+        }
+        let (replay, _rx) = bus.subscribe("ws/w1/secret", 0);
+        assert_eq!(replay.len(), 1, "control: the ring holds the onDelete");
+        assert!(replay[0].pre_delete_read.is_none(), "the ring must not hold the set");
+        let (replay, _rx, _gap) = bus.subscribe_with_gap("ws/w1/secret", 0);
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "a gap-aware replay carries none either");
         let json = serde_json::to_string(&ev).unwrap();
-        assert!(
-            !json.contains("delete_pre_attrs") && !json.contains("\"read\""),
-            "the pre-delete snapshot must never be serialized: {json}"
-        );
+        assert!(!json.contains("pre_delete_read") && !json.contains("alice"), "the set is never serialized: {json}");
         let back: Event = serde_json::from_str(&json).unwrap();
-        assert!(back.delete_pre_attrs.is_none(), "deserializing never resurrects it");
+        assert!(back.pre_delete_read.is_none(), "deserializing never resurrects it");
+    }
+
+    /// The durable log never serializes the set, and a bus rebuilt from it replays none.
+    #[tokio::test]
+    async fn the_durable_log_never_holds_the_read_set() {
+        use crate::policy::ReadAtom::Sub;
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store.clone());
+        let mut tap = bus.tap_subscribe();
+        bus.publish_delete("ws/w1/d", "onDelete", r#"{"event":"onDelete"}"#, read_set(vec![Sub("zed-the-subject".into())]));
+        let live = tap.try_recv().expect("the tap got the event");
+        assert!(live.pre_delete_read.is_some(), "control: the live event carries the set");
+        let raw = store.get_attrs(DURABLE_KEY).expect("durable attrs");
+        let log = raw.str_of("log").expect("the log is written");
+        assert!(log.contains("onDelete"), "control: the event is in the log");
+        assert!(!log.contains("zed-the-subject") && !log.contains("pre_delete_read"), "{log}");
+        let (replay, _rx) = EventBus::with_store(store).subscribe("ws/w1/d", 0);
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "a restarted bus replays no set");
     }
 
     #[tokio::test]
@@ -1462,13 +1683,10 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
     }
 
-    // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----
+    // ---- the ring budget counts the topic string, and not an onDelete's read set ----
 
     fn counted(e: &Event) -> usize {
-        e.data.len()
-            + e.name.len()
-            + e.topic.len()
-            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v))).fold(0usize, usize::saturating_add)).unwrap_or(0)
+        e.data.len() + e.name.len() + e.topic.len()
     }
 
     #[test]
@@ -1484,17 +1702,21 @@ mod tests {
         assert!(!replay.is_empty(), "the newest event is kept");
     }
 
+    /// ADR-0159 D2: the set is not part of what the ring retains, so it is not part of what the ring
+    /// charges: an `onDelete` with a huge set costs what the same event with none costs.
     #[test]
-    fn the_ring_budget_counts_the_delete_snapshot() {
-        let bus = EventBus::new();
-        let snap: crate::store::Attrs =
-            [("k".to_string(), "v".repeat(512 * 1024))].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
-        for _ in 0..256 {
-            bus.publish_delete("evb/del", "onDelete", "{}", std::sync::Arc::new(snap.clone()));
+    fn the_ring_budget_does_not_count_the_read_set() {
+        use crate::policy::ReadAtom::Sub;
+        let huge = read_set((0..5_000).map(|i| Sub(format!("subject-{i:05}"))).collect());
+        let (with_set, without) = (EventBus::new(), EventBus::new());
+        for _ in 0..40 {
+            with_set.publish_delete("evb/del", "onDelete", "{}", huge.clone());
+            without.publish("evb/del", "onDelete", "{}");
         }
-        let (replay, _rx) = bus.subscribe("evb/del", 0);
-        let held: usize = replay.iter().map(counted).sum();
-        assert!(held <= RING_BUDGET, "the ring holds {held} counted bytes; budget is {RING_BUDGET}");
+        assert_eq!(with_set.retained_bytes(), without.retained_bytes(), "the ring charges topic, name and data only");
+        let (replay, _rx) = with_set.subscribe("evb/del", 0);
+        assert_eq!(replay.len(), 40, "control: the events are retained");
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "and hold no set");
     }
 
     // ---- the global budget across every topic ----
@@ -1673,5 +1895,184 @@ mod tests {
         let hex = |k: [u8; 32]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(hex(topic_key("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(hex(topic_key("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// A durable bus resumes its epoch and the seqs of its log; a boot without the log between two durable
+    /// boots changes objects in a foreign epoch, which the resumed bus must treat as covering everything that
+    /// predates its boot (ADR-0158 D2).
+    #[test]
+    fn a_durable_boot_after_a_non_durable_one_withholds_what_predates_it() {
+        use crate::store::MemStore;
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let a = EventBus::with_store(store.clone());
+        for _ in 0..5 {
+            a.publish("doc", "note", "{}");
+        }
+        let (epoch_a, _) = a.replay_mark().expect("mark");
+        // A boot without the durable log marks a change in its own epoch.
+        let b = EventBus::new();
+        let (epoch_b, k) = b.replay_mark().expect("mark");
+        assert_ne!(epoch_a, epoch_b);
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &(epoch_b, k));
+        let c = EventBus::with_store(store);
+        let (epoch_c, boot) = c.floor_basis().expect("basis");
+        assert_eq!(epoch_c, epoch_a, "the log's epoch resumes");
+        assert_eq!(boot, 5);
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &epoch_c, boot), 5, "the foreign mark withholds the retained history");
+        // A boot with nothing retained has nothing to withhold.
+        let d = EventBus::new();
+        let (e, boot) = d.floor_basis().expect("basis");
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &e, boot), 0);
+    }
+
+    #[test]
+    fn the_durable_mark_fails_closed() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        assert_eq!(durable_mark(&*inner), Ok(None), "no log, nothing retained to mark");
+        let bus = EventBus::with_store(inner.clone());
+        bus.publish("doc", "note", "{}");
+        bus.publish("doc", "note", "{}");
+        let (epoch, high) = durable_mark(&*inner).expect("readable").expect("a log");
+        assert_eq!((epoch.is_empty(), high), (false, 2));
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs(DURABLE_KEY);
+        assert!(durable_mark(&*fs).is_err(), "a read fault must not read as no log");
+        fs.heal();
+        let mut bad = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        bad.insert("log".to_string(), "not json".into());
+        inner.put_attrs(DURABLE_KEY, &bad).expect("put");
+        assert!(durable_mark(&*inner).is_err(), "an unparseable log must not read as an empty one");
+    }
+
+    /// A boot whose read of the log record fails writes nothing, so a transient fault cannot wipe the log.
+    #[test]
+    fn a_failed_read_at_boot_does_not_overwrite_the_log() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let first = EventBus::with_store(inner.clone());
+        first.publish("doc", "note", "{}");
+        let before = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        assert!(before.contains_key("log"));
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs(DURABLE_KEY);
+        let _ = EventBus::with_store(fs.clone());
+        fs.heal();
+        assert_eq!(inner.get_attrs(DURABLE_KEY).expect("attrs"), before);
+    }
+
+    /// A fault on only the first read of the record adopts nothing: the bus keeps its minted epoch with
+    /// nothing loaded, and the old log is left as it was, so a mark made this boot is foreign next boot.
+    #[test]
+    fn a_fault_on_the_only_read_of_the_log_adopts_nothing() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let first = EventBus::with_store(inner.clone());
+        first.publish("doc", "note", "{}");
+        let (stored_epoch, _) = first.replay_mark().expect("mark");
+        let before = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs_nth(DURABLE_KEY, 1);
+        let bus = EventBus::with_store(fs.clone());
+        let (epoch, boot) = bus.floor_basis().expect("basis");
+        assert_ne!(epoch, stored_epoch, "a bus that could not read the record keeps its own epoch");
+        assert_eq!(boot, 0);
+        assert_eq!(inner.get_attrs(DURABLE_KEY).expect("attrs"), before, "nothing is written");
+        // A mark made under that epoch is foreign to the next boot, which resumes the old epoch over the old log.
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &(epoch, 0));
+        let next = EventBus::with_store(inner);
+        let (e, boot) = next.floor_basis().expect("basis");
+        assert_eq!(e, stored_epoch);
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &e, boot), 1);
+    }
+
+    /// A transport's epoch is constant across boots and its events outlive them, so a foreign mark withholds all.
+    #[test]
+    fn a_constant_epoch_transport_withholds_everything_for_a_foreign_mark() {
+        struct T;
+        impl EventTransport for T {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                0
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
+                (Vec::new(), 0)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 7))
+            }
+        }
+        let bus = EventBus::new();
+        bus.set_transport(std::sync::Arc::new(T));
+        let (epoch, boot) = bus.floor_basis().expect("basis");
+        assert_eq!((epoch.as_str(), boot), ("const", u64::MAX));
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &("elsewhere".to_string(), 3));
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &epoch, boot), u64::MAX);
+    }
+
+    /// An event the rings evicted but the durable log still holds counts as retained: a later boot refills the
+    /// rings from the log. Kills: `retained` reading the rings alone.
+    #[test]
+    fn retained_counts_the_durable_log_the_rings_evicted() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store);
+        bus.publish("ret/a/x", "n", "{}");
+        let epoch = bus.floor_basis().expect("basis").0;
+        *bus.topics.lock_safe() = Rings::new();
+        let r = bus.retained().expect("readable");
+        assert_eq!(r.withholds("ret/a", &epoch, 1), Some(true), "the log still holds seq 1");
+        assert_eq!(r.withholds("ret/b", &epoch, 1), Some(false), "a sibling path holds nothing");
+    }
+
+    /// A bus that has published nothing holds nothing, so a tombstone of any epoch goes (a host serving with
+    /// events off). Kills: a retained set that is never empty.
+    #[test]
+    fn an_empty_in_process_bus_retains_nothing() {
+        let bus = EventBus::new();
+        let r = bus.retained().expect("readable");
+        assert_eq!(r.withholds("ret/a", "anything", 5), Some(false));
+    }
+
+    /// A tombstone of the retained events' own epoch withholds up to its seq; any other epoch's, every retained
+    /// event, since seqs of two epochs are not comparable; a path matches itself and what is below it only.
+    /// Kills: an epoch-blind bound; a `starts_with` match (`t/ab` under `t/a`).
+    #[test]
+    fn a_tombstone_withholds_by_epoch_and_path() {
+        let mut src = RetainedSource::new(Some("e1".to_string()));
+        src.add("t/a/x", 7);
+        src.add("t/ab", 2);
+        let r = Retained::new(vec![src]);
+        assert_eq!(r.withholds("t/a", "e1", 7), Some(true));
+        assert_eq!(r.withholds("t/a", "e1", 6), Some(false), "the only event under t/a is past the mark");
+        assert_eq!(r.withholds("t/a", "e2", 0), Some(true), "another epoch withholds whatever is retained");
+        assert_eq!(r.withholds("t/ab", "e1", 2), Some(true), "the exact topic");
+        assert_eq!(r.withholds("t/ab", "e1", 1), Some(false));
+        assert_eq!(r.withholds("t/abc", "e2", u64::MAX), Some(false), "nothing at or under t/abc");
+        assert_eq!(r.withholds("t", "e2", 0), Some(true), "any depth");
+        let mut unknown = RetainedSource::new(None);
+        unknown.add("u/a", 9);
+        assert_eq!(Retained::new(vec![unknown]).withholds("u", "e1", 1), Some(true), "an unrecorded epoch is not comparable");
+    }
+
+    /// The durable record on the store is read as a source, with its own epoch, empty when absent.
+    #[test]
+    fn stored_log_reads_the_record_under_its_epoch() {
+        let store = std::sync::Arc::new(crate::store::MemStore::new());
+        assert!(stored_log(&*store).expect("absent").is_none());
+        let first = EventBus::with_store(store.clone());
+        first.publish("sl/a/x", "n", "{}");
+        let epoch = first.floor_basis().expect("basis").0;
+        let r = Retained::new(vec![stored_log(&*store).expect("read").expect("a log")]);
+        assert_eq!(r.withholds("sl/a", &epoch, 1), Some(true));
+        assert_eq!(r.withholds("sl/a", &epoch, 0), Some(false));
+        let mut bad = Attrs::new();
+        bad.insert("log".to_string(), serde_json::json!("not json"));
+        store.put_attrs(DURABLE_KEY, &bad).expect("seed");
+        assert!(stored_log(&*store).is_err(), "an unparsable record is an error, which keeps every tombstone");
     }
 }

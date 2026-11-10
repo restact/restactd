@@ -102,6 +102,10 @@ What remains is left to the people on each side. The server does not stop an obj
 
 The host checks a component's imports against the offered set and nothing else. It does not sign modules and does not inspect their code, so it cannot tell whether an upload is malicious, including code written by a model. The sandbox and the budgets are the defence, not review of the code.
 
+### Route scan on PostgreSQL management writes
+
+On PostgreSQL, an instance-path management write whose exact key is absent scans the stored routes under its first path segment before the write is applied. Anonymous and out-of-scope callers are refused first, so the scan is paid only by an authenticated, in-scope caller for their own request, and its cost grows with the routes under that segment. Operators who want to bound it can rate limit management writes at the proxy.
+
 ### Object ownership is first-writer-owns
 
 On a fresh authenticated host any caller can create a collection root and own everything hung under it, then define wildcard verbs there that run for every user of the collection. Seed the roots as the operator before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) and [Audit a store for ancestor claims](../operate/storage.md#audit-a-store-for-ancestor-claims) for finding claims already made.

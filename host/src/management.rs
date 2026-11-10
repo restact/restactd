@@ -110,6 +110,13 @@ fn route_len(route: &str) -> usize {
 }
 
 fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
+    // The object part is capped whatever the operator's route bound: a longer one could be
+    // deployed but never addressed again.
+    // Counted as the route bound is: the longer of the request spelling and the stored `{id}` form.
+    let stored = crate::registry::canonical_route(route);
+    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+        return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), ""));
+    }
     let max = state.max_route_bytes;
     let n = route_len(route);
     (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))

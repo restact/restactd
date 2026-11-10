@@ -43,6 +43,7 @@ pub(crate) use executors::Executor;
 mod admin;
 mod admin_reown;
 mod reown;
+mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -98,6 +99,8 @@ mod preconditions;
 mod principal_inflight;
 #[cfg(test)]
 mod principal_inflight_http_tests;
+#[cfg(test)]
+mod idem_claim_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -197,6 +200,10 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
+mod replay_floor_bus_tests;
+#[cfg(test)]
 mod multi_node_mem_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
@@ -258,6 +265,9 @@ mod put_create_tests;
 mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
@@ -378,7 +388,7 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
@@ -744,7 +754,9 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read).
+/// for a public read). The in-flight slot is billed to the request's caller; the quotas
+/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
@@ -770,7 +782,11 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
     } else {
         Err(InvocationError {
             code: "invalid-input".into(),
-            message: "object path is empty or uses the reserved '@' namespace".into(),
+            message: if path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
         })
     }
 }
@@ -817,8 +833,9 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
-    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
+    /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
+    /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,
@@ -828,9 +845,16 @@ impl RouteExecutor {
         check_addressable(path)?;
         // A write can fire a lifecycle hook, which is guest code.
         let _admitted = self.admit()?;
+        // The passed principal pays the call quota, as on the data plane.
+        let tenant = principal.label();
+        if let Some(hit) = self.inner.quota_exceeded(tenant) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
+        let created = self.inner.object_put(path, principal, incoming, None).map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -843,6 +867,8 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
+    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -855,7 +881,18 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
+        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
+        // charged to the passed principal; a request origin carries no creation exemption.
+        let tenant = principal.label();
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
+        let created = self
+            .inner
+            .object_put_blob_origin(path, principal, content_type, bytes, None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -940,6 +977,12 @@ pub struct RouteContext {
 }
 
 impl RouteContext {
+    /// The caller the host verified for this request: anonymous when no credential was presented
+    /// (a failing one never reaches the handler). Pass it to `RouteExecutor` to run, and be
+    /// charged, as the request's caller.
+    pub fn caller(&self) -> &Principal {
+        &self.principal
+    }
     /// A request header by (case-insensitive) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
@@ -2321,6 +2364,9 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    // Whether or not events are served, since a delete writes one either way.
+    replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
@@ -4579,17 +4625,21 @@ fn sse_subscribe(
                 topic,
             );
         }
-    } else if state.exec.object_get(topic, principal).is_none() {
-        // restact#205: a store fault is a 503, not the denial's 404.
-        if state.exec.object_governance_fault(topic) {
-            return data_plane::store_fault_problem(topic);
+    } else {
+        // One read and one walk decide both the answer and whether it was a store fault, so a
+        // fault is a 503 and never the denial's 404.
+        match state.exec.object_directly_readable_checked(topic, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    topic,
+                )
+            }
+            Err(_) => return data_plane::store_fault_problem(topic),
         }
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no readable topic at '{topic}'"),
-            topic,
-        );
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
     // read gate above (a caller who can't read the topic is answered as without it).
@@ -4634,7 +4684,19 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed, and
+    // the host's own floors (the deletion floor of ADR-0156 joins this call) are one `replay_start`. Read
+    // after the bus snapshot, so a change racing the subscribe can only withhold more.
+    let floor = match state.exec.replay_floor(topic) {
+        Ok(f) => f,
+        Err(_) => return data_plane::store_fault_problem(topic),
+    };
+    let start_seq = crate::replay_floor::replay_start(after, &[floor]);
+    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
+    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered non-delete event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
     let gate_exec = state.exec.clone();
@@ -4644,10 +4706,7 @@ fn sse_subscribe(
         gate_host_topic
             // The gap the bus signals itself says nothing about any object, so no read gate applies.
             || (ev.name == "gap" && ev.seq == 0)
-            || matches!(
-                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
-                Ok(()) | Err("no-pre-delete-snapshot")
-            )
+            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
@@ -4655,10 +4714,10 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = (missed > 0 && !held_boundary).then(|| {
+    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
-            .data(gap_data(missed)))
+            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
     let replay_stream = tokio_stream::iter(
         // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
@@ -4678,11 +4737,9 @@ fn sse_subscribe(
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
-    // events. Host topics have no backing object and were decided at open. A topic-self
-    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
-    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
-    // today's behavior for its own object's deletion (orchestrator decision; recorded
-    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    // events. Host topics have no backing object and were decided at open. A topic's own
+    // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
+    // that carries none is withheld.
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
             if !sse_admits(&ev) {
@@ -4838,6 +4895,9 @@ async fn handle_v1_inner(
             "object path has a '.' or '..' segment".into(),
             "",
         );
+    }
+    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
     }
     if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
         return problem(
