@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # the fixtures are literal shell text
 # Self-test for the suite-lane manifest scripts/ci/lanes.txt and its runner scripts/ci/lanes.sh
 # (restact#872, #881). Run by `make check-lanes` and CI's `static` job. Needs no host and no build.
 #

@@ -4,6 +4,7 @@
 # Scanned: the lanes.txt commands, every suite they name, cli/scripts/mcp/*.sh, scripts/lib/*.sh and any file those
 # source. Comments are stripped and backslash continuations joined first. A build line is allowed only if it, or the
 # non-comment line before it, names guests_prebuilt; the build_guest function in scripts/lib/test-host.sh is exempt.
+# shellcheck disable=SC2013  # file lists have no spaces
 # Not caught: a build through variable indirection (`$CC build`). Usage: check-guests-prebuilt.sh [REPO_ROOT].
 ROOT="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$ROOT" || exit 2
@@ -40,7 +41,6 @@ while :; do
   [ "$(wc -l <"$T/files")" = "$before" ] && break
 done
 
-bad=0
 hits="$(scan "scripts/ci/lanes.txt" "$T/lanes-cmds")"
 for f in $(cat "$T/files"); do
   [ -f "$f" ] || continue
