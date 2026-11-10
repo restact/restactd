@@ -749,7 +749,9 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read).
+/// for a public read). The in-flight slot is billed to the request's caller; the quotas
+/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
@@ -822,8 +824,9 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
-    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
+    /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
+    /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,
@@ -833,9 +836,16 @@ impl RouteExecutor {
         check_addressable(path)?;
         // A write can fire a lifecycle hook, which is guest code.
         let _admitted = self.admit()?;
+        // The passed principal pays the call quota, as on the data plane.
+        let tenant = principal.label();
+        if let Some(hit) = self.inner.quota_exceeded(tenant) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
+        let created = self.inner.object_put(path, principal, incoming, None).map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -848,6 +858,8 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
+    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -860,7 +872,18 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
+        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
+        // charged to the passed principal; a request origin carries no creation exemption.
+        let tenant = principal.label();
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
+        let created = self
+            .inner
+            .object_put_blob_origin(path, principal, content_type, bytes, None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -945,6 +968,12 @@ pub struct RouteContext {
 }
 
 impl RouteContext {
+    /// The caller the host verified for this request: anonymous when no credential was presented
+    /// (a failing one never reaches the handler). Pass it to `RouteExecutor` to run, and be
+    /// charged, as the request's caller.
+    pub fn caller(&self) -> &Principal {
+        &self.principal
+    }
     /// A request header by (case-insensitive) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
@@ -4593,17 +4622,21 @@ fn sse_subscribe(
                 topic,
             );
         }
-    } else if state.exec.object_get(topic, principal).is_none() {
-        // restact#205: a store fault is a 503, not the denial's 404.
-        if state.exec.object_governance_fault(topic) {
-            return data_plane::store_fault_problem(topic);
+    } else {
+        // One read and one walk decide both the answer and whether it was a store fault, so a
+        // fault is a 503 and never the denial's 404.
+        match state.exec.object_directly_readable_checked(topic, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    topic,
+                )
+            }
+            Err(_) => return data_plane::store_fault_problem(topic),
         }
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no readable topic at '{topic}'"),
-            topic,
-        );
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
     // read gate above (a caller who can't read the topic is answered as without it).

@@ -253,7 +253,7 @@ curl -s -X POST http://localhost:8080/v1/tokens/sub \
 | `prefix` | Required, a non-empty object path. The token covers that object and everything below it, matched on whole path segments: `notes/shared` covers `notes/shared/a` but not `notes/shared-old`. |
 | `ttl_seconds` | Optional. Defaults to 300 and is clamped to between 1 and 900. |
 
-You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and the no-secret `501` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
+You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`; a store fault while reading it answers `503`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and `503` and the no-secret `501` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
 
 The token does one thing: a `GET` or `HEAD` of the stored value of an object under the prefix. It cannot invoke a verb, read `?meta=` or a verb's management pages, subscribe to events, list collections, write, deploy, or reach any route an embedding application adds. Outside the prefix the answer is `403`.
 

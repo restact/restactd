@@ -1173,18 +1173,6 @@ impl Executor for ProcessExecutor {
         self.inner
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        // Data plane runs in the parent (shared store), so delegate to the in-process
-        // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -1249,8 +1237,15 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
+    }
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.inner.object_provenance(object_path, principal)
     }
     fn accessor_read_advisory(
         &self,
@@ -1259,9 +1254,6 @@ impl Executor for ProcessExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         self.inner.accessor_read_advisory(route, caller, anonymous_only)
-    }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
-        self.inner.object_provenance(object_path, principal)
     }
     fn object_delete(
         &self,

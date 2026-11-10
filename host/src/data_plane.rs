@@ -46,6 +46,16 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
+/// The pre-write quota check for a blob write: the call quota, then the storage cap for `bytes`.
+/// Shared by the data plane and the embedder's `RouteExecutor` so both refuse alike.
+pub(crate) fn blob_put_quota_hit(
+    exec: &dyn crate::executors::Executor,
+    tenant: &str,
+    bytes: u64,
+) -> Option<crate::quota::QuotaHit> {
+    exec.quota_exceeded(tenant).or_else(|| exec.quota_storage_exceeded(tenant, bytes))
+}
+
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
 fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
     match e {
@@ -283,11 +293,7 @@ pub(crate) fn data_plane_op(
                 // size-capped attribute map, so without a storage dimension a loop of
                 // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
                 // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if let Some(hit) = state
-                    .exec
-                    .quota_exceeded(tenant)
-                    .or_else(|| state.exec.quota_storage_exceeded(tenant, n))
-                {
+                if let Some(hit) = blob_put_quota_hit(&*state.exec, tenant, n) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
@@ -649,7 +655,8 @@ pub(crate) fn meta_op(
     }
     match facet {
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Some((owner, rec, source)) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
                     "read": rec.read,
@@ -670,10 +677,10 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
-            None if state.exec.object_governance_fault(object_path) => {
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no readable object policy at /v1/{object_path}"),
@@ -683,11 +690,12 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Some(body) => json_response(StatusCode::OK, body),
-            None if state.exec.object_governance_fault(object_path) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some(body)) => json_response(StatusCode::OK, body),
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no object data at /v1/{object_path}"),
