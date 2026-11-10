@@ -99,6 +99,8 @@ mod principal_inflight;
 #[cfg(test)]
 mod principal_inflight_http_tests;
 #[cfg(test)]
+mod idem_claim_tests;
+#[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
 #[cfg(test)]
