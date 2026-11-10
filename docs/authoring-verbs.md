@@ -382,8 +382,8 @@ script that builds its tag by hand is answered `invalid-input`:
   detail. A composing verb sees a forged code as `invalid-input` at the callee's boundary, but can
   still receive a real refusal from a callee, so treat a reserved code from a composed call as a
   refusal like any other code.
-- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit`, `script-runtime` and
-  `script-frame`, which only the runner or the host raises.
+- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit` and
+  `internal`, which only the runner or the host raises.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
