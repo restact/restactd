@@ -241,12 +241,10 @@ impl WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
+        refuse_over_cap(object_path)?;
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
         // shared state, bypassing the declaring property's ACL/`final`).
-        if object_path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -285,9 +283,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        if object_path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(object_path)?;
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -598,11 +594,9 @@ impl WasmtimeExecutor {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
+        refuse_over_cap(object_path)?;
         // Reserved internal keys are not client-addressable objects (a
         // `DELETE /v1/@shared/<def>` would forge component-private state, review C1).
-        if object_path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -883,9 +877,7 @@ impl WasmtimeExecutor {
         pre: &crate::Preconditions,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        if object_path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(object_path)?;
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -1129,9 +1121,7 @@ filled: delete and recreate the slot as the anchor owner"
         pre: &crate::Preconditions,
         cascade: bool,
     ) -> std::result::Result<(), InvokeError> {
-        if object_path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(object_path)?;
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -2107,9 +2097,7 @@ impl ExecCtx {
         content_type: &str,
         len: usize,
     ) -> std::result::Result<String, InvokeError> {
-        if path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -3273,9 +3261,7 @@ impl ExecCtx {
         principal: &Principal,
         pending: u64,
     ) -> std::result::Result<(), InvokeError> {
-        if path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -3316,9 +3302,7 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        if path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -3359,9 +3343,7 @@ impl ExecCtx {
         expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        if path.len() > MAX_OBJECT_PATH_BYTES {
-            return Err(InvokeError::BadRequest(path_cap_detail()));
-        }
+        refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),

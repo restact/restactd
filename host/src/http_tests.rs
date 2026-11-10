@@ -1784,6 +1784,24 @@ fn component_with_no_imports() -> Vec<u8> {
     crate::link_at_deploy_tests::verb_component("")
 }
 
+/// A raised route bound never admits a route whose object part is over the object-path cap:
+/// such a verb could be deployed but never read, managed or deleted.
+#[tokio::test]
+async fn deploy_refuses_an_object_part_over_the_path_cap_whatever_the_route_bound() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 4096);
+    let long = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1);
+    for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v")] {
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &component).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("1024") && body.contains("invalid-input"), "{body}");
+        assert!(body.len() < 600, "the route is not echoed: {} bytes", body.len());
+    }
+    let at_cap = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES);
+    let (s, body) = upload(&st, &format!("verb={at_cap}:v"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "control at the cap: {body}");
+}
+
 #[tokio::test]
 async fn deploy_refuses_function_importing_llm_six_cells() {
     // D4 (ADR-0095): a `function`'s DECLARED imports must never include the

@@ -84,8 +84,16 @@ pub(crate) fn path_cap_detail() -> String {
     format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
 }
 
-/// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// `BadRequest` for a path over the cap, so every write path refuses it alike.
+pub(crate) fn refuse_over_cap(path: &str) -> std::result::Result<(), InvokeError> {
+    if path.len() > MAX_OBJECT_PATH_BYTES {
+        return Err(InvokeError::BadRequest(path_cap_detail()));
+    }
+    Ok(())
+}
+
+/// Is `path` a client-addressable object path? Rejects a path over [`MAX_OBJECT_PATH_BYTES`], the
+/// empty path, any path with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
 /// storage keys), and any path with an empty segment. This is the confinement
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL

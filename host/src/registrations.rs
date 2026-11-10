@@ -285,7 +285,11 @@ fn validate_target(
         return Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "the target's object path is not addressable".into(),
+            if target_obj.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                crate::wasm_exec::path_cap_detail()
+            } else {
+                "the target's object path is not addressable".into()
+            },
             noun,
         )));
     }
@@ -542,7 +546,11 @@ async fn create_registration(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    format!("'{t}' is not an addressable topic (object path)"),
+                    if t.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                        crate::wasm_exec::path_cap_detail()
+                    } else {
+                        format!("'{t}' is not an addressable topic (object path)")
+                    },
                     noun,
                 )
             }

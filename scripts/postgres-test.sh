@@ -1944,7 +1944,7 @@ done
 wl=$(wpath "wcap$$-over" 1025)
 for node in "$A" "$B"; do
   r=$(curl -gs -m 10 -w '\n%{http_code}' -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$node/v1/$wl")
-  case "$r" in *$'\n'400) ok "W: a 1025-byte path is 400 on $node (it was a 503 from 2695 bytes)";; *) bad "W: 1025-byte PUT on $node: $(printf '%s' "$r" | tail -1) (want 400)";; esac
+  case "$r" in *$'\n'400) ok "W: a 1025-byte path is 400 on $node";; *) bad "W: 1025-byte PUT on $node: $(printf '%s' "$r" | tail -1) (want 400)";; esac
   case "$r" in *invalid-input*1024*|*1024*invalid-input*) ok "W: ... invalid-input naming the cap";; *) bad "W: refusal does not name invalid-input and 1024: ${r:0:200}";; esac
 done
 # A path that PostgreSQL's own index refused (3000 bytes) is the cap's 400 too, not a store fault.

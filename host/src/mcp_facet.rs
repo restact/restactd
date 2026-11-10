@@ -614,7 +614,9 @@ impl RestactMcpServer {
         let (object_path, _) = crate::wasm_exec::split_route(&route);
         // One resolution, one match: `kind` is bound by the same lookup that decides the refusal,
         // so an undeploy between two lookups cannot turn into `internal_error`.
-        let kind = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
+        let kind = if object_path.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+            return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), "")));
+        } else if object_path.split('/').any(|seg| seg == "." || seg == "..") {
             let detail = format!("route '{route}' has a '.' or '..' segment");
             return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, &route)));
         } else {

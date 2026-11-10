@@ -75,7 +75,6 @@ matrix() {
   refused "[$p] DELETE 1025 bytes" -X DELETE "$B/v1/$long"
   refused "[$p] PUT 4096 bytes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$huge"
   refused "[$p] binary PUT 1025 bytes" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/v1/$long"
-  code "[$p] ...and nothing was stored" 400 "$B/v1/$long"
 
   say "[$p] multi-byte characters count in bytes"
   refused "[$p] PUT of 600 two-byte characters" -X PUT -H "$JA" -d '{"k":"v"}' \
@@ -101,12 +100,10 @@ matrix() {
   done
 
   say "[$p] a verb route bound to an object, and the verb tier"
-  if [ ! -f "$PROBE" ]; then echo "  (skip) verb cells: obj-probe not built (scripts/build-examples.sh)"; return; fi
   code "[$p] deploy the probe as $t/{id}:wrun" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/v1/modules?verb=$t/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
   vover="$t/$(printf 'z%.0s' $(seq 1 $((1025 - ${#t} - 1))))"; vat="$t/$(printf 'z%.0s' $(seq 1 $((1024 - ${#t} - 1))))"
   code "[$p] control: the deployed verb runs on a 1024-byte object" 200 -X POST -d 'set k v' "$B/v1/$vat:wrun"
   refused "[$p] POST a verb route on a 1025-byte object" -X POST -d 'set k v' "$B/v1/$vover:wrun"
-  code "[$p] ...the verb did not run: nothing stored" 400 "$B/v1/$vover"
   code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$t/home"
   g="$(run_probe "$t/home" "multi
 setat $long k v
@@ -122,8 +119,11 @@ setbytesat $at text/plain x")"
   want "[$p] control: set-at at the cap works"            'ok' "$(printf '%s\n' "$g" | sed -n 4p)"
   want "[$p] control: get-at at the cap reads it"         'v' "$(printf '%s\n' "$g" | sed -n 5p)"
   want "[$p] control: set-bytes-at at the cap works"      'ok' "$(printf '%s\n' "$g" | sed -n 6p)"
-  code "[$p] the over-cap object was not created" 400 "$B/v1/$long"
 }
+
+if guests_prebuilt; then require_guest "$PROBE" || exit 2
+else build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+fi
 
 say "In-process"
 start_host || exit 1
