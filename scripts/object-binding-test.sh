@@ -678,8 +678,8 @@ ancestry_audit() {
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || echo "  (warn) render-html build failed — renderHTML checks will skip"
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component render-html || { guests_prebuilt && exit 2; echo "  (warn) render-html build failed — renderHTML checks will skip"; }
 
 for mode in implicit auto-create strict; do
   say "Mode: $mode (in-process backend)"

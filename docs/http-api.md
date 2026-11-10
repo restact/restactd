@@ -760,6 +760,33 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
+### Registration firing outcome
+
+A schedule or subscription record carries the outcome of its last firing, as read-only members the
+host writes. A caller cannot set them: `POST` ignores them and there is no `PATCH`.
+
+| Member | Meaning |
+|---|---|
+| `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
+| `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
+| `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
+| `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
+
+`error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
+refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota
+the target meets while running, or returns itself, is an `error` and counts.
+
+`lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
+`forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
+its own (a guest's code, or a script runtime error), or `internal` for any other host-side failure
+(a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
+queue is full, or because its registration was deleted while it waited, records nothing, and neither
+does a delivery refused by the read gate below. A record changes only when its outcome does: the first
+firing, any failure, a skip that differs from the last one, and the first `ok` after a non-`ok`. A run of `ok` firings
+writes nothing, and a repeated identical skip leaves `lastError.at` at the first skip of the run.
+When firings of one registration finish out of order, an outcome older than the newest one recorded
+is normally ignored.
+
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
 
 `POST /v1/subscriptions {"topic","target"}` requires `read` on the topic object at registration

@@ -103,25 +103,28 @@ say "Building host + guests"
 # have this suite reuse it (scripts/coverage-functional.sh) instead of rebuilding — a
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 fi
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
-( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
-( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
-( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
+build_guest component summarize || { echo "summarize build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component render-html || { echo "render-html build failed"; exit 2; }
+build_guest component render-pdf || { echo "render-pdf build failed"; exit 2; }
 # The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
-if ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
+if guests_prebuilt; then require_guest examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm || exit 2
+elif ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
   [ "$REQUIRE_JS" = 1 ] && { echo "js-runner build failed and RESTACT_REQUIRE_JS=1"; exit 2; }
   echo "  (warn) js-runner build failed; JavaScript checks will skip"
 fi
 # The shared Python runtime (ADR-0025); if it can't build, the Python checks SKIP.
-if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
+if guests_prebuilt; then require_guest examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm || exit 2
+elif ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
   [ "$REQUIRE_PY" = 1 ] && { echo "py-runner build failed and RESTACT_REQUIRE_PY=1"; exit 2; }
   echo "  (warn) py-runner build failed; Python checks will skip"
 fi
@@ -130,7 +133,6 @@ say "Starting host"
 # Defensive: a leftover restactd on the suite's port (from an interrupted prior run) would
 # taint this run's assertions. Kill only a restactd LISTENING on RESTACT_TEST_PORT (restact#300);
 # anything else holding the port is a hard preflight failure.
-. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
 test_host_preflight
 # The delegation section's second host binds RESTACT_TEST_PORT+1 (or RESTACT_SPIKE_DELEG_PORT);

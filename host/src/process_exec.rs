@@ -1304,7 +1304,8 @@ impl Executor for ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+            hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
                 crate::telemetry::facade::record_invoke_outcome(
@@ -3525,6 +3526,20 @@ mod tests {
             pe.quota_exceeded("mallory").is_none(),
             "usage naming a principal who registered no hook must debit nothing"
         );
+    }
+
+    /// The parent-side root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
+    #[test]
+    fn the_process_parent_root_quota_gate_marks_its_refusal_pre_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(None, Some(0));
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a zero calls cap refuses before dispatch");
+        assert!(matches!(&err, InvokeError::Quota(h) if h.pre_run), "got {err:?}");
     }
 
     // ---- restact#1014: the response type is the ran definition's, carried back by the worker ----

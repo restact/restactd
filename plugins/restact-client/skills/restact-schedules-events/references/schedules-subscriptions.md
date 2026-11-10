@@ -51,6 +51,23 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 
+## Last firing outcome (both kinds)
+
+A record shows how its last firing went; read it with `GET /v1/schedules/$ID` or
+`GET /v1/subscriptions/$ID`. The members are host-written and read-only; a body that sets them
+creates nothing special (they are ignored).
+
+- `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
+- `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
+  seconds). `code` is a registered `restact_code` (`trap`, `timeout`, `forbidden`, …) as is;
+  a code the target chose itself reads `application-error`; other host-side failures read
+  `internal`. Never any message text. It stays after a later `ok`.
+- `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.
+- `nextFireAt`: schedules only, `lastFiredAt + intervalSeconds`, computed on read.
+- `skipped` = the host did not run the target: over quota (`quota`) or a dead or read-only
+  delegation (`delegation-bound`). A full queue, a deleted registration and a read-gate refusal
+  record nothing.
+
 ## Managing registrations (both kinds)
 
 ```sh

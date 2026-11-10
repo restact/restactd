@@ -513,13 +513,12 @@ jobs:
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
-      # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
-      # would otherwise surface it as a test failure).
+      # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       # The black-box suites below deploy the Rust example verbs (demo, obj-probe, word-count, ...),
       # and a host started with bootstrap_demo reads examples/demo. build-examples.sh builds all of
-      # them, netizen included, so spike-smoke's and conformance's own netizen build is a cargo no-op.
+      # them, netizen included; lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so no suite rebuilds one.
       - name: Build example verbs (for demo bootstrap) — required
         run: bash scripts/build-examples.sh
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
