@@ -1,0 +1,13 @@
+[package]
+name = "native-harness"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "pulley", "runtime", "component-model", "std", "async", "anyhow"] }
+wasmtime-wasi = "=50.0.1"
+
+[profile.release]
+debug = false
+
+[workspace]
