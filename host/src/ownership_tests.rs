@@ -1236,7 +1236,7 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
                 &st,
                 "verb=ih/%7Bid%7D:rd&kind=action&exec=public",
                 &alice,
-                r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+                r#"function invoke(i){ obj.set("note","x"); return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
             )
             .await;
             let r = call(&st, "PUT", "/v1/ih/%7Bid%7D:rd/props", Some(&alice), Some(props.clone())).await;

@@ -2818,7 +2818,7 @@ impl ExecCtx {
                 // An absent object (nothing stored or buffered) has no inherited value
                 // and no default (restact#539).
                 if p.scope != PropScope::Shared && p.inherit && instance_attrs.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
                     let held = inherited.get(name).cloned();
