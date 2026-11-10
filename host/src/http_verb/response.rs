@@ -1,10 +1,7 @@
 //! The response rules of an HTTP verb, pure (ADR-0161 D11, D23).
 //!
-//! Signatures only: every function is unimplemented until the rules land. Every refusal is the host
-//! code `invalid-verb-response`; its `detail` names the rule and the field, and never repeats a
-//! value the verb supplied.
-
-#![allow(unused_variables)]
+//! Every refusal is the host code `invalid-verb-response`; its `detail` names the rule and the
+//! field, and never repeats a value the verb supplied.
 
 use crate::wasm_exec::VerbKind;
 
@@ -45,6 +42,39 @@ pub(crate) struct ResponseRules<'a> {
     pub declared_types: &'a [&'a str],
 }
 
+/// The reserved accessor names (ADR-0031): their baseline is narrower than their kind's.
+const ACCESSORS: [&str; 6] = ["get", "list", "create", "update", "set", "delete"];
+
+fn refuse<T>(detail: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal { detail: detail.into() })
+}
+
+/// A field name safe to print: a verb-chosen name is echoed only when it is a short token.
+fn printable(name: &str) -> &str {
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(is_tchar) {
+        name
+    } else {
+        "(unprintable field name)"
+    }
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        100..=199 => "an informational status can switch the connection past the server's checks",
+        401 | 407 => "a challenge the server did not issue can make a client drop or replace its credential",
+        408 | 421 | 425 => "clients repeat the request on their own, which repeats an action",
+        429 | 500..=599 => "it claims the server's own quota or failure",
+        304 | 412 => "the server evaluates preconditions itself",
+        301 | 307 | 308 => "a redirect a client caches or replays with the caller's credential",
+        206 | 416 => "range responses are not evaluated by the server",
+        _ => "it is not in the baseline for this verb",
+    }
+}
+
 /// Admit or refuse a status by kind, accessor name and grant.
 pub(crate) fn check_status(
     kind: VerbKind,
@@ -52,46 +82,398 @@ pub(crate) fn check_status(
     grant: RedirectGrant,
     status: u16,
 ) -> Result<(), Refusal> {
-    unimplemented!()
+    if !(100..=599).contains(&status) {
+        return refuse(format!("status {status} is outside 100 to 599"));
+    }
+    let is_accessor = accessor.is_some_and(|n| ACCESSORS.contains(&n));
+    let redirect = match kind {
+        VerbKind::Function => 302,
+        VerbKind::Action => 303,
+    };
+    let wrong_redirect = match kind {
+        VerbKind::Function => 303,
+        VerbKind::Action => 302,
+    };
+    if status == wrong_redirect {
+        return refuse(format!(
+            "status {status} is refused from {}; use {redirect}",
+            if kind == VerbKind::Action { "an action" } else { "a function" }
+        ));
+    }
+    if status == redirect {
+        if is_accessor {
+            return refuse(format!("status {status} is refused from an accessor verb"));
+        }
+        if grant == RedirectGrant::None {
+            return refuse(format!("status {status} needs a redirect grant"));
+        }
+        return Ok(());
+    }
+    let baseline: &[u16] = match kind {
+        VerbKind::Function => &[200, 204, 400, 403, 404, 409, 410, 415, 422],
+        VerbKind::Action => &[200, 201, 202, 204, 400, 403, 404, 409, 410, 415, 422],
+    };
+    if !baseline.contains(&status) {
+        return refuse(format!("status {status} is refused: {}", reason(status)));
+    }
+    if let Some(name) = accessor.filter(|_| is_accessor) {
+        let ok = match status {
+            201 => name == "create",
+            204 => matches!(name, "create" | "update" | "set" | "delete"),
+            _ => true,
+        };
+        if !ok {
+            return refuse(format!("status {status} is not admitted from the {name} accessor"));
+        }
+    }
+    Ok(())
 }
 
 /// One field: the name allowlist (case-insensitive) and the value characters. No per-field meaning.
 pub(crate) fn check_header_field(name: &str, value: &str) -> Result<(), Refusal> {
-    unimplemented!()
+    let lower = name.to_ascii_lowercase();
+    if !["content-disposition", "cache-control", "content-language", "location"].contains(&lower.as_str()) {
+        return refuse(format!("response header field {} is not one a verb may set", printable(name)));
+    }
+    if !value.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)) {
+        return refuse(format!("the value of {} holds a character other than visible ASCII, space or tab", printable(name)));
+    }
+    Ok(())
 }
 
 /// The whole set: each name at most once, and at most [`MAX_HEADER_BYTES`] of names plus values.
 pub(crate) fn check_header_set(fields: &[(String, String)]) -> Result<(), Refusal> {
-    unimplemented!()
+    let mut seen: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for (n, v) in fields {
+        let lower = n.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return refuse(format!("response header field {} is set more than once", printable(n)));
+        }
+        seen.push(lower);
+        total = total.saturating_add(n.len()).saturating_add(v.len());
+        if total > MAX_HEADER_BYTES {
+            return refuse(format!(
+                "the response header fields total more than {MAX_HEADER_BYTES} bytes (reached at {})",
+                printable(n)
+            ));
+        }
+    }
+    Ok(())
+}
+
+const CD: &str = "Content-Disposition";
+
+fn cd_refuse<T>(why: &str) -> Result<T, Refusal> {
+    refuse(format!("{CD}: {why}"))
+}
+
+fn hex(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+fn is_attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
+}
+
+/// A decoded file name: at most 255 bytes, none of `/ \ " %` or a control character.
+fn check_filename(name: &str) -> Result<(), Refusal> {
+    if name.len() > 255 {
+        return cd_refuse("the file name is longer than 255 bytes");
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | '"' | '%') || c.is_control()) {
+        return cd_refuse("the file name holds a character that is not allowed");
+    }
+    Ok(())
+}
+
+fn decode_ext_value(v: &str) -> Result<String, Refusal> {
+    let mut parts = v.splitn(3, '\'');
+    let (charset, _lang, enc) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(c), Some(l), Some(e)) => (c, l, e),
+        _ => return cd_refuse("filename* is not charset'language'value"),
+    };
+    if !charset.eq_ignore_ascii_case("utf-8") {
+        return cd_refuse("filename* is not UTF-8");
+    }
+    let b = enc.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            match (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (Some(h), Some(l)) => out.push(h * 16 + l),
+                _ => return cd_refuse("filename* holds a malformed percent escape"),
+            }
+            i += 3;
+        } else if is_attr_char(b[i]) {
+            out.push(b[i]);
+            i += 1;
+        } else {
+            return cd_refuse("filename* holds a character that must be percent-encoded");
+        }
+    }
+    String::from_utf8(out).or_else(|_| cd_refuse("filename* is not valid UTF-8"))
 }
 
 /// Parse a `Content-Disposition` and return the value the host builds from its parts.
 pub(crate) fn rebuild_content_disposition(value: &str) -> Result<String, Refusal> {
-    unimplemented!()
+    let chars: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < chars.len() && (chars[*i] == ' ' || chars[*i] == '\t') {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    let start = i;
+    while i < chars.len() && chars[i].is_ascii() && is_tchar(chars[i] as u8) {
+        i += 1;
+    }
+    let ty: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+    if ty != "inline" && ty != "attachment" {
+        return cd_refuse("the disposition type is not inline or attachment");
+    }
+    let mut plain: Option<String> = None;
+    let mut ext: Option<String> = None;
+    loop {
+        skip_ws(&mut i);
+        if i == chars.len() {
+            break;
+        }
+        if chars[i] != ';' {
+            return cd_refuse("malformed parameter list");
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let ns = i;
+        while i < chars.len() && chars[i].is_ascii() && is_tchar(chars[i] as u8) {
+            i += 1;
+        }
+        let pname: String = chars[ns..i].iter().collect::<String>().to_ascii_lowercase();
+        skip_ws(&mut i);
+        if pname.is_empty() || i >= chars.len() || chars[i] != '=' {
+            return cd_refuse("malformed parameter");
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let mut quoted = false;
+        let mut val = String::new();
+        if i < chars.len() && chars[i] == '"' {
+            quoted = true;
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return cd_refuse("an unterminated quoted string"),
+                    Some('"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some('\\') => match chars.get(i + 1) {
+                        Some(c) => {
+                            val.push(*c);
+                            i += 2;
+                        }
+                        None => return cd_refuse("an unterminated quoted string"),
+                    },
+                    Some(c) => {
+                        val.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            while i < chars.len() && chars[i] != ';' && chars[i] != ' ' && chars[i] != '\t' {
+                val.push(chars[i]);
+                i += 1;
+            }
+        }
+        match pname.as_str() {
+            "filename" => {
+                if plain.is_some() {
+                    return cd_refuse("filename is set twice");
+                }
+                if !quoted && !val.bytes().all(is_tchar) {
+                    return cd_refuse("an unquoted file name is not a token");
+                }
+                check_filename(&val)?;
+                plain = Some(val);
+            }
+            "filename*" => {
+                if ext.is_some() || quoted {
+                    return cd_refuse("filename* is set twice or quoted");
+                }
+                let decoded = decode_ext_value(&val)?;
+                check_filename(&decoded)?;
+                ext = Some(decoded);
+            }
+            _ => return cd_refuse("a parameter other than filename and filename* is not allowed"),
+        }
+    }
+    // filename* wins over filename, as RFC 6266 has it.
+    let name = ext.or(plain).filter(|n| !n.is_empty());
+    let mut out = ty;
+    if let Some(n) = name {
+        let fallback: String = n.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        out.push_str(&format!("; filename=\"{fallback}\""));
+        if !n.is_ascii() {
+            out.push_str("; filename*=UTF-8''");
+            for b in n.bytes() {
+                if is_attr_char(b) {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `Cache-Control` from a function: only `no-store` and `must-revalidate`.
 pub(crate) fn check_cache_control(kind: VerbKind, value: &str) -> Result<(), Refusal> {
-    unimplemented!()
+    if kind == VerbKind::Action {
+        return refuse("Cache-Control is not set by an action; the server marks an action no-store");
+    }
+    let ok = !value.is_empty()
+        && value.split(',').all(|d| {
+            let d = d.trim().to_ascii_lowercase();
+            d == "no-store" || d == "must-revalidate"
+        });
+    if !ok {
+        return refuse("Cache-Control may hold only the directives no-store and must-revalidate");
+    }
+    Ok(())
 }
 
 /// `Content-Language`: a list of language tags.
 pub(crate) fn check_content_language(value: &str) -> Result<(), Refusal> {
-    unimplemented!()
+    let tag_ok = |t: &str| {
+        let mut subs = t.split('-');
+        let first_ok = subs.next().is_some_and(|f| (2..=8).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_alphabetic()));
+        first_ok && subs.all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    if value.is_empty() || !value.split(',').all(|t| tag_ok(t.trim_matches([' ', '\t']))) {
+        return refuse("Content-Language is not a list of language tags");
+    }
+    Ok(())
+}
+
+const MAX_LOCATION_BYTES: usize = 2048;
+
+fn is_uri_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?#[]".contains(&b)
+}
+
+/// RFC 3986 characters only, every `%` followed by two hex digits, and none of the slash escapes
+/// a lenient client would read as a separator.
+fn check_uri_text(v: &str) -> Result<(), Refusal> {
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let (h, l) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex));
+            match (h, l) {
+                (Some(h), Some(l)) if !matches!(h * 16 + l, 0x2f | 0x5c) => i += 3,
+                (Some(_), Some(_)) => return refuse("Location holds %2F or %5C"),
+                _ => return refuse("Location holds a malformed percent escape"),
+            }
+        } else if is_uri_char(b[i]) {
+            i += 1;
+        } else {
+            return refuse("Location holds a character that is not allowed (backslash, space, control or non-ASCII)");
+        }
+    }
+    Ok(())
 }
 
 /// The `Location` grammar, both forms. The grant decides whether form 2 is open; whether a status
 /// needs a grant at all is `check_status`.
 pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: &[&str]) -> Result<(), Refusal> {
-    unimplemented!()
+    if value.is_empty() || value.len() > MAX_LOCATION_BYTES {
+        return refuse(format!("Location is empty or longer than {MAX_LOCATION_BYTES} bytes"));
+    }
+    check_uri_text(value)?;
+    // The placeholder origin makes the url crate's check the same one a browser applies (ADR-0161 D11).
+    let base = url::Url::parse(PLACEHOLDER_ORIGIN).map_err(|_| Refusal { detail: "Location cannot be resolved".into() })?;
+    if value.starts_with('/') {
+        if value.as_bytes().get(1) == Some(&b'/') {
+            return refuse("Location is a network-path reference (second character is /)");
+        }
+        return match base.join(value) {
+            Ok(u) if u.origin() == base.origin() => Ok(()),
+            _ => refuse("Location does not resolve to the server's origin"),
+        };
+    }
+    if !value.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        return refuse("Location is neither a path nor an https URL");
+    }
+    if grant != RedirectGrant::ListedOrigins {
+        return refuse("an absolute Location needs the listed-origins grant");
+    }
+    let u = url::Url::parse(value).map_err(|_| Refusal { detail: "Location is not a valid URL".into() })?;
+    if u.scheme() != "https" || u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
+        return refuse("Location must be an https URL with a host and no userinfo");
+    }
+    let origin = u.origin().ascii_serialization();
+    if !listed_origins.iter().any(|o| *o == origin) {
+        return refuse("Location names an origin the operator has not listed");
+    }
+    Ok(())
 }
 
-/// A content type the verb sets: one of the declared types, exactly one media type.
+/// A content type the verb sets: one of the declared types, exactly one media type, no control character.
 pub(crate) fn check_content_type(value: &str, declared: &[&str]) -> Result<(), Refusal> {
-    unimplemented!()
+    if value.chars().any(|c| c.is_control()) || value.contains(',') {
+        return refuse("the content type is not exactly one media type");
+    }
+    let essence = |s: &str| s.split(';').next().unwrap_or("").trim_matches([' ', '\t']).to_ascii_lowercase();
+    let e = essence(value);
+    let token_pair = e.split_once('/').is_some_and(|(t, s)| {
+        !t.is_empty() && !s.is_empty() && t.bytes().all(is_tchar) && s.bytes().all(is_tchar) && !s.contains('/')
+    });
+    if !token_pair {
+        return refuse("the content type is not exactly one media type");
+    }
+    if !declared.iter().any(|d| essence(d) == e) {
+        return refuse("the content type is not one the verb declares");
+    }
+    Ok(())
 }
 
 /// Every check on the assembled response, including the cross-field rules.
 pub(crate) fn check_response(rules: &ResponseRules<'_>, resp: &AssembledResponse<'_>) -> Result<(), Refusal> {
-    unimplemented!()
+    let s = resp.status;
+    check_status(rules.kind, rules.accessor, rules.grant, s)?;
+    for (n, v) in resp.headers {
+        check_header_field(n, v)?;
+    }
+    check_header_set(resp.headers)?;
+    let mut location = false;
+    for (n, v) in resp.headers {
+        match n.to_ascii_lowercase().as_str() {
+            "content-disposition" => {
+                rebuild_content_disposition(v)?;
+            }
+            "cache-control" => check_cache_control(rules.kind, v)?,
+            "content-language" => check_content_language(v)?,
+            _ => {
+                if ![201, 302, 303].contains(&s) {
+                    return refuse(format!("Location comes only with 201, 302 or 303, not {s}"));
+                }
+                check_location(v, rules.grant, rules.listed_origins)?;
+                location = true;
+            }
+        }
+    }
+    if matches!(s, 302 | 303) && !location {
+        return refuse(format!("status {s} needs a Location"));
+    }
+    if s == 204 && resp.body_len > 0 {
+        return refuse("status 204 has an empty body");
+    }
+    if let Some(ct) = resp.content_type {
+        check_content_type(ct, rules.declared_types)?;
+    }
+    Ok(())
 }

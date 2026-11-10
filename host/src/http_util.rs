@@ -160,7 +160,7 @@ const REGISTERED_CODES: &[&str] = &[
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
-const HOST_SIDE_CODES: &[&str] = &["route-error"];
+const HOST_SIDE_CODES: &[&str] = &["route-error", "invalid-verb-response", "signature-invalid"];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
 /// after [`invoke_error_parts`]: a registered code stays as it is; a known host-side failure
@@ -254,6 +254,8 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),
+    ("invalid-verb-response", 500, false),
+    ("signature-invalid", 403, false),
     ("method-not-allowed", 405, false),
 ];
 
