@@ -7,7 +7,7 @@ summary: >-
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): binary values are now reference counted and deleted when nothing references them, so the blob store is no longer write-once.
 Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires onCreate or onChange and publishes the lifecycle event.
-Amended by [ADR-0160](0160-verb-tier-binary-write.md): a compiled verb writes a binary value with set-bytes and set-bytes-at, so the verb-tier write is no longer out of scope.
+Amended by [ADR-0160](0160-verb-tier-binary-write.md): a compiled verb writes a binary value with set-bytes and set-bytes-at (feature object-binary-write), the verb-tier write this ADR left out of scope.
 
 
 ## Context

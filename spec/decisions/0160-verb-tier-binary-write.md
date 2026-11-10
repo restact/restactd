@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [53, 126]
 summary: >-
   A compiled verb writes an object's binary value with set-bytes and set-bytes-at (feature
@@ -9,8 +9,9 @@ summary: >-
 ---
 # ADR-0160 — Verb-tier binary write: set-bytes and set-bytes-at
 
-Proposed 2026-11-10. It records the behaviour the host ships under the `object-binary-write` token and
-the Objects draft's "Object Data Access" and "Binary values" sections. Amends ADR-0053, which lists a
+Accepted 2026-11-10 by Chris Byrd, with its open questions decided as D7 to D9. It records the
+behaviour the host ships under the `object-binary-write` token and the Objects draft's "Object Data
+Access" and "Binary values" sections. Amends ADR-0053, which lists a
 verb's binary write as out of scope, and ADR-0126, which covers only the script tiers' reads. What a
 binary write fires is ADR-0157's and is not repeated here. **No `wit/`, x-restact schema or
 discovery-shape change beyond the one token.**
@@ -69,6 +70,11 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   blob store already holds is still charged, as on the data plane. A refusal debits nothing. The debit
   is not returned if the invocation later traps; the trapped write's bytes are reclaimed (ADR-0151)
   but its debit stands.
+  - ADR-0152's residency quota replaces this meter on every path, the verb tier included: it charges
+    the bytes each object's `$owner` holds, durable and cluster-wide, and deletes the write meter.
+    With it, the charge follows the object's `$owner` rather than the frame principal (the two
+    differ for a write to an object someone else owns, and an object with no `$owner` is not
+    charged), a trapped write holds no bytes, and the per-node residual below goes.
 - **D5 — Commit.** The bytes go to the blob store at the call. That is idempotent, and ADR-0151's pins
   keep them until the reference commits or the invocation ends.
   - `set-bytes` stages the reference (`$blob`, `$blob-type`, `$blob-size`) in the bound object's
@@ -85,10 +91,24 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   imports the two functions cannot link on a host without them, so the token is separate from
   `object-binary`, as `object-binary` was from `binary-values`. A host that advertises it advertises
   `binary-values`.
-- **D7 — Compiled verbs only, for now.** The JavaScript and Python runners bind `get-bytes` and
-  `get-bytes-at` (ADR-0126) and do not bind the writes. `restact-sdk` wraps the reads in its `object`
-  module and not the writes; an SDK verb calls the generated binding. Both are current behaviour, not a
-  ruling. See the open questions.
+- **D7 — Script verbs read binary values and do not write them.** The JavaScript and Python runners
+  bind `get-bytes` and `get-bytes-at` (ADR-0126) and not the writes, and the public release ships
+  that way; the script-verb contract says so and points at compiled verbs. ADR-0126 bounds a read at
+  a quarter of the script heap because the runner copies the value into the heap. A write copies it
+  out, and nothing bounds that copy yet. A follow-up issue adds the script write after the release,
+  with a heap-derived cap like the read's, checked before the copy, and a catchable `memory-limit`.
+- **D8 — The SDK wraps both writes.** `restact-sdk`'s `object` module gains `object::set_bytes` and
+  `object::set_bytes_at` beside the reads, with the error mapping of its other wrappers, so an SDK
+  verb does not reach into `bindings`; an SDK example writes a binary value. The wrappers are
+  additive: no WIT change, and the SDK's vendored WIT copy is unchanged.
+- **D9 — Process isolation meters through the durable tally.** A worker meters a binary write
+  against ADR-0152's durable per-owner tally: the parent hands it the resolved cap as it hands
+  `RESTACT_QUOTA_OBJECTS`, and the worker's own store handle enforces the cap against the shared
+  tally (the Fs file under its flock, the PostgreSQL table). No worker-protocol addition is needed.
+  - On a host without that tally, a worker answers a binary write `unavailable` while
+    `RESTACT_QUOTA_STORAGE_BYTES` is set (`worker_storage_unmetered`), since the parent owns the
+    per-node meter and nothing carries it to the worker. Nothing is written unmetered. ADR-0152 D6
+    removes the refusal.
 
 ## Alternatives considered
 
@@ -102,6 +122,14 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   of the invocation's overlay, and content addressing makes the early write harmless.
 - **Skip the storage quota for verbs.** Rejected: a loop of `set-bytes` would be the unmetered storage
   the quota exists to stop, from inside the sandbox.
+- **A worker that asks the parent to check and debit the tally.** It would close the isolation gap
+  over the channel hooks use, but it adds a worker-protocol message for a meter that ADR-0152
+  deletes. The durable tally gives the worker the same answer from its own store handle (D9).
+- **Let workers write unmetered under a storage cap.** Rejected: the two backends would differ in
+  the unsafe direction.
+- **Script writes at the public release, uncapped or with a fixed cap.** Rejected for now: an
+  uncapped write lets a script exhaust its heap copying a value out, and a fixed cap would not
+  follow the heap as the read's does (D7).
 
 ## Consequences
 
@@ -115,42 +143,28 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   data plane's, both consistency levels, the debit, the trap reclaim and the advertised token, on both
   backends.
 - Docs: the authoring guide, the object-data guide, the HTTP API reference, the features table and the
-  WIT reference describe the calls.
+  WIT reference describe the calls. With D8, the Rust guide and the authoring guide name the SDK
+  wrappers instead of the raw binding.
 
 ## Channel reach
 
 Verbs only; the data plane is unchanged. Discovery lists the feature token. The `restact mcp` bridge
 needs no change: it has no verb-tier write of its own, and the data plane's `put_blob` tool is the
-existing binary `PUT`.
+existing binary `PUT`. In `plugins/`, the script-verb contract already says a script verb cannot write
+a binary value (D7), and the SDK wrappers (D8) reach the cheat-sheets with the change that adds them.
 
 ## Residual risk
 
-- Under `RESTACT_ISOLATION=process` with `RESTACT_QUOTA_STORAGE_BYTES` set, a verb's `set-bytes` and
-  `set-bytes-at` answer `unavailable`. The parent owns the storage tally and nothing yet carries it to
-  the worker, so the host refuses a write it could not meter (`worker_storage_unmetered`). In-process
-  the same call charges the quota. The two backends therefore differ, in the safe direction: nothing is
-  written unmetered. Data-plane binary `PUT`s run in the parent and are unaffected. The gap closes only
-  when the worker can debit the parent's tally.
-- The tally is per node, so on PostgreSQL the effective cap is the configured value times the node
-  count, as ADR-0053 already notes for the data plane.
-- A trapped invocation keeps its debit (D4), so a verb that writes and then traps still spends quota.
-
-## Open questions
-
-- **OQ-1 — Metering in a process-isolation worker.** Recommendation: have the worker ask the parent to
-  check and debit the tally over the channel it already uses for hooks, then drop the
-  `worker_storage_unmetered` refusal. Until then the refusal stays and is documented with the quota
-  variable. This needs a worker-protocol addition, so it is a host change with its own review.
-- **OQ-2 — Script tiers writing bytes.** Today deliberate by omission: ADR-0126 bounded the read at a
-  quarter of the script heap because the runner copies the value into the heap, and a write copies it
-  the other way and has no matching bound. Recommendation: keep writes compiled-only, say so in the
-  script-verb contract, and revisit when a script verb needs it, with the same heap-derived cap as the
-  read and a catchable `memory-limit`.
-- **OQ-3 — SDK wrappers.** Recommendation: add `object::set_bytes` and `object::set_bytes_at` to
-  `restact-sdk`, beside the reads, so an SDK verb does not reach into `bindings`. It is additive and
-  changes no WIT, and it should land with an SDK example that writes a thumbnail.
+- Until ADR-0152's tally is in the host, a verb's `set-bytes` and `set-bytes-at` under
+  `RESTACT_ISOLATION=process` with `RESTACT_QUOTA_STORAGE_BYTES` set answer `unavailable` (D9), while
+  in-process the same call charges the quota. The backends differ in the safe direction. Data-plane
+  binary `PUT`s run in the parent and are unaffected.
+- Until then the meter is per node, so on PostgreSQL the effective cap is the configured value times
+  the node count, as ADR-0053 notes for the data plane, and a trapped invocation keeps its debit (D4).
+- Script verbs cannot write a binary value (D7); a script that produces media hands it to a compiled
+  verb or a client.
 
 ## References
 
-ADR-0023, ADR-0033, ADR-0046, ADR-0053, ADR-0087, ADR-0126, ADR-0151, ADR-0157; the Objects draft's
+ADR-0023, ADR-0033, ADR-0036, ADR-0046, ADR-0053, ADR-0087, ADR-0126, ADR-0151, ADR-0152, ADR-0157; the Objects draft's
 "Object Data Access" and "Binary values" sections; `wit/object.wit`.
