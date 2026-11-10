@@ -561,6 +561,16 @@ fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) ->
     }
 }
 
+/// The gate's answer to a store fault: 503, with a fixed message (the store error is in the log).
+fn binding_gate_unavailable() -> GateDecision {
+    GateDecision::Reject {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "unavailable",
+        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
+            .to_string(),
+    }
+}
+
 fn object_binding_gate_decide(
     binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
@@ -585,22 +595,32 @@ fn object_binding_gate_decide(
     // `object_owner` is `Some` iff the object exists (every object carries `$owner`),
     // so one read answers both existence and ownership. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
-    match exec.object_owner(&obj) {
+    //
+    // A store fault reading the record is neither: it refuses 503 in every coupled mode, for the
+    // owner and the rollback exemption alike, and never reaches the create (restact#1082).
+    let owner = match exec.object_owner(&obj) {
+        Ok(o) => o,
+        Err(_) => return binding_gate_unavailable(),
+    };
+    match owner {
         Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // A non-owner who may not read the object is answered as for an absent one.
-        Some(_) if !exec.object_directly_readable(&obj, principal) => {
-            GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
-        }
-        Some(_) => GateDecision::Reject {
-            status: StatusCode::FORBIDDEN,
-            code: "forbidden",
-            detail: format!(
-                "'{}' may not define or modify a verb on object '{obj}'",
-                principal.label()
-            ),
+        // One read decides it: a fault in that read is not "cannot read". Answering it as absent
+        // would let auto-create attempt a create over an object that exists.
+        Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
+            Err(_) => binding_gate_unavailable(),
+            Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
+            Ok(true) => GateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                detail: format!(
+                    "'{}' may not define or modify a verb on object '{obj}'",
+                    principal.label()
+                ),
+            },
         },
         None => absent_object_decision(binding, obj),
     }
@@ -747,6 +767,15 @@ fn bad_if_match(route: &str) -> Response {
         "If-Match is not a visible-ASCII entity-tag list".into(),
         route,
     )
+}
+
+/// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
+/// object read it fronts. The value is one of four fixed strings; the header is advisory only.
+fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
+    if let Some(a) = advisory {
+        resp.headers_mut()
+            .insert("restact-warning", HeaderValue::from_static(a.header_member()));
+    }
 }
 
 /// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
@@ -1195,7 +1224,8 @@ async fn upload_module_inner(
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     // The ancestor-creation guard's origin: a direct operator request may be exempt.
     let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
-    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
+    let advisory_on = state.accessor_dispatch;
+    let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
@@ -1474,13 +1504,15 @@ async fn upload_module_inner(
         if let Some(obj) = created {
             crate::delegation::with_request_actor(req_actor, || exec.object_fire_created(&obj, &who));
         }
-        Ok(info)
+        // Advisory only, after the write committed and every lock is released.
+        let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
+        Ok((info, advisory))
         })
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
-        Ok(info) => {
+        Ok((info, advisory)) => {
             // A source-language verb shares the runner, whose imports are the world
             // superset: report only the gated interfaces THIS deploy effectively granted.
             let imports: Vec<String> = match info.script_grants {
@@ -1509,6 +1541,7 @@ async fn upload_module_inner(
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
                 resp.headers_mut().insert(axum::http::header::LOCATION, loc);
             }
+            insert_accessor_advisory(&mut resp, advisory);
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
@@ -1606,7 +1639,12 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    // After the verb-key and anchor locks are released: the advisory reads several objects.
+    if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch {
+        let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
+        insert_accessor_advisory(&mut resp, adv);
+    }
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,

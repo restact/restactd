@@ -10,6 +10,7 @@ use super::*;
 
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
+use crate::wasi_limits::WasiLimits;
 
 /// Who is building the executor. Only the `Server` process, once at boot before it serves,
 /// checks the stored deployment key layout and refuses to boot on a non-canonical row; a
@@ -62,7 +63,16 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default())
+    }
+
+    /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
+    #[cfg(test)]
+    pub fn new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits)
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -74,7 +84,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -90,7 +100,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -102,8 +112,9 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -116,7 +127,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -126,7 +137,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +148,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
@@ -179,8 +191,8 @@ impl WasmtimeExecutor {
         pool.total_memories(256);
         pool.total_tables(256);
         // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-        // caps dynamic growth at MAX_TABLE_ELEMENTS.
-        pool.table_elements(MAX_TABLE_ELEMENTS);
+        // caps dynamic growth at the same table-element cap.
+        pool.table_elements(wasi_limits.table_elements);
         #[cfg(test)]
         if single_slot {
             pool.total_component_instances(1);
@@ -233,6 +245,7 @@ impl WasmtimeExecutor {
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         let ctx = ExecCtx {
             engine,
+            wasi_limits,
             compile_cache,
             page_token_key: Arc::new(page_token_key),
             linker,

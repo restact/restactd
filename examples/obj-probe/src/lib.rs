@@ -20,7 +20,10 @@
 //!   setbytesn <ct> <n>                 -> set-bytes of n bytes of 0xAB  -> "ok"
 //!   setbytes-trap <ct> <text...>       -> set-bytes, THEN the invocation fails (code `probe-trap`)
 //!   setbytesat-trap <path> <ct> <text...> -> set-bytes-at, THEN the invocation fails
+//!   setbytes-spin <ct> <text...>       -> set-bytes, THEN spin until the host kills the invocation (#722)
 //!   trap                               -> the invocation fails (code `probe-trap`)
+//!   <JSON object payload>              -> a lifecycle hook (#722): runs the bound object's `hook-ops`
+//!                                        property as a `multi` script, `;;` separating the lines
 //!   bytestext / bytesattext <path>     -> `type=<ct> text=<utf-8, lossy>` | "<none>"
 //!   multi\n<cmd>\n<cmd>...             -> each line as its own command, in one invocation; a refused
 //!                                        line renders `ERR:<code>:<message>` and the run goes on,
@@ -118,6 +121,13 @@ fn rethrow(e: object::InvocationError) -> InvocationError {
 impl Guest for Component {
     fn invoke(input: Payload) -> Result<Payload, InvocationError> {
         let s = String::from_utf8(input).map_err(|_| err("invalid-input", "not UTF-8"))?;
+        if s.starts_with('{') {
+            let ops = object::get("hook-ops").map(txt).unwrap_or_default();
+            if ops.is_empty() {
+                return Ok(b"ok".to_vec());
+            }
+            return Self::invoke(format!("multi\n{}", ops.replace(";;", "\n")).into_bytes());
+        }
         let mut it = s.splitn(2, ' ');
         let cmd = it.next().unwrap_or("");
         let rest = it.next().unwrap_or("");
@@ -149,6 +159,13 @@ impl Guest for Component {
                     return Err(trap());
                 }
                 Ok(b"ok".to_vec())
+            }
+            "setbytes-spin" => {
+                let (ct, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                object::set_bytes(&ct_arg(ct), text.as_bytes()).map_err(rethrow)?;
+                loop {
+                    std::hint::spin_loop();
+                }
             }
             "setbytesn" => {
                 let (ct, n) = rest.split_once(' ').unwrap_or((rest, "0"));
@@ -257,7 +274,7 @@ impl Guest for Component {
             }
             _ => Err(err(
                 "invalid-input",
-                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|trap|multi|call",
+                "commands: set|get|getat|setat|setj|setatj|gett|getatt|cas|qry|shape|shapeat|bytes|bytesat|bytestext|bytesattext|setbytes|setbytesat|setbytesn|setbytes-trap|setbytesat-trap|setbytes-spin|trap|multi|call",
             )),
         }
     }

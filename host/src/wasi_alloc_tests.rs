@@ -13,6 +13,7 @@ use crate::executors::Executor;
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store as _};
+use crate::wasi_limits::WasiLimits;
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 use std::sync::Arc;
 
@@ -155,12 +156,16 @@ fn live_handles_below_the_cap_are_served_and_above_are_refused() {
 /// The isolation worker re-execs the same binary and builds its stores through the same code, but the
 /// caps must hold there too: these cells run through a real worker process.
 fn worker_executor() -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
+    worker_executor_with(WasiLimits::default())
+}
+
+fn worker_executor_with(limits: WasiLimits) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+    let inner = WasmtimeExecutor::new_with_wasi_limits(Arc::new(FsStore::open(dir.path()).unwrap()), limits).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
     pe.set_exe(bin);
@@ -246,8 +251,13 @@ fn poll_list_of_own_pollables_is_refused_above_the_cap() {
 /// `[method]output-stream.write` of `n` zero bytes to stdout; the output is the discriminant of the
 /// returned `result<_, stream-error>` (0 = ok).
 fn write_wasm(n: u32) -> Vec<u8> {
+    write_method_wasm("write", n)
+}
+
+/// `write_wasm` for `[method]output-stream.<method>` (`write` or `blocking-write-and-flush`: same signature).
+fn write_method_wasm(method: &str, n: u32) -> Vec<u8> {
     component(
-        r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+        &r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
   (alias export $e "error" (type $error))
   (import "wasi:io/streams@0.2.0" (instance $s
     (alias outer 1 $error (type $er))
@@ -255,20 +265,69 @@ fn write_wasm(n: u32) -> Vec<u8> {
     (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
     (export "stream-error" (type $see (eq $se)))
     (export "output-stream" (type $os (sub resource)))
-    (export "[method]output-stream.write" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $see)))))))
+    (export "[method]output-stream.{method}" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $see)))))))
   (alias export $s "output-stream" (type $out))
   (import "wasi:cli/stdout@0.2.0" (instance $so
     (alias outer 1 $out (type $o))
     (export "output-stream" (type $oe (eq $o)))
-    (export "get-stdout" (func (result (own $oe))))))"#,
-        r#"(core func $get (canon lower (func $so "get-stdout")))
-  (core func $wr (canon lower (func $s "[method]output-stream.write") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+    (export "get-stdout" (func (result (own $oe))))))"#
+        .replace("{method}", method),
+        &r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $wr (canon lower (func $s "[method]output-stream.{method}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#
+        .replace("{method}", method),
         r#"(import "h" "get" (func $get (result i32)))
     (import "h" "wr" (func $wr (param i32 i32 i32 i32)))"#,
         // The contents (zeros) start at 131072; the result lands at 64.
         &format!("call $get i32.const 131072 i32.const {n} i32.const 64 call $wr i32.const 64 i32.load local.set $h"),
         r#"(with "h" (instance (export "get" (func $get)) (export "wr" (func $wr))))"#,
     )
+}
+
+/// `[method]output-stream.<method>` for the zero-fill forms (`write-zeroes`, `blocking-write-zeroes-and-flush`):
+/// `(self, len: u64) -> result<_, stream-error>` on stdout; the output is the result discriminant (0 = ok).
+fn write_zeroes_wasm(method: &str, n: u64) -> Vec<u8> {
+    component(
+        &r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.{method}" (func (param "self" (borrow $os)) (param "len" u64) (result (result (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#
+        .replace("{method}", method),
+        &r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $wr (canon lower (func $s "[method]output-stream.{method}") (memory (core memory $libc "memory"))))"#
+        .replace("{method}", method),
+        r#"(import "h" "get" (func $get (result i32)))
+    (import "h" "wr" (func $wr (param i32 i64 i32)))"#,
+        &format!("call $get i64.const {n} i32.const 64 call $wr i32.const 64 i32.load local.set $h"),
+        r#"(with "h" (instance (export "get" (func $get)) (export "wr" (func $wr))))"#,
+    )
+}
+
+/// The zero-fill forms are held to the same settings as their byte-list siblings, not the stock permit.
+#[test]
+fn lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| {
+        l.stream_write_bytes = 1000;
+        l.blocking_write_bytes = 100;
+    });
+    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"), 0);
+    assert_refused(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1001)), "write-zeroes of 1001 at a cap of 1000");
+    let m = "blocking-write-zeroes-and-flush";
+    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm(m, 100)), "blocking zero-fill of 100 at a cap of 100"), 0);
+    assert_refused(invoke(&exec, &write_zeroes_wasm(m, 101)), "blocking zero-fill of 101 at a cap of 100");
+    // At the defaults the same requests are served, so the setting is what refused them.
+    let dflt = in_process();
+    assert_eq!(served_len(invoke(&dflt, &write_zeroes_wasm("write-zeroes", 1001)), "default write-zeroes of 1001"), 0);
+    assert_eq!(served_len(invoke(&dflt, &write_zeroes_wasm(m, 101)), "default blocking zero-fill of 101"), 0);
 }
 
 /// restact#1094: a write beyond the permit `check-write` advertises (64 KiB for the discarding sink) is an
@@ -350,7 +409,15 @@ fn poll_list_of_one_borrow_is_refused_above_the_cap() {
 /// exactly 65,536, which is what keeps `write` and its permit in step.
 #[test]
 fn stdout_check_write_permit_is_the_write_bound() {
-    let wasm = component(
+    let wasm = check_write_wasm();
+    let exec = in_process();
+    let permit = served_len(invoke(&exec, &wasm), "check-write on stdout");
+    assert_eq!(permit, 65_536, "the sink's permit must equal the write bound");
+}
+
+/// `check-write` on stdout; the output is the permit it advertises.
+fn check_write_wasm() -> Vec<u8> {
+    component(
         r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
   (alias export $e "error" (type $error))
   (import "wasi:io/streams@0.2.0" (instance $s
@@ -372,8 +439,162 @@ fn stdout_check_write_permit_is_the_write_bound() {
         // result<u64, stream-error> at 64: tag at 64, the u64 at 72.
         "call $get i32.const 64 call $cw i32.const 72 i32.load local.set $h",
         r#"(with "h" (instance (export "get" (func $get)) (export "cw" (func $cw))))"#,
-    );
-    let exec = in_process();
-    let permit = served_len(invoke(&exec, &wasm), "check-write on stdout");
-    assert_eq!(permit, 65_536, "the sink's permit must equal the write bound");
+    )
+}
+
+// restact#1235: each cap is a setting. Every cell below configures the executor through `WasiLimits`
+// at a value well under the default, and checks the cap holds exactly there, not at the default.
+
+fn limited(f: impl FnOnce(&mut WasiLimits)) -> Arc<dyn Executor> {
+    let mut l = WasiLimits::default();
+    f(&mut l);
+    Arc::new(WasmtimeExecutor::new_with_wasi_limits(Arc::new(MemStore::new()), l).unwrap())
+}
+
+#[test]
+fn lowered_random_cap_is_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| l.random_bytes = 1000);
+    for insecure in [false, true] {
+        let n = served_len(invoke(&exec, &random_wasm(1000, insecure)), "random(1000) at a cap of 1000");
+        assert_eq!(n, 1000);
+        assert_refused(invoke(&exec, &random_wasm(1001, insecure)), "random(1001) at a cap of 1000");
+        // A request the default would serve is refused: the setting, not the constant, decides.
+        assert_refused(invoke(&exec, &random_wasm(RANDOM_CAP, insecure)), "random(65536) at a cap of 1000");
+    }
+}
+
+#[test]
+fn raised_random_cap_serves_above_the_old_default() {
+    let exec = limited(|l| l.random_bytes = 2 * 65_536);
+    let n = served_len(invoke(&exec, &random_wasm(65_537, false)), "random(65537) at a cap of 131072");
+    assert_eq!(n, 65_537);
+}
+
+#[test]
+fn lowered_handle_cap_is_served_below_and_refused_above() {
+    let exec = limited(|l| l.handles = 50);
+    // As at the default, one handle is the runtime's own: a cap of 50 serves 49 and refuses 51.
+    let _ = served_len(invoke(&exec, &own_resources_wasm(49)), "49 component-defined handles at a cap of 50");
+    assert_refused(invoke(&exec, &own_resources_wasm(51)), "51 component-defined handles at a cap of 50");
+    let _ = served_len(invoke(&exec, &handles_wasm(49)), "49 stdout handles at a cap of 50");
+    assert_refused(invoke(&exec, &handles_wasm(51)), "51 stdout handles at a cap of 50");
+}
+
+#[test]
+fn lowered_poll_cap_is_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| l.poll_list = 100);
+    let n = served_len(invoke(&exec, &nested_poll_wasm(100)), "nested poll over 100 at a cap of 100");
+    assert_eq!(n, 100);
+    assert_refused(invoke(&exec, &nested_poll_wasm(101)), "nested poll over 101 at a cap of 100");
+}
+
+#[test]
+fn the_poll_cap_and_the_handle_cap_are_independent() {
+    // Lower the poll cap only: live handles still reach the default handle cap.
+    let exec = limited(|l| l.poll_list = 100);
+    let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
+    assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "handles above the default cap");
+    // Lower the handle cap only: a poll list longer than it is still served up to the default poll cap
+    // (borrows of one pollable are not live handles).
+    let exec = limited(|l| l.handles = 50);
+    let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 with a handle cap of 50");
+    assert_eq!(n, 9_000);
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll above the default poll cap");
+}
+
+#[test]
+fn lowered_stream_write_cap_is_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| l.stream_write_bytes = 1000);
+    assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "write of 1000 at a cap of 1000"), 0);
+    match invoke(&exec, &write_wasm(1001)) {
+        Err(InvokeError::Trap(_)) => {}
+        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write of 1001 at a cap of 1000 must be refused"),
+        other => panic!("write of 1001: unexpected {other:?}"),
+    }
+    // The advertised permit follows the setting, so a well-behaved guest never exceeds it.
+    assert_eq!(served_len(invoke(&exec, &check_write_wasm()), "check-write"), 1000, "the permit must equal the write bound");
+}
+
+#[test]
+fn lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| l.blocking_write_bytes = 100);
+    let method = "blocking-write-and-flush";
+    assert_eq!(served_len(invoke(&exec, &write_method_wasm(method, 100)), "blocking write of 100 at a cap of 100"), 0);
+    assert_refused(invoke(&exec, &write_method_wasm(method, 101)), "blocking write of 101 at a cap of 100");
+    // The two write caps are separate settings: the plain write is still allowed 5000 bytes.
+    assert_eq!(served_len(invoke(&exec, &write_wasm(5000)), "plain write of 5000"), 0);
+}
+
+#[test]
+fn lowered_table_cap_is_served_below_and_refused_above() {
+    use crate::invocation_memory_tests::table_verb;
+    let exec = limited(|l| l.table_elements = 1000);
+    // A table starts at one element; 1 + 998 stays under a cap of 1000.
+    invoke(&exec, &table_verb(1, 998)).expect("a 999-element table fits a cap of 1000");
+    assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "a 1101-element table must be refused at a cap of 1000");
+    // The cap is per store across tables: two tables of 601 are 1202 together.
+    assert!(invoke(&exec, &table_verb(2, 600)).is_err(), "1202 elements across two tables must be refused at a cap of 1000");
+    // The same growth is fine at the default, so the setting is what refused it.
+    let dflt = in_process();
+    invoke(&dflt, &table_verb(1, 1100)).expect("1101 elements fit the default cap");
+}
+
+#[test]
+fn lowered_caps_hold_under_process_isolation() {
+    let l = WasiLimits {
+        random_bytes: 1000,
+        handles: 50,
+        poll_list: 100,
+        stream_write_bytes: 1000,
+        blocking_write_bytes: 100,
+        table_elements: 1000,
+    };
+    let Some((exec, _dir)) = worker_executor_with(l) else { return };
+    // The worker's environment is scrubbed, so it holds these values only if the parent handed them over.
+    assert_eq!(served_len(invoke(&exec, &random_wasm(1000, false)), "worker random(1000)"), 1000);
+    assert_refused(invoke(&exec, &random_wasm(1001, false)), "worker random(1001) at a cap of 1000");
+    let _ = served_len(invoke(&exec, &own_resources_wasm(49)), "worker: 49 handles at a cap of 50");
+    assert_refused(invoke(&exec, &own_resources_wasm(51)), "worker: 51 handles at a cap of 50");
+    assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(100)), "worker nested poll over 100"), 100);
+    assert_refused(invoke(&exec, &nested_poll_wasm(101)), "worker nested poll over 101 at a cap of 100");
+    assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "worker write of 1000"), 0);
+    assert_refused(invoke(&exec, &write_wasm(1001)), "worker write of 1001 at a cap of 1000");
+    let method = "blocking-write-and-flush";
+    assert_eq!(served_len(invoke(&exec, &write_method_wasm(method, 100)), "worker blocking write of 100"), 0);
+    assert_refused(invoke(&exec, &write_method_wasm(method, 101)), "worker blocking write of 101 at a cap of 100");
+    use crate::invocation_memory_tests::table_verb;
+    invoke(&exec, &table_verb(1, 998)).expect("worker: a 999-element table fits a cap of 1000");
+    assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "worker: a 1101-element table must be refused at a cap of 1000");
+}
+
+/// A worker spawned without one of the six variables is a broken spawn: it exits non-zero naming the
+/// variable and writes nothing to stdout.
+#[test]
+fn a_worker_without_a_cap_variable_refuses_to_start() {
+    let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (missing, _) in WasiLimits::default().as_env() {
+        let mut cmd = std::process::Command::new(&bin);
+        crate::test_support::scrub_inherited_env(&mut cmd);
+        cmd.env("RESTACT_WORKER", "1")
+            .env("RESTACT_DATA_DIR", dir.path())
+            .env("RESTACT_ANCESTRY_GUARD", "off")
+            .env("RESTACT_QUOTA_OBJECTS", "off");
+        for (k, v) in WasiLimits::default().as_env() {
+            if k != missing {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{missing} missing: the worker must refuse to start");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(missing), "{missing} missing: stderr must name it: {err}");
+        assert!(out.stdout.is_empty(), "{missing} missing: worker stdout must stay empty: {:?}", out.stdout);
+    }
 }

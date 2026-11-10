@@ -45,7 +45,20 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
     if let Some(obj) = crate::registry::concrete_ancestor(route) {
         // `object_owner` is `Some` iff the object exists — an O(1) state read, not
         // an O(N) index scan (PERF-2).
-        if state.exec.object_owner(&obj).is_none() {
+        // A store fault is not "absent": skip the create (it could not tell whether the object
+        // exists), leaving the verb to deploy without its backing object, as any other boot miss.
+        let absent = match state.exec.object_owner(&obj) {
+            Ok(o) => o.is_none(),
+            Err(e) => {
+                let obj = crate::egress::escape_field(&obj);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: bootstrap could not check the backing object '{obj}': {e}"
+                );
+                false
+            }
+        };
+        if absent {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
