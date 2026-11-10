@@ -363,6 +363,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
+    "OPT/PROPDEF-03",
     "OPT/PUTNULL-01",
     "OPT/PUTNULL-02",
     "OPT/PUTNULL-03",

@@ -335,6 +335,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";
+    "OPT/PROPDEF-03" Objects "Declared Data Properties";
     "OPT/PUTNULL-01" Objects "Declared Data Properties";
     "OPT/PUTNULL-02" Objects "Declared Data Properties";
     "OPT/PUTNULL-03" Objects "Declared Data Properties";
