@@ -81,9 +81,9 @@ firing_checks() {
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/lifecycle-hook && cargo component build --release >/dev/null 2>&1 ) || { echo "lifecycle-hook build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component lifecycle-hook || { echo "lifecycle-hook build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 
 say "In-process backend: firing + deploy gate + best-effort + discovery"
 start_host || exit 1

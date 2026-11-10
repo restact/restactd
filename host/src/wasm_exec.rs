@@ -6310,6 +6310,21 @@ mod frame_boundary_tests {
     }
 
     #[test]
+    fn internal_is_the_hosts_only_when_attested_and_a_verb_cannot_raise_it() {
+        match gate("internal", &[]) {
+            InvokeError::Guest { code, message } => {
+                assert_eq!(code, "invalid-input");
+                assert!(message.contains("internal"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match gate("internal", &[("internal", "the runner's words")]) {
+            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("internal", "the runner's words")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn a_host_code_the_host_minted_in_the_tree_keeps_its_code_and_the_hosts_detail() {
         match gate("quota", &[("quota", "the host's words")]) {
             InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("quota", "the host's words")),
