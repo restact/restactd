@@ -342,36 +342,6 @@ for cur in none 0; do
   case "$o983" in *alice*|*"event: onDelete"*|*"event: onChange"*) bad "983 ($cur): an earlier incarnation's event crossed the deletion (got: $o983)";; *) ok "983 ($cur): nothing of alice's incarnation (subject, onChange, onDelete) in mallory's replay";; esac
 done
 
-# 5c. ADR-0159: an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
-# gated by the read set the deleting node captured. Alice (owner) is delivered; bob (never granted) is not.
-# The stream opens on B before alice deletes on A, so the event can only arrive live through the transport.
-BOBT=$(mint bob)
-PGPOL159='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
-for spath in belld/1 bellt/x/1; do
-  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$PGPOL159}" "$A/v1/$spath" -o /dev/null || bad "159 setup: PUT $spath"
-done
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"anchor"}' "$A/v1/bellt/x" -o /dev/null || bad "159 setup: PUT subtree anchor"
-poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/belld/1" || bad "159 setup: belld/1 not visible on B"
-S159A=$(mktemp "${TMPDIR:-/tmp}/pg159a.XXXXXX"); S159B=$(mktemp "${TMPDIR:-/tmp}/pg159b.XXXXXX"); S159T=$(mktemp "${TMPDIR:-/tmp}/pg159t.XXXXXX")
-curl -gsN -m 6 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$B/v1/belld/1" >"$S159A" 2>/dev/null &
-curl -gsN -m 6 -H "Authorization: Bearer $BOBT" -H 'Accept: text/event-stream' "$B/v1/belld/1" >"$S159B" 2>/dev/null &
-curl -gsN -m 6 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$B/v1/bellt/x?scope=subtree" >"$S159T" 2>/dev/null &
-sleep 1.5
-c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/belld/1"); [ "$c" = 204 ] || bad "159: delete belld/1 returned HTTP $c"
-c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/bellt/x/1"); [ "$c" = 204 ] || bad "159: delete bellt/x/1 returned HTTP $c"
-wait
-grep -aq '^event: onDelete' "$S159A" && ok "159: alice's own stream on node B receives the onDelete" || bad "159: no onDelete on alice's exact-topic stream on B (got: $(tr '\n' ' ' <"$S159A" | cut -c1-300))"
-grep -aq '^event: onDelete' "$S159T" && ok "159: alice's subtree stream on node B receives the onDelete" || bad "159: no onDelete on alice's subtree stream on B (got: $(tr '\n' ' ' <"$S159T" | cut -c1-300))"
-grep -aq '^event: onDelete' "$S159B" && bad "159: bob's stream on B received alice's private onDelete" || ok "159: bob's stream on B receives no onDelete of alice's private object"
-rm -f "$S159A" "$S159B" "$S159T"
-# Storage: the set is held only on onDelete rows, and never in the event data.
-ndel=$(pg_sql "SELECT count(*) FROM event_log WHERE name='onDelete' AND topic IN ('belld/1','bellt/x/1') AND pre_delete_read IS NOT NULL")
-[ "$ndel" = "2" ] && ok "159: both onDelete rows hold their read set in event_log" || bad "159: onDelete rows with a set: '$ndel' (want 2)"
-nother=$(pg_sql "SELECT count(*) FROM event_log WHERE name<>'onDelete' AND pre_delete_read IS NOT NULL")
-[ "$nother" = "0" ] && ok "159: no other event row holds a read set" || bad "159: non-onDelete rows with a set: '$nother' (want 0)"
-nleak=$(pg_sql "SELECT count(*) FROM event_log WHERE topic IN ('belld/1','bellt/x/1') AND data LIKE '%sub:alice%'")
-[ "$nleak" = "0" ] && ok "159: the set is not in any event's data" || bad "159: event data leaking the set: '$nleak'"
-
 # 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
 # every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
 # before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
@@ -1427,6 +1397,76 @@ else
     case "$gotr" in *"$WANTD"*) ok "[$lbl] the stamped bytes survive a restart of both nodes";; *) bad "[$lbl] restart replay lacks the stamp (got: ${gotr:0:400})";; esac
   done
 fi
+
+# ============================================================================
+# Phase Q (ADR-0159): an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
+# gated by the read set the deleting node captured, on both executor backends. Streams open on B before A
+# deletes, so the event can only arrive live through the transport. A principal who could read the object when
+# its stream opened but lost the read before the delete gets nothing; one who kept it gets the event.
+say "Phase Q: onDelete read set across nodes (SSE exact topic + subtree, storage, prune)"
+q_put() { # NODE TOKEN PATH JSON
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $2" -H 'content-type: application/json' -d "$4" "$1/v1/$3" -o /dev/null
+}
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
+  q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
+  truncate_all
+  start_two $mode || exit 2
+  BOBT=$(mint bob)
+  RB='"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}'
+  RO='"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  q_put "$A" "$ALICE" "$D/1" "{\"k\":\"v\",\"m\":\"MK159${q_pass}a\",$RB}" || bad "[$lbl] 159 setup: PUT $D/1"
+  q_put "$A" "$ALICE" "$D/2" "{\"k\":\"v\",\"m\":\"MK159${q_pass}b\",$RB}" || bad "[$lbl] 159 setup: PUT $D/2"
+  q_put "$A" "$ALICE" "$TR" "{\"k\":\"anchor\",$RB}" || bad "[$lbl] 159 setup: PUT $TR anchor"
+  for p in $D/1 $D/2 $TR; do
+    poll_eq 200 code_of -H "Authorization: Bearer $BOBT" "$B/v1/$p" || bad "[$lbl] 159 setup: bob cannot read $p on B (HTTP '$POLL_GOT')"
+  done
+  QA=$(mktemp "${TMPDIR:-/tmp}/pg159a.XXXXXX"); Q1=$(mktemp "${TMPDIR:-/tmp}/pg159b1.XXXXXX"); Q2=$(mktemp "${TMPDIR:-/tmp}/pg159b2.XXXXXX"); QT=$(mktemp "${TMPDIR:-/tmp}/pg159t.XXXXXX")
+  QPIDS=()
+  sse() { curl -gsN -m 40 -H "Authorization: Bearer $1" -H 'Accept: text/event-stream' "$B/v1/$2" >"$3" 2>/dev/null & QPIDS+=($!); }
+  sse "$ALICE" "$D/1" "$QA"; sse "$BOBT" "$D/1" "$Q1"; sse "$BOBT" "$D/2" "$Q2"; sse "$BOBT" "$TR?scope=subtree" "$QT"
+  # An exact-topic stream is open once B has replayed the object's onCreate to it; the subtree stream has no replay, so it gets a settle.
+  for f in "$QA" "$Q1" "$Q2"; do poll_file_has "$f" '^event: onCreate' || bad "[$lbl] 159: a stream on B never opened (got: $(tr '\n' ' ' <"$f" | cut -c1-200))"; done
+  sleep 1.5
+  # Exact topic: belld/2 is narrowed to owner-only before the delete; belld/1 stays readable to bob.
+  q_put "$A" "$ALICE" "$D/2" "{\"k\":\"v2\",\"m\":\"MK159${q_pass}b\",$RO}" || bad "[$lbl] 159: narrowing $D/2 failed"
+  for p in $D/2 $D/1; do
+    c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$p"); [ "$c" = 204 ] || bad "[$lbl] 159: delete $p returned HTTP $c"
+  done
+  # Subtree: bellt/r stays readable to bob, bellt/p is owner-only. p is deleted first, so r's delivery means B drained p.
+  q_put "$A" "$ALICE" "$TR/r" "{\"k\":\"v\",\"m\":\"MK159${q_pass}r\",$RB}" || bad "[$lbl] 159 setup: PUT $TR/r"
+  q_put "$A" "$ALICE" "$TR/p" "{\"k\":\"v\",\"m\":\"MK159${q_pass}p\",$RO}" || bad "[$lbl] 159 setup: PUT $TR/p"
+  sleep 1
+  for p in $TR/p $TR/r; do
+    c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$p"); [ "$c" = 204 ] || bad "[$lbl] 159: delete $p returned HTTP $c"
+  done
+  poll_file_has "$QA" '^event: onDelete' && ok "[$lbl] 159: alice's exact-topic stream on node B receives the onDelete" || bad "[$lbl] 159: no onDelete on alice's stream on B (got: $(tr '\n' ' ' <"$QA" | cut -c1-300))"
+  poll_file_has "$Q1" '^event: onDelete' && ok "[$lbl] 159: bob's stream on a still-readable object on B receives the onDelete" || bad "[$lbl] 159: no onDelete on bob's stream of $D/1 on B (got: $(tr '\n' ' ' <"$Q1" | cut -c1-300))"
+  # $D/1 was deleted after $D/2, so its arrival on bob's stream is the sentinel that B drained past $D/2.
+  sleep 1
+  grep -aq '^event: onDelete' "$Q2" && bad "[$lbl] 159: an onDelete reached bob's stream of $D/2 after his read was revoked" || ok "[$lbl] 159: bob's stream of $D/2 (read revoked before the delete) gets no onDelete"
+  poll_file_has "$QT" "$TR/r" && ok "[$lbl] 159: bob's subtree stream on B sees the delete of the readable $TR/r" || bad "[$lbl] 159: no onDelete of $TR/r on bob's subtree stream (got: $(tr '\n' ' ' <"$QT" | cut -c1-300))"
+  grep -aq "$TR/p" "$QT" && bad "[$lbl] 159: bob's subtree stream saw the owner-only $TR/p" || ok "[$lbl] 159: bob's subtree stream does not see the owner-only $TR/p"
+  kill "${QPIDS[@]}" 2>/dev/null; wait "${QPIDS[@]}" 2>/dev/null; rm -f "$QA" "$Q1" "$Q2" "$QT"
+  # Storage: the set is held only on onDelete rows, as atoms, never as object content and never in the event data.
+  nset=$(pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read IS NOT NULL")
+  [ "${nset:-0}" -gt 0 ] 2>/dev/null && ok "[$lbl] 159: onDelete rows hold a read set in event_log ($nset)" || bad "[$lbl] 159: no event_log row holds a read set ('$nset')"
+  nother=$(pg_sql "SELECT count(*) FROM event_log WHERE name <> 'onDelete' AND pre_delete_read IS NOT NULL")
+  [ "$nother" = "0" ] && ok "[$lbl] 159: no other event row holds a read set" || bad "[$lbl] 159: non-onDelete rows with a set: '$nother' (want 0)"
+  natom=$(pg_sql "SELECT count(*) FROM event_log WHERE name = 'onDelete' AND topic LIKE '$D/%' AND pre_delete_read LIKE '%{\"t\":\"sub\",\"v\":\"alice\"}%'")
+  [ "$natom" = "2" ] && ok "[$lbl] 159: each exact-topic onDelete stores its owner atom" || bad "[$lbl] 159: owner atoms stored on $D/*: '$natom' (want 2)"
+  nleak=$(pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read LIKE '%MK159%'")
+  [ "$nleak" = "0" ] && ok "[$lbl] 159: no stored read set holds a property value of a deleted object" || bad "[$lbl] 159: read sets holding object content: '$nleak' (want 0)"
+  ndata=$(pg_sql "SELECT count(*) FROM event_log WHERE data LIKE '%\"t\":\"sub\"%' OR data LIKE '%MK159%'")
+  [ "$ndata" = "0" ] && ok "[$lbl] 159: no event's data carries the set or object content" || bad "[$lbl] 159: event data leaking the set: '$ndata' (want 0)"
+  # Prune: with a one-second retention the leader clears the stored sets; the rows stay.
+  start_two $mode RESTACT_PG_RETENTION_SECS=1 RESTACT_PG_PRUNE_INTERVAL_SECS=1 || exit 2
+  POLL_CAP=30 poll_eq 0 pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read IS NOT NULL" \
+    && ok "[$lbl] 159: the prune tick clears the stored read sets" || bad "[$lbl] 159: read sets still stored after the retention ('$POLL_GOT')"
+  nrows=$(pg_sql "SELECT count(*) FROM event_log WHERE name = 'onDelete' AND topic LIKE '$D/%'")
+  [ "$nrows" = "2" ] && ok "[$lbl] 159: the cleared onDelete rows stay in the log" || bad "[$lbl] 159: onDelete rows left on $D/*: '$nrows' (want 2)"
+done
 
 # ============================================================================
 # Phase P: every node converges on the stored verb registry, whatever happens to its LISTEN

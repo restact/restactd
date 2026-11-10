@@ -5469,66 +5469,109 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 }
 
 /// ADR-0159: an `onDelete` on a client's event stream is gated on who could read the object BEFORE it was
-/// deleted. The stream opens first, so the event can only arrive live; the owner is delivered, a principal
-/// never granted is not, and a principal whose read was revoked before the delete is not.
+/// deleted. The stream opens first, so the event can only arrive live: the owner and a non-owner who can
+/// still read are delivered; a principal whose read was revoked before the delete is not. A negative arm
+/// ends on a sentinel the server publishes after the delete, so it proves the stream was live and drained
+/// past the delete instead of timing out on silence.
 fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
-    let tok = "event-subscriptions";
-    let opt = Level::Optional(tok);
+    let opt = Level::Optional("event-subscriptions");
     const READ_BOB: &str = r#""$policy":{"read":["owner","sub:bob"]}"#;
     const OWNER_ONLY: &str = r#""$policy":{"read":["owner"]}"#;
-    // Open `stream_path` as `who`, run `act` once it is open, and report whether an
-    // onDelete arrives or the deadline passes.
-    fn ondelete_seen(c: &Client, who: &str, stream_path: &str, act: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    // Open `stream_path` as `who`, run `act` once it is open (its failure fails the check), and read
+    // until `stop` holds or the deadline passes.
+    fn stream_run(
+        c: &Client,
+        who: &str,
+        stream_path: &str,
+        act: impl FnOnce() -> Result<(), String>,
+        stop: impl Fn(&[client::SseFrame]) -> bool,
+    ) -> Result<Vec<client::SseFrame>, String> {
+        let failed = std::cell::RefCell::new(None);
         let frames = c.sse_frames(
             stream_path,
             &[("authorization", who)],
             Duration::from_secs(8),
             || {
-                let _ = act();
+                if let Err(e) = act() {
+                    *failed.borrow_mut() = Some(e);
+                }
             },
-            |fs| evt_has(fs, "onDelete"),
+            stop,
         )?;
-        Ok(evt_has(&frames, "onDelete"))
+        match failed.into_inner() {
+            Some(e) => Err(format!("the step run while the stream was open failed: {e}")),
+            None => Ok(frames),
+        }
     }
     let del = |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
-    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", tok) {
+    // Delete `p` and require the owner's stream to carry its onDelete.
+    let delivered = |c: &Client, who: &str, stream: &str, p: &str, who_label: &str| -> Result<(), String> {
+        let frames = stream_run(c, who, stream, || del(c, p), |fs| evt_has(fs, "onDelete"))?;
+        if evt_has(&frames, "onDelete") {
+            Ok(())
+        } else {
+            Err(format!("{who_label}'s stream on {stream} did not receive the onDelete of {p}, a deletion she may read"))
+        }
+    };
+    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions") && gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "object-policy") {
         r.run("OPT/EVENT-ONDELETE-TOPIC-GATE", opt, |c| {
-            for t in ["confod/t1", "confod/t2"] {
-                put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
-            }
-            if !ondelete_seen(c, ah, "/v1/confod/t1", || del(c, "confod/t1"))? {
-                return Err("the owner's exact-topic stream did not receive the onDelete of her object".into());
-            }
-            // Negative: bob may read t2 when his stream opens, then loses the read BEFORE the delete; the
-            // onDelete must not reach him (the set is captured at the delete, not at his subscription).
-            put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"1",{READ_BOB}}}"#))?;
-            let revoke_then_delete = || {
-                let _ = put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"2",{OWNER_ONLY}}}"#));
-                let _ = del(c, "confod/t2");
+            put_obj_as(c, ah, "confod/t1", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            delivered(c, ah, "/v1/confod/t1", "confod/t1", "the owner")?;
+            // A non-owner who may read the object when it is deleted receives the event too.
+            put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, "/v1/confod/t2", "confod/t2", "a non-owner reader")?;
+            // Negative: bob may read t3 when his stream opens, then loses the read BEFORE the delete (the set
+            // is captured at the delete, not at his subscription). Bob then creates the freed path himself:
+            // his onCreate (the only one whose subject is bob) follows the delete on the bus, so seeing it
+            // proves the stream was live and drained past the delete.
+            put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let revoke_delete_recreate = || {
+                put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/t3")?;
+                put_obj_as(c, bh, "confod/t3", r#"{"v":"2"}"#)
             };
-            let frames = c.sse_frames("/v1/confod/t2", &[("authorization", bh)], Duration::from_secs(5), revoke_then_delete, |fs| evt_has(fs, "onDelete"))?;
+            let recreated = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", r#""subject":"bob""#);
+            let frames = stream_run(c, bh, "/v1/confod/t3", revoke_delete_recreate, recreated)?;
+            if !recreated(&frames) {
+                return Err("bob's own onCreate of the freed path never reached the stream, so the delete was not shown to have drained".into());
+            }
             if evt_has(&frames, "onDelete") {
                 return Err("an onDelete reached a stream whose principal lost read before the delete".into());
             }
+            // Leave the path free for a rerun against the same server.
+            let _ = c.send("DELETE", "/v1/confod/t3", &[("authorization", bh)], None);
             Ok(())
         });
     }
-    if gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", tok) {
+    if gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "event-subscriptions")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "targeted-invalidation")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "object-policy")
+    {
         r.run("OPT/EVENT-ONDELETE-SUBTREE-GATE", opt, |c| {
             // The subtree anchor is an object both may read; the streams open on it.
             put_obj_as(c, ah, "confod/s", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let sub = "/v1/confod/s?scope=subtree";
             // The owner's subtree stream receives the delete of an owner-only object under it.
             put_obj_as(c, ah, "confod/s/2", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
-            if !ondelete_seen(c, ah, "/v1/confod/s?scope=subtree", || del(c, "confod/s/2"))? {
-                return Err("the owner's subtree stream did not receive the onDelete of an object under it".into());
-            }
-            // bob reads s/1 when his subtree stream opens, loses it, and then s/1 is deleted: no onDelete.
+            delivered(c, ah, sub, "confod/s/2", "the owner")?;
+            // A non-owner who may read the object under the anchor receives its delete too.
+            put_obj_as(c, ah, "confod/s/3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, sub, "confod/s/3", "a non-owner reader")?;
+            // Negative: bob reads s/1 when his stream opens, loses it, and s/1 is deleted. A fresh object he
+            // can read, created after the delete, is the sentinel; its onCreate can only arrive live.
             put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
-            let revoke_then_delete = || {
-                let _ = put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#));
-                let _ = del(c, "confod/s/1");
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let sentinel = format!("confod/s/z{nonce}");
+            let revoke_delete_sentinel = || {
+                put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/s/1")?;
+                put_obj_as(c, ah, &sentinel, &format!(r#"{{"v":"0",{READ_BOB}}}"#))
             };
-            let frames = c.sse_frames("/v1/confod/s?scope=subtree", &[("authorization", bh)], Duration::from_secs(5), revoke_then_delete, |fs| evt_has(fs, "onDelete"))?;
+            let seen = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", &sentinel);
+            let frames = stream_run(c, bh, sub, revoke_delete_sentinel, seen)?;
+            if !seen(&frames) {
+                return Err("the sentinel object's onCreate never reached bob's subtree stream, so the delete was not shown to have drained".into());
+            }
             if evt_has(&frames, "onDelete") {
                 return Err("an onDelete reached bob's subtree stream after his read of the object was revoked".into());
             }

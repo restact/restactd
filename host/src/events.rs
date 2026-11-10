@@ -1475,7 +1475,7 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
     }
 
-    // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----
+    // ---- the ring budget counts the topic string, and not an onDelete's read set ----
 
     fn counted(e: &Event) -> usize {
         e.data.len() + e.name.len() + e.topic.len()

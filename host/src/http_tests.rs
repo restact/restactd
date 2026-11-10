@@ -23576,6 +23576,8 @@ fn shared_bus_state() -> Arc<AppState> {
     st
 }
 
+/// A pin, not a red test: on the in-memory store the snapshot gate already withheld this event, so it passes
+/// with or without ADR-0159. The PostgreSQL tests and black-box phase carry the red side.
 /// ADR-0159 D4: a reader revoked after opening an exact-topic stream, before the object is deleted, does
 /// not receive that deletion; a stream on a twin object left readable does (the control), and the owner's
 /// stream on the revoked topic proves the onDelete was published.

@@ -7657,7 +7657,8 @@ mod tests {
         // The default policy (no own `$policy`, no anchor).
         put_raw(&exec, "dflt/x", &[("$owner", serde_json::json!("alice"))]);
         check("default", "dflt/x");
-        assert!(checked > 4000, "the table ran ({checked} cells)");
+        // 17 lists x 2 owners x 5 values x (own, inherited) + 1 default = 341 policies, each against 13 principals.
+        assert_eq!(checked, 4433, "the table ran every cell");
         let default_set = {
             let attrs = exec.ctx.store.get_attrs("dflt/x").unwrap();
             exec.ctx.effective_object_policy("dflt/x", &attrs).pre_delete_read()
