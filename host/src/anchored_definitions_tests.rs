@@ -86,6 +86,17 @@ pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option
 /// with an optional native default `(route, owner)` registered first.
 fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    shared_coordinator_state_on(store, coord, native, ObjectBinding::Implicit)
+}
+
+/// [`shared_coordinator_state`] over a caller-chosen coordinator (and object-binding mode), e.g.
+/// one PostgreSQL node's (restact#204).
+pub(crate) fn shared_coordinator_state_on(
+    store: Arc<dyn Store>,
+    coord: Arc<dyn crate::coordinator::Coordinator>,
+    native: Option<(&str, &str)>,
+    binding: ObjectBinding,
+) -> Arc<AppState> {
     let exec = crate::wasm_exec::WasmtimeExecutor::with_backends(
         store.clone(),
         coord.clone(),
@@ -108,7 +119,7 @@ fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>)
             Arc::new(|_ctx| Ok(Vec::new())),
         );
     }
-    let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::http_tests::mk_state_bound(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.coordinator = coord;
@@ -200,7 +211,7 @@ impl Node {
     }
 
     pub(crate) async fn mk(&self, who: &str, path: &str) {
-        assert_eq!(self.put_obj(who, path).await, StatusCode::NO_CONTENT, "{who} creates {path}");
+        assert_eq!(self.put_obj(who, path).await, StatusCode::CREATED, "{who} creates {path}");
     }
 
     pub(crate) async fn deploy(&self, who: &str, route: &str, label: &str, extra: &str) -> R {
@@ -444,7 +455,7 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         // 5. carol creates the name again (the new owner).
         n.mk("carol", &zz).await;
         // 6. alice creates a child under it.
-        assert_eq!(n.put_obj("alice", &format!("{zz}/1")).await, StatusCode::NO_CONTENT);
+        assert_eq!(n.put_obj("alice", &format!("{zz}/1")).await, StatusCode::CREATED);
         // 7. nothing of bob's reaches alice's object.
         let inv = n.invoke("alice", &format!("{zz}/1:x")).await;
         assert_eq!(inv.status, StatusCode::NOT_FOUND, "no inherited dispatch: {}", inv.text);
@@ -565,7 +576,7 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         }
         let d = n.delete_obj("bob", &zz).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);
-        assert_eq!(n.put_obj("carol", &zz).await, StatusCode::NO_CONTENT, "carol takes the name");
+        assert_eq!(n.put_obj("carol", &zz).await, StatusCode::CREATED, "carol takes the name");
         for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
             assert!(n.st.store.get_attrs(&key).unwrap().is_empty(), "{key} must not outlive the anchor");
         }

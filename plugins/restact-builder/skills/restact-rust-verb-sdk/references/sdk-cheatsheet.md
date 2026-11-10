@@ -64,7 +64,7 @@ let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Paylo
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
 ```rust
 use restact_sdk::publish;
-publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large`
+publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
 ```
 
 `object` feature — bound-object data (`this`) and other objects:
@@ -115,6 +115,11 @@ cargo build --release --target wasm32-wasip2
 Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in `build.rs`
 (wit-bindgen 0.63) and carries the `export_verb!`-driven export macro, so the wasip2 target
 componentizes the cdylib directly.
+
+A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
+`exceptions proposal not enabled`). The host refuses exception handling, GC, wide arithmetic, threads
+and component-model async; build without them (no `-C target-feature=+exception-handling`,
+`+wide-arithmetic` or `+atomics`).
 
 ## Gotchas
 

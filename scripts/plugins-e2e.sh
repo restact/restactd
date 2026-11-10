@@ -15,6 +15,9 @@
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
+# RESTACT_PLUGINS_E2E_NO_BUILD=1 skips the cargo build and uses the binaries already in target/debug
+# (CI's suites lane: its warmup builds them, and a build here would swap restactd under the other lanes).
+#
 # Prereqs: the host + restact build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
 # jq is on PATH for the MCP JSON-RPC assertions.
@@ -51,7 +54,12 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p restact || exit 1
+if [ -z "${RESTACT_PLUGINS_E2E_NO_BUILD:-}" ]; then
+  cargo build -p restactd -p restact || exit 1
+fi
+for bin in "$RESTACTD" "$RESTACT"; do
+  [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
+done
 DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
@@ -125,7 +133,7 @@ esac
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
+if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it

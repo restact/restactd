@@ -165,7 +165,7 @@ C3="$(count_or_zero)"; sleep 1.3; C4="$(count_or_zero)"
 
 # ADR-0110: a subscription binds an EXISTING, readable topic object, so the
 # topic is created first and the firing is its next write (an onChange).
-code "PUT widget/7 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
+code "PUT widget/7 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
 C4="$(count_or_zero)"
 SUBREG="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/7","target":"npc:tick"}' "$B/v1/subscriptions")"
 SUBID="$(printf '%s' "$SUBREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -189,6 +189,27 @@ say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR
 start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 nbody "events off: discovery omits verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
 nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
+# #1092: Restact-Read-Set(-Coarse) rides the same switch as `targeted-invalidation`, so with eventing off a
+# ui+json view that reads an object carries neither header (the control below proves it carries one with eventing on).
+RSV='function invoke(i){ obj.getAt("rs1092/data","k"); return "{}"; }'
+rs_headers() {
+  curl -gs -o /dev/null -D - "$B/v1/rs1092:view" | tr -d '\r' | tr 'A-Z' 'a-z'
+}
+rs_setup() {
+  code "[$1] seed rs1092/data" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/rs1092/data"
+  code "[$1] deploy rs1092:view (ui+json)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RSV" \
+    "$B/v1/modules?verb=rs1092:view&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&lang=text/javascript&$WALL"
+}
+rs_setup "events off"
+H="$(rs_headers)"
+case "$H" in *"application/vnd.restact.ui+json"*) ok "events off: the ui+json view ran" ;; *) bad "events off: the view did not answer ui+json: $H" ;; esac
+nbody "events off: discovery omits targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$H" in *"restact-read-set"*) bad "events off: a Restact-Read-Set header was emitted without targeted-invalidation (#1092)" ;; *) ok "events off: no Restact-Read-Set(-Coarse) header" ;; esac
+start_host || exit 1
+rs_setup "events on"
+body "events on: discovery advertises targeted-invalidation" '"targeted-invalidation"' "$B/.well-known/restact"
+case "$(rs_headers)" in *"restact-read-set: rs1092/data"*) ok "events on (control): the exact Restact-Read-Set is emitted" ;; *) bad "events on (control): no Restact-Read-Set for rs1092/data" ;; esac
+start_host RESTACT_DISABLE_EVENTS=1 || exit 1
 
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"
@@ -226,13 +247,13 @@ if command -v openssl >/dev/null 2>&1; then
   bcount0() { local c; c="$(bcount)"; echo "${c:-0}"; }
   code "deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
     --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
-  code "alice PUT secret/1 (read: owner only)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT secret/1 (read: owner only)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"s":"v","$policy":{"read":["owner"]}}' "$B/v1/secret/1"
   code "bob registering on alice's unreadable object -> 404" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/1","target":"bnpc:tick"}' "$B/v1/subscriptions"
   code "bob registering on an absent topic -> 404 (identical refusal)" 404 -X POST -H "$JA" -H "$BH" \
     -d '{"topic":"secret/never","target":"bnpc:tick"}' "$B/v1/subscriptions"
-  code "alice PUT shared/1 (read: owner + bob)" 204 -X PUT -H "$JA" -H "$AH" \
+  code "alice PUT shared/1 (read: owner + bob)" 201 -X PUT -H "$JA" -H "$AH" \
     -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
   GREG="$(curl -gs -X POST -H "$JA" -H "$BH" -d '{"topic":"shared/1","target":"bnpc:tick"}' "$B/v1/subscriptions")"
   case "$GREG" in *'"owner":"bob"'*) ok "bob registered on the topic he can read";; *) bad "bob's readable registration failed: $GREG";; esac
@@ -262,8 +283,8 @@ deploy_targets "isolation"
 # topics are created here, seconds before anything subscribes, so the tap has
 # long finished with their creating events and none can arrive late as a
 # delivery to a subscription registered afterwards.
-code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
-code "PUT widget/10 (creates the fence topic object)" 204 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
+code "PUT widget/9 (creates the topic object)" 201 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
+code "PUT widget/10 (creates the fence topic object)" 201 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
 IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
 ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
@@ -401,7 +422,7 @@ publisher_check() {
   local PING='function invoke(i){ publish("pubint/t", "ping", "{}"); return "x"; }'
   deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; }
   deploy_js pubr1:rec "$REC"; deploy_js pubr2:rec "$REC"; deploy_js pubint:onchg "$OC"; deploy_js pubint:ping "$PING"
-  code "[$p] create the topic object" 204 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
   local s1 s2
   s1="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr1:rec","event":"ping"}' "$B/v1/subscriptions")"
   s2="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr2:rec","event":"onChange"}' "$B/v1/subscriptions")"
@@ -430,6 +451,148 @@ publisher_check "publisher"
 say "restact#311: delivered events carry their publisher (process isolation)"
 start_host RESTACT_ISOLATION=process || exit 1
 publisher_check "publisher-isolation"
+
+# ---------------------------------------------------------------------------
+# restact#1044: a slow target of one owner must not delay another owner's firings. Alice registers four
+# schedules whose target busy-waits 3 s; bob registers one fast schedule. With firings awaited one at a time a
+# sweep takes 12 s+ and bob fires at most once in it; with the per-owner-fair pool bob keeps his own 1 s cadence.
+# Bob's firings are counted on an object he owns. Alice's wall limit is lifted so the busy-wait is not cut short.
+fairness_check() {
+  local p="$1" i n=0 t0 t1 BUSY
+  BUSY='function invoke(i){ obj.set("n", "1"); var e = Date.now() + 3000; while (Date.now() < e) {} return "slow"; }'
+  code "[$p] deploy slow:wait (alice, busy-waits 3 s)" 201 -X POST -H 'Content-Type: text/javascript' -H "$AH" \
+    --data-binary "$BUSY" "$B/v1/modules?verb=slow:wait&kind=action&lang=text/javascript&wall_ms=30000&fuel=100000000000"
+  code "[$p] deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
+    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
+  for i in 1 2 3 4; do
+    code "[$p] alice registers slow schedule $i" 201 -X POST -H "$JA" -H "$AH" -d '{"target":"slow:wait","intervalSeconds":1}' "$B/v1/schedules"
+  done
+  code "[$p] bob registers a fast schedule" 201 -X POST -H "$JA" -H "$BH" -d '{"target":"bnpc:tick","intervalSeconds":1}' "$B/v1/schedules"
+  t0=$(date +%s)
+  while :; do
+    n="$(curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p')"; n="${n:-0}"
+    [ "$n" -ge 3 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 9 ] && break
+    sleep 0.25
+  done
+  t1=$(( $(date +%s) - t0 ))
+  [ "$n" -ge 3 ] && ok "[$p] bob's schedule fired $n times in ${t1}s while alice's targets ran 3 s each" \
+    || bad "[$p] bob's schedule fired only $n times in ${t1}s: alice's slow targets delayed another owner's firings"
+  # The control: alice's slow firing itself completed (the busy-wait ran to its end and wrote), so bob was not
+  # fast merely because alice's targets never ran.
+  local a=0
+  t0=$(date +%s)
+  while :; do
+    a="$(curl -gs -H "$AH" "$B/v1/slow" | sed -n 's/.*"n":"\([0-9]*\)".*/\1/p')"; a="${a:-0}"
+    [ "$a" -ge 1 ] && break
+    [ $(( $(date +%s) - t0 )) -ge 15 ] && break
+    sleep 0.5
+  done
+  [ "$a" -ge 1 ] && ok "[$p] alice's slow firing completed (n=$a)" || bad "[$p] alice's slow firing never completed: the cell proved nothing"
+}
+if command -v openssl >/dev/null 2>&1; then
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (in-process)"
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  fairness_check "fairness"
+  say "restact#1044: one owner's slow schedule targets do not delay another owner's (process isolation)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1
+  fairness_check "fairness-isolation"
+else
+  echo "  (skip) fairness cell: openssl unavailable"
+fi
+
+# ---------------------------------------------------------------------------
+# restact#1002: a schedule or subscription records its last firing outcome. A target that throws gives
+# `lastOutcome:"error"`, a `lastError.code` from the fixed vocabulary (a guest's own failure is stored under
+# a reserved code, never its text) and a counting `consecutiveFailures`, read back from GET /v1/schedules/{id}
+# and /v1/subscriptions/{id}; a schedule also carries a computed `nextFireAt`. A caller cannot set the members
+# on POST. Read through python3 so the JSON, not a regex, is what is asserted.
+jfield() { # $1 = json, $2 = python expression over `v`
+  printf '%s' "$1" | python3 -c "import sys,json
+v=json.load(sys.stdin)
+try:
+  print($2)
+except Exception:
+  print('')" 2>/dev/null
+}
+outcome_check() {
+  local p="$1" i REG ID V SUB SIDV BOOM='function invoke(i){ throw new Error("SECRET-BOOM-TEXT-9c1e"); }'
+  code "[$p] deploy outc:boom (a target that throws)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$BOOM" "$B/v1/modules?verb=outc:boom&kind=action&lang=text/javascript&$WALL"
+  # The caller-supplied members are ignored or refused, never stored.
+  REG="$(curl -gs -X POST -H "$JA" -d '{"target":"outc:boom","intervalSeconds":1,"lastOutcome":"ok","lastError":{"code":"trap","at":1},"consecutiveFailures":0,"nextFireAt":1}' "$B/v1/schedules")"
+  ID="$(jfield "$REG" "v['id']")"
+  [ -n "$ID" ] || { case "$REG" in *'"status":4'*) ok "[$p] a body naming host-written members was refused";; *) bad "[$p] schedule registration failed: $REG";; esac; REG="$(curl -gs -X POST -H "$JA" -d '{"target":"outc:boom","intervalSeconds":1}' "$B/v1/schedules")"; ID="$(jfield "$REG" "v['id']")"; }
+  [ -n "$ID" ] || { bad "[$p] no schedule to read"; return; }
+  # Assert the caller's value was not taken: either never fired (no outcome yet) or the outcome is the real one.
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/schedules/$ID")"; [ -n "$(jfield "$V" "v['lastOutcome']")" ] && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && ok "[$p] a throwing schedule target records lastOutcome=error" \
+    || bad "[$p] lastOutcome is '$(jfield "$V" "v.get('lastOutcome')")', want error (a caller-supplied ok must not stick): $V"
+  case "$(jfield "$V" "v['lastError']['code']")" in
+    application-error|trap) ok "[$p] lastError.code comes from the fixed vocabulary ($(jfield "$V" "v['lastError']['code']"))";;
+    *) bad "[$p] lastError.code is '$(jfield "$V" "v['lastError']['code']")', want application-error or trap: $V";; esac
+  [ -n "$(jfield "$V" "v['lastError']['at']")" ] && [ "$(jfield "$V" "v['lastError']['at']")" != 1 ] \
+    && ok "[$p] lastError.at is the host's firing time" || bad "[$p] lastError.at missing or caller-set: $V"
+  case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the schedule record: $V";; *) ok "[$p] the guest's message text is not in the record";; esac
+  # Counting streak: keeps climbing while the target keeps failing.
+  local N1 N2; N1="$(jfield "$V" "v['consecutiveFailures']")"
+  sleep 3; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+  [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && ok "[$p] consecutiveFailures counts up ($N1 -> $N2)" \
+    || bad "[$p] consecutiveFailures did not climb ($N1 -> $N2): $V"
+  local LF NF; LF="$(jfield "$V" "v['lastFiredAt']")"; NF="$(jfield "$V" "v['nextFireAt']")"
+  [ -n "$LF" ] && [ "$NF" = "$((LF + 1))" ] && ok "[$p] nextFireAt = lastFiredAt + intervalSeconds ($LF + 1)" || bad "[$p] nextFireAt='$NF' lastFiredAt='$LF'"
+  # The listing renders the same members.
+  case "$(curl -gs "$B/v1/schedules")" in *'"lastOutcome":"error"'*) ok "[$p] the schedule listing carries lastOutcome";; *) bad "[$p] the listing lacks lastOutcome";; esac
+  code "[$p] delete the failing schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
+
+  # The subscription twin: a write to the topic object delivers onChange to the throwing target.
+  code "[$p] create the topic object" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/outctopic/1"
+  SUB="$(curl -gs -X POST -H "$JA" -d '{"topic":"outctopic/1","target":"outc:boom","event":"onChange"}' "$B/v1/subscriptions")"
+  SIDV="$(jfield "$SUB" "v['id']")"
+  [ -n "$SIDV" ] || { bad "[$p] subscription registration failed: $SUB"; return; }
+  for i in 1 2; do code "[$p] publish onChange $i" 204 -X PUT -H "$JA" -d "{\"k\":\"$((i+1))\"}" "$B/v1/outctopic/1"; sleep 1.2; done
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/subscriptions/$SIDV")"; [ "$(jfield "$V" "v['consecutiveFailures']")" = 2 ] && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && [ "$(jfield "$V" "v['consecutiveFailures']")" = 2 ] \
+    && ok "[$p] a throwing subscription target records lastOutcome=error, consecutiveFailures=2" || bad "[$p] subscription outcome wrong: $V"
+  case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the subscription record: $V";; *) ok "[$p] no guest text in the subscription record";; esac
+  [ -z "$(jfield "$V" "v['nextFireAt']")" ] && ok "[$p] a subscription has no nextFireAt" || bad "[$p] a subscription rendered nextFireAt: $V"
+  code "[$p] delete the failing subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDV"
+}
+say "restact#1002: schedules and subscriptions record their last firing outcome (in-process)"
+start_host || exit 1
+outcome_check "outcomes"
+say "restact#1002: schedules and subscriptions record their last firing outcome (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+outcome_check "outcomes-isolation"
+
+# A quota the target meets WHILE running is an error that counts; only a refusal before the target started skips
+# (ADR-0146 D2). The host's per-owner object cap refuses a write mid-run, the guest sees it as a thrown `quota`, and
+# the firing must record error/quota on both backends.
+objcap_check() {
+  local p="$1" MIN="$2" i REG ID V N=0 C
+  local GROW='function invoke(i){ for (var k=0;k<20;k++) obj.setAt("qcap/o"+k,"k","v"); return "done"; }'
+  code "[$p] deploy qcap:grow (creates 20 objects)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$GROW" "$B/v1/modules?verb=qcap:grow&kind=action&lang=text/javascript&$WALL"
+  REG="$(curl -gs -X POST -H "$JA" -d '{"target":"qcap:grow","intervalSeconds":1}' "$B/v1/schedules")"
+  ID="$(jfield "$REG" "v['id']")"
+  [ -n "$ID" ] || { bad "[$p] schedule registration failed: $REG"; return; }
+  V=""; for i in $(seq 1 100); do V="$(curl -gs "$B/v1/schedules/$ID")"; [ "$(jfield "$V" "v.get('consecutiveFailures') or 0")" -ge 1 ] 2>/dev/null && break; sleep 0.3; done
+  [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && ok "[$p] a target that hits the object cap while running records lastOutcome=error" \
+    || bad "[$p] lastOutcome is '$(jfield "$V" "v.get('lastOutcome')")', want error (not skipped): $V"
+  [ "$(jfield "$V" "v['lastError']['code']")" = "quota" ] && ok "[$p] lastError.code is quota" \
+    || bad "[$p] lastError.code is '$(jfield "$V" "v.get('lastError')")', want quota: $V"
+  [ "$(jfield "$V" "v['consecutiveFailures']")" -ge 1 ] 2>/dev/null && ok "[$p] the in-run quota counts as a failure" || bad "[$p] consecutiveFailures did not count: $V"
+  # Control: the cap really stopped the target part-way.
+  for i in $(seq 0 19); do C="$(curl -gs -o /dev/null -w '%{http_code}' "$B/v1/qcap/o$i")"; [ "$C" = 200 ] && N=$((N+1)); done
+  [ "$N" -ge "$MIN" ] && [ "$N" -lt 20 ] && ok "[$p] control: the cap stopped the target after $N of 20 objects" || bad "[$p] control: $N of 20 objects exist, the cap did not trigger"
+  code "[$p] delete the capped schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ID"
+}
+say "restact#1002: an in-run object-cap quota is an error that counts (in-process)"
+start_host RESTACT_QUOTA_OBJECTS=6 || exit 1
+objcap_check "objcap" 1
+say "restact#1002: an in-run object-cap quota is an error that counts (process isolation)"
+start_host RESTACT_QUOTA_OBJECTS=6 RESTACT_ISOLATION=process || exit 1
+objcap_check "objcap-isolation" 1
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

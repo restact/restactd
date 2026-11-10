@@ -63,7 +63,7 @@ suite() {
   local m="$1"
 
   say "[$m] Object-level policy (\$policy gates CRUD)"
-  code "[$m] PUT priv/1 data -> 204"            204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
+  code "[$m] PUT priv/1 data -> 201"            201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
   body "[$m] GET priv/1 public-read shows x"    '"x"' -X GET "$B/v1/priv/1"
   code "[$m] set \$policy read=nobody -> 204"   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/priv/1"
   code "[$m] GET priv/1 read-denied -> 404"     404 -X GET "$B/v1/priv/1"
@@ -71,17 +71,17 @@ suite() {
   code "[$m] reopen \$policy read=public -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/priv/1"
   nbody "[$m] \$policy never in representation"  '$policy' -X GET "$B/v1/priv/1"
   code "[$m] malformed \$policy -> 400"         400 -X PUT -H "$JA" -d '{"$policy":{"read":["nope:x"]}}' "$B/v1/priv/1"
-  code "[$m] PUT wg/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
+  code "[$m] PUT wg/1 -> 201"                   201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
   code "[$m] lock write=nobody -> 204"          204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"
   code "[$m] undeclared write now 403"          403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/v1/wg/1"
-  code "[$m] PUT dg/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
+  code "[$m] PUT dg/1 -> 201"                   201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
   code "[$m] lock delete=nobody -> 204"         204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
   code "[$m] DELETE dg/1 denied -> 403"         403 -X DELETE "$B/v1/dg/1"
 
   say "[$m] Object policy read-back (?meta=policy, feature object-policy-read)"
   # Anonymous owns the objects it creates, so it is the manager and may read the
   # policy; the read renders the EFFECTIVE policy (defaults filled) + $owner.
-  code "[$m] PUT pol/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/pol/1"
+  code "[$m] PUT pol/1 -> 201"                   201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/pol/1"
   body "[$m] owner reads default policy"         '"write":["owner"]' -X GET "$B/v1/pol/1?meta=policy"
   body "[$m] policy read echoes \$owner"         '"owner":"anonymous"' -X GET "$B/v1/pol/1?meta=policy"
   body "[$m] policy read NOT in representation: facet only" '"delete"' -X GET "$B/v1/pol/1?meta=policy"
@@ -95,14 +95,14 @@ suite() {
   body "[$m] but public read of body still works" '"a"' -X GET "$B/v1/pol/1"
 
   say "[$m] Raw \$policy read (?meta=policy&raw=1, ADR-0034)"
-  code "[$m] PUT raw/1 (read-only \$policy) -> 204" 204 -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"]}}' "$B/v1/raw/1"
+  code "[$m] PUT raw/1 (read-only \$policy) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"]}}' "$B/v1/raw/1"
   body "[$m] effective fills write default"       '"write":["owner"]' -X GET "$B/v1/raw/1?meta=policy"
   body "[$m] raw shows write unset (empty)"       '"write":[]' -X GET "$B/v1/raw/1?meta=policy&raw=1"
 
   say "[$m] Ownership is fixed (\$owner may only restate the owner, ADR-0111)"
   # write=public keeps anonymous a MANAGER (so it can still read the policy). Nobody,
   # the owner included, can change who owns the object; restating the owner is a no-op.
-  code "[$m] PUT own/1 (write=public) -> 204"    204 -X PUT -H "$JA" -d '{"a":"1","$policy":{"write":["public"]}}' "$B/v1/own/1"
+  code "[$m] PUT own/1 (write=public) -> 201"    201 -X PUT -H "$JA" -d '{"a":"1","$policy":{"write":["public"]}}' "$B/v1/own/1"
   code "[$m] owner gives \$owner -> bob 403"      403 -X PUT -H "$JA" -d '{"$owner":"bob"}' "$B/v1/own/1"
   body "[$m] owner is still anonymous"            '"owner":"anonymous"' -X GET "$B/v1/own/1?meta=policy"
   code "[$m] owner restating \$owner -> 204"      204 -X PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/own/1"
@@ -117,10 +117,10 @@ suite() {
   # (ADR-0031), consistent with GET /v1. (The verb snapshot below differs — a verb
   # invoked on a path is a deliberate act, not a data-plane existence probe.)
   code "[$m] phantom cfg/1 (no data) -> 404"    404 -X GET "$B/v1/cfg/1"
-  code "[$m] PUT cfg/1 local data -> 204"       204 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
+  code "[$m] PUT cfg/1 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 inherits theme" 'blue' -X GET "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 default lang" 'en'   -X GET "$B/v1/cfg/1"
-  code "[$m] PUT cfg/2 local theme=red -> 204"  204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
+  code "[$m] PUT cfg/2 local theme=red -> 201"  201 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
   # Via a verb's object capability: the inherited value is seeded in the snapshot —
   # under process isolation this happens in the worker, proving backend parity.
@@ -133,7 +133,7 @@ suite() {
   # ADR-0033: object capability shape (properties+children+verbs) + cross-object
   # set-at on BOTH backends — under process isolation these run in the worker,
   # proving backend parity for the new capability methods.
-  code "[$m] seed child cfg/5/sub"              204 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/cfg/5/sub"
+  code "[$m] seed child cfg/5/sub"              201 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/cfg/5/sub"
   body "[$m] VERB: shape lists a child"         'cfg/5/sub' -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
   body "[$m] VERB: shape lists a verb"          'probe'     -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
   code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/v1/cfg/5:probe"
@@ -161,7 +161,7 @@ suite() {
   code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action&$WALL"
   code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function&$WALL"
   # The accessor's execute policy OVERRIDES the baseline object read gate.
-  code "[$m] PUT ovr/1 -> 204"                  204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
+  code "[$m] PUT ovr/1 -> 201"                  201 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
   code "[$m] ovr/1 \$policy read=nobody -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
   code "[$m] GET ovr/1 stored read gated 404"   404 -X GET "$B/v1/ovr/1"
   code "[$m] deploy ovr/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function&$WALL"
@@ -177,8 +177,8 @@ suite() {
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
 
 say "Backend: in-process"
 start_host && suite "in-process"
@@ -212,9 +212,9 @@ suite_precond() {
   fi
   local i
   for i in c1 c2 c3 c4 c5 c6 c7 ok_put; do
-    code "[$m] seed pc/$i" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pc/$i"
+    code "[$m] seed pc/$i" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pc/$i"
   done
-  code "[$m] seed pg/rd1" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pg/rd1"
+  code "[$m] seed pg/rd1" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pg/rd1"
   local TAG; TAG="$(etag_of "$B/v1/pc/c1")"
   [ -n "$TAG" ] && ok "[$m] seed ETag read ($TAG)" || bad "[$m] no ETag on pc/c1"
   for a in update set create delete; do
@@ -255,7 +255,7 @@ suite_precond() {
   # Verb routes (#659): an action with a precondition is refused; a function evaluates them.
   code "[$m] deploy pcv/{id}:act (JS action)" 201 -X POST -H "$JSH" --data-binary "$RAN" "$B/v1/modules?verb=pcv/{id}:act&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$m] deploy pcv/{id}:fn (JS function)" 201 -X POST -H "$JSH" --data-binary "$STABLE" "$B/v1/modules?verb=pcv/{id}:fn&kind=function&exec=public&lang=text/javascript&$WALL"
-  for i in va1 va2 va3 va_ok vf1; do code "[$m] seed pcv/$i" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pcv/$i"; done
+  for i in va1 va2 va3 va_ok vf1; do code "[$m] seed pcv/$i" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pcv/$i"; done
   code "[$m] action POST control (no header) -> 200" 200 -X POST -d x "$B/v1/pcv/va_ok:act"
   ran_present "[$m] control: the action ran" "$B/v1/pcv/va_ok"
   code "[$m] action + If-Match stale -> 400"        400 -X POST -H 'If-Match: "nope"' -d x "$B/v1/pcv/va1:act"
@@ -273,7 +273,7 @@ suite_precond() {
 
   # Unchanged: the plain data-plane path (no accessor on `plain`).
   local PT
-  code "[$m] seed plain/p1" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/plain/p1"
+  code "[$m] seed plain/p1" 201 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/plain/p1"
   PT="$(etag_of "$B/v1/plain/p1")"
   code "[$m] plain PUT stale tag -> 412"            412 -X PUT -H "$JA" -H 'If-Match: "stale"' -d '{"a":"1"}' "$B/v1/plain/p1"
   code "[$m] plain PUT If-None-Match * existing -> 412" 412 -X PUT -H "$JA" -H 'If-None-Match: *' -d '{"a":"1"}' "$B/v1/plain/p1"
@@ -298,7 +298,7 @@ suite_inherit_auth() {
   local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"pv","inherit":true,"acl":{"read":["prop:reader"],"write":["owner"]}}]'
 
   say "[$m] Inherited values are gated at the holder (restact#407)"
-  code "[$m] alice PUT ih (the holder)"            204 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/v1/ih"
+  code "[$m] alice PUT ih (the holder)"            201 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/v1/ih"
   code "[$m] alice deploys ih:decl"                201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih:decl&kind=action&exec=public&$WALL"
   code "[$m] alice declares the three members"     204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih:decl/props"
   code "[$m] alice stores the holder values"       204 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN","reader":"alice","pv":"PVSECRET"}' "$B/v1/ih"
@@ -311,7 +311,7 @@ suite_inherit_auth() {
   body  "[$m] alice: bound get sec on ih/7"              'S3CRET' "${A[@]}"   -X POST --data 'get sec' "$B/v1/ih/7:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
-  code  "[$m] bob PUT ih/8 (his own child)"              204 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"
+  code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"
   nbody "[$m] bob GET ih/8 hides sec"                    'S3CRET'   "${BOB[@]}" "$B/v1/ih/8"
   nbody "[$m] bob GET ih/8 hides pv (prop:reader names alice on ih)" 'PVSECRET' "${BOB[@]}" "$B/v1/ih/8"
   body  "[$m] bob GET ih/8 shows pub (vacuity)"          'OPEN'     "${BOB[@]}" "$B/v1/ih/8"
@@ -350,7 +350,7 @@ start_host RESTACT_ISOLATION=process && suite_precond "process"
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
 start_host RESTACT_ACCESSOR_DISPATCH=off || true
 code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=nodisp/{id}:get&kind=function&$WALL"
-code "[off] PUT nodisp/1 data -> 204"          204 -X PUT -H "$JA" -d '{"z":"9"}' "$B/v1/nodisp/1"
+code "[off] PUT nodisp/1 data -> 201"          201 -X PUT -H "$JA" -d '{"z":"9"}' "$B/v1/nodisp/1"
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/v1/nodisp/1"
 body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
 nbody "[off] no bare-path-accessor feature"    'bare-path-accessor-dispatch' -X GET "$B/.well-known/restact"

@@ -290,3 +290,15 @@ answers 412). Without the token the race remains, and the bridge does not claim 
 
 **The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
 token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.
+
+## (l) A declared `application/octet-stream` is indistinguishable from an undeclared body — OPEN
+
+**Needed:** the bridge returns a verb body by media type (DESIGN.md D31). Over HTTP the host
+serves a verb body with no `produces` as `application/octet-stream`, and nothing on the wire tells that apart from a
+verb that declares `application/octet-stream`.
+
+**Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
+tell "the verb did not say" from "the verb said opaque bytes".
+
+**Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
+`application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.

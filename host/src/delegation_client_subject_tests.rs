@@ -134,7 +134,7 @@ async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str,
     let g = req(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
     assert_eq!(g.status, StatusCode::OK, "{what}: GET /v1/tokens/grants: {}", g.text);
     let p = req(st, "PUT", &format!("/v1/{obj}"), tok, hs, Some(json!({"k": "v"}))).await;
-    assert_eq!(p.status, StatusCode::NO_CONTENT, "{what}: PUT: {}", p.text);
+    assert_eq!(p.status, StatusCode::CREATED, "{what}: PUT: {}", p.text);
     let f = req(st, "GET", &format!("/v1/{obj}?meta=provenance"), tok, hs, None).await;
     assert_eq!(f.status, StatusCode::OK, "{what}: provenance: {}", f.text);
     assert_eq!(f.json["created"]["subject"], json!(subject), "{what}: {}", f.text);
@@ -424,11 +424,11 @@ async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
         assert!(!advertises(&st).await, "[{n}] off hosts do not advertise delegated-client-actors");
         let obj = uniq("probe");
         let p = req(&st, "PUT", &format!("/v1/{obj}"), Some(&client_sub_token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
-        assert_eq!(p.status, StatusCode::NO_CONTENT, "[{n}] {}", p.text);
+        assert_eq!(p.status, StatusCode::CREATED, "[{n}] {}", p.text);
         let f = req(&st, "GET", &format!("/v1/{obj}?meta=provenance"), Some(&client_sub_token("client:abc123")), &[], None).await;
         assert_eq!(f.json["created"]["subject"], json!("client:abc123"), "[{n}] {}", f.text);
         let h = req(&st, "PUT", &format!("/v1/{}", uniq("probe")), None, &[("X-Forwarded-User", "client:abc123")], Some(json!({"k": "v"}))).await;
-        assert_eq!(h.status, StatusCode::NO_CONTENT, "[{n}] trusted header: {}", h.text);
+        assert_eq!(h.status, StatusCode::CREATED, "[{n}] trusted header: {}", h.text);
     }
 }
 
@@ -441,6 +441,6 @@ async fn d8cs_without_a_signing_secret_does_not_reserve_the_prefix() {
         let st = build(b.store.clone(), Cfg { no_secret: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         assert!(!advertises(&st).await, "[{n}] a host with no secret does not advertise delegated-client-actors");
         let h = req(&st, "PUT", &format!("/v1/{}", uniq("probe")), None, &[("X-Forwarded-User", "client:abc123")], Some(json!({"k": "v"}))).await;
-        assert_eq!(h.status, StatusCode::NO_CONTENT, "[{n}] {}", h.text);
+        assert_eq!(h.status, StatusCode::CREATED, "[{n}] {}", h.text);
     }
 }

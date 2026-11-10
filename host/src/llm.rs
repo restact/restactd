@@ -1364,46 +1364,36 @@ mod tests {
         }
     }
 
-    // ---- a tiny loopback stub (mirrors egress.rs's own `Listener`, kept
-    // minimal since this module cannot reach that one's test-private items)
+    // ---- a tiny loopback stub (its own handler: egress.rs's `Listener` is test-private
+    // there, and this one reads until `Content-Length` is satisfied)
 
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct Listener {
-        addr: std::net::SocketAddr,
+        server: crate::test_support::LoopbackServer,
         seen: Arc<Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
-        /// Set by `Drop` before its wake-up connect (restact#1033).
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        /// Keeps the port bound until `Drop`, so it cannot be reassigned to another test's listener.
-        _keep_bound: std::net::TcpListener,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
-            use std::net::ToSocketAddrs as _;
-            // Bind on the same address family the host's own resolver will pin
-            // for "localhost" — which is `::1` before `127.0.0.1` on some
-            // hosts. A listener hardcoded to `127.0.0.1:0` then connects
-            // nothing there and `send()` reports a bare connect failure; this
-            // mirrors `egress.rs`'s own `Listener::build`.
-            let bind_to = "localhost:0"
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
-            let addr = listener.local_addr().expect("addr");
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_w = stop.clone();
-            let keep_bound = listener.try_clone().expect("clone the listening socket");
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
+            // address (restact#888): two lookups of "localhost" can disagree on which of `::1` /
+            // `127.0.0.1` comes first under concurrent load, and the call then dials the family
+            // nothing listens on. Every test here calls `complete` on its own thread, after its
+            // latest `Listener::start`.
+            let server = crate::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
                 // A single `read()` can return only the headers when ureq
                 // writes the headers and body as two separate syscalls — a
                 // real race under loopback, not a hypothetical: it flaked a
@@ -1448,13 +1438,8 @@ mod tests {
                     let _ = sock.flush();
                 }
             });
-            Self {
-                addr,
-                seen,
-                handle: Some(handle),
-                stop,
-                _keep_bound: keep_bound,
-            }
+            crate::egress::set_resolver_override(vec![server.addr]);
+            Self { server, seen }
         }
 
         fn port(&self) -> u16 {
@@ -1466,21 +1451,10 @@ mod tests {
         }
     }
 
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks: flag first,
-            // then connect (the port is still ours via `_keep_bound`).
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -1497,8 +1471,6 @@ mod tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        std::net::TcpListener::bind(addr).expect("the port is free after Drop");
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
@@ -1907,7 +1879,12 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
+        // restact#888: another thread that reaches the `audit` callsite first can
+        // cache `Interest::never` for the whole process; keep the registry in
+        // many-dispatcher mode and rebuild the cache inside the scope.
+        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             audit(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
         });
 
@@ -2527,7 +2504,7 @@ mod tests {
         );
         let exec = executor_with(listener.port(), &[]);
         let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
-        assert_eq!(err.code, LLM_UPSTREAM_ERROR);
+        assert_eq!(err.code, LLM_UPSTREAM_ERROR, "{err:?}");
     }
 
     // ---- (8) response bounded at the D6 cap --------------------------------

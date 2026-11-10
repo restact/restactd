@@ -244,7 +244,9 @@ open to a real owner.
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
-`verb_key_locks` key that `POST /v1/modules` and every verb-management write take):
+`verb_key_locks` key that `POST /v1/modules` and every verb-management write take; under a coupled
+object binding it also takes the anchor object's lock, on every backend, so a reown serializes with
+a cascade `DELETE` of the anchor; amended 2026-11-07, below):
 
 - `owner := to`;
 - `runs_as_owner := false`;
@@ -482,7 +484,8 @@ The item numbers are cited by code and tests; they are stable labels.
    nothing runs with the new owner's authority until the new owner acts (D3, D4). An operator who
    holds the host can already do worse with `/admin/reset` or the store itself.
 7. **Concurrent deploys.** A redeploy by `from` that races the reown is serialized by the per-verb
-   critical section, which is per process like every other management write (ADR-0108 D11). If
+   critical section, which spans nodes on PostgreSQL like every other management write (ADR-0108
+   D11, amended 2026-11-04 for restact#204). If
    `from` wins, the reown sees the new record and moves it. If the reown wins, `from` is no longer
    the owner, and its redeploy of a hook or of an elevated verb is refused.
 8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in

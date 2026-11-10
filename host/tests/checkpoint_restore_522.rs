@@ -686,13 +686,11 @@ fn case10_live_checkpoint_with_nothing_listening_is_exit_5() {
     // Control: the right address works against the same directory.
     let ok = run(&["checkpoint"], Some(d.path()), &[("RESTACT_BIND", &h.bind())], None);
     assert_eq!(ok.code, 0, "control: {}", ok.dump());
-    // A port the host is not on (the next one up is almost certainly closed; the check below
-    // proves it).
-    let wrong_port = if h.port == u16::MAX { h.port - 1 } else { h.port + 1 };
-    assert!(
-        std::net::TcpStream::connect_timeout(&format!("127.0.0.1:{wrong_port}").parse().unwrap(), Duration::from_millis(300)).is_err(),
-        "test setup: {wrong_port} must be closed"
-    );
+    // A port the host is not on, held bound but not listening for the whole run (restact#1037):
+    // a connection there is refused, and no test running beside this one can take the port and
+    // answer in between, as it could when this probed a guessed port and then let it go.
+    let closed = reserve("127.0.0.1:0").expect("hold an ephemeral loopback port");
+    let wrong_port = closed.local_addr().unwrap().as_socket().unwrap().port();
     let bad = run(&["checkpoint"], Some(d.path()), &[("RESTACT_BIND", &format!("127.0.0.1:{wrong_port}"))], None);
     assert_eq!(bad.code, 5, "{}", bad.dump());
 }

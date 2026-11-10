@@ -56,9 +56,10 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
     parse_window(std::env::var("RESTACT_QUOTA_WINDOW_SECS").ok())
 }
 
-/// Parse a `RESTACT_QUOTA_OBJECTS` value: unset, empty and `off` mean no cap, a whole number is the
-/// cap (`0` is a cap of zero), and anything else is an error naming the variable.
-pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// Parse a per-owner cap value for the variable `var`: unset, empty and `off` mean no cap, a whole
+/// number is the cap (`0` is a cap of zero), and anything else is an error naming `var` and the
+/// counted `unit`.
+fn parse_cap(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     let Some(raw) = raw else { return Ok(None) };
     let v = raw.trim();
     if v.is_empty() || v == "off" {
@@ -71,9 +72,14 @@ pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String>
         }
     }
     Err(format!(
-        "RESTACT_QUOTA_OBJECTS='{}' is not a whole number of objects, `off` or empty; refusing to start",
+        "{var}='{}' is not a whole number of {unit}, `off` or empty; refusing to start",
         crate::egress::escape_field(raw)
     ))
+}
+
+/// Parse a `RESTACT_QUOTA_OBJECTS` value.
+pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_OBJECTS", "objects", raw)
 }
 
 /// The ONE reader of `RESTACT_QUOTA_OBJECTS` for the server: the boot refusal for an unusable value.
@@ -93,6 +99,25 @@ pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, St
     }
 }
 
+/// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
+pub(crate) fn parse_verb_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_VERBS", "verbs", raw)
+}
+
+/// Why `Executor::verb_creation_gate` refused a creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerbCapRefusal {
+    /// The owner already owns the cap many records.
+    AtCap,
+    /// The count could not be read; the creation is refused with the store-error response.
+    Store(String),
+}
+
+/// The ONE reader of `RESTACT_QUOTA_VERBS` for the server: the boot refusal for an unusable value.
+pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
+    parse_verb_cap(std::env::var("RESTACT_QUOTA_VERBS").ok().as_deref())
+}
+
 /// The text a parent hands a worker for a resolved cap.
 pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
@@ -102,24 +127,42 @@ pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
 /// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
 /// `detail`) so a refused caller learns what to do: wait out the window, free
 /// stored bytes, or contact the operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, or one of ADR-0094 D6's three egress
+    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, `"verbs"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
     /// help (lifetime caps, the storage dimension).
     pub retry_after_secs: Option<u64>,
+    /// Set only by the parent-side gate that refuses an invocation before its target starts. A
+    /// quota met while the target runs leaves it false, on every backend.
+    pub pre_run: bool,
+}
+
+// `pre_run` is a classification marker, not part of the logged form, which operators and tests pin.
+impl std::fmt::Debug for QuotaHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaHit")
+            .field("dimension", &self.dimension)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .finish()
+    }
 }
 
 impl QuotaHit {
     pub(crate) fn storage() -> Self {
-        Self { dimension: "storage", retry_after_secs: None }
+        Self { dimension: "storage", retry_after_secs: None, pre_run: false }
     }
 
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
-        Self { dimension: "objects", retry_after_secs: None }
+        Self { dimension: "objects", retry_after_secs: None, pre_run: false }
+    }
+
+    /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
+    pub(crate) fn verbs() -> Self {
+        Self { dimension: "verbs", retry_after_secs: None, pre_run: false }
     }
 
     /// The problem-details `detail` line (shared by the HTTP mapping, the
@@ -131,6 +174,9 @@ impl QuotaHit {
                 .into(),
             ("objects", _) => "per-tenant objects quota exhausted; the object count does not \
                                expire with time — delete objects to free budget"
+                .into(),
+            ("verbs", _) => "per-tenant verbs quota exhausted; the deployed-verb count does not \
+                             expire with time — delete verbs to free budget"
                 .into(),
             (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
             (d, None) => format!("per-tenant {d} quota exhausted"),
@@ -465,7 +511,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1)), // round up; never advise 0
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// Record one invocation's compute against `principal`.
@@ -535,7 +581,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1))
         });
-        Some(QuotaHit { dimension, retry_after_secs })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
     }
 
     /// ADR-0094 D6: record one mediated call's MEASURED facts against
@@ -567,6 +613,19 @@ impl Quotas {
     pub(crate) fn egress_usage(&self, principal: &str) -> (u64, u64, u64) {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
         (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
+    }
+
+    /// Is this a process-isolation worker holding a storage cap it cannot meter? The parent owns the
+    /// storage tally and nothing yet carries it to the worker (restact#227 dispatch b), so a worker's
+    /// binary write under a cap would go unmetered: it must be refused instead.
+    pub fn worker_storage_unmetered(&self) -> bool {
+        self.worker_hooks.is_some() && self.max_storage.is_some()
+    }
+
+    /// Test seam (#227): set the per-tenant storage-bytes cap without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_storage_cap(&mut self, max: Option<u64>) {
+        self.max_storage = max;
     }
 
     /// Test seam: set the three egress caps without process-global env.
@@ -664,6 +723,18 @@ mod tests {
         assert!(q.egress_exceeded("alice").is_none());
         q.set_egress_caps(Some(2), None, None);
         assert!(q.egress_exceeded("alice").is_some());
+    }
+
+    #[test]
+    fn a_worker_with_a_storage_cap_is_unmetered_and_one_without_is_not() {
+        let mut q = Quotas::for_worker(None);
+        q.set_storage_cap(None);
+        assert!(!q.worker_storage_unmetered(), "no cap: nothing to meter");
+        q.set_storage_cap(Some(1));
+        assert!(q.worker_storage_unmetered(), "a worker under a cap cannot meter it: fail closed");
+        let mut parent = Quotas::for_test(None, None);
+        parent.set_storage_cap(Some(1));
+        assert!(!parent.worker_storage_unmetered(), "the parent owns the tally: it meters");
     }
 
     #[test]

@@ -49,7 +49,7 @@ Anonymous writes are `401` once auth is configured.
 
 - **PUT merges, values are typed.** `{"count": 3}` stores and returns a number
   (I-JSON: finite, whole numbers within ±(2^53−1)); `"3"` stays a string.
-- **A `null` member removes a property; `""` does not.** U+0000 (`%00` in a path) is `400` anywhere.
+- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` or a verb query it matches nothing (an empty page).
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).
@@ -69,7 +69,7 @@ Anonymous writes are `401` once auth is configured.
 ## Binary values
 
 `PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); `GET`
-serves them back byte-identical with the stored type and a content-hash ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
+serves them back byte-identical with the stored type and an opaque ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
 Server-capped size (`413`); HTML/SVG downloads instead of rendering
 (anti-XSS). Details: `references/objects.md`.
 
@@ -95,7 +95,7 @@ same-origin (reverse-proxy pattern) — `references/listing-and-sse.md`.
 ## Concurrency
 
 Use `If-Match: <etag>` on writes when racing other writers (`412` = re-GET and
-re-apply). On servers advertising `consistency: atomic-invocation`, a verb's
+re-apply). The ETag also covers the object's own `$policy` and `$owner`. To edit a policy: `GET` the object and keep its `ETag`, `GET ?meta=policy&raw=1` (no ETag of its own), `PUT` `$policy` with `If-Match`, and on `412` restart. On servers advertising `consistency: atomic-invocation`, a verb's
 whole write set commits or discards together — but *your* data-plane PUTs are
 still per-request.
 

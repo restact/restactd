@@ -1,0 +1,378 @@
+//! restact#1068: host allocations a guest triggers through WASI imports are bounded.
+//!
+//! `wasi:random` `get-random-bytes` / `get-insecure-random-bytes` build a host `Vec` of the requested
+//! length before the bytes reach guest memory, so the per-store memory limiter never sees it. The host
+//! caps one call at `RANDOM_CAP` bytes and refuses a larger request before allocating. A guest can also
+//! create component handles without dropping them (`get-stdout` in a loop); the host caps live handles
+//! per store at `HANDLE_CAP`.
+//!
+//! The fixture's guest memory (4 pages) and `realloc` are sized so lowering a `RANDOM_CAP + 1` list
+//! cannot fail on its own: when that call traps, the host refusal is the only possible cause.
+use crate::auth::Principal;
+use crate::executors::Executor;
+use crate::policy::Policy;
+use crate::process_exec::ProcessExecutor;
+use crate::store::{FsStore, MemStore, Store as _};
+use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+use std::sync::Arc;
+
+const RANDOM_CAP: u64 = 65_536;
+const HANDLE_CAP: u32 = 10_000;
+/// The most handles a guest actually holds live: wasmtime counts one handle of its own against the store
+/// cap, so a loop of `HANDLE_CAP` creations already traps (measured: 9,999 served, 10,000 refused).
+const HANDLES_SERVED: u32 = HANDLE_CAP - 1;
+
+fn opts() -> DeployOptions {
+    DeployOptions {
+        kind: VerbKind::Action,
+        limits: Limits { fuel: 10_000_000_000, memory_bytes: 32 << 20, wall_clock_ms: 20_000 },
+        allowed_calls: Default::default(),
+        source_media_type: "application/wasm".to_string(),
+        policy: Policy::default_for("anonymous"),
+        grant_compose: false,
+        grant_data: false,
+        grant_event: false,
+        grant_llm: false,
+        produces: None,
+        description: None,
+        schemas: Default::default(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: None,
+        stamp: Default::default(),
+    }
+}
+
+/// A verb whose `invoke` runs `body` and returns the 4 bytes at `$out` (`$h`, little endian) as its output.
+fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, inst: &str) -> Vec<u8> {
+    let src = format!(
+        r#"(component
+  {imports}
+  (core module $libc (memory (export "memory") 256)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+  (core instance $libc (instantiate $libc))
+  {lowers}
+  (core module $m
+    {core_imports}
+    (import "libc" "memory" (memory 256))
+    (func (export "invoke") (param i32 i32) (result i32) (local $h i32) (local $n i32)
+      {body}
+      i32.const 0 i32.const 0 i32.store
+      i32.const 4 i32.const 16 i32.store
+      i32.const 8 i32.const 4 i32.store
+      i32.const 16 local.get $h i32.store
+      i32.const 0))
+  (core instance $i (instantiate $m {inst} (with "libc" (instance $libc))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc")))))"#
+    );
+    wat::parse_str(&src).expect("fixture is valid WAT")
+}
+
+/// Calls `get-random-bytes(len)` (or the insecure twin) and returns the length of the list it got back.
+fn random_wasm(len: u64, insecure: bool) -> Vec<u8> {
+    let (iface, func) = if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
+    component(
+        &format!(r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#),
+        &format!(r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#),
+        r#"(import "h" "g" (func $g (param i64 i32)))"#,
+        // The list result lands at 64 (ptr) / 68 (len); report the len.
+        &format!("i64.const {len} i32.const 64 call $g i32.const 68 i32.load local.set $h"),
+        r#"(with "h" (instance (export "g" (func $g))))"#,
+    )
+}
+
+/// Creates `n` live `output-stream` handles through `wasi:cli/stdout.get-stdout`, never dropping one.
+fn handles_wasm(n: u32) -> Vec<u8> {
+    component(
+        r#"(import "wasi:io/streams@0.2.0" (instance $s (export "output-stream" (type $os (sub resource)))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#,
+        r#"(core func $g (canon lower (func $so "get-stdout")))"#,
+        r#"(import "h" "g" (func $g (result i32)))"#,
+        &format!("(loop $l call $g local.set $h local.get $n i32.const 1 i32.add local.tee $n i32.const {n} i32.lt_u br_if $l)"),
+        r#"(with "h" (instance (export "g" (func $g))))"#,
+    )
+}
+
+fn in_process() -> Arc<dyn Executor> {
+    Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap())
+}
+
+fn invoke(exec: &Arc<dyn Executor>, wasm: &[u8]) -> Result<Vec<u8>, InvokeError> {
+    exec.deploy("al:probe", wasm, opts()).expect("deploy");
+    exec.invoke("al:probe", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+}
+
+fn served_len(r: Result<Vec<u8>, InvokeError>, what: &str) -> u32 {
+    let b = r.unwrap_or_else(|e| panic!("{what}: expected the call to be served, got {e:?}"));
+    u32::from_le_bytes(b.as_slice().try_into().unwrap_or_else(|_| panic!("{what}: output {b:?}")))
+}
+
+fn assert_refused(r: Result<Vec<u8>, InvokeError>, what: &str) {
+    match r {
+        Err(InvokeError::Trap(_)) => {}
+        // Under process isolation the worker's trap reaches the parent as a `Remote` with code `trap`.
+        Err(InvokeError::Remote { code, .. }) if code == "trap" => {}
+        other => panic!("{what}: expected the host to refuse with a trap, got {other:?}"),
+    }
+}
+
+fn random_pair(insecure: bool) {
+    let exec = in_process();
+    let name = if insecure { "get-insecure-random-bytes" } else { "get-random-bytes" };
+    let n = served_len(invoke(&exec, &random_wasm(RANDOM_CAP, insecure)), &format!("{name}({RANDOM_CAP})"));
+    assert_eq!(u64::from(n), RANDOM_CAP, "{name}: wrong length served");
+    assert_refused(invoke(&exec, &random_wasm(RANDOM_CAP + 1, insecure)), &format!("{name}({})", RANDOM_CAP + 1));
+}
+
+#[test]
+fn random_bytes_served_at_the_cap_and_refused_above() {
+    random_pair(false);
+}
+
+#[test]
+fn insecure_random_bytes_served_at_the_cap_and_refused_above() {
+    random_pair(true);
+}
+
+#[test]
+fn live_handles_below_the_cap_are_served_and_above_are_refused() {
+    let exec = in_process();
+    // `$h` holds the last handle index; any value is fine, the call must just complete.
+    let _ = served_len(invoke(&exec, &handles_wasm(HANDLES_SERVED)), &format!("{HANDLES_SERVED} live handles"));
+    assert_refused(invoke(&exec, &handles_wasm(HANDLE_CAP + 1)), &format!("{} live handles", HANDLE_CAP + 1));
+}
+
+/// The isolation worker re-execs the same binary and builds its stores through the same code, but the
+/// caps must hold there too: these cells run through a real worker process.
+fn worker_executor() -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
+    let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+        return None;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+    FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.set_exe(bin);
+    pe.set_worker_timeout_ms(30_000);
+    Some((Arc::new(pe), dir))
+}
+
+#[test]
+fn random_cap_holds_under_process_isolation() {
+    let Some((exec, _dir)) = worker_executor() else { return };
+    let n = served_len(invoke(&exec, &random_wasm(RANDOM_CAP, false)), "worker get-random-bytes(cap)");
+    assert_eq!(u64::from(n), RANDOM_CAP);
+    assert_refused(invoke(&exec, &random_wasm(RANDOM_CAP + 1, false)), "worker get-random-bytes(cap+1)");
+}
+
+#[test]
+fn handle_cap_holds_under_process_isolation() {
+    let Some((exec, _dir)) = worker_executor() else { return };
+    let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "worker: cap-1 live handles");
+    assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "worker: cap+1 live handles");
+}
+
+/// A component-defined resource: `resource.new` in a loop, no import and no host table entry, so only
+/// the store's component-handle cap can stop it (the `get-stdout` cell above trips the host
+/// `ResourceTable` cap first).
+fn own_resources_wasm(n: u32) -> Vec<u8> {
+    component(
+        "(type $r (resource (rep i32)))",
+        "(core func $new (canon resource.new $r))",
+        r#"(import "h" "new" (func $new (param i32) (result i32)))"#,
+        &format!("(loop $l local.get $n call $new local.set $h local.get $n i32.const 1 i32.add local.tee $n i32.const {n} i32.lt_u br_if $l)"),
+        r#"(with "h" (instance (export "new" (func $new))))"#,
+    )
+}
+
+#[test]
+fn component_defined_resources_are_capped_per_store() {
+    let exec = in_process();
+    let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "cap-1 live component-defined handles");
+    assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "cap+1 live component-defined handles");
+}
+
+/// `wasi:io/poll.poll` over a list of `n` copies of one pollable (a `subscribe-duration(0)`): the host
+/// lifts the whole guest-sized list.
+fn poll_list_wasm(n: u32) -> Vec<u8> {
+    component(
+        r#"(import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type $p (sub resource)))
+    (export "poll" (func (param "in" (list (borrow $p))) (result (list u32))))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))"#,
+        r#"(core func $sub (canon lower (func $clk "subscribe-duration")))
+  (core func $pollf (canon lower (func $poll "poll") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+        r#"(import "h" "sub" (func $sub (param i64) (result i32)))
+    (import "h" "poll" (func $poll (param i32 i32 i32)))"#,
+        // The list lives at 131072 (page 3); the result list lands at the 4096 `realloc` returns.
+        &format!(
+            "i64.const 0 call $sub local.set $h
+      (loop $l
+        i32.const 131072 local.get $n i32.const 4 i32.mul i32.add local.get $h i32.store
+        local.get $n i32.const 1 i32.add local.tee $n i32.const {n} i32.lt_u br_if $l)
+      i32.const 131072 i32.const {n} i32.const 64 call $poll
+      i32.const 68 i32.load local.set $h"
+        ),
+        r#"(with "h" (instance (export "sub" (func $sub)) (export "poll" (func $pollf))))"#,
+    )
+}
+
+#[test]
+fn poll_list_of_own_pollables_is_refused_above_the_cap() {
+    let exec = in_process();
+    // A top-level guest lends its own handles, and those are charged against the store's handle cap, so
+    // this cell does not prove the `poll` shadow; `poll_list_of_one_borrow_is_refused_above_the_cap` does.
+    let n = served_len(invoke(&exec, &poll_list_wasm(9_000)), "poll over 9000 pollables");
+    assert_eq!(n, 9_000, "every pollable is ready, so the ready list has one entry per element");
+    assert_refused(invoke(&exec, &poll_list_wasm(HANDLE_CAP + 1)), "poll over cap+1 pollables");
+    assert_refused(invoke(&exec, &poll_list_wasm(1_000_000)), "poll over 1,000,000 pollables");
+}
+
+/// `[method]output-stream.write` of `n` zero bytes to stdout; the output is the discriminant of the
+/// returned `result<_, stream-error>` (0 = ok).
+fn write_wasm(n: u32) -> Vec<u8> {
+    component(
+        r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.write" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#,
+        r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $wr (canon lower (func $s "[method]output-stream.write") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+        r#"(import "h" "get" (func $get (result i32)))
+    (import "h" "wr" (func $wr (param i32 i32 i32 i32)))"#,
+        // The contents (zeros) start at 131072; the result lands at 64.
+        &format!("call $get i32.const 131072 i32.const {n} i32.const 64 call $wr i32.const 64 i32.load local.set $h"),
+        r#"(with "h" (instance (export "get" (func $get)) (export "wr" (func $wr))))"#,
+    )
+}
+
+/// restact#1094: a write beyond the permit `check-write` advertises (64 KiB for the discarding sink) is an
+/// error under WASI; the stock sink ignores the permit and copies whatever the guest lifted.
+#[test]
+fn output_stream_write_is_served_at_the_permit_and_refused_above() {
+    let exec = in_process();
+    let disc = served_len(invoke(&exec, &write_wasm(65_536)), "write of exactly the permit");
+    assert_eq!(disc, 0, "a write of exactly the permit is accepted");
+    match invoke(&exec, &write_wasm(65_537)) {
+        Err(InvokeError::Trap(_)) => {}
+        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write beyond the permit must be refused, not accepted"),
+        other => panic!("write of permit+1: unexpected {other:?}"),
+    }
+}
+
+/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. A borrow slot is
+/// not charged against the store's handle cap (wasmtime `resource_lend` leaves the counter alone for a
+/// borrow), so the stock lift is bounded only by hostcall fuel; the host's `poll` shadow is the guard.
+/// The outer component makes a pollable and lends it to the inner one, which builds the list.
+fn nested_poll_wasm(k: u32) -> Vec<u8> {
+    component(
+        &format!(
+            r#"(import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type $p (sub resource)))
+    (export "poll" (func (param "in" (list (borrow $p))) (result (list u32))))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))
+  (component $inner
+    (import "wasi:io/poll@0.2.0" (instance $ip
+      (export "pollable" (type $ipp (sub resource)))
+      (export "poll" (func (param "in" (list (borrow $ipp))) (result (list u32))))))
+    (alias export $ip "pollable" (type $ipol))
+    (core module $ilibc (memory (export "memory") 256)
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+    (core instance $ilibc (instantiate $ilibc))
+    (core func $ipoll (canon lower (func $ip "poll") (memory (core memory $ilibc "memory")) (realloc (core func $ilibc "realloc"))))
+    (core func $idrop (canon resource.drop $ipol))
+    (core module $im
+      (import "h" "poll" (func $poll (param i32 i32 i32)))
+      (import "h" "drop" (func $drop (param i32)))
+      (import "libc" "memory" (memory 256))
+      (func (export "run") (param $b i32) (result i32) (local $n i32)
+        (loop $l
+          i32.const 131072 local.get $n i32.const 4 i32.mul i32.add local.get $b i32.store
+          local.get $n i32.const 1 i32.add local.tee $n i32.const {k} i32.lt_u br_if $l)
+        i32.const 131072 i32.const {k} i32.const 64 call $poll
+        local.get $b call $drop
+        i32.const 68 i32.load))
+    (core instance $ii (instantiate $im
+      (with "h" (instance (export "poll" (func $ipoll)) (export "drop" (func $idrop))))
+      (with "libc" (instance $ilibc))))
+    (func $irun (param "p" (borrow $ipol)) (result u32) (canon lift (core func $ii "run")))
+    (export "run" (func $irun)))
+  (instance $inner (instantiate $inner (with "wasi:io/poll@0.2.0" (instance $poll))))"#
+        ),
+        r#"(core func $sub (canon lower (func $clk "subscribe-duration")))
+  (core func $run (canon lower (func $inner "run")))"#,
+        r#"(import "h" "sub" (func $sub (param i64) (result i32)))
+    (import "h" "run" (func $run (param i32) (result i32)))"#,
+        "i64.const 0 call $sub call $run local.set $h",
+        r#"(with "h" (instance (export "sub" (func $sub)) (export "run" (func $run))))"#,
+    )
+}
+
+#[test]
+fn poll_list_of_one_borrow_is_refused_above_the_cap() {
+    let exec = in_process();
+    let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 copies of one borrow");
+    assert_eq!(n, 9_000, "every copy is the one ready pollable, so the ready list has one entry per element");
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll over cap+1 copies of one borrow");
+    assert_refused(invoke(&exec, &nested_poll_wasm(1_000_000)), "nested poll over 1,000,000 copies of one borrow");
+}
+
+/// The output-stream write bound equals the permit the sink advertises: `check-write` on stdout returns
+/// exactly 65,536, which is what keeps `write` and its permit in step.
+#[test]
+fn stdout_check_write_permit_is_the_write_bound() {
+    let wasm = component(
+        r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.check-write" (func (param "self" (borrow $os)) (result (result u64 (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#,
+        r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $cw (canon lower (func $s "[method]output-stream.check-write") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+        r#"(import "h" "get" (func $get (result i32)))
+    (import "h" "cw" (func $cw (param i32 i32)))"#,
+        // result<u64, stream-error> at 64: tag at 64, the u64 at 72.
+        "call $get i32.const 64 call $cw i32.const 72 i32.load local.set $h",
+        r#"(with "h" (instance (export "get" (func $get)) (export "cw" (func $cw))))"#,
+    );
+    let exec = in_process();
+    let permit = served_len(invoke(&exec, &wasm), "check-write on stdout");
+    assert_eq!(permit, 65_536, "the sink's permit must equal the write bound");
+}

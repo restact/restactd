@@ -26,18 +26,19 @@
 //! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
 //! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
 //! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
-//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
-//! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
+//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`], …).
+//! Everything else stays crate-private and may churn (0.x).
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+
+pub(crate) use executors::Executor;
 
 mod admin;
 mod admin_reown;
@@ -54,6 +55,9 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod canonical_json;
+// The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
+#[allow(dead_code)]
+mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
@@ -90,11 +94,23 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+/// restact#1026: per-principal in-flight wasm cap.
+mod principal_inflight;
+#[cfg(test)]
+mod principal_inflight_http_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
 #[cfg(test)]
 mod wasi_wall_tests;
+/// restact#244: one wall-clock deadline per composition tree.
+#[cfg(test)]
+mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+mod tree_deadline_hook_tests;
+#[cfg(test)]
+mod wasi_alloc_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
@@ -142,6 +158,7 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+#[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
@@ -177,6 +194,8 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod multi_node_mem_tests;
+#[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
 mod same_level_precedence_tests;
@@ -198,6 +217,9 @@ mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 mod put_null_tests;
+// ADR-0148: the object ETag covers $owner and $policy (restactd#252).
+#[cfg(test)]
+mod etag_policy_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 mod object_remove_tests;
@@ -217,11 +239,19 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+mod put_create_tests;
+#[cfg(test)]
+mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+mod nul_937_tests;
 /// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
 /// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
 #[cfg(test)]
@@ -229,6 +259,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
+#[cfg(test)]
+mod verb_quota_tests;
 #[cfg(test)]
 mod source_validate_budget_tests;
 #[cfg(test)]
@@ -238,6 +271,13 @@ mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+mod strict_deploy_params_1153_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -248,8 +288,19 @@ mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;
+/// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
+#[cfg(test)]
+mod blob_write_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
+#[cfg(test)]
+mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+mod invocation_memory_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;
@@ -311,7 +362,7 @@ use wasm_exec::{
 use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
-    octet_response, options_response, problem, problem_value,
+    not_allowed, octet_response, options_response, problem, problem_value,
 };
 use site::healthz;
 
@@ -647,6 +698,25 @@ pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
 }
 
+/// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
+/// wording a composing guest sees.
+fn route_error(e: wasm_exec::InvokeError) -> InvocationError {
+    let (_, code, message) = http_util::invoke_error_parts(e);
+    InvocationError { code, message }
+}
+
+/// The data plane's `invalid-input` for a path no client can address.
+fn check_addressable(path: &str) -> Result<(), InvocationError> {
+    if is_addressable_object_path(path) {
+        Ok(())
+    } else {
+        Err(InvocationError {
+            code: "invalid-input".into(),
+            message: "object path is empty or uses the reserved '@' namespace".into(),
+        })
+    }
+}
+
 impl RouteExecutor {
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
@@ -663,10 +733,11 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
-    ) -> Result<bool, wasm_exec::InvokeError> {
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None)
+        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -676,7 +747,7 @@ impl RouteExecutor {
         path: &str,
         principal: &Principal,
     ) -> Result<Option<(String, Vec<u8>)>, InvocationError> {
-        self.inner.object_get_blob_checked(path, principal).map_err(wasm_exec::invoke_error_to_ie)
+        self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
@@ -688,8 +759,9 @@ impl RouteExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes, None)
+    ) -> Result<bool, InvocationError> {
+        check_addressable(path)?;
+        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -707,14 +779,15 @@ impl RouteExecutor {
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
+    /// The route takes no leading slash (`"things/x:verb"`).
     pub fn invoke(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> Result<Vec<u8>, wasm_exec::InvokeError> {
-        self.inner.invoke(route, required, principal, input)
+    ) -> Result<Vec<u8>, InvocationError> {
+        self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
@@ -1484,6 +1557,14 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // The per-owner deployed-verb cap: a set-but-unusable value refuses boot too.
+    let verb_cap = match quota::verb_cap_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1627,6 +1708,7 @@ async fn serve(
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
+    wexec.set_verb_cap(verb_cap);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
@@ -1984,6 +2066,8 @@ async fn serve(
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -2056,6 +2140,7 @@ async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        principal_inflight: Arc::new(principal_inflight),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -2402,12 +2487,22 @@ pub(crate) fn build_router_rooted(
     repo_root: Option<std::path::PathBuf>,
 ) -> axum::Router {
     let mut router = axum::Router::new()
-        .route("/healthz", get(healthz))
+        .route(
+            "/healthz",
+            get(healthz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
         // HTTP listener is up; `/readyz` additionally probes the store (a `SELECT 1` on
         // PostgreSQL), so an orchestrator drains a node whose DB link is down instead of
         // routing to one that would fail-open. In-memory/filesystem stores are always ready.
-        .route("/readyz", get(readyz));
+        .route(
+            "/readyz",
+            get(readyz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        );
     // ADR-0106 D1/D3/D7: the built-in static site (10 pages, the use-case
     // route, 3 assets, 6 example sources — `site::site_routes()`) is merged
     // ONLY when the switch is on, and BEFORE the custom-route loop below, so
@@ -2426,7 +2521,9 @@ pub(crate) fn build_router_rooted(
     if state.sub_tokens_enabled {
         router = router.route(
             "/v1/tokens/sub",
-            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
+            post(sub_tokens::mint_sub_token)
+                .options(sub_tokens::options_mint_sub_token)
+                .fallback(sub_tokens::mint_not_allowed),
         );
     } else {
         // Off: the path stays reserved. Every method answers 404 here instead of
@@ -2436,19 +2533,36 @@ pub(crate) fn build_router_rooted(
         router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
     }
     router = router
-        .route("/.well-known/restact", get(discovery))
+        .route(
+            "/.well-known/restact",
+            get(discovery)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
         // advertised as `service.openapi`. Unauthenticated, like discovery.
-        .route("/openapi.json", get(openapi_doc::openapi_json))
+        .route(
+            "/openapi.json",
+            get(openapi_doc::openapi_json)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
         // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
         // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
         // so there's no route overlap.
         .route(
             "/v1",
-            get(list_objects_handler).options(options_object_collection),
+            get(list_objects_handler)
+                .options(|| async { options_response(COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(COLLECTION_METHODS) }),
         )
-        .route("/v1/modules", post(upload_module))
+        .route(
+            "/v1/modules",
+            post(upload_module)
+                .options(|| async { options_response(MODULES_METHODS) })
+                .fallback(|| async { not_allowed(MODULES_METHODS) }),
+        )
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
@@ -2464,37 +2578,58 @@ pub(crate) fn build_router_rooted(
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
-        .route("/operations", get(invoke::list_operations))
+        .route(
+            "/operations",
+            get(invoke::list_operations)
+                .options(|| async { options_response(OPS_COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(OPS_COLLECTION_METHODS) }),
+        )
         .route(
             "/operations/{id}",
-            get(get_operation).delete(cancel_operation),
+            get(get_operation)
+                .delete(cancel_operation)
+                .options(|| async { options_response(OPS_ITEM_METHODS) })
+                .fallback(|| async { not_allowed(OPS_ITEM_METHODS) }),
         )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
-        // handler 404s when unconfigured (deny-by-default — indistinguishable
-        // from no route, OPTIONS included).
-        .route(
+        // `off_gate` layer 404s every method when unconfigured (deny-by-default —
+        // indistinguishable from no route, OPTIONS included).
+        // The gate wraps the method router from outside (`route_service`): a layer inside it
+        // would let axum stamp `Allow` on the 404, leaking the route while it is off.
+        .route_service(
             "/admin/reset",
-            post(admin::admin_reset).options(admin::options_admin_reset),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin::off_gate),
+                post(admin::admin_reset)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
-        // (OPTIONS included) when unconfigured.
-        .route(
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; gated the same way.
+        .route_service(
             "/admin/reown",
-            post(admin_reown::admin_reown)
-                .options(admin_reown::options_admin_reown)
-                // The body cap applies only when the route is ON (the outer gate answers 404
-                // first when it is off), so an oversized body is never buffered for it.
-                .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
-                .layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    admin_reown::off_gate,
-                )),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin_reown::off_gate),
+                post(admin_reown::admin_reown)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    // The body cap applies only when the route is ON (the outer gate answers
+                    // 404 first when it is off), so an oversized body is never buffered.
+                    .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
+                    .with_state(state.clone()),
+            ),
         )
-        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the handler 404s (OPTIONS included) when unconfigured.
-        .route(
+        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT; gated the same way.
+        .route_service(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate),
+                post(checkpoint::admin_checkpoint)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
@@ -2502,19 +2637,31 @@ pub(crate) fn build_router_rooted(
         // `modules` precedent).
         .route(
             "/v1/schedules",
-            post(registrations::create_schedule).get(registrations::list_schedules),
+            post(registrations::create_schedule)
+                .get(registrations::list_schedules)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/schedules/{id}",
-            get(registrations::schedule_item).delete(registrations::schedule_item),
+            get(registrations::schedule_item)
+                .delete(registrations::schedule_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         )
         .route(
             "/v1/subscriptions",
-            post(registrations::create_subscription).get(registrations::list_subscriptions),
+            post(registrations::create_subscription)
+                .get(registrations::list_subscriptions)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/subscriptions/{id}",
-            get(registrations::subscription_item).delete(registrations::subscription_item),
+            get(registrations::subscription_item)
+                .delete(registrations::subscription_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
     // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
@@ -3646,7 +3793,11 @@ async fn authenticate_request_inner(
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
-                            "OIDC token verification failed".into(),
+                            if matches!(e, oidc::OidcError::DelegatedAudience) {
+                                "delegated tokens are not accepted by this server".into()
+                            } else {
+                                "OIDC token verification failed".into()
+                            },
                             "",
                         ));
                     }
@@ -3929,17 +4080,13 @@ async fn list_objects_handler_inner(
     resp
 }
 
-/// `OPTIONS /v1`: advertise the object-collection methods (read-only — the
-/// collection is enumerated with GET; objects are created/updated via the data
-/// plane `PUT /v1/<obj>`). Parity with the data plane's `OPTIONS` (review F5).
-async fn options_object_collection() -> Response {
-    let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut().insert(
-        axum::http::header::ALLOW,
-        HeaderValue::from_static("GET, OPTIONS"),
-    );
-    resp
-}
+// One method list per fixed route: OPTIONS and the 405 `Allow` both read it.
+const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const MODULES_METHODS: &[&str] = &["POST", "OPTIONS"];
+const ADMIN_METHODS: &[&str] = &["POST", "OPTIONS"];
+const PROBE_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const OPS_COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const OPS_ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
 
 /// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
 /// read once. Off by default to avoid log volume.
@@ -4325,20 +4472,26 @@ fn sse_subscribe(
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
-    let gap_frame = (missed > 0).then(|| {
+    // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
+    // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
+    let held_boundary = crate::events::has_incarnation_boundary(&replay);
+    let start = crate::events::current_incarnation_start(&replay);
+    let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
             .data(gap_data(missed)))
     });
     let replay_stream = tokio_stream::iter(
-        // Only `onDelete` is re-gated in the replay: the open check above already made
-        // the read decision for every other event on this topic, and gating each
-        // retained event would multiply store reads by the ring size.
+        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
+        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
+        // made the read decision for every other event on this topic, and gating each retained event would
+        // multiply store reads by the ring size.
         gap_frame
             .into_iter()
             .chain(
                 replay
                     .into_iter()
+                    .skip(start)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )
@@ -4791,7 +4944,20 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
+            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
+            let slot = if matches!(method, Method::PUT | Method::DELETE) {
+                match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                    Ok(s) => s,
+                    Err(r) => {
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                        return r;
+                    }
+                }
+            } else {
+                None
+            };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
+                let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
                     data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
@@ -4888,6 +5054,12 @@ async fn handle_v1_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
+            // `PUT :verb/code` takes no query parameter, so any is unknown.
+            if prop == "code" && method == Method::PUT {
+                if let Some(name) = params.keys().min() {
+                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
+                }
+            }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
@@ -4914,6 +5086,14 @@ async fn handle_v1_inner(
                 (prop.as_str(), &method),
                 ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
             );
+            let slot = if validates {
+                match state.principal_inflight.try_acquire(&state, &principal, &route) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -4923,6 +5103,7 @@ async fn handle_v1_inner(
                 None
             };
             let run = move || {
+                let _slot = slot;
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)

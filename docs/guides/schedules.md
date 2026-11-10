@@ -56,6 +56,14 @@ curl http://localhost:8080/v1/heartbeat
 
 `lastFiredAt` on the schedule record advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
 
+A schedule record also says how its last run went and when the next is due:
+
+```json
+{"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","kind":"schedule","intervalSeconds":10,"lastFiredAt":1792341663,"nextFireAt":1792341673,"lastOutcome":"error","lastError":{"code":"trap","at":1792341663},"consecutiveFailures":3,"owner":"anonymous","target":"heartbeat:tick"}
+```
+
+`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`) or the delegation behind the registration ended (`delegation-bound`); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
+
 Registration is validated up front:
 
 | Request | Answer |
@@ -106,6 +114,8 @@ A subscription sends the event that fired it. `data` is the event body as a JSON
 ## What just happened
 
 The host keeps a timer for each schedule and runs its target through the normal invoke path, including limits and quotas. A subscription is delivered from the same stream that feeds server-sent events: every data-plane write publishes an event on the object's path, and the host runs each subscription registered for that topic.
+
+Up to four owners' firings run at once (fewer when `RESTACT_MAX_WASM_INFLIGHT` is below 8: half its permits, at least one), and one at a time per owner, in order (so one subscription sees its events in order). All of one owner's schedules and subscriptions share that one lane, so a slow target delays that owner's later firings; other owners wait only while four slow targets hold every slot. On a host with no authentication every registration belongs to `anonymous`, so they all share one lane and run one at a time. A schedule whose target is still running is not fired again; it fires once when the target finishes, never in a burst. Each owner can have 64 firings waiting, and the host 1024; past that a firing is skipped and logged, a skipped schedule stays due, and a skipped event is not delivered on this host.
 
 Both kinds of firing run as the person who registered them. They carry that person's subject and nothing else, so a target must be executable by the registrant's subject alone. Registering a target the registrant cannot execute is refused with `403`, because the registration would never fire.
 

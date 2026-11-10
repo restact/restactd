@@ -1,14 +1,14 @@
 # Running the conformance suite
 
-Verified against `conformance/README.md` and the header comment of `conformance/src/main.rs`.
+Verified against `conformance/README.md`, the header comment of `conformance/src/main.rs` and the table in `conformance/src/checkdocs.rs`.
 
 ## What it is
 
 `restact-conformance` is a black-box runner. It (1) fetches `/.well-known/restact`, (2) asserts
 the mandatory **core** for every conformant server, then each **optional feature the server
 advertises** — unadvertised features are SKIPPED, (3) reports per-check `PASS`/`FAIL`/`WARN`
-(a `SHOULD`)/`SKIP` with a draft reference, and exits non-zero on any failure. It doubles as the
-reference host's integration tests.
+(a `SHOULD`)/`SKIP` with a `<document> §<section>` label, and exits non-zero on any failure. It
+doubles as the reference host's integration tests.
 
 ## Two ways to run
 
@@ -44,6 +44,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
+| `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
@@ -65,25 +66,38 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 
 ## Check-id scheme
 
-Every check has an id mapping to a draft section: `CORE/<AREA>-NN` for the mandatory core (e.g.
-`CORE/METH-03` = a GET on an action is `405`), `OPT/<AREA>-NN` for an optional feature (e.g.
-`OPT/COMP-03` = a composition cycle is `508 composition-cycle`; `OPT/ASYNC-02` = `202` → poll →
-`done`; `OPT/OPENAPI-01` = the `openapi-document` feature's `GET /openapi.json` parses and covers
-every discovered verb route, ADR-0054). Internally each carries a `Level`: `Must`, `Should`, or
-`Optional(featureToken)` — the `Optional` checks are the ones gated on the advertised feature set.
+Every check has an id and a label `<document> §<section>` naming the specification document and
+section that define it. The document is `core`, `objects`, `events`, `delegation`, `connectors` or
+`presentation`; the section is a heading of that draft (`CORE/METH-03` = `core §HTTP Method
+Semantics`: a GET on an action is `405`; `OPT/OBJLIST-01` = `objects §Object collection listing`;
+`AUTHZ/DELEG-EXCHANGE` = `delegation §Delegated tokens`). The id prefix is `CORE/<AREA>-NN` for a
+mandatory-core behavior and `OPT/<AREA>-NN` for a token-gated feature (e.g. `OPT/COMP-03` = a
+composition cycle is `508 composition-cycle`; `OPT/OPENAPI-01` = the `openapi-document` feature's
+`GET /openapi.json` parses and covers every discovered verb route, ADR-0054). Internally each carries
+a `Level`: `Must`, `Should`, or `Optional(featureToken)`; the `Optional` checks are the ones gated on
+the advertised feature set.
+
+## The core profile
+
+`restact-conformance --profile core` runs only the checks whose document is `core` and lists the
+ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
+check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
+profile or flag exits 2 before any request. Two core checks assert the reserved names: `CORE/RESERVED-READSET-01` (no `Restact-Read-Set` header without `targeted-invalidation`) and `CORE/RESERVED-DELEG-AUD-01` (a bearer whose `aud` has `restact-delegated` is `401` without `delegated-tokens`). Each skips on a server that advertises the feature, so `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and delegation off, on both backends, where they must PASS. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 
 ## Coverage (what it asserts)
 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`
   bound-verb patterns, literal-entity-overrides-wildcard determinism, unbound `/:verb`; the
   function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
-  resource-limit triad (wall-clock `408`, compute `429`, memory `507`); discovery + `OPTIONS` +
+  required resource limits (wall-clock `408`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result (a WARN if not).
+- **`SHOULD`:** Idempotency-Key replays the original result, and a compute limit answers a runaway
+  loop with `429 cpu-budget` (`CORE/LIM-02`); each is a WARN if not.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
-  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
+  wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
@@ -99,7 +113,7 @@ every discovered verb route, ADR-0054). Internally each carries a `Level`: `Must
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
   `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
-  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, `conformance/src/checkdocs.rs` maps each to its document, and a run prints each check it
   runs or skips with its outcome.
 
 ## Interpreting a run
