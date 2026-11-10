@@ -1,0 +1,28 @@
+[package]
+name = "wasm-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Spike (restactd#1257): an uploaded component is data for an embedded, metered
+# Wasmtime running on Pulley. `custom-virtual-memory` because wasm32 has no mmap;
+# src/platform.rs supplies Wasmtime's custom-platform C API.
+[dependencies]
+wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"] }
+wit-bindgen = "0.63"
+
+[features]
+default = ["compiler"]
+# Off: runtime-only, the frame carries a Pulley artifact precompiled elsewhere.
+compiler = ["wasmtime/cranelift"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+
+[workspace]
