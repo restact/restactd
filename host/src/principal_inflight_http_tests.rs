@@ -464,6 +464,23 @@ mod route_executor_invoke {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_waits_for_a_permit_freed_within_the_bound() {
+        let wc = need!(WC);
+        let st = with_global(with_caps(true, Some(1), Some(1)), 1);
+        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+        let held = st.wasm_limiter.clone().try_acquire_owned().expect("the one permit");
+        let s = st.clone();
+        let t = Instant::now();
+        let h = tokio::task::spawn_blocking(move || count(&s, principal("alice"), "alice"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        let r = h.await.unwrap();
+        let took = t.elapsed();
+        assert!(r.is_ok(), "{r:?}");
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(4), "waited for the permit: {took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_slot_is_billed_to_the_requester_not_the_identity_it_runs_as() {
         let clock = need!(CLOCK);
         let st = with_caps(true, Some(1), Some(1));

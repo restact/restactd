@@ -733,7 +733,8 @@ impl RouteExecutor {
 
     /// The bounds a built-in request holds while guest code runs (ADR-0144 D1, D6): the
     /// requester's slot, then the global permit, waited for up to 5 s like source validation.
-    /// Without a Tokio runtime the permit is taken without waiting.
+    /// The wait happens only on a multi-thread runtime (production, and where custom routes run on
+    /// the blocking pool); otherwise the permit is taken without waiting.
     fn admit(&self) -> Result<(Option<principal_inflight::Slot>, invoke::InflightPermit), InvocationError> {
         let slot = self.state.principal_inflight.try_slot(&self.state, &self.requester).map_err(|()| InvocationError {
             code: "quota".into(),
@@ -742,13 +743,13 @@ impl RouteExecutor {
         let limiter = &self.state.wasm_limiter;
         let mut permit = invoke::try_acquire_wasm_permit(limiter);
         if permit.is_none() {
-            // Queue behind earlier waiters for up to 5 s, like source validation. The wait runs on
-            // its own thread because `block_on` is refused on a runtime thread.
+            // Custom routes run on the blocking pool under a multi-thread runtime, where
+            // `block_in_place` allows the wait; any other runtime gets the no-wait answer.
             if let Ok(h) = tokio::runtime::Handle::try_current() {
-                let wait = std::time::Duration::from_secs(5);
-                permit = std::thread::scope(|sc| {
-                    sc.spawn(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait)))).join().ok().flatten()
-                });
+                if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    let wait = std::time::Duration::from_secs(5);
+                    permit = tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
+                }
             }
         }
         match permit {
