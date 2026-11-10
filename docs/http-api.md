@@ -285,6 +285,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   without `missed` (the count would include events the subscriber never had), then the events after the
   change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
   a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
+  Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
+  that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
+  earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
+  internal store key that no request can address, list or write (`400`), and a delete that cannot record it
+  is refused `503`.
   Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
   marked.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is

@@ -2323,6 +2323,10 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    if state.events_enabled {
+        replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
+    }
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host

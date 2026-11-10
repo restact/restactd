@@ -43,12 +43,94 @@ pub(crate) fn replay_start(cursor: u64, floors: &[u64]) -> u64 {
     floors.iter().copied().fold(cursor, u64::max)
 }
 
+/// The store key prefix of a tombstone (ADR-0158 D4): `@replay-floor/<path>`, outside every client path.
+pub(crate) const TOMBSTONE_PREFIX: &str = "@replay-floor/";
+
+/// The store key of `path`'s tombstone.
+pub(crate) fn tombstone_key(path: &str) -> String {
+    format!("{TOMBSTONE_PREFIX}{path}")
+}
+
+/// Run `body` holding the lock of the anchor path a tombstone belongs to, so a sweep cannot remove a
+/// tombstone a concurrent delete of that path has just written.
+pub type TombstoneLock<'a> = dyn Fn(&str, &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> + 'a;
+
+/// Whether a tombstone can no longer withhold anything: it is of another epoch and every event from before
+/// the boot is gone (`drop_foreign`), or its seq is at or below `trimmed_to`. A mark that cannot be read is
+/// kept, since it withholds everything.
+fn removable(attrs: &Attrs, epoch: &str, trimmed_to: u64, drop_foreign: bool) -> bool {
+    let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else { return false };
+    let Ok(seq) = seq.parse::<u64>() else { return false };
+    if e == epoch { seq <= trimmed_to } else { drop_foreign }
+}
+
+/// [`sweep_tombstones`] for the running server: `drop_foreign` says every event from before the boot is gone,
+/// so a tombstone of another epoch, which withholds up to the boot high-water, has nothing left to withhold;
+/// `lock` serializes each removal with a delete of the same path.
+pub(crate) fn sweep_tombstones_locked(
+    store: &dyn Store,
+    epoch: &str,
+    trimmed_to: u64,
+    drop_foreign: bool,
+    lock: &TombstoneLock<'_>,
+) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for key in store.list_objects()? {
+        let Some(path) = key.strip_prefix(TOMBSTONE_PREFIX) else { continue };
+        if !removable(&store.get_attrs(&key)?, epoch, trimmed_to, drop_foreign) {
+            continue;
+        }
+        lock(path, &mut || {
+            // Re-read under the lock: a delete of the path may have rewritten the tombstone.
+            let attrs = store.get_attrs(&key)?;
+            if removable(&attrs, epoch, trimmed_to, drop_foreign) {
+                store.delete_attrs(&key)?;
+                removed += 1;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(removed)
+}
+
 /// Remove the tombstones (`@replay-floor/<path>`) that can no longer withhold anything: those of another
 /// epoch than `epoch`, and those whose seq is at or below `trimmed_to`, the highest seq no longer retained
 /// (ADR-0158 D4). Returns how many it removed.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn sweep_tombstones(_store: &dyn Store, _epoch: &str, _trimmed_to: u64) -> std::io::Result<usize> {
-    Ok(0)
+pub(crate) fn sweep_tombstones(store: &dyn Store, epoch: &str, trimmed_to: u64) -> std::io::Result<usize> {
+    sweep_tombstones_locked(store, epoch, trimmed_to, true, &|_, body| body())
+}
+
+/// Sweep once against `bus`: its epoch and what its retention still holds. Nothing to do for a bus with no
+/// readable retention (a worker's, or a transport that cannot say).
+fn sweep_once(store: &dyn Store, bus: &EventBus, coordinator: &dyn crate::coordinator::Coordinator) {
+    let Some((epoch, trimmed_to, boot_seq)) = bus.retention() else { return };
+    let lock = |path: &str, body: &mut dyn FnMut() -> std::io::Result<()>| {
+        coordinator
+            .with_locks(&[path], &mut || body().map_err(|e| crate::wasm_exec::InvokeError::Trap(e.to_string())))
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    };
+    // A tombstone of another epoch withholds up to the boot high-water: it goes only once everything at or
+    // below that is trimmed, so a retained pre-boot event is never re-admitted.
+    if let Err(e) = sweep_tombstones_locked(store, &epoch, trimmed_to, trimmed_to >= boot_seq, &lock) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot sweep replay-floor tombstones: {e}");
+    }
+}
+
+/// Sweep at boot, then hourly, for the life of the server (ADR-0158 D4).
+pub(crate) fn spawn_sweeper(
+    store: std::sync::Arc<dyn Store>,
+    bus: std::sync::Arc<EventBus>,
+    coordinator: std::sync::Arc<dyn crate::coordinator::Coordinator>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let (s, b, c) = (store.clone(), bus.clone(), coordinator.clone());
+            let _ = tokio::task::spawn_blocking(move || sweep_once(&*s, &b, &*c)).await;
+        }
+    });
 }
 
 /// Where a mark is taken from (ADR-0158 D3). The server records from its bus, inside the write's critical

@@ -355,6 +355,22 @@ impl EventTransport for PgEventTransport {
         sequence_mark(&self.backend)
     }
 
+    fn trimmed_to(&self) -> Option<u64> {
+        let pool = self.backend.pool();
+        // One below the oldest retained row; with none retained, the sequence's high-water (the same
+        // expression as `sequence_mark`).
+        let r: io::Result<i64> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT COALESCE((SELECT min(seq) - 1 FROM event_log), \
+                        (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq))",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        r.ok().map(|n| n.max(0) as u64)
+    }
+
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();

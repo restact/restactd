@@ -793,6 +793,7 @@ impl WasmtimeExecutor {
                 publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs)?;
                 pre_step(&attrs)?;
             }
+            self.ctx.write_tombstone(object_path, &attrs)?;
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).
             let op_span =
@@ -3613,8 +3614,22 @@ impl ExecCtx {
         let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
         let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
-            self.walk_governing_ancestors(topic, &mut |_, a| floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq)))
-                .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+            // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
+            // walk crosses, present or not, so a re-created anchor cannot lift it.
+            let mut fault: Option<std::io::Error> = None;
+            self.walk_governing_ancestors(topic, &mut |anc, a| {
+                floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
+                if fault.is_none() {
+                    match self.store.get_attrs(&crate::replay_floor::tombstone_key(anc)) {
+                        Ok(t) => floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq)),
+                        Err(e) => fault = Some(e),
+                    }
+                }
+            })
+            .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+            if let Some(e) = fault {
+                return Err(store_fault(topic, "read", &e));
+            }
         }
         Ok(floor)
     }
@@ -3633,6 +3648,22 @@ impl ExecCtx {
             }
         }
         Ok(())
+    }
+
+    /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
+    /// now were published under authority that is going away, and the path may be re-created. Written before
+    /// the delete, so a fault refuses the delete; one left by a delete that then fails only withholds history.
+    fn write_tombstone(&self, object_path: &str, attrs: &crate::store::Attrs) -> std::result::Result<(), InvokeError> {
+        let marked = attrs.get("$policy").and_then(|v| v.as_str()).is_some_and(crate::store::object_policy_marked_inherit);
+        if !marked {
+            return Ok(());
+        }
+        let mut t = crate::store::Attrs::new();
+        self.stamp_replay_floor(object_path, &mut t)?;
+        if t.is_empty() {
+            return Ok(());
+        }
+        self.store.put_attrs(&crate::replay_floor::tombstone_key(object_path), &t).map_err(|e| store_fault(object_path, "write", &e))
     }
 
     /// The refusal a gate returns when [`nearest_marked_anchor`](Self::nearest_marked_anchor)

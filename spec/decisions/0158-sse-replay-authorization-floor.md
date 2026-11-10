@@ -176,7 +176,9 @@ there is never addressable as an object, listed or counted, just like `@shared/`
 - **Sweep.** A tombstone is removed once it can no longer withhold anything: its epoch is not current,
   or every event at or below its `seq` has left retention (on PostgreSQL the ledger's `trimmed_to` has
   passed it; in process the bus's oldest retained `seq` is above it). The sweep runs at boot and
-  hourly.
+  hourly. A tombstone of another epoch withholds up to the boot high-water (D2), so it goes only once every
+  event at or below that is gone: at once for a boot that resumed nothing, never while a retained event from
+  before the boot remains.
 - **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
   leaves nothing.
 

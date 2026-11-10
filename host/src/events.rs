@@ -574,6 +574,11 @@ pub trait EventTransport: Send + Sync {
     fn epoch(&self) -> Option<String> {
         self.replay_mark().map(|(e, _)| e)
     }
+    /// The highest seq no longer retained: every event at or below it is gone. `None` when the transport
+    /// cannot say, so nothing is swept by retention.
+    fn trimmed_to(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
@@ -745,6 +750,24 @@ impl EventBus {
             // A constant epoch keeps every boot's events, so a mark of any other epoch withholds them all.
             Some(t) => t.epoch().map(|e| (e, u64::MAX)),
             None => Some((self.epoch.clone(), self.boot_seq)),
+        }
+    }
+
+    /// What a tombstone sweep needs (ADR-0158 D4): `(epoch, trimmed_to, boot_seq)`, where `trimmed_to` is the
+    /// highest seq no longer retained, one below the oldest event any ring still holds (the current seq when
+    /// none is held). `None` in capture mode and when a transport cannot say.
+    pub fn retention(&self) -> Option<(String, u64, u64)> {
+        if self.is_capturing() {
+            return None;
+        }
+        match self.transport.get() {
+            Some(t) => Some((t.epoch()?, t.trimmed_to()?, u64::MAX)),
+            None => {
+                // The seq first: an event published after it carries a larger one, so it cannot be mistaken for trimmed.
+                let current = self.seq.load(Ordering::SeqCst);
+                let oldest = self.topics.lock_safe().map.values().flat_map(|t| t.ring.iter().map(|e| e.seq)).min();
+                Some((self.epoch.clone(), oldest.map_or(current, |o| o.saturating_sub(1)), self.boot_seq))
+            }
         }
     }
 

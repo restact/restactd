@@ -42,6 +42,10 @@ A live checkpoint writes `locks/blob-reclaim.hold` while it copies and removes i
 
 Two rare answers are `503`: a binary `PUT` or `set-bytes` whose bytes were reclaimed before it committed (retry it), and a binary `GET` that lost three races against an overwrite of the same object in a row (see [HTTP API](../http-api.md#binary-object-values)).
 
+#### Replay-floor tombstones
+
+Deleting an object whose policy governs its descendants (`inherit: true`) stores a small internal record under the reserved key `@replay-floor/<path>`, so that deleting and re-creating the object does not re-admit its descendants' earlier events to an event stream replay. It is not an object: it is never listed, counted against an owner or reachable over HTTP, and a checkpoint carries it like any other record. The server removes a record once no retained event can be older than it: at boot, then every hour, and a restart that keeps no event log removes the records of the previous run.
+
 ### PostgreSQL
 
 PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same. Data a file store already holds keeps loading.
