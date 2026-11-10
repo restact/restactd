@@ -180,6 +180,25 @@ else
 fi
 kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
 
+# ---- the release gate ----------------------------------------------------------------------------
+# A release build refuses an unfinished token's switch (ADR-0161 D2). A token is unfinished while its
+# readiness constant is false; once the constant is deleted with the gate, nothing is checked.
+gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
+for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
+  gvar="${pair%%:*}"; gconst="${pair##*:}"
+  [ -f "$gate_src" ] && grep -Eq "const $gconst: bool = false;" "$gate_src" || continue
+  start_host "gate-$gvar" "$prefix" "$gvar=on"
+  i=0; while kill -0 "$cur" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$cur" 2>/dev/null; then
+    bad "$gvar=on: the release binary kept running (the release gate did not refuse it)"
+  else
+    wait "$cur" 2>/dev/null; grc=$?
+    is "$grc" 1; chk $? "$gvar=on exits 1 (got $grc)"
+    grep -q "^fatal: $gvar=on, but .* not finished in this release" "$curlog"; chk $? "$gvar=on prints the release gate's fatal line"
+  fi
+  kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
+done
+
 # ---- slim: no libpq or ssl ----------------------------------------------------------------------
 if [ "$flavour" = slim ] && [ "$(uname -s)" = Linux ] && command -v ldd >/dev/null 2>&1; then
   libs="$(ldd "$bin" 2>&1)"

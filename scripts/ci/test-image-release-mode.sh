@@ -206,6 +206,7 @@ smoke_bad "a slim image that tries to connect (postgres compiled in) is reported
 smoke_bad "a slim refusal that does not point at -full is reported" 'full' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse-nohint
 smoke_bad "a full image that refuses the database url (postgres not compiled in) is reported" 'database|postgres' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse
 smoke_bad "a full image whose log merely mentions a connection is not a database failure" 'database|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=noise
+smoke_bad "an image that boots with an unfinished switch on is reported (the release gate)" 'gate|finished' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse FAKE_GATE=ignore
 smoke_bad "a full image that ignores the database url is reported" 'database|postgres|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=ignore
 
 # -- usage ----------------------------------------------------------------------------------------------

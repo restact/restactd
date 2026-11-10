@@ -191,6 +191,17 @@ if [ -n "$RELEASE" ]; then
   case " $VL " in *" js-runner=$WANT_JS "*|*" js-runner=$WANT_JS") ok "[version] js-runner token equals the runners job's hash" ;; *) bad "[version] js-runner token is not $WANT_JS: $VL" ;; esac
   case " $VL " in *" py-runner=$WANT_PY "*|*" py-runner=$WANT_PY") ok "[version] py-runner token equals the runners job's hash" ;; *) bad "[version] py-runner token is not $WANT_PY: $VL" ;; esac
 
+  # The release gate (ADR-0161 D2): each unfinished token's switch, on, stops the release image. A token is
+  # unfinished while its readiness constant is false; deleting the gate deletes the constants and this cell.
+  gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
+  for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
+    gvar="${pair%%:*}"; gconst="${pair##*:}"
+    [ -f "$gate_src" ] && grep -Eq "const $gconst: bool = false;" "$gate_src" || continue
+    GL="$(docker run --rm -e "$gvar=on" "$IMAGE" 2>&1)"; grc=$?
+    if [ "$grc" = 1 ] && printf '%s\n' "$GL" | grep -q "^fatal: $gvar=on, but .* not finished in this release"; then ok "[gate] the release image refuses $gvar=on"
+    else bad "[gate] the release image did not refuse $gvar=on with the fatal line (exit $grc): $(printf '%s' "$GL" | tail -2 | tr '\n' '|')"; fi
+  done
+
   docker rm -f "$C2" >/dev/null 2>&1   # free the port for the database legs
   CD="$TAG-db"
   # One connect attempt and a short acquire timeout, so the full image fails in seconds, not after the retry schedule.
