@@ -326,9 +326,7 @@ mod tests {
             eprintln!("SKIP a_postgres_reown_records_the_sequence_mark: RESTACT_DATABASE_URL unset");
             return;
         };
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        let pg = crate::pg::connect_with_event_bounds(&url, crate::pg::event_log_bounds_from_env().expect("bounds")).expect("connect");
+        let pg = crate::pg::test_support::connect(&url).expect("connect");
         let path = format!("rf1278cli/{}", crate::store::now_unix());
         let mut attrs = crate::store::Attrs::new();
         attrs.insert("$owner".to_string(), "bob".into());
@@ -336,7 +334,12 @@ mod tests {
         let published = pg.event_transport.publish("rf1278cli/topic", "e", "{}");
         assert!(published > 0);
         let args = Args { from: "bob".into(), to: "alice".into(), path: path.clone(), subtree: false, dry_run: false, yes: true, json: false, no_secrets: true };
-        assert!(execute(&args).is_ok());
+        // execute opens its own connection, so it needs the opt-out held around it.
+        let r = {
+            let _env = crate::pg::test_support::allow_plaintext();
+            execute(&args)
+        };
+        assert!(r.is_ok());
         let stored = pg.store.get_attrs(&path).expect("attrs");
         let mark = crate::store::AttrsExt::str_of(&stored, "$replay-floor").expect("the move recorded a mark").to_string();
         let (epoch, seq) = mark.rsplit_once(':').expect("epoch:seq");
