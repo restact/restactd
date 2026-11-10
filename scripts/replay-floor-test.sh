@@ -395,8 +395,11 @@ tombstone_nondurable_cases() {
   KEEP_DATA=1 start_host $env || return
   code "[$p] (no log) alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
   on_disk "@replay-floor/$a" && ok "[$p] (no log) the tombstone is stored" || bad "[$p] (no log) no tombstone"
+  # A sweepable sibling: once the next boot has removed it, that boot's sweep has run.
+  code "[$p] (no log) anchor $p/nz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$p/nz"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$p/nz"
   KEEP_DATA=1 start_host $env || return
-  sleep 2
+  wait_gone "@replay-floor/$p/nz" && ok "[$p] the second boot's sweep ran (the sibling tombstone is gone)" || bad "[$p] the boot sweep never removed the sibling tombstone"
   on_disk "@replay-floor/$a" && ok "[$p] a second boot without the log keeps it (the log holds events under the path)" || bad "[$p] the boot sweep removed a tombstone whose subtree the durable log still holds"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$x" N3-after >/dev/null
