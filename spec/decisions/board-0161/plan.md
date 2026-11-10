@@ -584,6 +584,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - `./scripts/conformance-test.sh` passes on both backends with the default config.
   - `make ci` is green.
   - T24's HTTP section is at least drafted, since the authoring guide is a release gate for the token.
+  - `scripts/check-release-gate.sh` also fails while a set constant's token lacks its `m13` suite or its doc section (T26 left this out because it has no effect until a constant is true; it lands here, with the first constant set).
 
 ### T17: the replay guard on every store
 - **Implements:** D21. Critical review F1 (owner cap), F4 (store artifact) and F10 (clocks). Board item 2 (the lapse: L-1 A, L-2 B, L-4 A, L-5; L-3 C applied, open), item 13 (rate) and A-engineer-4r (guard I/O).
