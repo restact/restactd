@@ -1399,11 +1399,11 @@ else
 fi
 
 # ============================================================================
-# Phase Q (ADR-0159): an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
+# Phase 159 (ADR-0159): an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
 # gated by the read set the deleting node captured, on both executor backends. Streams open on B before A
 # deletes, so the event can only arrive live through the transport. A principal who could read the object when
 # its stream opened but lost the read before the delete gets nothing; one who kept it gets the event.
-say "Phase Q: onDelete read set across nodes (SSE exact topic + subtree, storage, prune)"
+say "Phase 159: onDelete read set across nodes (SSE exact topic + subtree, storage, prune)"
 q_put() { # NODE TOKEN PATH JSON
   curl -sf -m 10 -X PUT -H "Authorization: Bearer $2" -H 'content-type: application/json' -d "$4" "$1/v1/$3" -o /dev/null
 }
