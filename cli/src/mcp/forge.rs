@@ -389,12 +389,19 @@ pub async fn deploy_impl(
     };
 
     match invocation {
-        Invocation::Ok { body, .. } => {
+        Invocation::Ok { body, warnings: host_warnings, .. } => {
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
             }
-            let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
+            let result = deploy_success_result(
+                &route,
+                &tool_name,
+                body,
+                created,
+                &warnings,
+                &host_warnings,
+            );
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -818,6 +825,7 @@ fn deploy_success_result(
     host_body: Value,
     created: bool,
     warnings: &[String],
+    host_warnings: &[restact::warning::AccessorReadBoundary],
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
@@ -833,14 +841,20 @@ fn deploy_success_result(
     );
     let mut content = vec![ContentBlock::text(text)];
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
+    content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
     let mut result = CallToolResult::success(content);
     // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
-    if !warnings.is_empty() {
-        structured["warnings"] = json!(warnings);
+    if !warnings.is_empty() || !host_warnings.is_empty() {
+        let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
+        structured["warnings"] = json!(warnings
+            .iter()
+            .map(String::as_str)
+            .chain(codes)
+            .collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
@@ -1026,6 +1040,110 @@ mod tests {
             .path
             .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
         assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    // --- Restact-Warning on a deploy ----------------------------------------------------
+
+    fn text_blocks(result: &CallToolResult) -> Vec<String> {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect()
+    }
+
+    async fn deploy_creating(warning_header: &str) -> CallToolResult {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
+                201,
+                format!("content-type: application/json\r\n{warning_header}"),
+                b"{}",
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "get".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_restact_warning_header_reaches_the_deploy_result() {
+        let plain = deploy_creating("").await;
+        let warned = deploy_creating(
+            "restact-warning: accessor-read-boundary;verb=get;target=instance\r\n",
+        )
+        .await;
+        assert_ne!(warned.is_error, Some(true));
+        let structured = warned.structured_content.clone().unwrap();
+        assert!(
+            structured["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "structured was {structured:?}"
+        );
+        let blocks = text_blocks(&warned);
+        assert!(
+            blocks.len() > text_blocks(&plain).len()
+                && blocks.iter().any(|b| b.contains("accessor") && b.contains("read")),
+            "a content block carries the warning: {blocks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deploy_without_the_header_is_unchanged() {
+        let plain = deploy_creating("").await;
+        let structured = plain.structured_content.clone().unwrap();
+        assert!(structured.get("warnings").is_none(), "structured was {structured:?}");
+        assert_eq!(text_blocks(&plain).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_malformed_warning_is_dropped_not_echoed() {
+        for value in [
+            "pwned-unknown;verb=get",
+            "\"pwned-quoted\"",
+            "accessor-read-boundary;verb=pwned-verb;target=object",
+        ] {
+            let result = deploy_creating(&format!("restact-warning: {value}\r\n")).await;
+            let all = format!(
+                "{} {:?}",
+                text_blocks(&result).join(" "),
+                result.structured_content
+            );
+            assert!(!all.contains("pwned"), "{value}: echoed in {all}");
+            assert!(
+                result.structured_content.unwrap().get("warnings").is_none(),
+                "{value}: nothing known, so no warning"
+            );
+        }
+        let long = deploy_creating(&format!(
+            "restact-warning: accessor-read-boundary;verb=get;target={}\r\n",
+            "A".repeat(2048)
+        ))
+        .await;
+        let all = format!("{} {:?}", text_blocks(&long).join(" "), long.structured_content);
+        assert!(!all.contains("AAAAAAAA"), "a 2 KiB value is not echoed");
     }
 
     // --- A verb the caller cannot see (ADR-0139) --------------------------------------

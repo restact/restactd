@@ -23616,6 +23616,29 @@ async fn issue_205_meta_policy_and_provenance_under_a_faulted_anchor_are_503() {
     assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::OK);
 }
 
+/// restact#1011: the object's OWN record erroring on the `?meta=` facets is a fault (503), never
+/// "no object data" (404). A record that is absent, or that the caller may not read, stays 404.
+#[tokio::test]
+async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    fs.heal();
+    for facet in ["provenance", "policy"] {
+        let uri = format!("/v1/ws/p1?meta={facet}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
+        assert_eq!(get_as(&st, &format!("/v1/ws/nope?meta={facet}"), &alice).await.0, StatusCode::NOT_FOUND, "control absent {facet}");
+        fs.fail_get_attrs("ws/p1");
+        let before = fs.injected();
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert!(fs.injected() > before, "{facet}: the injected get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a store error on the object's own record is a fault: {b}");
+        assert!(!b.contains("injected"), "{facet}: the store error text must not reach the client: {b}");
+        fs.heal();
+        // Not readable by the caller (the anchor hides ws/p1 from bob) stays 404.
+        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "unreadable {facet}");
+    }
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;
@@ -30310,4 +30333,469 @@ mod issue_999_native_blob_read {
         fs.hide_blob(&sha);
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
+}
+
+// =========================================================================
+// An accessor's execute policy is not a read boundary: the deploy and the
+// policy write carry a `Restact-Warning` advisory when the accessor admits
+// fewer callers than the object read it sits in front of.
+// =========================================================================
+
+/// The advisory header. The one place a rename touches.
+const ADV_HEADER: &str = "restact-warning";
+const ADV_INSTANCE_GET: &str = "accessor-read-boundary;verb=get;target=instance";
+const ADV_INSTANCE_LIST: &str = "accessor-read-boundary;verb=list;target=instance";
+const ADV_OBJECT_GET: &str = "accessor-read-boundary;verb=get;target=object";
+
+/// Every value of the advisory header, joined: `None` when absent, so a duplicated
+/// member shows up as a different string rather than passing as one.
+fn adv_warn(h: &HeaderMap) -> Option<String> {
+    let all: Vec<&str> = h.get_all(ADV_HEADER).iter().filter_map(|v| v.to_str().ok()).collect();
+    if all.is_empty() {
+        None
+    } else {
+        Some(all.join(", "))
+    }
+}
+
+async fn adv_deploy(
+    st: &Arc<AppState>,
+    query: &str,
+    token: Option<&str>,
+    wasm: &[u8],
+) -> (StatusCode, HeaderMap, String) {
+    let mut rb = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}&wall_ms=30000"))
+        .header(header::CONTENT_TYPE, "application/wasm");
+    if let Some(t) = token {
+        rb = rb.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, h, b) = send(st, rb.body(Body::from(wasm.to_vec())).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Deploy and assert `201`; returns the advisory (the headers are asserted by the caller).
+async fn adv_deploy_ok(st: &Arc<AppState>, query: &str, token: Option<&str>, wasm: &[u8]) -> Option<String> {
+    let (s, h, b) = adv_deploy(st, query, token, wasm).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {query}: {b}");
+    adv_warn(&h)
+}
+
+/// `PUT /v1/<route>/policy`; asserts `204` with an empty body and an `ETag`.
+async fn adv_put_policy(st: &Arc<AppState>, route: &str, token: Option<&str>, json: &str) -> Option<String> {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route}/policy"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(t) = token {
+        rb = rb.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let (s, h, b) = send(st, rb.body(Body::from(json.as_bytes().to_vec())).unwrap()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "PUT {route}/policy {json}: {}", String::from_utf8_lossy(&b));
+    assert!(b.is_empty(), "a policy write answers with no body");
+    assert!(h.get(header::ETAG).is_some(), "the policy write still carries an ETag");
+    adv_warn(&h)
+}
+
+async fn adv_put_obj(st: &Arc<AppState>, path: &str, token: &str, json: &str) {
+    assert_eq!(
+        put_json_as(st, &format!("/v1/{path}"), token, json.as_bytes()).await,
+        StatusCode::CREATED,
+        "seed {path}"
+    );
+}
+
+/// A marked anchor / object policy body: owner-only write and delete, `read` as given.
+fn adv_pol(read: &str, inherit: bool) -> String {
+    format!(r#"{{"$policy":{{"inherit":{inherit},"read":{read},"write":["owner"],"delete":["owner"]}}}}"#)
+}
+
+/// Deploy gate, wire shape and the instance/object split. Runs on a state without inheritance.
+async fn adv_core(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, _) = alice_bob();
+    let a = Some(alice.as_str());
+
+    // The bug: a born-private `get` over a default (public) instance read.
+    let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
+    // The 201 body is unchanged: no new member.
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert!(h.get(header::LOCATION).is_some());
+
+    // Control: exec=public admits everyone the object read admits.
+    let w = adv_deploy_ok(&st, &format!("verb={t}pubdocs/%7Bid%7D:get&kind=function&exec=public"), a, &demo).await;
+    assert_eq!(w, None, "exec=public is quiet");
+
+    let w = adv_deploy_ok(&st, &format!("verb={t}ldocs/%7Bid%7D:list&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_LIST));
+
+    // A name that is not a GET accessor is never a read gate.
+    let w = adv_deploy_ok(&st, &format!("verb={t}docs/%7Bid%7D:summarize&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "a non-accessor verb name");
+
+    // Concrete route: an owner-only object read matches an owner-only accessor.
+    adv_put_obj(&st, &format!("{t}ws1"), &alice, &adv_pol(r#"["owner"]"#, false)).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}ws1:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "owner-only accessor over owner-only read");
+    // ... and a default (public) object does not.
+    adv_put_obj(&st, &format!("{t}ws2"), &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}ws2:get&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET));
+}
+
+/// `PUT /policy` narrowing and widening, and the writes that keep the policy.
+async fn adv_policy_write(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let (alice, _) = alice_bob();
+    let a = Some(alice.as_str());
+    let route = format!("{t}pp/%7Bid%7D:get");
+
+    let (s, h, b) = adv_deploy(&st, &format!("verb={route}&kind=function&exec=public"), a, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(adv_warn(&h), None, "deployed public");
+    let sha = serde_json::from_str::<serde_json::Value>(&b).unwrap()["sha256"].as_str().unwrap().to_string();
+    let w = adv_put_policy(&st, &route, a, r#"{"execute":"owner"}"#).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "narrowing execute below the object read warns on the 204");
+    let w = adv_put_policy(&st, &route, a, r#"{"execute":"public"}"#).await;
+    assert_eq!(w, None, "widening is quiet");
+
+    // PUT code and rollback keep the policy, so they send nothing, even while it is narrow.
+    let w = adv_put_policy(&st, &route, a, r#"{"execute":"owner"}"#).await;
+    assert!(w.is_some(), "control: the verb is narrow now");
+
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route}/code"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(wc.clone()))
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert!(s.is_success(), "PUT code: {s} {}", String::from_utf8_lossy(&b));
+    assert_eq!(adv_warn(&h), None, "PUT code sends no advisory");
+    let body = serde_json::json!({ "sha256": sha }).to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}/rollback"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert!(s.is_success(), "rollback: {s} {}", String::from_utf8_lossy(&b));
+    assert_eq!(adv_warn(&h), None, "rollback sends no advisory");
+}
+
+/// A caller who does not manage the object learns nothing, and an absent object looks alike.
+async fn adv_non_manager(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, bob) = alice_bob();
+    adv_put_obj(&st, &format!("{t}bob1"), &bob, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}bob2"), &bob, r#"{"a":"1"}"#).await;
+
+    // Control: the owner of a public-read object is told.
+    let w = adv_deploy_ok(&st, &format!("verb={t}bob2:get&kind=function"), Some(&bob), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "the owner is warned");
+
+    // Alice deploys on bob's object (implicit binding does not gate the deploy) and learns nothing.
+    let w = adv_deploy_ok(&st, &format!("verb={t}bob1:get&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w, None, "a non-manager gets no advisory");
+    let w = adv_deploy_ok(&st, &format!("verb={t}nobody1:get&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w, None, "an absent object looks the same as a refused one");
+}
+
+/// `readers:` in the accessor's execute expands to the read of its target.
+async fn adv_readers(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, bob) = alice_bob();
+    let a = Some(alice.as_str());
+
+    adv_put_obj(&st, &format!("{t}rd1"), &alice, &adv_pol(r#"["owner","role:staff"]"#, false)).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}rd1:get&kind=function&exec=public"), a, &demo).await;
+    assert_eq!(w, None);
+    // Control: owner alone leaves role:staff uncovered.
+    let w = adv_put_policy(&st, &format!("{t}rd1:get"), a, r#"{"execute":["owner"]}"#).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "control: owner-only execute over owner+staff read");
+    let body = format!(r#"{{"execute":["owner","readers:{t}rd1"]}}"#);
+    let w = adv_put_policy(&st, &format!("{t}rd1:get"), a, &body).await;
+    assert_eq!(w, None, "readers: of the object itself covers its read");
+
+    // readers: at an object the caller cannot manage contributes nothing.
+    adv_put_obj(&st, &format!("{t}rdb"), &bob, r#"{"a":"1"}"#).await;
+    adv_put_obj(&st, &format!("{t}rd2"), &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}rd2:get&kind=function&exec=public"), a, &demo).await;
+    assert_eq!(w, None);
+    let body = format!(r#"{{"execute":["owner","readers:{t}rdb"]}}"#);
+    let w = adv_put_policy(&st, &format!("{t}rd2:get"), a, &body).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "an unmanaged readers: target is not trusted");
+
+    // The scan is bounded: eight readers: entries are expanded (none cover), nine give up.
+    adv_put_obj(&st, &format!("{t}rd3"), &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}rd3:get&kind=function&exec=public"), a, &demo).await;
+    assert_eq!(w, None);
+    let entries = |n: usize| {
+        let mut v = vec![r#""owner""#.to_string()];
+        v.extend((0..n).map(|i| format!(r#""readers:{t}nx{i}""#)));
+        format!(r#"{{"execute":[{}]}}"#, v.join(","))
+    };
+    let w = adv_put_policy(&st, &format!("{t}rd3:get"), a, &entries(8)).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "control: eight entries are still scanned");
+    let w = adv_put_policy(&st, &format!("{t}rd3:get"), a, &entries(9)).await;
+    assert_eq!(w, None, "nine readers: entries give no advisory");
+}
+
+/// Without inheritance a pattern route with a wildcard before the last segment has the default baseline.
+async fn adv_deep_pattern(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, _) = alice_bob();
+    let w = adv_deploy_ok(
+        &st,
+        &format!("verb={t}ws/%7Bw%7D/pages/%7Bp%7D:get&kind=function"),
+        Some(&alice),
+        &demo,
+    )
+    .await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
+}
+
+
+/// A write-grantee on the verb who lacks verb `read` must not learn its execute policy through
+/// the advisory, however it is provoked.
+async fn adv_verb_read_gate(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, bob) = alice_bob();
+    // Bob owns the object and makes its read a probe nobody the verb admits.
+    adv_put_obj(&st, &format!("{t}vg1"), &bob, &adv_pol(r#"["sub:carol"]"#, false)).await;
+    let route = format!("{t}vg1:get");
+    // Alice deploys born-private (execute=[owner]); she is not the object's manager.
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w, None, "alice does not manage the object");
+    // Alice grants bob verb write (a code grant) but not read.
+    let w = adv_put_policy(&st, &route, Some(&alice), r#"{"write":["owner","sub:bob"]}"#).await;
+    assert_eq!(w, None);
+    let (s, _) = get_as(&st, &format!("/v1/{route}/policy"), &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "control: bob cannot read the verb policy");
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&bob), &demo).await;
+    assert_eq!(w, None, "a caller who cannot read the verb policy gets no advisory");
+    // Control: with verb read the same redeploy is told.
+    let w = adv_put_policy(&st, &route, Some(&alice), r#"{"read":["owner","sub:bob"]}"#).await;
+    assert_eq!(w, None);
+    let w = adv_deploy_ok(&st, &format!("verb={route}&kind=function"), Some(&bob), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "a caller holding verb read is told");
+
+    // Manage without read: the verb's owner whose own read list excludes them is still told.
+    adv_put_obj(&st, &format!("{t}vg2"), &alice, r#"{"a":"1"}"#).await;
+    let route2 = format!("{t}vg2:get");
+    let w = adv_deploy_ok(&st, &format!("verb={route2}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "control: the owner is told");
+    adv_put_policy(&st, &route2, Some(&alice), r#"{"read":["sub:carol"]}"#).await;
+    let (s, _) = get_as(&st, &format!("/v1/{route2}/policy"), &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "control: the owner no longer holds verb read");
+    let w = adv_deploy_ok(&st, &format!("verb={route2}&kind=function"), Some(&alice), &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_OBJECT_GET), "manage without read is told");
+}
+
+macro_rules! adv_case {
+    ($mem:ident, $pg:ident, $scenario:ident) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $mem() {
+            $scenario(auth_state(), "am").await;
+        }
+        #[cfg(feature = "postgres")]
+        hook_pg_case!($pg, $scenario);
+    };
+}
+
+adv_case!(accessor_advisory_core_mem, accessor_advisory_core_pg, adv_core);
+adv_case!(accessor_advisory_policy_write_mem, accessor_advisory_policy_write_pg, adv_policy_write);
+adv_case!(accessor_advisory_non_manager_mem, accessor_advisory_non_manager_pg, adv_non_manager);
+adv_case!(accessor_advisory_readers_mem, accessor_advisory_readers_pg, adv_readers);
+adv_case!(accessor_advisory_verb_read_gate_mem, accessor_advisory_verb_read_gate_pg, adv_verb_read_gate);
+adv_case!(accessor_advisory_deep_pattern_mem, accessor_advisory_deep_pattern_pg, adv_deep_pattern);
+
+// ---- inheritance on ----------------------------------------------------------------
+
+/// A pattern route's baseline is the nearest marked anchor's read.
+async fn adv_inherit(st: Arc<AppState>, t: &str) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, bob) = alice_bob();
+    let a = Some(alice.as_str());
+
+    adv_put_obj(&st, &format!("{t}docs"), &alice, &adv_pol(r#"["owner","role:staff"]"#, true)).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "role:staff is read by the anchor but not executed");
+
+    adv_put_obj(&st, &format!("{t}own"), &alice, &adv_pol(r#"["owner"]"#, true)).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}own/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "owner-only anchor, owner-only accessor, same owner");
+
+    // No marked anchor: the default public read applies.
+    adv_put_obj(&st, &format!("{t}plain"), &alice, r#"{"a":"1"}"#).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}plain/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
+
+    // An anchor the caller cannot manage is not read through.
+    adv_put_obj(&st, &format!("{t}banc"), &bob, &adv_pol(r#"["public"]"#, true)).await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}banc/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "a foreign anchor gives no advisory");
+
+    // The anchor above a managed, unmarked C is gated on its own: C is alice's by write grant,
+    // the marked anchor is bob's, and its read must not be probed through her accessor.
+    adv_put_obj(&st, &format!("{t}fanc"), &bob, &adv_pol(r#"["public"]"#, true)).await;
+    adv_put_obj(
+        &st,
+        &format!("{t}fanc/mine"),
+        &bob,
+        r#"{"$policy":{"read":["public"],"write":["owner","sub:alice"],"delete":["owner"]}}"#,
+    )
+    .await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}fanc/mine/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "a foreign marked anchor above a managed C gives no advisory");
+    // Control: the same shape under an anchor alice manages warns.
+    adv_put_obj(&st, &format!("{t}oanc"), &alice, &adv_pol(r#"["public"]"#, true)).await;
+    adv_put_obj(
+        &st,
+        &format!("{t}oanc/mine"),
+        &alice,
+        r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
+    let w = adv_deploy_ok(&st, &format!("verb={t}oanc/mine/%7Bid%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: both managed");
+
+    // The governing anchor may sit under a wildcard: indeterminate, so silent.
+    let w = adv_deploy_ok(&st, &format!("verb={t}dp/%7Bw%7D/pages/%7Bp%7D:get&kind=function"), a, &demo).await;
+    assert_eq!(w, None, "wildcard before the last segment under inheritance");
+}
+
+/// The PostgreSQL-backed state with prefix-policy inheritance on.
+#[cfg(feature = "postgres")]
+fn pg_inherit_state() -> Option<Arc<AppState>> {
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())?;
+    let pg = {
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        crate::pg::connect(&url).expect("connect postgres")
+    };
+    let mut exec = WasmtimeExecutor::new(pg.store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    Some(st)
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_inheritance_pg() {
+    let Some(st) = pg_inherit_state() else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP accessor_advisory_inheritance_pg: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    adv_inherit(st, &pg_tag()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_inheritance_mem() {
+    adv_inherit(auth_state_inherit(), "ai").await;
+}
+
+/// A store fault on the anchor walk never fails the deploy and never invents an advisory.
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_store_fault_is_silent() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, _) = alice_bob();
+    let a = Some(alice.as_str());
+    adv_put_obj(&st, "ws", &alice, &adv_pol(r#"["public"]"#, true)).await;
+    let w = adv_deploy_ok(&st, "verb=ws/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: the same shape warns without the fault");
+    fs.fail_get_attrs("ws");
+    let w = adv_deploy_ok(&st, "verb=ws/%7Bid%7D:list&kind=function", a, &demo).await;
+    assert_eq!(w, None, "an unreadable anchor yields no advisory");
+
+    // A fault on the anchor above a readable C is silent too.
+    fs.heal();
+    // C carries its own unmarked policy, so its gate needs no ancestor walk and only the anchor
+    // read itself can trip on the fault.
+    adv_put_obj(
+        &st,
+        "ws/mid",
+        &alice,
+        r#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
+    let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: the walk past C works unfaulted");
+    fs.fail_get_attrs("ws");
+    let w = adv_deploy_ok(&st, "verb=ws/mid/%7Bid%7D:list&kind=function", a, &demo).await;
+    assert_eq!(w, None, "a fault above C yields no advisory");
+}
+
+// ---- switches and universes -----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_off_when_accessor_dispatch_is_off() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (alice, _) = alice_bob();
+    let a = Some(alice.as_str());
+    // Control on the same shape with dispatch on.
+    let on = auth_state();
+    let w = adv_deploy_ok(&on, "verb=dsp/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "control: dispatch on warns");
+
+    let mut off = auth_state();
+    Arc::get_mut(&mut off).expect("sole owner").accessor_dispatch = false;
+    let w = adv_deploy_ok(&off, "verb=dsp/%7Bid%7D:get&kind=function&exec=public", a, &demo).await;
+    assert_eq!(w, None);
+    let w = adv_put_policy(&off, "dsp/%7Bid%7D:get", a, r#"{"execute":"owner"}"#).await;
+    assert_eq!(w, None, "no accessor, no advisory, on the policy write");
+    let w = adv_deploy_ok(&off, "verb=dsq/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w, None, "no accessor, no advisory, on the deploy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_open_host_universe() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = mk_state(
+        Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec")),
+        None,
+        Default::default(),
+    );
+    // Every owner is anonymous here and [owner] admits every caller.
+    let w = adv_deploy_ok(&st, "verb=od/%7Bid%7D:get&kind=function", None, &demo).await;
+    assert_eq!(w, None, "a born-owner accessor on an open host is not a boundary");
+    // Control: a matcher no anonymous caller satisfies is a real gap there too.
+    let w = adv_put_policy(&st, "od/%7Bid%7D:get", None, r#"{"execute":"role:x"}"#).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
+}
+
+/// The management writes run in the parent under process isolation; the advisory must too.
+#[tokio::test(flavor = "multi_thread")]
+async fn accessor_advisory_under_process_isolation() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let inner = WasmtimeExecutor::new(store).expect("executor");
+    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+        .expect("process executor");
+    let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
+    let (alice, _) = alice_bob();
+    let a = Some(alice.as_str());
+    let w = adv_deploy_ok(&st, "verb=px/%7Bid%7D:get&kind=function", a, &demo).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "deploy under RESTACT_ISOLATION=process");
+    let w = adv_deploy_ok(&st, "verb=py/%7Bid%7D:get&kind=function&exec=public", a, &demo).await;
+    assert_eq!(w, None);
+    let w = adv_put_policy(&st, "py/%7Bid%7D:get", a, r#"{"execute":"owner"}"#).await;
+    assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "policy write under RESTACT_ISOLATION=process");
 }

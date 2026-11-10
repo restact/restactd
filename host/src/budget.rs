@@ -311,8 +311,9 @@ pub(crate) fn resolve_budget(
     let ledger_prefix = format!("{root}/ledger");
 
     // Absent ⇒ `budget-unconfigured` (the host never creates `state`).
+    // A store fault is "unavailable" (503), not `budget-unconfigured`: the root may well exist.
     let owner = exec
-        .object_owner(&state_path)
+        .object_owner(&state_path)?
         .ok_or_else(|| unconfigured(format!("no budget root at {state_path:?} (`state` is absent)")))?;
 
     // Amendment item 1 (B1): owner-equality on the two records' OWN `$owner` —
@@ -1793,7 +1794,7 @@ mod tests {
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
 
-        let owner = e.ctx().object_owner("ws/b/ledger/1").expect("the row has an $owner");
+        let owner = e.ctx().object_owner("ws/b/ledger/1").unwrap().expect("the row has an $owner");
         assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
 
         let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");

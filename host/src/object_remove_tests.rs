@@ -150,10 +150,10 @@ fn interpreter() -> NativeHandler {
             let a = |i: usize| w.get(i).copied().unwrap_or("");
             let res = match w[0] {
                 "set" => line_of(ctx.set(a(1), a(2))),
-                "get" => ctx.get(a(1)).unwrap_or_else(|| "<none>".into()),
+                "get" => ctx.get(a(1)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "rm" => line_of(ctx.remove(a(1))),
                 "setat" => line_of(ctx.set_at(a(1), a(2), a(3))),
-                "getat" => ctx.get_at(a(1), a(2)).unwrap_or_else(|| "<none>".into()),
+                "getat" => ctx.get_at(a(1), a(2)).unwrap().unwrap_or_else(|| "<none>".into()),
                 "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "query" => match ctx.query(a(1), None, false, None, 100, None) {
                     Ok((rows, _)) => rows
