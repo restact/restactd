@@ -1048,6 +1048,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
             description: None,
             schemas: Default::default(),
             requires: Vec::new(),
+            http: None,
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,
