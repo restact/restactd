@@ -111,8 +111,23 @@ unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolRes
 stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
 is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
 for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
-unreachable, a malformed response, a timeout) is different in kind — that becomes an MCP internal
+unreachable, a malformed response) is different in kind — that becomes an MCP internal
 error, because it isn't the host telling the agent no, it's the bridge failing to ask.
+
+The same holds for the discovery fetch a tool call makes first. An HTTP answer from discovery (any
+status) inside a tool call is a tool error, never a protocol error: `list_objects` with a prefix,
+any tool given request options, `host_features`, the admin, registration and blob tools,
+`deploy_verb`, `invoke_verb` and a discovered-verb tool alike. A problem body comes back as the
+problem; anything else as the usual `HTTP <status>` problem line. The client core reports the answer
+as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
+decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
+TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
+discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads every
+non-success body to at most 64 KiB and a discovery document to at most 8 MiB, stopping at the cap
+without reading the rest of the stream; a verb call's or object read's 2xx answer is still read
+whole, while code and blob fetches stop at the caller's own limit. A request deadline overrun is a
+tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since the host is slow
+rather than the bridge broken.
 
 ### Request-flow trace
 
@@ -1745,12 +1760,14 @@ revealed.
 entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
 changed, so a model knows to look for them.
 
-A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says the permission
-this session acts under does not allow this and to ask the user, with the host's detail appended (omitted
-when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
+A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says a delegation
+refused the call and that the host's detail says which one, with that detail appended (the line
+notes it when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
 place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
-another code, keeps the generic rendering. The wording is deliberately not "you may not": the
-refusal is the delegated session's ceiling, not a verdict on the user.
+another code, keeps the generic rendering. The wording is deliberately neutral, neither "you may not"
+nor "ask the user": a delegation refused the call, and which one (a read-only grant, a paused stamp
+whose owner re-saving it ends the pause) is the host's detail to give.
+
 The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
 invocation tree, and then in its own words, so a verb that merely throws the code in
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
@@ -1787,8 +1804,8 @@ Schemas are advisory (the host does not enforce them) and the bridge does not va
 non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
 object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
 (`CatalogEntry.declared_output_schema`) is checked at call time: a body
-that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
-error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
+that is not an object (string, array, empty, or not JSON) is a tool
+error (`isError`) saying the declared outputSchema expects an object, with the body text (UTF-8) or its byte count and Content-Type kept for
 debugging, because strict clients reject such a result. An object body passes through unvalidated.
 An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
 `deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
@@ -1796,6 +1813,48 @@ that half and the descriptor's is not carried over). A root `$schema` is strippe
 input schema (2020-12 allows it only at a resource root).
 Known limit: merging `__path` into an object-rooted recursive schema (`$ref: "#"`) on a templated
 route makes the nested nodes require `__path` too.
+
+### D30 — a bearer-carrying request follows no redirect
+
+`HostClient` holds two clients. The one every data, verb, admin and blob request uses follows no
+redirect, because a verb can choose a `3xx` and its `Location`, and following would replay the
+bearer and, on 307/308, the body. The other keeps the https-to-http refusal and the hop cap for
+a discovery request that carries no bearer. A discovery request that does carry one, the route
+probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
+failure naming the status and `Location`, with the "configure the https URL" advice when an
+`http` target points at `https`. A `302`/`303` from
+`invoke_verb` or a verb tool renders as a success (`structuredContent` `{status, location,
+contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
+`resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
+given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
+accepts.
+
+Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
+`structuredContent` `{status, location, contentType}`, which does not match that schema. The
+bridge task of the verb-redirect program decides how to render it.
+
+### D31 — results by media type (ADR-0153, #1171)
+
+A successful verb or object body is returned byte-exact by its Content-Type, the rule the host's own
+`/mcp` facet applies (ADR-0153), shared by every call site that returns a host body: a discovered verb's
+tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
+`resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
+
+- JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
+  one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
+  object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
+  disagree.
+- Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
+  `structuredContent`.
+- Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
+  block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
+- An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
+  typed `application/octet-stream`); see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
+  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
+
+No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
+tools that read the host's own JSON endpoints, are unchanged.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

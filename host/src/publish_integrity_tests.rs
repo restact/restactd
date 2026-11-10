@@ -151,7 +151,7 @@ async fn the_gap_frame_carries_the_host_stamp_and_the_missed_count() {
     let exec = exec();
     let st = crate::http_tests::mk_state(exec, None, Default::default());
     let put = Request::builder().method("PUT").uri("/v1/gap311/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
-    assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
     let req = Request::builder().method("GET").uri("/v1/gap311/t").header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
     let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -196,8 +196,8 @@ fn event_object_validation_streams_and_accepts_any_valid_json_values() {
     assert_eq!(crate::events::stamp_publisher("{}", &json!(1)).unwrap(), r#"{"$publisher":1}"#);
 }
 
-/// restact#645: a native verb's publish is bounded in bytes like a script verb's, with the code the
-/// object capability gives an over-cap write.
+/// restact#645: a native verb's publish is bounded in bytes like a script verb's, answering
+/// payload-too-large (413, restact#1123) for an over-cap write.
 #[test]
 fn native_publish_refuses_event_data_over_the_byte_cap() {
     let exec = exec();
@@ -206,7 +206,7 @@ fn native_publish_refuses_event_data_over_the_byte_cap() {
     let over = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
     // Control: just under the cap is accepted, so the refusal below is the cap and not a dead harness.
     assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "under", &under), "");
-    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "over", &over), "object-too-large");
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "over", &over), "payload-too-large");
     let (replay, _rx) = exec.event_bus().subscribe("pubn/big", 0);
     let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["under"], "the refused event reached no ring");
@@ -265,7 +265,7 @@ fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     };
     let first = run(200);
     let (code, sent) = first.split_once(':').unwrap();
-    assert_eq!(code, "object-too-large", "{first}");
+    assert_eq!(code, "payload-too-large", "{first}");
     let sent: usize = sent.parse().unwrap();
     assert!(sent * 60 * 1024 <= 4 * 1024 * 1024, "{sent} events of 60 KiB went through one invocation");
     assert!(sent > 30, "the cap is the ring budget, not a handful of events ({sent})");

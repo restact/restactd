@@ -37,9 +37,9 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 for g in demo word-count summarize; do
-  ( cd "examples/$g" && cargo component build --release >/dev/null 2>&1 ) || { echo "$g build failed"; exit 2; }
+  build_guest component "$g" || { echo "$g build failed"; exit 2; }
 done
-( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
+build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 
 say "Start host with process isolation (data dir $DATA)"
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -53,6 +53,15 @@ code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/v1/docs:summarize"
+
+say "Hook names (#1092): the kind rule holds under process isolation"
+code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk1092:onFoo&kind=action&$WALL"
+code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:online&kind=function&$WALL"
+body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/hk1092:online"
+# ?input= reaches a function in the worker (query-input is a core token).
+body "?input= feeds a function in the worker" "3" -X GET "$B/v1/hk1092:online?input=alpha%20beta%20gamma"
 
 say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm

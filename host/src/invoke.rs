@@ -140,7 +140,12 @@ pub(crate) async fn invoke_op(
     // invocation runs the verb tree as a DIFFERENT principal internally, so this
     // clone is the only place the original caller's identity survives).
     let requesting_principal = principal.clone();
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -325,7 +330,12 @@ pub(crate) async fn invoke_action(
     // ADR-0083's disclosure filter runs against the REQUESTING principal — see the
     // matching comment in `invoke_op`.
     let requesting_principal = principal.clone();
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -378,6 +388,10 @@ pub(crate) fn start_async(
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(route, InvokeError::Quota(hit));
     }
+    let slot = match state.principal_inflight.try_acquire(state, &principal, route) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     // Register the operation behind the `SharedState` seam: id generation (an
     // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and
     // the saturation refusal (503 once the table is full of in-flight ops, keeping
@@ -412,6 +426,7 @@ pub(crate) fn start_async(
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {
+                let _slot = slot;
                 // The actor is captured at start and moves into the continuation
                 // (D6 a): the operation completes under the bounds it started
                 // with and carries the same actor, whatever the grant does later.
@@ -470,10 +485,12 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 
 /// List the caller's asynchronous operations (ADR-0049): owner-scoped (the
 /// `/operations/{id}` rule — other tenants' work is invisible, not 403),
-/// oldest-first (`BoundedMap` insertion order). No pagination: the table is
-/// bounded by `MAX_OPERATIONS` and owner-filtered, so a page token would
-/// paginate at most a few hundred rows (the ADR records why AIP-158 is
-/// deliberately omitted).
+/// oldest-first. No pagination: the store bounds the operations it keeps
+/// (`MAX_OPERATIONS` in flight, the oldest settled ones evicted; host-wide in
+/// process, per owner on PostgreSQL), so a response
+/// without a page token is the complete list (the ADR records why AIP-158 is
+/// deliberately omitted). A store failure answers `503` `unavailable`, never an
+/// empty list.
 pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: HeaderMap) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
@@ -498,9 +515,18 @@ async fn list_operations_inner(
     if state.is_anonymous_under_auth(&principal) {
         return json_response(StatusCode::OK, serde_json::json!({ "operations": [] }));
     }
-    let mine: Vec<serde_json::Value> = state
-        .shared
-        .op_list(principal.label())
+    let listed = match state.shared.op_list(principal.label()) {
+        Ok(l) => l,
+        Err(_) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "operation store unavailable; retry later".to_string(),
+                "/operations",
+            )
+        }
+    };
+    let mine: Vec<serde_json::Value> = listed
         .iter()
         .map(|(id, op)| operation_json(id, op))
         .collect();
@@ -632,6 +658,11 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
     parsed.map(|(ct, at)| (ct, stored[at..].to_vec()))
 }
 
+/// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
+/// not the verb's word. The `/mcp` facet classifies such a body by content.
+#[derive(Clone, Copy)]
+pub(crate) struct UndeclaredMediaType;
+
 /// A successful invocation response carrying the chosen media type
 /// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
@@ -652,6 +683,7 @@ fn produced_response_with_read_set(
 ) -> Response {
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
     // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
+    let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
         Ok(hv) => (hv, chosen),
@@ -663,12 +695,16 @@ fn produced_response_with_read_set(
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
+    if undeclared {
+        resp.extensions_mut().insert(UndeclaredMediaType);
+    }
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, ct);
     // A verb's output is attacker-controlled (it may render uploaded object data)
     // and is served on the host's own origin; every type is hardened in one place.
     crate::http_util::harden_verb_output_headers(h, &ct_str);
-    if is_presentation {
+    // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
+    if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
         if let Some((reqctx, principal)) = read_set {
             let (raw_paths, capped) = reqctx.read_paths();
             match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {

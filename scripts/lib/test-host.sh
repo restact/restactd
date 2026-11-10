@@ -4,6 +4,8 @@
 #     . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
 # (cli/scripts/mcp/lib.sh sources it for the MCP suites.)
 #
+# RESTACT_GUESTS_PREBUILT=1 (set by scripts/ci/lanes.sh): build_guest only checks that the prebuilt artifact exists (require_guest never builds).
+#
 # Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
 #
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
@@ -75,11 +77,12 @@ test_host_kill_port() {
   return 0
 }
 
-# test_host_preflight [PORT [COMM_GLOB]] : exit 2 with a clear message if PORT is held by something that is
-# not a restactd (a restactd is left to the caller: kill it with test_host_kill_port, or
-# let the suite's own "already answers" guard refuse).
+# test_host_preflight [PORT [COMM_GLOB [KNOB]]] : exit 2 with a clear message if PORT is held by something
+# that is not a restactd (a restactd is left to the caller: kill it with test_host_kill_port, or
+# let the suite's own "already answers" guard refuse). KNOB (default RESTACT_TEST_PORT) is the
+# variable the message tells the user to change.
 test_host_preflight() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" pid comm holder='' any=''
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" knob="${3:-RESTACT_TEST_PORT}" pid comm holder='' any=''
   for pid in $(test_host_listeners "$port"); do
     comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
     any=1
@@ -92,7 +95,33 @@ test_host_preflight() {
   fi
   if [ -n "$holder" ]; then
     echo "error: port $port is held by something that is not a restactd:$holder" >&2
-    echo "       pick a free port: RESTACT_TEST_PORT=<free port> $0" >&2
+    echo "       pick a free port: $knob=<free port> $0" >&2
     exit 2
+  fi
+}
+
+# guests_prebuilt: status 0 under scripts/ci/lanes.sh (RESTACT_GUESTS_PREBUILT=1). Concurrent lanes read the
+# example .wasm files, and a rebuild briefly leaves a core module at the path, so a lane never builds them.
+guests_prebuilt() { [ "${RESTACT_GUESTS_PREBUILT:-}" = 1 ]; }
+
+# require_guest PATH : status 0 if the prebuilt artifact exists; else a message on stderr and status 1.
+require_guest() {
+  [ -f "$1" ] && return 0
+  echo "RESTACT_GUESTS_PREBUILT=1 but $1 is missing; run scripts/build-examples.sh (and build-js-runner.sh / build-py-runner.sh)" >&2
+  return 1
+}
+
+# build_guest component|sdk EXAMPLE [cargo args...] : build examples/EXAMPLE from the repo root, output to
+# ${GUEST_BUILD_LOG:-/dev/null}. `component` is `cargo component build --release`, `sdk` is a plain wasm32-wasip2
+# `cargo build --release`. Under guests_prebuilt it builds nothing and only checks the artifact (never falls back).
+build_guest() {
+  local kind="$1" ex="$2" tgt=wasm32-wasip1 a prev=''; shift 2
+  [ "$kind" = sdk ] && tgt=wasm32-wasip2
+  for a in "$@"; do [ "$prev" = --target ] && tgt="$a"; prev="$a"; done
+  if guests_prebuilt; then require_guest "examples/$ex/target/$tgt/release/$(echo "$ex" | tr - _).wasm"; return; fi
+  if [ "$kind" = sdk ]; then
+    ( cd "examples/$ex" && cargo build --release --target wasm32-wasip2 "$@" >"${GUEST_BUILD_LOG:-/dev/null}" 2>&1 )
+  else
+    ( cd "examples/$ex" && cargo component build --release "$@" >"${GUEST_BUILD_LOG:-/dev/null}" 2>&1 )
   fi
 }

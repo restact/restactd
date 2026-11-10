@@ -246,7 +246,7 @@ async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
             let probe = Probe::default();
             let app = app_with(&st, path, &probe);
             let put = stock(&st, "PUT", uri, Some(&alice), &[], Some(json!({"k": "stored"}))).await;
-            assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {path}: PUT: {}", put.text);
+            assert_eq!(put.status, StatusCode::CREATED, "[{n}] {path}: PUT: {}", put.text);
             let got = via(&app, "GET", uri, Some(&alice), &[]).await;
             assert_eq!(got.status, StatusCode::OK, "[{n}] {path}: GET: {}", got.text);
             assert_eq!(got.json["k"], json!("stored"), "[{n}] {path}: the route shadowed the object: {}", got.text);

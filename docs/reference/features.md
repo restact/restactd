@@ -32,7 +32,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
 | `verb-not-deployed` | A route that resolves to no verb answers `404` with the code `verb-not-deployed`, and a verb that ran never passes that code on to its caller. | **default** | [HTTP API](../http-api.md) |
 | `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `query-input` | A function reads its input from `?input=` as well as the request body. | **default** | [HTTP API](../http-api.md) |
+| `query-input` | A function reads its input from `?input=` as well as the request body. A core rule rather than an optional feature: every function path takes `?input=`, and the token is advertised on every host. | **always** | [HTTP API](../http-api.md) |
 | `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
@@ -90,7 +90,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
-| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
+| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets

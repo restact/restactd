@@ -45,6 +45,10 @@ def invoke(input):
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm.
+- A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
+  (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
+  `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
+  (rethrown as caught) keeps its code and status.
 
 ## Capability globals
 

@@ -15,7 +15,7 @@ mod stub;
 
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use stub::{dummy_fixture, run_conformance, serve, Reply, Req};
+use stub::{dummy_fixture, run_conformance, run_conformance_args, serve, Reply, Req};
 
 fn discovery_doc(verbs: Value) -> Value {
     json!({
@@ -543,7 +543,7 @@ fn timing_default_output_has_no_timing_text_and_pins_the_line_format() {
     let lines = verdict_lines(&plain);
     // PASS: tag, id padded to 13, draft padded to 22, nothing after.
     let pass = lines.iter().find(|l| l.starts_with("  PASS CORE/ADDR-01")).copied().unwrap_or("MISSING");
-    assert_eq!(pass, format!("  PASS {:<13} {:<22}", "CORE/ADDR-01", "§Addressing"), "{}", plain.dump());
+    assert_eq!(pass, format!("  PASS {:<13} {:<22}", "CORE/ADDR-01", "core §Addressing"), "{}", plain.dump());
     // FAIL: ` — <reason>` after the padded draft (the stub has no verbs array to match here).
     let fail = lines.iter().find(|l| l.starts_with("  FAIL ")).copied().expect("the stub fails at least one check");
     let (head, reason) = fail.split_once(" — ").expect("a FAIL line carries ` — reason`");
@@ -552,7 +552,7 @@ fn timing_default_output_has_no_timing_text_and_pins_the_line_format() {
     let skip = lines.iter().find(|l| l.starts_with("  SKIP AUTHZ/CASCADE-FAILCLOSED")).copied().unwrap_or("MISSING");
     assert_eq!(
         skip,
-        format!("  SKIP {:<13} {:<22} (no auth tokens (set RESTACT_TOKEN_ALICE/BOB))", "AUTHZ/CASCADE-FAILCLOSED", "§Authorization"),
+        format!("  SKIP {:<13} {:<22} (no auth tokens (set RESTACT_TOKEN_ALICE/BOB))", "AUTHZ/CASCADE-FAILCLOSED", "objects §Object Binding"),
         "{}",
         plain.dump()
     );
@@ -611,4 +611,89 @@ fn timing_changes_neither_the_exit_code_nor_the_summary_counts() {
     assert_eq!(plain.code, timed.code, "{}", timed.dump());
     assert_ne!(summary_line(&plain), "", "{}", plain.dump());
     assert_eq!(summary_line(&plain), summary_line(&timed));
+}
+
+// ---- RD2: `--profile core` (restactd#811, Refs restact#40) -----------------------------------
+
+/// Without the flag every check runs, each gated on discovery as before: the extension checks
+/// are listed (as SKIP, their token not advertised). This anchors the profile test below: the
+/// ids it expects to be absent are present here, so the profile test cannot pass vacuously.
+#[test]
+fn the_default_run_lists_extension_checks_as_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+    for id in ["OPT/EVENT-PUBLISH", "OPT/OBJLIST-01", "CORE/DISC-03"] {
+        assert!(rep.verdicts.contains_key(id), "the default run must list {id}: {}", rep.dump());
+    }
+    assert_eq!(rep.tag("OPT/EVENT-PUBLISH"), "SKIP", "{}", rep.dump());
+}
+
+#[test]
+fn profile_core_runs_only_core_checks_and_lists_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_conformance_args(&srv.base, &as_env(&with_all_fixtures(dir.path())), &["--profile", "core"]);
+    assert_eq!(rep.tag("CORE/DISC-03"), "PASS", "a core check still runs under the profile: {}", rep.dump());
+    assert!(rep.verdicts.len() >= 10, "the run lists the checks it ran: {}", rep.dump());
+    // The intercept fired: the same ids are listed by the default run (see above).
+    for id in ["OPT/EVENT-PUBLISH", "OPT/OBJLIST-01"] {
+        assert!(!rep.verdicts.contains_key(id), "{id} is an extension check and must not be listed under --profile core: {}", rep.dump());
+    }
+    // Every printed label names the core as the defining document.
+    for line in rep.stdout.lines().filter(|l| {
+        let w = l.split_whitespace().next();
+        matches!(w, Some("PASS" | "FAIL" | "SKIP" | "WARN"))
+    }) {
+        assert!(line.contains(" core §"), "a result line outside the core: {line}");
+    }
+}
+
+#[test]
+fn an_unknown_profile_exits_2_before_contacting_the_server() {
+    // A dead base URL: if the runner tried discovery first it would still exit 2, but its stderr
+    // would say it could not reach the server, not that the profile is unknown.
+    let rep = run_conformance_args("http://127.0.0.1:1", &[], &["--profile", "nonsense"]);
+    assert_eq!(rep.code, Some(2), "{}", rep.dump());
+    assert!(rep.stderr.contains("nonsense"), "the usage error names the profile: {}", rep.stderr);
+    assert!(!rep.stderr.contains("cannot reach"), "the profile is validated before any request: {}", rep.stderr);
+}
+
+#[test]
+fn the_default_run_labels_checks_with_their_defining_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+    let line = |id: &str| rep.stdout.lines().find(|l| l.split_whitespace().nth(1) == Some(id)).map(str::to_string).unwrap_or_default();
+    assert!(line("CORE/DISC-03").contains(" core §Discovery"), "{}", rep.dump());
+    assert!(line("OPT/OBJLIST-01").contains(" objects §Object collection listing"), "{}", rep.dump());
+    assert!(line("OPT/EVENT-PUBLISH").contains(" events §"), "{}", rep.dump());
+}
+
+/// #811: the core requires `query-input`. A server whose discovery omits it fails the core profile
+/// (the token is reported missing and its checks run instead of skipping); the default run still
+/// skips those checks and reports no token failure.
+#[test]
+fn profile_core_fails_a_server_that_omits_a_core_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let fixtures = with_all_fixtures(dir.path());
+    let env = as_env(&fixtures);
+    let default = run_conformance(&srv.base, &env);
+    // The `?input=` checks are core rules, so they run whatever the server advertises.
+    assert_ne!(default.tag("CORE/QINPUT-01"), "SKIP", "the ?input= checks are not gated: {}", default.dump());
+    assert_eq!(default.tag("CORE-TOKEN/query-input"), "MISSING", "only the profile checks the advertised tokens: {}", default.dump());
+    assert!(
+        !default.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
+        "the default run must not fail for a missing token: {}",
+        default.dump()
+    );
+    let core = run_conformance_args(&srv.base, &env, &["--profile", "core"]);
+    assert_eq!(core.tag("CORE-TOKEN/query-input"), "FAIL", "the profile fails a missing core token: {}", core.dump());
+    assert!(
+        core.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")),
+        "the profile names the missing core token: {}",
+        core.dump()
+    );
+    assert_eq!(core.code, Some(1), "{}", core.dump());
 }

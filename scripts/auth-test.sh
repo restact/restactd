@@ -96,9 +96,9 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -220,9 +220,9 @@ code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/v1/hist:op
 # binary + curl, not just in-crate tests).
 say "Path-scoped sub-tokens (ADR-0092)"
 command -v jq >/dev/null 2>&1 || { echo "this section needs jq to parse the mint response"; exit 2; }
-code "alice creates tok/ws1 (default policy: public read)" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws1 (default policy: public read)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/v1/tok/ws1"
-code "alice creates tok/ws2, owner-only read" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws2, owner-only read" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/v1/tok/ws2"
 code "anonymous mint -> 401"        401 -X POST -H 'Content-Type: application/json' \
   --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
@@ -273,7 +273,7 @@ code "ordinary HEAD -> 200" 200 "${AH[@]}" -X HEAD "$B/v1/tok/ws1"
 # M4: a sibling that merely shares a byte prefix (tok/ws1 vs tok/ws10) must
 # NOT be admitted by a scope minted for tok/ws1 — a plain `starts_with` would
 # leak it.
-code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 204 "${AH[@]}" -X PUT \
+code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"name":"ten"}' "$B/v1/tok/ws10"
 code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}" -X GET "$B/v1/tok/ws10"
 
@@ -281,14 +281,14 @@ code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}"
 # §4.1.3) must still authenticate — a scalar-only `aud` type previously 401ed
 # it outright, unrelated to sub-tokens entirely.
 ARRAY_AUD_TOK="$(mint_claims '"aud":["api","other-service"]')"
-code "M7: ordinary bearer with ARRAY aud still authenticates -> 204" 204 \
+code "M7: ordinary bearer with ARRAY aud still authenticates -> 201" 201 \
   -H "Authorization: Bearer $ARRAY_AUD_TOK" -H 'Content-Type: application/json' \
   -X PUT --data-binary '{"k":"v"}' "$B/v1/arrayaud/1"
 stop_host
 
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
 start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
-code "alice creates rbstrict/one (strict binding needs the object first)" 204 "${AH[@]}" -X PUT \
+code "alice creates rbstrict/one (strict binding needs the object first)" 201 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/v1/rbstrict/one"
 code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
   "$B/v1/modules?verb=rbstrict/one:v&kind=action&$WALL"
@@ -346,20 +346,22 @@ rxs_put() { # rxs_put <path> <curl-args...> -> HTTP status
 }
 rxs_block() { # rxs_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
+  # a fresh data dir per block, so each block's first PUT is a create (201), not a replace (204)
+  find "$DATA" -mindepth 1 -delete 2>/dev/null
   say "Reserved external subjects ($lbl): trusted header, prefix agent:"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" "$@" || { echo "host did not start for the reserved-subject block; see $LOG"; exit 2; }
   grep -qE 'reserved.*agent:|agent:.*reserved' "$LOG" && ok "$lbl: boot line states the reserved prefix" || bad "$lbl: no boot line naming the reserved prefix"
-  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 204 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
+  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 201 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
   for v in 'agent:ws:slug' 'repo:o/r:x' 'alice smith'; do
     c="$(rxs_put rxs/refused -H "X-Forwarded-User: $v")"
     [ "$c" = 401 ] && ok "$lbl: header '$v' -> 401" || bad "$lbl: header '$v' wanted 401, got $c"
   done
   code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/v1/rxs/refused"
   c="$(rxs_put rxs/agent -H "Authorization: Bearer $(mint agent:ws:slug)")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 201, got $c"
   body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/v1/rxs/agent?meta=provenance"
   c="$(rxs_put rxs/spaced -H "Authorization: Bearer $(mint 'alice smith')")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 201, got $c"
   c="$(rxs_put rxs/ctl -H "Authorization: Bearer $(mint 'al\u0000ice')")"
   [ "$c" = 401 ] && ok "$lbl: HS256 control character -> 401" || bad "$lbl: HS256 NUL subject wanted 401, got $c"
   grep -q 'reserved-prefix' "$LOG" && ok "$lbl: refusal log names the rule class" || bad "$lbl: no refusal log line with the rule class"
@@ -369,7 +371,7 @@ rxs_block() { # rxs_block <label> <extra VAR=val ...>
   say "Reserved external subjects ($lbl): RESTACT_EXTERNAL_SUBJECT_ALLOW=colon"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon "$@" || { echo "host did not start (allow=colon); see $LOG"; exit 2; }
   c="$(rxs_put rxs/repo -H 'X-Forwarded-User: repo:o/r:x')"
-  [ "$c" = 204 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 201, got $c"
   c="$(rxs_put rxs/refused2 -H 'X-Forwarded-User: agent:ws:slug')"
   [ "$c" = 401 ] && ok "$lbl: allow=colon keeps the reserved prefix" || bad "$lbl: allow=colon, agent:ws:slug wanted 401, got $c"
   c="$(rxs_put rxs/refused3 -H 'X-Forwarded-User: alice smith')"
@@ -494,7 +496,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
   code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/v1/dexec:op/policy"
   code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dread:op&$WALL"
   code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/v1/dread:op/policy"
-  code "[$lbl] object dr/1 readable by carol"    204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
+  code "[$lbl] object dr/1 readable by carol"    201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
   code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dcar:op&$WALL"
   code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/v1/dcar:op/policy"
 
@@ -577,7 +579,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
 
   say "[$lbl] A verb's shape lists the verbs its frame principal may see (check 7)"
   local SHP="$B/v1/shp/1"
-  code "[$lbl] alice creates shp/1"       204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
+  code "[$lbl] alice creates shp/1"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
   code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
   code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
   code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"

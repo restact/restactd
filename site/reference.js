@@ -137,10 +137,9 @@ function highlightWit(src) {
 
 async function loadWit() {
   const el = $("wit-src");
-  // The core (world.wit) plus the additive object-data capability
-  // (object.wit), shown as the one package the host actually binds.
+  // The whole package the host binds: the worlds, their interfaces, then each capability.
   const parts = await Promise.all(
-    ["/wit/world.wit", "/wit/object.wit"].map((u) =>
+    ["world", "types", "host", "compose", "object", "identity", "event", "llm"].map((n) => `/wit/${n}.wit`).map((u) =>
       fetch(u).then((r) => (r.ok ? r.text() : "")).catch(() => "")),
   );
   const src = parts.filter(Boolean).join("\n\n");

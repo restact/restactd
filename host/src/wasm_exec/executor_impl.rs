@@ -197,6 +197,12 @@ impl Executor for WasmtimeExecutor {
     fn reload_route(&self, route: &str) {
         WasmtimeExecutor::reload_route(self, route)
     }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_held(self, route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_definitions(self, route)
+    }
     fn reload_all(&self) {
         WasmtimeExecutor::reload_all(self)
     }
@@ -276,13 +282,6 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put_blob_origin(self, object_path, principal, content_type, bytes, pre, origin)
     }
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        WasmtimeExecutor::object_get_blob(self, object_path, principal)
-    }
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -338,6 +337,9 @@ impl Executor for WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
+    }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        WasmtimeExecutor::verb_creation_gate(self, route, owner)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)

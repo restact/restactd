@@ -145,7 +145,7 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         let (o1, o2) = (format!("{root}/b/1"), format!("{root}/b/2"));
         for o in [&o1, &o2] {
             let (code, text) = raw(&st, "PUT", &format!("/v1/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
-            assert_eq!(code, StatusCode::NO_CONTENT, "{text}");
+            assert_eq!(code, StatusCode::CREATED, "{text}");
         }
         // Each definition records on an object of its own, so the writer's ownership of it cannot matter.
         let hits = || async {

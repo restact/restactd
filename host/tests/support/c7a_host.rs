@@ -208,26 +208,28 @@ impl HostProc {
         let mut child = cmd.spawn().expect("spawn restactd");
         let (log, reader) = capture(&mut child);
         let (stdout_log, stdout_reader) = capture_stdout(&mut child);
-        let port = bound_port::wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(45));
-        let base = format!("http://127.0.0.1:{port}");
+        // Own the child from here on (restact#544): a panic below unwinds through this
+        // struct's `Drop`, which kills and reaps exactly this pid, so a boot that times out
+        // leaves no orphan holding the descriptors (a `flock`, say) it inherited.
+        let mut h = Self { child, base: String::new(), log, reader: Some(reader), stdout_reader: Some(stdout_reader), data: None };
+        let port = bound_port::wait_for_bound_port(&mut h.child, &stdout_log, &h.log, Duration::from_secs(45));
+        h.base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if let Ok(resp) = http().get(&format!("{base}/healthz")).call() {
+            if let Ok(resp) = http().get(&format!("{}/healthz", h.base)).call() {
                 if resp.into_body().read_to_string().ok().as_deref() == Some("ok\n") {
                     break;
                 }
             }
-            if let Ok(Some(st)) = child.try_wait() {
-                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restactd exited ({st}) before becoming healthy; stderr:\n{so_far}");
+            if let Ok(Some(st)) = h.child.try_wait() {
+                panic!("restactd exited ({st}) before becoming healthy; stderr:\n{}", h.stderr_text());
             }
             if Instant::now() > deadline {
-                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{}", h.stderr_text());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Self { child, base, log, reader: Some(reader), stdout_reader: Some(stdout_reader), data: None }
+        h
     }
 
     pub fn stderr_text(&self) -> String {

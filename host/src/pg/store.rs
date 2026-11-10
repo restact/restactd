@@ -88,6 +88,20 @@ pub(super) enum BindValue {
     Int(i64),
 }
 
+/// A PostgreSQL text parameter cannot hold U+0000 (ADR-0140: nothing stored does), so a read
+/// parameter carrying one matches nothing, as on Mem and Fs, rather than failing the bind.
+pub(super) fn has_nul(s: &str) -> bool {
+    s.contains('\0')
+}
+
+/// True when a NUL in the prefix, predicate or cursor means no stored object can match.
+/// An order-by key with a NUL is not here: it orders as an absent key (see `build_query`).
+pub(super) fn query_matches_nothing(q: &Query) -> bool {
+    has_nul(&q.prefix)
+        || q.predicate.as_ref().is_some_and(|(k, v)| has_nul(k) || has_nul(v))
+        || q.cursor.as_ref().is_some_and(|c| has_nul(&c.path) || has_nul(&c.order_value))
+}
+
 /// The SQL and binds of one [`Query`], in placeholder order (`binds[i]` is `$(i+1)`).
 #[derive(Debug)]
 pub(super) struct BuiltQuery {
@@ -136,13 +150,22 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
     }
     // ADR-0136 D4: the sort key is (type rank, within-rank value, path); `K` is the order-by
     // property name, bound once. Rank 1 is strings and absent, 2 numbers, 3 booleans, 4/5 containers.
-    let ord_k = q.order_by.as_ref().map(|col| ph(&mut binds, BindValue::Text(col.clone())));
+    // An order key holding U+0000 names a property no object has (ADR-0140): it is never bound
+    // and reads as an absent property, which is how Mem and Fs order it.
+    let ord_k: Option<(String, String)> = q.order_by.as_ref().map(|col| {
+        if has_nul(col) {
+            ("NULL::jsonb".to_string(), "NULL::text".to_string())
+        } else {
+            let k = ph(&mut binds, BindValue::Text(col.clone()));
+            (format!("(attrs->{k})"), format!("(attrs->>{k})"))
+        }
+    });
     let (rank, txt, num, bol) = match &ord_k {
-        Some(k) => (
-            format!("(CASE jsonb_typeof(attrs->{k}) WHEN 'number' THEN 2 WHEN 'boolean' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'string' THEN attrs->>{k} ELSE '' END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'number' THEN (attrs->>{k})::numeric END)"),
-            format!("(CASE WHEN jsonb_typeof(attrs->{k}) = 'boolean' THEN (attrs->>{k})::boolean END)"),
+        Some((kj, kt)) => (
+            format!("(CASE jsonb_typeof({kj}) WHEN 'number' THEN 2 WHEN 'boolean' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'string' THEN {kt} ELSE '' END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'number' THEN ({kt})::numeric END)"),
+            format!("(CASE WHEN jsonb_typeof({kj}) = 'boolean' THEN ({kt})::boolean END)"),
         ),
         None => (String::new(), String::new(), String::new(), String::new()),
     };
@@ -376,6 +399,9 @@ impl Store for PgStore {
     }
 
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        if has_nul(sha256) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let key = sha256.to_string();
         self.backend.block(async move {
@@ -436,6 +462,9 @@ impl Store for PgStore {
     }
 
     fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        if has_nul(prefix) {
+            return Ok(Vec::new());
+        }
         let want = crate::registry::split_segments(prefix).join("/");
         if want.is_empty() {
             return Ok(Vec::new());
@@ -470,6 +499,47 @@ impl Store for PgStore {
         })
     }
 
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() || has_nul(prefix) || verb.is_some_and(has_nul) {
+            return Ok(Vec::new());
+        }
+        // Index-only: the bytewise range over `deployments_route_pattern` (migration 0008) yields
+        // the routes without touching a record, and `USING ~<~` returns them in byte order straight
+        // from that index. A prefix of only U+10FFFF has no upper end: the range is open.
+        let hi = prefix_upper_bound(prefix);
+        let pool = self.backend.pool();
+        let prefix = prefix.to_string();
+        let verb = verb.map(str::to_string);
+        self.backend.block(async move {
+            let rows = match &hi {
+                Some(hi) => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 AND route ~<~ $2 \
+                         AND ($3::text IS NULL OR right(route, char_length($3) + 1) = ':' || $3) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(hi)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 \
+                         AND ($2::text IS NULL OR right(route, char_length($2) + 1) = ':' || $2) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+            };
+            rows.map_err(to_io)
+        })
+    }
+
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
         // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
         let pool = self.backend.pool();
@@ -486,6 +556,9 @@ impl Store for PgStore {
     }
 
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        if has_nul(route) {
+            return Ok(None);
+        }
         // Indexed point lookup on the PK (review P-H1): the per-route cross-node reload
         // fetches one row instead of scanning + deserializing the whole table per node.
         let pool = self.backend.pool();
@@ -534,6 +607,9 @@ impl Store for PgStore {
     }
 
     fn get_attrs(&self, object_path: &str) -> io::Result<crate::store::Attrs> {
+        if has_nul(object_path) {
+            return Ok(BTreeMap::new());
+        }
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
@@ -605,6 +681,9 @@ impl Store for PgStore {
         self.object_cap
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        if has_nul(owner) {
+            return Ok(0);
+        }
         let pool = self.backend.pool();
         let owner = owner.to_string();
         self.backend.block(async move {
@@ -698,6 +777,9 @@ impl Store for PgStore {
     /// in-memory `finish_query`. (For an empty `order_by` the order value IS the path, so the
     /// keyset reduces to `object_path ~</~>~ $cursor`.)
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        if query_matches_nothing(q) {
+            return Ok((Vec::new(), None));
+        }
         let pool = self.backend.pool();
         let q = q.clone();
         self.backend.block(async move {
@@ -757,7 +839,13 @@ impl Store for PgStore {
         // seconds / intervals are small positive values).
         let interval = rec.interval_seconds.map(|i| i as i64);
         let last_fired = rec.last_fired_unix as i64;
-        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let mut record = serde_json::to_value(rec).map_err(to_io)?;
+        // The outcome lives in its own columns (migration 0012), written only by
+        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
+        // neither stale nor reset it.
+        if let Some(m) = record.as_object_mut() {
+            m.remove("outcome");
+        }
         self.backend.block(async move {
             // A subscription's cursor starts at the log head in the same transaction as the registration, so
             // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
@@ -796,19 +884,85 @@ impl Store for PgStore {
         })
     }
 
+    fn decides_outcomes(&self) -> bool {
+        true
+    }
+
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        started_at: u64,
+        outcome: &str,
+        code: Option<&str>,
+    ) -> io::Result<Option<crate::store::RegOutcome>> {
+        let pool = self.backend.pool();
+        let (id, outcome, code) = (rec.id.clone(), outcome.to_string(), code.map(str::to_string));
+        let at = started_at as i64;
+        type Row = (Option<String>, Option<String>, i64, i64, i64);
+        self.backend.block(async move {
+            // One atomic statement from the node that won the claim. The node's own copy of the
+            // record may be stale, so EVERY outcome comes here and the row decides: the streak is
+            // counted from the row, an outcome older than the newest applied is refused, an `ok`
+            // over an `ok` and a repeated identical skip change nothing (write on change), and a
+            // row deleted meanwhile matches nothing (no insert). An `ok` keeps the last error.
+            let won: Option<Row> = sqlx::query_as(
+                "UPDATE registrations SET \
+                   consecutive_failures = CASE $2::text WHEN 'ok' THEN 0 \
+                     WHEN 'error' THEN consecutive_failures + 1 ELSE consecutive_failures END, \
+                   last_error_code = CASE WHEN $2::text = 'ok' THEN last_error_code ELSE $3::text END, \
+                   last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
+                   last_outcome = $2::text, last_outcome_at = $4::bigint \
+                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint) \
+                   AND NOT ($2::text = 'ok' AND last_outcome IS NOT DISTINCT FROM 'ok') \
+                   AND NOT ($2::text = 'skipped' AND last_outcome IS NOT DISTINCT FROM 'skipped' \
+                            AND last_error_code IS NOT DISTINCT FROM $3::text) \
+                 RETURNING last_outcome, last_error_code, last_error_at, consecutive_failures, last_outcome_at",
+            )
+            .bind(&id)
+            .bind(&outcome)
+            .bind(&code)
+            .bind(at)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            let row = match won {
+                Some(r) => Some(r),
+                // Nothing changed (or the row is gone): read the row so the node's copy catches up.
+                None => sqlx::query_as(
+                    "SELECT last_outcome, last_error_code, last_error_at, consecutive_failures, \
+                     last_outcome_at FROM registrations WHERE id = $1",
+                )
+                .bind(&id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?,
+            };
+            Ok(row.map(|(last, code, err_at, fails, at)| crate::store::RegOutcome {
+                last,
+                error_code: code,
+                error_at: err_at.max(0) as u64,
+                consecutive_failures: fails.max(0) as u64,
+                at: at.max(0) as u64,
+            }))
+        })
+    }
+
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // Read the denormalized `last_fired_unix` column alongside the jsonb and let
             // it OVERRIDE the value embedded in the record: `claim_schedule` advances only
             // the column (review P-M6), so the column is authoritative on reload.
-            let rows: Vec<(serde_json::Value, i64)> =
-                sqlx::query_as("SELECT record, last_fired_unix FROM registrations ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
+            type Row = (serde_json::Value, i64, Option<String>, Option<String>, i64, i64, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT record, last_fired_unix, last_outcome, last_error_code, last_error_at, \
+                 consecutive_failures, last_outcome_at FROM registrations ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
-            for (v, last_fired) in rows {
+            for (v, last_fired, last, code, err_at, fails, at) in rows {
                 // B-3/m-5, 2026-09-24: a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
@@ -817,6 +971,13 @@ impl Store for PgStore {
                 let mut rec: RegistrationRecord =
                     serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "registration"))?;
                 rec.last_fired_unix = last_fired as u64;
+                rec.outcome = crate::store::RegOutcome {
+                    last,
+                    error_code: code,
+                    error_at: err_at.max(0) as u64,
+                    consecutive_failures: fails.max(0) as u64,
+                    at: at.max(0) as u64,
+                };
                 out.push(rec);
             }
             Ok(out)
@@ -824,6 +985,9 @@ impl Store for PgStore {
     }
 
     fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        if has_nul(id) {
+            return Ok(Some(false));
+        }
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
@@ -1002,6 +1166,9 @@ impl Store for PgStore {
     }
 
     fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        if has_nul(code_hash) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let code_hash = code_hash.to_string();
         self.backend.block(async move {
@@ -1070,6 +1237,9 @@ impl Store for PgStore {
     }
 
     fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        if has_nul(id) {
+            return Ok(None);
+        }
         let pool = self.backend.pool();
         let id = id.to_string();
         self.backend.block(async move {
@@ -1157,6 +1327,9 @@ impl Store for PgStore {
     }
 
     fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(subject) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let subject = subject.to_string();
         self.backend.block(async move {
@@ -1173,6 +1346,9 @@ impl Store for PgStore {
     }
 
     fn grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(actor_sub) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let actor_sub = actor_sub.to_string();
         self.backend.block(async move {
@@ -1189,6 +1365,9 @@ impl Store for PgStore {
     }
 
     fn exchanged_grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        if has_nul(actor_sub) {
+            return Ok(Vec::new());
+        }
         let pool = self.backend.pool();
         let actor_sub = actor_sub.to_string();
         self.backend.block(async move {

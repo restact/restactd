@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
+Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
+
 
 ## Context
 
@@ -144,8 +146,10 @@ connection is held separately from the query pool.
   side-effecting actions run, so a refusal beats a double-execute); `op_create` is fail-closed
   (`Saturated`). Quota is the sole fail-**open** seam — the cumulative cap is a soft circuit breaker,
   so a blip opens it (logged `restact.pg.quota read_failed fail_open=true`) rather than blocking
-  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (one
-  `INSERT … WHERE count(owner) < cap`), so one tenant can't starve the cluster.
+  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (a per-owner
+  `pg_advisory_xact_lock` serializes one owner's creates, then one
+  `INSERT … WHERE count(owner) < cap` that also evicts the owner's settled operations past the newest
+  `MAX_OPERATIONS`), so one tenant can't starve the cluster and an owner's listing is complete.
 - **Write concurrency is bounded by the lock pool.** Each in-flight object write holds one
   `lock_pool` connection for its critical section, so the per-node concurrent-write ceiling is the
   lock-pool size (`RESTACT_PG_LOCK_POOL_SIZE`, default 16) — tune it (and `RESTACT_PG_POOL_SIZE`)
@@ -224,7 +228,11 @@ Rules that make a reconcile safe:
   reconcile holding it can have read the store before the removal; so a read older than the removal
   cannot re-add the verb. With the lock free no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
   operator reset holds the lock across the registry clear and the store wipe, so no reconcile
-  interleaves between them, and the clear records no tombstones.
+  interleaves between them, and the clear records no tombstones. *Amended 2026-11-07 (restact#1177,
+  approved by Nathan):* a management write inside its cluster-locked section refreshes its own held
+  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended), so "no reconcile
+  interleaves" has one PostgreSQL exception: such a write can land between the reset's registry clear
+  and its store wipe. The next resync heals that window.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.

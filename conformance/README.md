@@ -10,14 +10,45 @@ integration tests.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
    advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
-3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a draft reference, and exits
-   non-zero on any failure.
+3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a label naming the specification
+   document and section that define the behavior, and exits non-zero on any failure.
 
-Each check has an id mapped to a draft section, e.g. `CORE/METH-03` (§HTTP Method Semantics — a GET
-on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composition-cycle`),
-`OPT/ASYNC-02` (§Async Operations — `202` → poll → `done`), `OPT/OPENAPI-01` (§Discovery — the
-`openapi-document` feature's `/openapi.json` parses and covers every discovered verb route,
-ADR-0054).
+Each check has an id and a label of the form `<document> §<section>`. The document is one of `core`,
+`objects`, `events`, `delegation`, `connectors` or `presentation` (the split drafts,
+`draft-byrd-restact-<document>-00`), and the section is a heading of it. For example `CORE/METH-03`
+is `core §HTTP Method Semantics` (a GET on an action is `405`), `OPT/COMP-03` is `core §Composition`
+(a cycle is `508 composition-cycle`), `OPT/OBJLIST-01` is `objects §Object collection listing` and
+`AUTHZ/DELEG-EXCHANGE` is `delegation §Delegated tokens`. The table that maps every id to its
+document and section is `CHECK_DOCS` in `conformance/src/checkdocs.rs`; the label is derived from it.
+The label, not the id prefix, names the defining document. `OPT/` marks a token-gated check and
+some of them are core rules (`OPT/EVENT-RESERVED-NAMES`, `OPT/HOOKNAME-01`). Extension checks without
+the prefix are `AUTHZ/DELEG-*`, `REG/*` and `DISCOVERY/SUBTOKEN-EMPTY`. Checks that moved to an
+extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN` and
+`OPT/OBJBIND-IMPLICIT-DELETE`.
+
+## Profiles
+
+`restact-conformance --profile core` runs only the checks whose defining document is `core`, which
+is the definition of passing the core. The profile differs from a full run in these ways:
+
+- Checks defined by an extension document (`objects`, `events`, `delegation`, ...) are not run and
+  not listed.
+- Each core token (`query-input`, the "Core tokens" table of the feature-tokens registry) must be
+  advertised. A server that omits one fails the run, and a check gated on a core token runs even
+  when the token is missing, so it fails instead of skipping.
+- Every other token still gates its checks as before.
+- A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
+
+Two core checks (`CORE/RESERVED-READSET-01`, `CORE/RESERVED-DELEG-AUD-01`) assert the reserved names:
+a server that does not advertise `targeted-invalidation` emits neither `Restact-Read-Set` header, and
+one that does not advertise `delegated-tokens` refuses with `401` a bearer whose `aud` contains
+`restact-delegated` (token in `RESTACT_TOKEN_DELEGATED_AUD`). Each skips on a server that advertises
+the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
+delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
+
+The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
+or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
+`--profile` every check runs, each gated on discovery.
 
 ## Coverage
 
@@ -25,14 +56,16 @@ ADR-0054).
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
   deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
-  on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
-  `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
+  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `408`,
+  memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result.
+- **`SHOULD`:** Idempotency-Key replays the original result; a compute limit in a deterministic
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
-  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
+  wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
@@ -48,7 +81,7 @@ ADR-0054).
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
   `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
-  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id and `conformance/src/checkdocs.rs` maps it to its document, and a run prints each check it
   runs or skips with its outcome.
 
 ## Run
@@ -69,7 +102,8 @@ the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delega
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP.
+checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
+`CORE/RESERVED-DELEG-AUD-01`.
 With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
 `Prefer: respond-async` for the anonymous principal.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
@@ -83,7 +117,7 @@ checks after the summary. It times the check's own body; fixture setup isn't cou
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
-coupled-binding items are `CORE/OBJBIND-TOKEN`, `CORE/OBJBIND-IMPLICIT-DELETE`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,
+coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
 `AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the secret-value check.

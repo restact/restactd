@@ -2,7 +2,7 @@
 
 A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
 `wasm32-wasip2` WebAssembly component implementing the
-[`rest-act:plugin@0.1.0`](../wit/world.wit) contract. You write it directly in Rust, or as a
+[`rest-act:plugin@0.1.0`](../wit/) contract. You write it directly in Rust, or as a
 JavaScript or Python file that the host interprets through a shared runner component, with no
 toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).
 This page is the reference for all three. For a task-shaped walkthrough, start with
@@ -118,7 +118,12 @@ The contract is `invoke(payload) -> result<payload, invocation-error>`. The payl
 opaque bytes (`list<u8>`); encoding is an HTTP-layer concern. An `invocation-error` carries a
 stable machine `code` and a human-readable `message`, which the host maps onto an HTTP status +
 RFC 9457 Problem Details response. The code is a lower-kebab-case token of at most 64 bytes; any
-other code is reported as `invalid-input`.
+other code is reported as `invalid-input`. A verb may raise `invalid-input`, `forbidden`,
+`not-found` and `conflict`, and any code of its own. A verb that returns another code the host
+reserves (`unauthorized`, `quota`, `cpu-budget`, an `egress-*` code, and so on) is answered `422`
+`invalid-input` with the attempted code in the detail, and no host header: only the host attests
+those. A code the host raised in the same request, such as a refusal from a call the verb made and
+passed up, keeps its status.
 
 ### 3. Build and deploy
 
@@ -369,11 +374,16 @@ one longer than 64 bytes, is reported as `invalid-input` with its message kept. 
 first `\u0001` after it, and anything past that is part of the message. An exception without a tag
 is reported as `script-error`.
 
-Three codes are asserted by the host:
+Every host-reserved code other than the four a verb may raise is asserted by the host, and a
+script that builds its tag by hand is answered `invalid-input`:
 
-- `delegation-bound` and `verb-unlinkable` reach the request's caller only when the host recorded
-  the refusal in the same request. A composing verb can still receive either from a callee, so treat
-  them from a composed call as a refusal like any other code.
+- A reserved code reaches the request's caller only when the host recorded raising it in the same
+  request (`delegation-bound` and `verb-unlinkable` are examples), and the caller sees the host's
+  detail. A composing verb sees a forged code as `invalid-input` at the callee's boundary, but can
+  still receive a real refusal from a callee, so treat a reserved code from a composed call as a
+  refusal like any other code.
+- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit` and
+  `internal`, which only the runner or the host raises.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
