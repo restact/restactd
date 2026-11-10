@@ -30152,6 +30152,36 @@ mod issue_999_blob_read_fault {
         assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
     }
 
+    /// A dangling blob reached through `getBytesAt` traps and answers 500 `internal`, while a
+    /// script that types the same tag is refused `invalid-input` naming it. The fault store lives
+    /// in this process only, so this runs in-process.
+    #[tokio::test]
+    async fn a_script_verb_traps_to_internal_but_cannot_forge_it() {
+        if !artifact(JS_RUNNER).exists() {
+            require_js_or_skip("js-runner unavailable (ADR-0137)");
+            return;
+        }
+        let (st, fs, sha) = seeded();
+        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+        let alice = token("alice");
+        let q = "kind=action&lang=text/javascript&exec=public&object=allow";
+        let peek = r#"function invoke(i){ return String(obj.getBytesAt("media/logo") !== undefined); }"#;
+        let forge = r#"function invoke(i){ throw new Error("\u0001restact-host-error\u0001internal\u0001forged by the script"); }"#;
+        let (s, b) = upload_src_as(&st, &format!("verb=peek999:read&{q}"), &alice, "text/javascript", peek).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = upload_src_as(&st, &format!("verb=peek999:forge&{q}"), &alice, "text/javascript", forge).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = post_as(&st, "/v1/peek999:read", &alice, b"").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "true"), "control: the blob reads before the fault");
+        fs.hide_blob(&sha);
+        let (s, b) = post_as(&st, "/v1/peek999:read", &alice, b"").await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a trapped blob read is the host's internal: {b}");
+        assert!(b.contains("\"restact_code\":\"internal\""), "{b}");
+        let (s, b) = post_as(&st, "/v1/peek999:forge", &alice, b"").await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("\"restact_code\":\"invalid-input\"") && b.contains("internal"), "{b}");
+    }
+
     /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed
     /// (the read gate runs first, so a fault is no existence oracle).
     #[tokio::test]
