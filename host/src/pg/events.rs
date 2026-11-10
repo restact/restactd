@@ -1942,7 +1942,7 @@ mod tests {
     /// Kills: a mark read from `max(seq)`; a mark of 0 on a fresh sequence read as 1; a per-node epoch.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_mark_is_the_sequence_high_water_with_a_constant_epoch() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             let (bus_a, bus_b) = (EventBus::new(), EventBus::new());
             bus_a.set_transport(a.event_transport.clone());

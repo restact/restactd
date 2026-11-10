@@ -1013,7 +1013,10 @@ async fn an_unreadable_tombstone_on_the_walk_answers_503() {
 async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::on(b.store.clone(), true);
+        let mut fx = Fx::on(b.store.clone(), true);
+        // A subject of its own: a shared database holds other tests' objects owned by "alice".
+        let owner = format!("alice-{}", fx.root);
+        fx.alice = token(&owner);
         let (a, x) = (fx.p("a"), fx.p("a/x"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
@@ -1036,7 +1039,7 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         }
         let listed = fx.get(&fx.alice, &format!("/v1?prefix={}/", fx.root)).await;
         assert!(listed.text().contains(&x), "[{n}] control: the listing shows the surviving descendant: {}", listed.text());
-        assert_eq!(fx.st.store.owner_object_count("alice").expect("count"), 1, "[{n}] a tombstone is not one of alice's objects (only {x} is)");
+        assert_eq!(fx.st.store.owner_object_count(&owner).expect("count"), 1, "[{n}] a tombstone is not one of the owner's objects (only {x} is)");
         let dir = tempfile::tempdir().expect("tempdir");
         match fx.st.store.supports_checkpoint() {
             false => assert_eq!(n, "postgres", "[{n}] only PostgreSQL has no file checkpoint"),
