@@ -161,6 +161,9 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+mod webhook_replay;
+#[cfg(test)]
+mod webhook_replay_tests;
 #[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules

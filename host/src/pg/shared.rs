@@ -45,6 +45,12 @@ impl PgSharedState {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
         Self { backend, op_counter: AtomicU64::new(0) }
     }
+
+    #[allow(dead_code)]
+    /// A node with its own caps, lease and count refresh, for the replay guard.
+    pub(crate) fn with_replay(_backend: Arc<PgBackend>, _cfg: crate::webhook_replay::ReplayConfig) -> Self {
+        unimplemented!("T17: PostgreSQL guard")
+    }
 }
 
 /// The owner column of an idempotency row, derived from the ck ("principal\0route\0

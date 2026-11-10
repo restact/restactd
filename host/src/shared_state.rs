@@ -22,6 +22,9 @@ use std::sync::Mutex;
 
 use crate::app_state::BoundedMap;
 use crate::sync::LockExt;
+use crate::webhook_replay::{
+    HolderToken, OwnerTag, ReplayClock, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+};
 
 /// Caps on the idempotency cache and operations table. Both hold attacker-
 /// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
@@ -69,6 +72,7 @@ pub(crate) struct OperationView {
     pub(crate) error: Option<serde_json::Value>,
 }
 
+#[allow(dead_code)] // the replay-guard methods have no caller until the pipeline is wired
 /// Cross-node (or, by default, in-process) HTTP-layer shared state: idempotency
 /// single-flight + async operations. See ADR-0050.
 pub(crate) trait SharedState: Send + Sync {
@@ -112,6 +116,35 @@ pub(crate) trait SharedState: Send + Sync {
     /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
     /// async-operation ids stay unique across the reset.
     fn reset(&self);
+
+    // --- Webhook replay guard (ADR-0161 D21) ---
+
+    /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
+    /// already present (answered before either cap is tested), or `Full`.
+    #[allow(unused_variables)]
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        unimplemented!("T17")
+    }
+    /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
+    #[allow(unused_variables)]
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
+        unimplemented!("T17")
+    }
+    /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    #[allow(unused_variables)]
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        unimplemented!("T17")
+    }
+    /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    #[allow(unused_variables)]
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        unimplemented!("T17")
+    }
+    /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
+    #[allow(unused_variables)]
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        unimplemented!("T17")
+    }
 }
 
 /// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` before
@@ -165,6 +198,23 @@ impl InProcessSharedState {
             operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
             op_counter: AtomicU64::new(0),
         }
+    }
+
+    #[allow(dead_code)]
+    /// A state whose replay guard is in memory, aged by `clock`.
+    pub(crate) fn with_replay(_cfg: ReplayConfig, _clock: std::sync::Arc<dyn ReplayClock>) -> Self {
+        unimplemented!("T17: Mem guard")
+    }
+
+    #[allow(dead_code)]
+    /// A state whose replay guard is the file `webhook-replay.log` under the store root `root`:
+    /// loaded and compacted here, never in `FsStore::open`.
+    pub(crate) fn with_replay_fs(
+        _root: &std::path::Path,
+        _cfg: ReplayConfig,
+        _clock: std::sync::Arc<dyn ReplayClock>,
+    ) -> std::io::Result<Self> {
+        unimplemented!("T17: Fs guard")
     }
 }
 
