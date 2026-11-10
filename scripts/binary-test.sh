@@ -14,7 +14,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-binary.log"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary-tmp.XXXXXX")"
 
@@ -608,7 +608,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
       code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g9"
       ( for _ in $(seq 1 1000); do [ -f "$(blob_file "$ssha")" ] && { : > "$seen"; break; }; sleep 0.02; done ) &
       local wp=$!
-      code "$P G9 the spinning worker is killed at the deadline" 408 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
+      code "$P G9 the spinning worker is killed at the deadline" 504 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
       kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
       [ -f "$seen" ] && ok "$P G9 the worker wrote its blob before the kill" || bad "$P G9 the worker never wrote before the kill (vacuous)"
       blob_is "$P G9 the killed worker's blob is gone" absent "$ssha"

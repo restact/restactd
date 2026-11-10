@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # cpu-probe.sh <label> — print the runner's CPU view and cgroup CFS throttling counters (restact#365).
 #
-# The 408 flakes (restact#342) may come from the ARC pod's CPU quota throttling restactd mid-verb.
+# The 504 flakes (restact#342) may come from the ARC pod's CPU quota throttling restactd mid-verb.
 # Run once at the start of a heavy job and once (if: always()) at the end: the delta in
 # nr_throttled / throttled_usec says how much throttling that job suffered. Informational only —
 # this script NEVER fails the job. With $GITHUB_STEP_SUMMARY set it appends a one-line summary.

@@ -279,7 +279,7 @@ Every invocation runs under per-request limits, which discovery reports under `d
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
 - A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.
-- Wall-clock overruns are `408`; memory overruns at the sandbox level are `507`.
+- Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
 

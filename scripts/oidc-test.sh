@@ -146,7 +146,7 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build host + example verbs"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
