@@ -249,7 +249,7 @@ pub(crate) struct OrderProbe {
 }
 
 impl crate::events::EventTransport for OrderProbe {
-    fn publish(&self, _topic: &str, name: &str, _data: &str) -> u64 {
+    fn publish(&self, _topic: &str, name: &str, _data: &str, _pre: Option<&crate::policy::PreDeleteRead>) -> u64 {
         if name != "onDelete" && self.armed.swap(false, Ordering::SeqCst) {
             let d = self.delete.get().expect("deleter installed").clone();
             *self.deleter.lock().unwrap() = Some(std::thread::spawn(move || d()));

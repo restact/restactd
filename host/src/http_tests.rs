@@ -5085,7 +5085,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// state (via genuine `PUT`/`DELETE`, so `state.exec`'s read-gate resolves against
 /// real store data) and the full `lib.rs` SSE delivery/gating/id-omission wiring
 /// this task adds. The separate, lower-level test
-/// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event`
+/// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_read_set_into_the_published_ondelete_event`
 /// proves the OTHER half: that a real `object_delete` call captures and threads
 /// the correct pre-delete attrs end to end through the SAME executor's own bus.
 async fn open_sse(
@@ -5256,8 +5256,8 @@ async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies()
 /// all) is deleted. Bob's opted-in connection still receives the `onDelete` — the
 /// pre-delete read-gate pin means the gate a delivery gets is the gate a `GET` at
 /// T−ε would have gotten, so a subscriber the object admitted YESTERDAY is not
-/// ghosted by its own removal. The pre-delete snapshot is exactly what a real
-/// `object_delete` would have captured (own `$policy` + `$owner`), constructed by
+/// ghosted by its own removal. The read set is exactly what a real
+/// `object_delete` would have carried (the object's own read list), constructed by
 /// hand here only because this harness's bus can't observe the real capture — see
 /// `open_sse`'s doc, and the separate real end-to-end proof named there.
 #[tokio::test]
@@ -5284,18 +5284,16 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
     let (status, mut stream) = open_sse(&st, "ws3", &bob, true).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(delete_as(&st, "/v1/ws3/note", &alice).await, StatusCode::NO_CONTENT);
-    // The delete succeeded for real (proven above); simulate its auto-publish with
-    // the pre-delete snapshot the real object_delete would have captured.
-    let mut pre_attrs = std::collections::BTreeMap::new();
-    pre_attrs.insert(
-        "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    // The delete succeeded for real (proven above); simulate its auto-publish with the read set the
+    // real object_delete would have carried: the object's own read list, owner alice and bob.
     st.event_bus.publish_delete(
         "ws3/note",
         "onDelete",
         r#"{"event":"onDelete","object":"ws3/note","subject":"alice"}"#,
-        Arc::new(pre_attrs),
+        Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![
+            crate::policy::ReadAtom::Sub("alice".into()),
+            crate::policy::ReadAtom::Sub("bob".into()),
+        ])),
     );
     let text = read_until(&mut stream, "onDelete").await;
     assert!(text.contains("onDelete"), "bob still gets the onDelete: {text:?}");
@@ -5305,7 +5303,7 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
 /// Test intent 4 (explicit-own-policy, no-leak — "the disclosure case"): a child
 /// carrying its OWN `$policy` TIGHTER than its anchor (denies carol; the anchor
 /// alone would admit her) is deleted. Carol's opted-in connection receives
-/// NOTHING — the pre-delete snapshot's OWN `$policy` wins over the anchor
+/// NOTHING — the pre-delete read set comes from the object's OWN `$policy`, which wins over the anchor
 /// (exactly as a live read always would have), so deletion is not the one
 /// operation that discloses what the object's whole life concealed.
 #[tokio::test]
@@ -5338,16 +5336,11 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
     let (status, mut stream) = open_sse(&st, "ws4", &carol, true).await;
     assert_eq!(status, StatusCode::OK, "ws4 itself is publicly subscribable");
     assert_eq!(delete_as(&st, "/v1/ws4/secret", &alice).await, StatusCode::NO_CONTENT);
-    let mut pre_attrs = std::collections::BTreeMap::new();
-    pre_attrs.insert(
-        "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws4/secret",
         "onDelete",
         r#"{"event":"onDelete","object":"ws4/secret","subject":"alice"}"#,
-        Arc::new(pre_attrs),
+        Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub("alice".into())])),
     );
     let text = read_through_sentinel(&st, &mut stream, "ws4").await;
     assert!(
@@ -19807,7 +19800,7 @@ async fn delivery_tracks_anchor_policy_changes() {
 
 /// Subscribe bob to `alice/gone` (readable, or readable-then-revoked) for
 /// `onDelete`, delete it as alice, and return the real `onDelete` event the bus
-/// published (it carries `delete_pre_attrs`).
+/// published (it carries the pre-delete read set).
 async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) -> crate::events::Event {
     let mut tap = st.event_bus.tap_subscribe();
     if revoke_first {
@@ -19820,7 +19813,7 @@ async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) 
             .expect("an onDelete event within 5s")
             .expect("tap open");
         if ev.name == "onDelete" && ev.topic == "alice/gone" {
-            assert!(ev.delete_pre_attrs.is_some(), "the real event carries the snapshot");
+            assert!(ev.pre_delete_read.is_some(), "the real event carries the pre-delete read set");
             return ev;
         }
     }
@@ -19856,7 +19849,7 @@ async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
 }
 
-/// D6: an `onDelete` with no pre-delete snapshot fails closed, even on a topic
+/// D6: an `onDelete` with no pre-delete read set fails closed, even on a topic
 /// the registrant can read (a forged event, or one that crossed PostgreSQL).
 #[tokio::test]
 async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
@@ -19873,7 +19866,7 @@ async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
     );
     st.regs.firings_idle().await;
     let forged = crate::events::Event {
-        delete_pre_attrs: None,
+        pre_delete_read: None,
         ..rg_event("alice/shared", "onDelete", 2)
     };
     assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
@@ -23640,13 +23633,11 @@ async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
     );
 }
 
-/// restact#308 decision (orchestrator): a topic-self `onDelete` carrying NO
-/// pre-delete snapshot (every `onDelete` on PostgreSQL, ADR-0110 residual 1) is
-/// ADMITTED to an exact-topic subscriber who was gated at open. PASSES today and
-/// must keep passing once the per-event gate lands: it pins the carve-out so the
-/// gate cannot regress the subscriber's own object's deletion.
+/// ADR-0159 D4: an exact-topic stream admits an `onDelete` only through the same gate as every other
+/// delivery. One carrying no read set (every `onDelete` on a store that cannot carry one, and a forged
+/// one) is withheld, so a reader revoked before the deletion never learns of it.
 #[tokio::test]
-async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
+async fn an_ondelete_without_a_read_set_is_not_delivered_to_an_exact_topic_stream() {
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -23656,35 +23647,30 @@ async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
     );
     let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
-    // The object is deleted (as on a PG node, where the origin's own event carries no
-    // snapshot). Nothing reaches `st.event_bus` from this DELETE; the drain is a
-    // harmless guard, and only the hand-published marker frame below can satisfy the
-    // assertion.
     assert_eq!(
         send_method_as(&st, "DELETE", "/v1/room/gone", &alice).await,
         StatusCode::NO_CONTENT
     );
     let _ = sse_drain(&mut bob_stream, 600).await;
-    // Now the PG shape: an onDelete with NO carried snapshot and a unique marker. Only
-    // the carve-out admits it (`event_read_gate` alone answers no-pre-delete-snapshot).
+    // A set-less onDelete with a unique marker, then the object is created again: a sentinel on the topic
+    // is readable once more, and `read_through_sentinel` asserts it arrives, so the marker's absence
+    // is the gate and not a dead stream. The verdict on a set-less onDelete does not read the store.
     st.event_bus.publish(
         "room/gone",
         "onDelete",
-        "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"pg-shape-308\"}",
+        "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"set-less-159\"}",
     );
-    let b = read_until(&mut bob_stream, "pg-shape-308").await;
-    assert!(
-        b.contains("pg-shape-308"),
-        "a snapshot-less topic-self onDelete must still reach the subscriber: {b:?}"
-    );
+    assert_eq!(put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"again"}"#).await, StatusCode::CREATED);
+    let b = read_through_sentinel(&st, &mut bob_stream, "room/gone").await;
+    assert!(!b.contains("set-less-159"), "a set-less onDelete must be withheld from an exact-topic stream: {b:?}");
 }
 
-/// restact#308: an `onDelete` whose carried snapshot DENIES the subscriber is
-/// suppressed on an exact-topic stream (as `event_read_gate` already does for the
-/// subtree scope), while one whose snapshot admits him is delivered (the control
-/// that proves the intercept fired).
+/// restact#308, on read sets: an `onDelete` whose carried set DENIES the subscriber is suppressed on an
+/// exact-topic stream (as `event_read_gate` does for the subtree scope), while one whose set admits him is
+/// delivered (the control that proves the intercept fired).
 #[tokio::test]
-async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch() {
+async fn issue_308_exact_topic_ondelete_read_set_gate_matches_the_subtree_branch() {
+    use crate::policy::{PreDeleteRead, ReadAtom};
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -23694,21 +23680,68 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     );
     let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
-    let snap = |read: &str| {
-        let mut m = std::collections::BTreeMap::new();
-        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        m.insert("$policy".to_string(), serde_json::Value::from(format!(r#"{{"read":["{read}"]}}"#)));
-        m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
-        Arc::new(m)
-    };
-    // Snapshot admits public: delivered (control).
-    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", snap("public"));
+    let set = |atoms: Vec<ReadAtom>| Arc::new(PreDeleteRead::from_atoms(atoms));
+    // The set admits everyone: delivered (control).
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", set(vec![ReadAtom::Everyone]));
     let b = read_until(&mut bob_stream, "ADMIT").await;
-    assert!(b.contains("ADMIT"), "control: a snapshot that admits bob is delivered: {b:?}");
-    // Snapshot owner-only: bob may not have read it, so no frame.
-    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", snap("owner"));
+    assert!(b.contains("ADMIT"), "control: a set that admits bob is delivered: {b:?}");
+    // The set names only the owner: bob may not have read it, so no frame.
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", set(vec![ReadAtom::Sub("alice".into())]));
     let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
-    assert!(!b.contains("DENY"), "an onDelete whose snapshot denies bob must be suppressed: {b:?}");
+    assert!(!b.contains("DENY"), "an onDelete whose set denies bob must be suppressed: {b:?}");
+    // The empty set admits no one.
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"EMPTY\"}", set(vec![]));
+    let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
+    assert!(!b.contains("EMPTY"), "the empty set admits no one: {b:?}");
+}
+
+/// An HS256 state whose `AppState` shares the executor's bus (as `run()` wires it), so a real DELETE's
+/// `onDelete` reaches an open stream.
+fn shared_bus_state() -> Arc<AppState> {
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+    st
+}
+
+/// A pin, not a red test: on the in-memory store the snapshot gate already withheld this event, so it passes
+/// with or without ADR-0159. The PostgreSQL tests and black-box phase carry the red side.
+/// ADR-0159 D4: a reader revoked after opening an exact-topic stream, before the object is deleted, does
+/// not receive that deletion; a stream on a twin object left readable does (the control), and the owner's
+/// stream on the revoked topic proves the onDelete was published.
+#[tokio::test]
+async fn a_reader_revoked_before_the_delete_gets_no_ondelete_on_an_exact_topic_stream() {
+    let st = shared_bus_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    for t in ["x", "y"] {
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/room/{t}"), &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
+            StatusCode::CREATED
+        );
+    }
+    let mut bob_x = sse_open_as(&st, "room/x", &bob).await;
+    let mut bob_y = sse_open_as(&st, "room/y", &bob).await;
+    let mut alice_x = sse_open_as(&st, "room/x", &alice).await;
+    for s in [&mut bob_x, &mut bob_y, &mut alice_x] {
+        let _ = sse_drain(s, 300).await;
+    }
+    assert_eq!(
+        put_json_as(&st, "/v1/room/x", &alice, br#"{"$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    for s in [&mut bob_x, &mut alice_x] {
+        let _ = sse_drain(s, 300).await;
+    }
+    assert_eq!(delete_as(&st, "/v1/room/x", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(delete_as(&st, "/v1/room/y", &alice).await, StatusCode::NO_CONTENT);
+    let a = read_until(&mut alice_x, "onDelete").await;
+    assert!(a.contains("onDelete"), "control: the owner's stream gets the onDelete (it was published): {a:?}");
+    let y = read_until(&mut bob_y, "onDelete").await;
+    assert!(y.contains("onDelete"), "control: bob's stream on the twin he can still read gets its onDelete: {y:?}");
+    let x = sse_drain(&mut bob_x, 800).await;
+    assert!(!x.contains("onDelete"), "bob was revoked before the delete and must not learn of it: {x:?}");
 }
 
 // ---- restact#205 (review I3): every object-plane surface answers a store fault, not a denial ----
@@ -26258,7 +26291,7 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
 async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
     struct Failing;
     impl crate::events::EventTransport for Failing {
-        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+        fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {

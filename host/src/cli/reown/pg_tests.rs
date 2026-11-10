@@ -17,7 +17,7 @@ fn a_postgres_reown_records_the_sequence_mark() {
     let mut attrs = crate::store::Attrs::new();
     attrs.insert("$owner".to_string(), "bob".into());
     pg.store.put_attrs(&path, &attrs).expect("seed");
-    let published = pg.event_transport.publish("rf1278cli/topic", "e", "{}");
+    let published = pg.event_transport.publish("rf1278cli/topic", "e", "{}", None);
     assert!(published > 0);
     let args = Args { from: "bob".into(), to: "alice".into(), path: path.clone(), subtree: false, dry_run: false, yes: true, json: false, no_secrets: true };
     // execute opens its own connection, so it needs the opt-out held around it.

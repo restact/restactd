@@ -1226,16 +1226,6 @@ impl Executor for ProcessExecutor {
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         self.inner.readers_can_read(object_path, principal)
     }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        // A policy check over a caller-supplied snapshot, not verb execution — safe
-        // to answer in-process, exactly like `object_directly_readable` above.
-        self.inner.object_readable_from_snapshot(object_path, attrs, principal)
-    }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
