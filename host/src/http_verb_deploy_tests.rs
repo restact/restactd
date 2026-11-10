@@ -565,11 +565,11 @@ async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the `request` and `response` interfaces in wit/"]
 async fn http_import_without_declaration_is_refused() {
-    // Build a component importing `rest-act:plugin/request@0.1.0` once T1 adds it to `wit/`, then:
+    // Build a component importing `rest-act:plugin/request@0.1.0` once `wit/` declares it, then:
     // without `http=true` it is `400 invalid-input` naming `http`, nothing deployed; with
     // `http=true` and the token on it deploys; with the token off the import is one the host does
     // not grant.
-    unimplemented!("needs the http interfaces (T1)");
+    unimplemented!("needs the `request` and `response` interfaces in wit/");
 }
 
 // ---- the record ---------------------------------------------------------------------------
@@ -800,7 +800,7 @@ fn every_resolved_identity_header_reaches_the_fixed_deny_at_boot() {
 fn the_switches_and_lists_are_read_from_their_own_variables() {
     let c = with_env(
         &[(ENV_HANDLERS, "1"), (ENV_WEBHOOK, "1"), (ENV_REQUEST_HEADERS, "x-one"), (ENV_REDIRECT_ORIGINS, "https://r.example")],
-        || crate::http_verb::config_from_env(true),
+        || crate::http_verb::config_from_env(true, Vec::new()),
     )
     .expect("parses")
     .expect("on");
@@ -811,7 +811,7 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
     assert_eq!(ENV_WEBHOOK, "RESTACT_WEBHOOK_VERIFICATION");
     assert_eq!(ENV_REQUEST_HEADERS, "RESTACT_VERB_HTTP_REQUEST_HEADERS");
     assert_eq!(ENV_REDIRECT_ORIGINS, "RESTACT_VERB_HTTP_REDIRECT_ORIGINS");
-    assert!(with_env(&[], || crate::http_verb::config_from_env(true)).expect("parses").is_none(), "unset is off");
+    assert!(with_env(&[], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_none(), "unset is off");
 }
 
 /// A deployment may not declare the header the OIDC token travels in, said in the shared words.

@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::management::MAX_PRODUCES_BYTES;
+
 // Consumers: the engine, the edge and the isolation parent (ADR-0161 D11).
 #[allow(dead_code)]
 pub(crate) mod response;
@@ -92,10 +94,8 @@ const DEFAULT_CEILING: [&str; 14] = [
     "webhook-signature",
 ];
 
-/// The most `http_produces` entries one deployment may declare, and the longest entry in bytes
-/// (the bound `produces` has).
+/// The most `http_produces` entries one deployment may declare; each is bounded like `produces`.
 const MAX_HTTP_PRODUCES: usize = 16;
-const MAX_MEDIA_TYPE_BYTES: usize = 256;
 
 /// The most request header names one deployment may declare.
 pub(crate) const MAX_REQUEST_HEADERS: usize = 16;
@@ -134,7 +134,17 @@ fn is_field_name(s: &str) -> bool {
 
 /// The defaults, less any a configured identity header now names, then the operator's names.
 fn parse_ceiling(raw: &str, deny: &BTreeSet<String>) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = DEFAULT_CEILING.iter().filter(|d| !deny.contains(**d)).map(|d| d.to_string()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for d in DEFAULT_CEILING {
+        if deny.contains(d) {
+            tracing::info!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "'{d}' leaves the default request-header ceiling: the server reads identity from it (authentication configuration)"
+            );
+        } else {
+            out.push(d.to_string());
+        }
+    }
     if raw.trim().is_empty() {
         return Ok(out);
     }
@@ -217,24 +227,36 @@ impl HttpVerbsConfig {
     }
 }
 
+/// The header names the server reads the caller's identity from, taken from the resolved
+/// authentication configuration. Both destructurings are exhaustive, so a header that auth
+/// starts reading fails to compile here until it is classed (ADR-0161 D12).
+pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Option<&crate::oidc::OidcConfig>) -> Vec<String> {
+    let crate::auth::TrustedHeaders { subject_header, roles_header, scopes_header, groups_header } = trusted;
+    let mut out: Vec<String> = [subject_header, roles_header, scopes_header, groups_header]
+        .into_iter()
+        .flatten()
+        .filter(|h| !h.trim().is_empty())
+        .cloned()
+        .collect();
+    if let Some(crate::oidc::OidcConfig { header, issuer: _, jwks_url: _, audience: _, subject_claim: _, ttl_secs: _ }) = oidc {
+        out.push(header.clone());
+    }
+    out
+}
+
 /// Read the switches and lists from the environment. A bad value is a boot refusal naming the
-/// variable. `secrets_mount` is whether the boot-verified secrets backend is open.
-pub(crate) fn config_from_env(secrets_mount: bool) -> Result<Option<HttpVerbsConfig>, String> {
+/// variable. `secrets_mount` is whether the boot-verified secrets backend is open, and
+/// `identity_headers` the names [`identity_headers`] resolved.
+pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<String>) -> Result<Option<HttpVerbsConfig>, String> {
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
-    let mut trusted_headers = Vec::new();
-    for k in IDENTITY_HEADER_ENV {
-        if let Some(h) = get(k)?.filter(|h| !h.trim().is_empty()) {
-            trusted_headers.push(h);
-        }
-    }
     let cfg = config_from_values(&EnvValues {
         handlers: handlers.as_deref(),
         webhook: webhook.as_deref(),
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
-        trusted_headers,
+        trusted_headers: identity_headers,
         secrets_mount,
     })?;
     // Not an error: the token is simply not offered (ADR-0161 D1).
@@ -246,16 +268,6 @@ pub(crate) fn config_from_env(secrets_mount: bool) -> Result<Option<HttpVerbsCon
     }
     Ok(cfg)
 }
-
-/// Every variable that names a header the server reads the caller's identity from: the trusted
-/// identity headers and the one that carries the OIDC token.
-const IDENTITY_HEADER_ENV: [&str; 5] = [
-    "RESTACT_TRUSTED_IDENTITY_HEADER",
-    "RESTACT_TRUSTED_ROLES_HEADER",
-    "RESTACT_TRUSTED_SCOPES_HEADER",
-    "RESTACT_TRUSTED_GROUPS_HEADER",
-    "RESTACT_OIDC_JWT_HEADER",
-];
 
 /// The first value of each HTTP deploy parameter, as the query carried it (`None` = absent).
 #[derive(Default)]
@@ -320,8 +332,8 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
             return Err(format!("http_produces names more than {MAX_HTTP_PRODUCES} media types"));
         }
         for m in members {
-            if m.len() > MAX_MEDIA_TYPE_BYTES {
-                return Err(format!("http_produces entries are at most {MAX_MEDIA_TYPE_BYTES} bytes"));
+            if m.len() > MAX_PRODUCES_BYTES {
+                return Err(format!("http_produces entries are at most {MAX_PRODUCES_BYTES} bytes"));
             }
             let m = m.trim_matches([' ', '\t']);
             if response::SERVER_TYPES.contains(&crate::http_util::media_base(m).as_str()) {

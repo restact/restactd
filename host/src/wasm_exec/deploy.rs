@@ -522,6 +522,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -831,6 +832,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);

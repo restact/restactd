@@ -1855,7 +1855,7 @@ async fn serve(
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
     // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
-    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some()) {
+    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");

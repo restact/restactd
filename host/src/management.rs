@@ -138,7 +138,7 @@ fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
 const MAX_DECLARED_CALLS: usize = 256;
 
 /// The longest `produces` value, in bytes as received (query-decoded).
-const MAX_PRODUCES_BYTES: usize = 256;
+pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
 /// Bound the deploy-time `calls` entries and `produces` value; never truncates.
 fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
