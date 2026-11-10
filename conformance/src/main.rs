@@ -2351,6 +2351,42 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    // An object that holds none of its own data yields no inherited value and no declared
+    // default: the data plane answers 404 and a verb's bound `get` reads absent; the verb's own
+    // buffered write makes it exist, so the bound `get` then inherits (read-your-writes).
+    if r.features.contains("source-languages") && r.features.contains("object-data-access") {
+        r.run("OPT/PROPDEF-03", Optional("property-inheritance"), |c| {
+            let props = r#"[{"name":"hue","default":"amber","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            dp_deploy(c, "dp-absent:carry", br#"function invoke(i){ return "carrier"; }"#)?;
+            dp_props(c, "dp-absent:carry", props)?;
+            dp_deploy(c, "dp-absent/%7Bid%7D:read", br#"function invoke(i){ var v = obj.get("hue"); return v === null || v === undefined ? "none" : "got:" + v; }"#)?;
+            dp_props(c, "dp-absent/%7Bid%7D:read", props)?;
+            dp_deploy(c, "dp-absent/%7Bid%7D:write", br#"function invoke(i){ obj.set("wnote", "1"); return "got:" + obj.get("hue"); }"#)?;
+            dp_props(c, "dp-absent/%7Bid%7D:write", r#"[{"name":"wnote"}]"#)?;
+            let h = [("content-type", "application/json")];
+            // Control: an object with its own data inherits the default, so the verb below is
+            // capable of reading it.
+            stored(&c.send("PUT", "/v1/dp-absent/1", &h, Some(br#"{"x":"1"}"#))?)?;
+            let held = c.send("POST", "/v1/dp-absent/1:read", &[], None)?;
+            status(&held, 200).and_then(|_| contains(&held.body, "got:amber"))
+                .map_err(|e| format!("control (existing object): {e}"))?;
+            // Absent object: the data plane 404s and the bound get reads nothing.
+            status(&c.send("GET", "/v1/dp-absent/2", &[], None)?, 404)?;
+            let absent = c.send("POST", "/v1/dp-absent/2:read", &[], None)?;
+            status(&absent, 200)?;
+            contains(&absent.body, "none").map_err(|_| format!("an absent object's bound get must read absent: {}", truncate(&absent.body)))?;
+            status(&c.send("GET", "/v1/dp-absent/2", &[], None)?, 404)
+                .map_err(|e| format!("the read must not create the object: {e}"))?;
+            // Read-your-writes: the verb's own set makes the object exist for its bound get.
+            let wrote = c.send("POST", "/v1/dp-absent/3:write", &[], None)?;
+            status(&wrote, 200)?;
+            contains(&wrote.body, "got:amber").map_err(|_| format!("after its own set the bound get must inherit: {}", truncate(&wrote.body)))?;
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/PROPDEF-03", "needs a JS source tier and object-data-access to author the probe");
+    }
+
     // JavaScript scripting tier (ADR-0024): a source verb gets the runner's full
     // surface but is contained by the SAME per-verb gates as a wasm verb. Gated on
     // the `source-languages` feature (advertised only when a runtime is registered)

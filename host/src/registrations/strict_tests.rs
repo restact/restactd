@@ -230,6 +230,9 @@ impl crate::coordinator::Coordinator for EarlierRowCoord {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.0.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.0.stripe_of(key)
+    }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         self.0.with_locks(keys, body)
     }

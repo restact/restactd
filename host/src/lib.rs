@@ -547,7 +547,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
             Arc::new(MemStore::with_object_cap(object_cap))
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -660,6 +660,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cross-process object-write locks need their stripe seed: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
+    );
+    std::process::exit(1);
+}
+
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
 /// [`FileLockCoordinator`] when this process shares object writes with other processes
 /// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
@@ -685,11 +699,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
 fn select_fs_coordinator(
     fs_dir: Option<&str>,
     wanted: bool,
+    is_worker: bool,
     store: Arc<dyn Store>,
 ) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
-            match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
+            let path = std::path::Path::new(dir);
+            // The worker only loads the server's stripe seed; the server creates it, at boot,
+            // before any worker can be spawned.
+            let opened = if is_worker {
+                FileLockCoordinator::open_worker(path, store.clone())
+            } else {
+                FileLockCoordinator::open_server(path, store.clone())
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
@@ -697,6 +720,7 @@ fn select_fs_coordinator(
                     );
                     Arc::new(c)
                 }
+                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
                 Err(e) => fatal_cross_process_locks(&e),
             }
         }
@@ -3582,6 +3606,7 @@ fn build_worker_executor(
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
+        true,
         store.clone(),
     );
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));

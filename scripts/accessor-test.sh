@@ -114,19 +114,31 @@ suite() {
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
   # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
   # existence == own stored data; inheritance only ENRICHES an existing object
-  # (ADR-0031), consistent with GET /v1. (The verb snapshot below differs — a verb
-  # invoked on a path is a deliberate act, not a data-plane existence probe.)
+  # (ADR-0031), consistent with GET /v1, a verb's bound `get` and `get-at` (restact#539).
   code "[$m] phantom cfg/1 (no data) -> 404"    404 -X GET "$B/v1/cfg/1"
   code "[$m] PUT cfg/1 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 inherits theme" 'blue' -X GET "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 default lang" 'en'   -X GET "$B/v1/cfg/1"
   code "[$m] PUT cfg/2 local theme=red -> 201"  201 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
-  # Via a verb's object capability: the inherited value is seeded in the snapshot —
-  # under process isolation this happens in the worker, proving backend parity.
+  # Via a verb's object capability: an existing object's inherited value is seeded in the
+  # snapshot — under process isolation this happens in the worker, proving backend parity.
   code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action&$WALL"
   code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/cfg/{id}:probe/props"
-  body "[$m] VERB: object.get inherits theme"   'blue' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
+  # Never-created cfg/5 (its child cfg/5/sub is seeded further down; cfg/5 itself stays empty):
+  # no inherited value and no declared default on any surface (restact#539).
+  body "[$m] VERB: bound get on absent cfg/5 inherits nothing" '<none>' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: bound get on absent cfg/5 has no default"   '<none>' -X POST --data-binary 'get lang' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: get-at on absent cfg/6 inherits nothing"    '<none>' -X POST --data-binary 'getat cfg/6 theme' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: get-at on absent cfg/6 has no default"      '<none>' -X POST --data-binary 'getat cfg/6 lang' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: bound get on absent cfg/6 inherits nothing" '<none>' -X POST --data-binary 'get theme' "$B/v1/cfg/6:probe"
+  # The reads above must not have created the objects.
+  code "[$m] cfg/6 still absent on the data plane -> 404" 404 -X GET "$B/v1/cfg/6"
+  # Read-your-writes: the invocation's own buffered set makes cfg/7 exist, so it inherits.
+  body "[$m] VERB: after its own set, bound get inherits theme" 'blue' -X POST --data-binary $'multi\nset note x\nget theme' "$B/v1/cfg/7:probe"
+  body "[$m] VERB: after its own set, bound get has the default lang" 'en' -X POST --data-binary $'multi\nset note y\nget lang' "$B/v1/cfg/8:probe"
+  body "[$m] REST: committed cfg/7 shows the inherited theme" 'blue' -X GET "$B/v1/cfg/7"
+  body "[$m] REST: committed cfg/7 holds its own member"      '"note":"x"' -X GET "$B/v1/cfg/7"
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
   code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/cfg:init/props"
 
@@ -144,6 +156,15 @@ suite() {
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/v1/acc/1"
   code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function&$WALL"
   body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
+  # An accessor `:get` dispatched for an absent object sees the same absence (restact#539).
+  code "[$m] deploy ag:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag:init&kind=action&$WALL"
+  code "[$m] declare theme inherit on ag:init"  204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag:init/props"
+  body "[$m] verb sets theme on the ag holder"  "ok" -X POST --data-binary 'set theme green' "$B/v1/ag:init"
+  code "[$m] deploy ag/{id}:get (function)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag/{id}:get&kind=function&$WALL"
+  code "[$m] declare theme inherit on ag :get"  204 -X PUT -H "$JA" -H 'Content-Type: application/json' -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag/{id}:get/props"
+  code "[$m] PUT ag/10 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/ag/10"
+  body "[$m] :get accessor on existing ag/10 inherits theme" 'green' -X GET "$B/v1/ag/10?input=get%20theme"
+  body "[$m] :get accessor on absent ag/9 sees nothing inherited" '<none>' -X GET "$B/v1/ag/9?input=get%20theme"
   code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action&$WALL"
   body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
   hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/v1/acc/1"
@@ -305,10 +326,11 @@ suite_inherit_auth() {
   code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
   code "[$m] alice declares the probe's members"   204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih/{id}:probe/props"
 
-  # A bound get on an absent child: bob is only its pending creator.
-  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/7:probe"
-  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data 'get pub' "$B/v1/ih/7:probe"
-  body  "[$m] alice: bound get sec on ih/7"              'S3CRET' "${A[@]}"   -X POST --data 'get sec' "$B/v1/ih/7:probe"
+  # A bound get on a child the verb itself creates first (an absent child inherits nothing):
+  # bob is only its creator.
+  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data $'multi\nset note x\nget sec\nget pub' "$B/v1/ih/7:probe"
+  body  "[$m] bob: bound get pub on ih/7 (vacuity: same probe sees pub)" 'OPEN' "${BOB[@]}" -X POST --data $'multi\nset note y\nget sec\nget pub' "$B/v1/ih/7:probe"
+  body  "[$m] alice: bound get sec on ih/13"              'S3CRET' "${A[@]}"   -X POST --data $'multi\nset note z\nget sec' "$B/v1/ih/13:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
   code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"
