@@ -635,11 +635,7 @@ fn the_two_new_host_codes_have_rows_and_no_guest_can_raise_them() {
     }
 }
 
-// ---- review round: authority, grammar, format characters, parameters, the stored values -------
-
-fn rules_l<'a>(kind: crate::wasm_exec::VerbKind, grant: RedirectGrant) -> ResponseRules<'a> {
-    rules(kind, grant)
-}
+// ---- Location authority and grammar, format characters, parameters, stored values, raw totals ----
 
 #[test]
 fn an_empty_userinfo_or_authority_is_refused_in_the_absolute_form() {
@@ -708,7 +704,7 @@ fn cache_control_trims_only_space_and_tab() {
 
 #[test]
 fn validate_header_runs_every_check_and_returns_the_value_to_store() {
-    let r = rules_l(Function, SameOrigin);
+    let r = rules(Function, SameOrigin);
     assert_eq!(validate_header(&r, "Cache-Control", "no-store").unwrap(), "no-store");
     assert_eq!(validate_header(&r, "content-language", "en-US").unwrap(), "en-US");
     assert_eq!(validate_header(&r, "Location", "/a").unwrap(), "/a");
@@ -716,13 +712,13 @@ fn validate_header_runs_every_check_and_returns_the_value_to_store() {
     refused(validate_header(&r, "Location", "//evil.example/"));
     refused(validate_header(&r, "Location", "/a\nb"));
     refused(validate_header(&r, "Cache-Control", "public"));
-    refused(validate_header(&rules_l(Action, NoGrant), "Cache-Control", "no-store"));
+    refused(validate_header(&rules(Action, NoGrant), "Cache-Control", "no-store"));
     refused(validate_header(&r, "Content-Disposition", "form-data"));
 }
 
 #[test]
 fn the_stored_content_disposition_is_the_hosts_own_build() {
-    let r = rules_l(Function, NoGrant);
+    let r = rules(Function, NoGrant);
     let raw = "attachment; filename=\"invoice.pdf\"; filename*=UTF-8''payload.exe";
     let stored = validate_header(&r, "Content-Disposition", raw).unwrap();
     assert!(stored.contains("payload.exe") && !stored.contains("invoice.pdf"), "{stored}");
@@ -748,7 +744,7 @@ fn lang_of_len(n: usize) -> String {
 
 #[test]
 fn the_8192_total_counts_the_stored_values() {
-    let r = rules_l(Function, NoGrant);
+    let r = rules(Function, NoGrant);
     let cd = format!("attachment; filename*=UTF-8''{}", "%C3%A9".repeat(127));
     let stored = rebuild_content_disposition(&cd).unwrap();
     assert!(stored.len() > cd.len());
@@ -787,4 +783,40 @@ fn an_accessors_redirect_refusal_says_accessors_cannot_redirect() {
         assert!(e.detail.contains("accessor"), "{name} {s}: {}", e.detail);
         assert!(e.detail.contains(&s.to_string()), "{}", e.detail);
     }
+}
+
+#[test]
+fn the_raw_total_is_counted_before_any_field_is_parsed() {
+    let r = rules(Function, NoGrant);
+    let padded = format!("attachment{}; filename=x", " ".repeat(9000));
+    refused(check_response(&r, &resp(200, &[f("Content-Disposition", &padded)], 0)));
+    refused(validate_header(&r, "Content-Disposition", &padded));
+
+    // The rebuild is shorter than the raw text: raw 8258, stored far less.
+    let cd = format!("attachment; filename=\"{}\"; filename*=UTF-8''x", "a".repeat(255));
+    let names = "Content-Disposition".len() + "Content-Language".len();
+    let lang = lang_of_len(8258 - names - cd.len());
+    let h = [f("Content-Disposition", &cd), f("Content-Language", &lang)];
+    refused(check_response(&r, &resp(200, &h, 0)));
+}
+
+#[test]
+fn duplicates_are_refused_before_any_field_is_parsed() {
+    let many: Vec<(String, String)> = (0..1_000_000).map(|_| f("Location", "/a")).collect();
+    let e = refused(check_response(&rules(Action, SameOrigin), &resp(303, &many, 0)));
+    assert!(e.detail.contains("more than once") || e.detail.contains("8192"), "{}", e.detail);
+}
+
+#[test]
+fn whitespace_before_a_parameter_separator_is_admitted() {
+    check_content_type("text/html; a=b ; c=d", DECLARED).unwrap();
+    check_content_type("text/html ; a=\"b\" ; c=d", DECLARED).unwrap();
+}
+
+#[test]
+fn cache_control_is_stored_trimmed_and_u0890_is_a_format_character() {
+    let r = rules(Function, NoGrant);
+    assert_eq!(validate_header(&r, "Cache-Control", " No-Store ").unwrap(), "No-Store");
+    refused(rebuild_content_disposition("attachment; filename*=UTF-8''a%E0%A2%90b"));
+    refused(rebuild_content_disposition("attachment; filename*=UTF-8''a%E0%A2%91b"));
 }

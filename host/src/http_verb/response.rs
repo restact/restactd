@@ -178,7 +178,7 @@ fn is_attr_char(b: u8) -> bool {
 /// another (a right-to-left override turns `fdp.exe` around).
 fn is_format_char(c: char) -> bool {
     matches!(c as u32,
-        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x8E2 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E
+        0xAD | 0x600..=0x605 | 0x61C | 0x890..=0x891 | 0x6DD | 0x70F | 0x8E2 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E
         | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD
         | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
@@ -489,7 +489,7 @@ fn check_media_params(params: &str) -> bool {
                 None => return false,
             }
         } else {
-            let n = after.find(';').unwrap_or(after.len());
+            let n = after.find([';', ' ', '\t']).unwrap_or(after.len());
             if n == 0 || !after[..n].bytes().all(is_tchar) {
                 return false;
             }
@@ -532,10 +532,13 @@ pub(crate) fn check_content_type(value: &str, declared: &[&str]) -> Result<(), R
 /// The one setter entry: every check on one header field, in order, returning the exact value to
 /// store. A `Content-Disposition` comes back as the host's own build, never the verb's text.
 pub(crate) fn validate_header(rules: &ResponseRules<'_>, name: &str, value: &str) -> Result<String, Refusal> {
+    if name.len().saturating_add(value.len()) > MAX_HEADER_BYTES {
+        return refuse(format!("response header field {} alone exceeds {MAX_HEADER_BYTES} bytes", printable(name)));
+    }
     check_header_field(name, value)?;
     match name.to_ascii_lowercase().as_str() {
         "content-disposition" => rebuild_content_disposition(value),
-        "cache-control" => check_cache_control(rules.kind, value).map(|()| value.to_string()),
+        "cache-control" => check_cache_control(rules.kind, value).map(|()| value.trim_matches([' ', '\t']).to_string()),
         "content-language" => check_content_language(value).map(|()| value.to_string()),
         "location" => check_location(value, rules.grant, rules.listed_origins).map(|()| value.to_string()),
         _ => refuse(format!("response header field {} is not one a verb may set", printable(name))),
@@ -550,6 +553,9 @@ pub(crate) fn check_response(
 ) -> Result<Vec<(String, String)>, Refusal> {
     let s = resp.status;
     check_status(rules.kind, rules.accessor, rules.grant, s)?;
+    // Duplicates and the raw total first, so no field is parsed beyond the draft's limit; the stored
+    // total follows, because the host's rebuild can be longer or shorter than the verb's text.
+    check_header_set(resp.headers)?;
     let mut stored = Vec::with_capacity(resp.headers.len());
     let mut location = false;
     for (n, v) in resp.headers {
