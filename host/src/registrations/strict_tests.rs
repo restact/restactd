@@ -230,6 +230,9 @@ impl crate::coordinator::Coordinator for EarlierRowCoord {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.0.lock_for(key)
     }
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+        self.0.with_locks(keys, body)
+    }
     fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         Ok(self.0.claim_schedule(rec, prev)?.map(|p| p - 100))
     }
