@@ -46,6 +46,16 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
+/// The pre-write quota check for a blob write: the call quota, then the storage cap for `bytes`.
+/// Shared by the data plane and the embedder's `RouteExecutor` so both refuse alike.
+pub(crate) fn blob_put_quota_hit(
+    exec: &dyn crate::executors::Executor,
+    tenant: &str,
+    bytes: u64,
+) -> Option<crate::quota::QuotaHit> {
+    exec.quota_exceeded(tenant).or_else(|| exec.quota_storage_exceeded(tenant, bytes))
+}
+
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
 fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
     match e {
@@ -92,8 +102,12 @@ pub(crate) fn data_plane_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
@@ -283,11 +297,7 @@ pub(crate) fn data_plane_op(
                 // size-capped attribute map, so without a storage dimension a loop of
                 // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
                 // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if let Some(hit) = state
-                    .exec
-                    .quota_exceeded(tenant)
-                    .or_else(|| state.exec.quota_storage_exceeded(tenant, n))
-                {
+                if let Some(hit) = blob_put_quota_hit(&*state.exec, tenant, n) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
@@ -643,8 +653,12 @@ pub(crate) fn meta_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     match facet {

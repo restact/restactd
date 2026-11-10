@@ -164,6 +164,9 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
     if path.is_some_and(|p| p.contains('\0')) {
         return Err(ie("invalid-input", "an object path contains U+0000, which is not allowed".into()));
     }
+    if path.is_some_and(|p| p.len() > MAX_OBJECT_PATH_BYTES) {
+        return Err(ie("invalid-input", path_cap_detail()));
+    }
     if name.contains('\0') {
         return Err(ie("invalid-input", "a property name contains U+0000, which is not allowed".into()));
     }

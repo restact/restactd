@@ -48,7 +48,7 @@ pub(crate) fn check_pair(from: &str, to: &str) -> Result<(), String> {
 /// verb segment), an `@` reserved topic, a `.` or `..` or an empty segment, or anything at or under the
 /// reserved delegation paths.
 pub(crate) fn is_object_path(p: &str) -> bool {
-    if p.is_empty() || p.contains(':') {
+    if p.is_empty() || p.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES || p.contains(':') {
         return false;
     }
     if crate::grants::is_reserved_object_path(p) {
