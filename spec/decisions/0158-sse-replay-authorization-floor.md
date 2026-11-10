@@ -102,13 +102,29 @@ write.
   truncates without `RESTART IDENTITY`.
 
 A mark of the current epoch withholds up to its own `seq`. A mark of another epoch cannot be placed
-among the current seqs, so it withholds every event that predates this boot: up to the high-water the
-bus resumed at boot (Chris Byrd review pending). That high-water is the durable log's largest `seq`,
-and 0 for a bus that resumed nothing, which includes a non-durable bus and PostgreSQL. A durable
-boot can follow a boot without the log, which changes an object's authority in an epoch of its own
-and then resumes the old epoch over the old events; the foreign mark must keep those events away from
-the readers the change added. A bus that resumed nothing has no earlier event to withhold, so the rule
-costs nothing there.
+among the current seqs, so it withholds every event retained from before this boot: up to the
+high-water the bus resumed at boot, `boot_seq` (Chris Byrd review pending). A durable boot can follow a
+boot without the log, which changes an object's authority in an epoch of its own and then resumes the
+old epoch over the old events; the foreign mark must keep those events away from the readers the change
+added.
+
+- **Durable bus.** `boot_seq` is the log's largest `seq`. The rule cannot tell a mark made during a
+  suspension from one made before the epoch began, so any object whose latest authorization mark is of
+  another epoch loses replay of the events retained before boot, at every restart, until its next
+  authorization change. That covers every mark made before `RESTACT_DURABLE_EVENTS` was first enabled
+  and before the log was last lost. Replay of events published after the boot is unaffected. The cost
+  fails safe, and is the price of a rule that holds however an epoch changes.
+- **Non-durable bus.** `boot_seq` is 0 and nothing earlier is retained.
+- **PostgreSQL.** `event_log` keeps every boot's events, so the rule is not free there: the bus returns
+  `u64::MAX` for a constant-epoch transport, and a foreign mark withholds everything. No store is marked
+  outside the constant epoch (the server wires the transport before any write, a worker captures,
+  reown reads the sequence, and backups carry marks with their events), so the case arises only from a
+  hand-edited record, and then it fails closed.
+
+The alternative is for a foreign mark to withhold nothing, which has no cost but is correct only while an
+epoch never resumes over events older than a change made outside it. That needs a serving boot without
+durable events to delete `@events/log`, a boot that adopts an epoch only with its log from one read, and
+no worker or command ever writing the record.
 
 Marks are recorded whether or not events are enabled. A durable log written before
 `RESTACT_DISABLE_EVENTS` was set can still be replayed once events are back on.

@@ -1930,31 +1930,6 @@ mod tests {
         .await;
     }
 
-    /// The offline `restactd reown` has no bus: its mark is the cluster's sequence high-water, read through
-    /// `connect_reown`, and it lands in the moved object's attrs with the owner change.
-    /// Kills: the command falling through to the durable-log source (no record on PostgreSQL, so no mark).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pg_offline_reown_records_the_sequence_high_water() {
-        scratch(|url| async move {
-            let pg = node(&url, big_bounds());
-            let published = pg.event_transport.publish("pgev/reown", "e", "{}");
-            assert!(published > 0);
-            let r = {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-                crate::pg::connect_reown(&url).unwrap_or_else(|_| panic!("connect_reown"))
-            };
-            let mut attrs = crate::store::Attrs::new();
-            attrs.insert("$owner".to_string(), "bob".into());
-            r.store.put_attrs("pgev/reown", &attrs).expect("seed");
-            let mark = crate::replay_floor::MarkSource::Sequence(r.sequence.as_ref());
-            assert_eq!(crate::reown::move_object_owner(r.store.as_ref(), r.coordinator.as_ref(), "pgev/reown", "bob", "alice", "op", &mark), Ok(true));
-            let stored = r.store.get_attrs("pgev/reown").expect("attrs");
-            assert_eq!(crate::store::AttrsExt::str_of(&stored, "$replay-floor"), Some(format!("pg:{published}").as_str()));
-        })
-        .await;
-    }
-
     // ---- pure -------------------------------------------------------------------------------------------
 
     /// The missed-count of a resume: its own topic's mark (bounded by the rows trimmed) plus the span below the

@@ -670,21 +670,28 @@ impl EventBus {
         let cap = bus.ring_cap;
         let max_bytes = bus.ring_max_bytes;
         let mut recent = (VecDeque::new(), 0usize);
-        for ev in load_durable(&*store) {
-            DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
+        // One read gives the log and its epoch together (ADR-0158 D2). A read that fails, or a log that does
+        // not parse, adopts neither and writes nothing: this boot keeps its minted epoch, so every mark made
+        // under the old one is foreign next boot and withholds what predates it.
+        if let Ok(stored) = store.get_attrs(DURABLE_KEY) {
+            let log = match stored.str_of("log") {
+                None => Some(Vec::new()),
+                Some(s) => serde_json::from_str::<Vec<Event>>(s).ok(),
+            };
+            if let Some(log) = log {
+                for ev in log {
+                    DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
+                }
+                match stored.str_of("epoch") {
+                    Some(e) if !e.is_empty() => bus.epoch = e.to_string(),
+                    _ => persist_epoch(&*store, &bus.epoch, stored),
+                }
+            }
         }
         // Resume the seq counter past the highest persisted id (monotonic cursors).
         let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
         bus.seq = AtomicU64::new(max_seq);
         bus.boot_seq = max_seq;
-        // The epoch lives with the log (ADR-0158 D2): a log that survives keeps its marks valid; a missing one
-        // starts a new sequence space. A read that fails writes nothing, so it cannot wipe a log it could not see.
-        if let Ok(stored) = store.get_attrs(DURABLE_KEY) {
-            match stored.str_of("epoch") {
-                Some(e) if !e.is_empty() => bus.epoch = e.to_string(),
-                _ => persist_epoch(&*store, &bus.epoch, stored),
-            }
-        }
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
             let lim = bus.limits();
@@ -727,14 +734,16 @@ impl EventBus {
     }
 
     /// The `(epoch, boot high-water)` a replay floor is read against (ADR-0158 D2, D5): a mark of this epoch
-    /// withholds up to its own seq, a mark of any other up to the boot high-water. No I/O. `None` in capture
+    /// withholds up to its own seq, a mark of any other up to the boot high-water (everything, for a transport
+    /// whose epoch is constant). No I/O. `None` in capture
     /// mode and when a transport cannot name its epoch.
     pub fn floor_basis(&self) -> Option<(String, u64)> {
         if self.is_capturing() {
             return None;
         }
         match self.transport.get() {
-            Some(t) => t.epoch().map(|e| (e, 0)),
+            // A constant epoch keeps every boot's events, so a mark of any other epoch withholds them all.
+            Some(t) => t.epoch().map(|e| (e, u64::MAX)),
             None => Some((self.epoch.clone(), self.boot_seq)),
         }
     }
@@ -1125,19 +1134,6 @@ pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> 
             .unwrap_or(0),
     };
     Ok(Some((epoch.to_string(), high)))
-}
-
-/// Load the persisted global log (opt-in durability), or empty on absence/error.
-fn load_durable(store: &dyn Store) -> VecDeque<Event> {
-    let attrs = match store.get_attrs(DURABLE_KEY) {
-        Ok(m) => m,
-        Err(_) => return VecDeque::new(),
-    };
-    attrs
-        .str_of("log")
-        .and_then(|s| serde_json::from_str::<Vec<Event>>(s).ok())
-        .map(VecDeque::from)
-        .unwrap_or_default()
 }
 
 /// The retained events of the object's CURRENT incarnation (restact#983). The host lifecycle names are
@@ -1837,5 +1833,56 @@ mod tests {
         let _ = EventBus::with_store(fs.clone());
         fs.heal();
         assert_eq!(inner.get_attrs(DURABLE_KEY).expect("attrs"), before);
+    }
+
+    /// A fault on only the first read of the record adopts nothing: the bus keeps its minted epoch with
+    /// nothing loaded, and the old log is left as it was, so a mark made this boot is foreign next boot.
+    #[test]
+    fn a_fault_on_the_only_read_of_the_log_adopts_nothing() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let first = EventBus::with_store(inner.clone());
+        first.publish("doc", "note", "{}");
+        let (stored_epoch, _) = first.replay_mark().expect("mark");
+        let before = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs_nth(DURABLE_KEY, 1);
+        let bus = EventBus::with_store(fs.clone());
+        let (epoch, boot) = bus.floor_basis().expect("basis");
+        assert_ne!(epoch, stored_epoch, "a bus that could not read the record keeps its own epoch");
+        assert_eq!(boot, 0);
+        assert_eq!(inner.get_attrs(DURABLE_KEY).expect("attrs"), before, "nothing is written");
+        // A mark made under that epoch is foreign to the next boot, which resumes the old epoch over the old log.
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &(epoch, 0));
+        let next = EventBus::with_store(inner);
+        let (e, boot) = next.floor_basis().expect("basis");
+        assert_eq!(e, stored_epoch);
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &e, boot), 1);
+    }
+
+    /// A transport's epoch is constant across boots and its events outlive them, so a foreign mark withholds all.
+    #[test]
+    fn a_constant_epoch_transport_withholds_everything_for_a_foreign_mark() {
+        struct T;
+        impl EventTransport for T {
+            fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+                0
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
+                (Vec::new(), 0)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 7))
+            }
+        }
+        let bus = EventBus::new();
+        bus.set_transport(std::sync::Arc::new(T));
+        let (epoch, boot) = bus.floor_basis().expect("basis");
+        assert_eq!((epoch.as_str(), boot), ("const", u64::MAX));
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &("elsewhere".to_string(), 3));
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &epoch, boot), u64::MAX);
     }
 }
