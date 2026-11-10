@@ -569,7 +569,7 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
 }
 
 /// Anonymous callers under auth: their keyed calls store nothing (the key is ignored), so a flood
-/// of them cannot touch an authenticated principal's results. Not red: it guards the fix's design.
+/// of them cannot touch an authenticated principal's results. It guards the design.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
     use crate::shared_state::IdemOutcome;

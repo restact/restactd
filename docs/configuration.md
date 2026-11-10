@@ -47,7 +47,7 @@ leader-elected: one node per tick, via `pg_try_advisory_lock`.
 The released `-full` image and a source build with `WITH_PG=true` (`make docker-build-pg`) include the PostgreSQL backend, and `scripts/postgres-test.sh` verifies
 the backend.
 
-Postgres has no analogue of the in-memory FIFO caps. The `event_log` is bounded on every insert, in
+Postgres has no analogue of the in-memory caps. The `event_log` is bounded on every insert, in
 bytes and in rows, and a background prune (leader-elected — one node per tick) bounds the
 idempotency and operations tables; the `RESTACT_PG_*` knobs below tune them and
 the connection pools. Set the event log bounds to the same values on every node.
