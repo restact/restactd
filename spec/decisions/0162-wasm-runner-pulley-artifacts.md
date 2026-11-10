@@ -216,4 +216,3 @@ Host-side and channel-neutral for restactd:
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)
 - `docs/reference/wasm-runner.md`
-```
