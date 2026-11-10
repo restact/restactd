@@ -449,6 +449,23 @@ fn scrubbed(t: &Tree) -> BTreeMap<String, Option<String>> {
         .collect()
 }
 
+/// Blank the replay-floor mark's value. The two doors take it from different sources by design (ADR-0158
+/// D2 bus epoch, D3 no mark without a durable log), so only its presence is compared, separately.
+fn scrub_floor(s: &str) -> String {
+    const K: &str = "\"$replay-floor\":\"";
+    let Some(i) = s.find(K) else { return s.to_string() };
+    let v = i + K.len();
+    let Some(q) = s[v..].find('"') else { return s.to_string() };
+    let mut end = v + q + 1;
+    let mut start = i;
+    if s[end..].starts_with(',') {
+        end += 1;
+    } else if s[..start].ends_with(',') {
+        start -= 1;
+    }
+    format!("{}{}", &s[..start], &s[end..])
+}
+
 /// Hold the data directory's lock from this process, with `text` as the holder text.
 fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
@@ -1439,7 +1456,12 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
                 sel["objects"].as_u64().unwrap() + sel["verbs"].as_array().unwrap().len() as u64 > 0,
                 "{tag}: the request selected nothing, so the parity is vacuous: {http_body}"
             );
-            let (sa, sb) = (scrubbed(&tree(a.path(), true)), scrubbed(&tree(b.path(), true)));
+            let floor = |t: &Tree| t.values().flatten().any(|b| String::from_utf8_lossy(b).contains("$replay-floor"));
+            let (ta, tb) = (tree(a.path(), true), tree(b.path(), true));
+            let unfloor = |m: BTreeMap<String, Option<String>>| -> BTreeMap<String, Option<String>> {
+                m.into_iter().map(|(k, v)| (k, v.map(|x| scrub_floor(&x)))).collect()
+            };
+            let (sa, sb) = (unfloor(scrubbed(&ta)), unfloor(scrubbed(&tb)));
             if *dry {
                 assert_eq!(sa, booted, "{tag}: the HTTP dry run changed the store");
                 assert_eq!(sb, booted, "{tag}: the command's dry run changed the store");
@@ -1451,6 +1473,11 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
             for (k, v) in &sa {
                 // Page-token keys and blobs are copies; every file must match once the stamp is blanked.
                 assert_eq!(v, &sb[k], "{tag}: {k} differs between the two doors");
+            }
+            // Both cases here are filesystem stores without durable events, so the doors differ by design.
+            if !*dry && sel["objects"].as_u64().unwrap() > 0 {
+                assert!(floor(&ta), "{tag}: the HTTP door recorded no replay floor (ADR-0158 D2: marks are recorded whether or not events are enabled)");
+                assert!(!floor(&tb), "{tag}: the command recorded a replay floor on a filesystem store without a durable log (ADR-0158 D3)");
             }
             // The stamp's subject is the one legitimate difference.
             if !*dry && sel["objects"].as_u64().unwrap() > 0 {
