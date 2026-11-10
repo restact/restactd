@@ -10,7 +10,7 @@ summary: >-
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
 **Status.** Proposed 2026-11-10; revised 2026-11-10 to apply the expert board's adopted amendments
-(report and votes in `.superpowers/sdd/release-coord/975-board/`). **Feature tokens:**
+(report and votes in `spec/decisions/board-0161/`). **Feature tokens:**
 `verb-http-handler`, `webhook-verification`. **Driven by:** the HTTP Verbs extension draft,
 `draft-byrd-restact-http-verbs-00`; the maintainers' decisions of 2026-11-05 on its security review;
 Nathan Byrd's ruling of 2026-11-10 that the feature ships before the public release; Chris Byrd's
@@ -997,4 +997,4 @@ Several of the draft's rules meet the engine as it stands:
 - ADR-0057's windowed caps and ADR-0145's per-owner verb cap apply unchanged: the window covers the
   webhook account as any other tally key, and a delivery deploys nothing.
 - The expert board's report and votes of 2026-11-10 on this ADR and its plan
-  (`.superpowers/sdd/release-coord/975-board/`).
+  (`spec/decisions/board-0161/`).
