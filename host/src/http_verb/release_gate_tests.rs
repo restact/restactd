@@ -54,6 +54,8 @@ fn the_handlers_refusal_names_its_variable_and_says_the_feature_is_not_finished(
 }
 
 #[test]
+// The constants are the unfinished state until a token ships; the assertion is meant to be constant.
+#[allow(clippy::assertions_on_constants)]
 fn both_constants_are_false_until_a_token_is_finished() {
     assert!(!VERB_HTTP_HANDLER_READY && !WEBHOOK_VERIFICATION_READY);
 }

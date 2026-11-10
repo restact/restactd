@@ -14,6 +14,9 @@ pub(crate) mod response;
 #[cfg(test)]
 mod response_tests;
 
+#[cfg(test)]
+mod release_gate_tests;
+
 // Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
 #[allow(dead_code)]
 pub mod webhook;
@@ -22,6 +25,47 @@ pub(crate) const ENV_HANDLERS: &str = "RESTACT_VERB_HTTP_HANDLERS";
 pub(crate) const ENV_WEBHOOK: &str = "RESTACT_WEBHOOK_VERIFICATION";
 pub(crate) const ENV_REQUEST_HEADERS: &str = "RESTACT_VERB_HTTP_REQUEST_HEADERS";
 pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGINS";
+
+/// The feature token `RESTACT_VERB_HTTP_HANDLERS` offers.
+pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
+/// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
+pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
+
+/// Whether `verb-http-handler` is finished on both backends. Its switch defaults to this, and the
+/// switch's documentation row exists exactly when it is true (ADR-0161 D2).
+pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;
+/// The same for `webhook-verification`.
+pub(crate) const WEBHOOK_VERIFICATION_READY: bool = false;
+
+/// The release gate (ADR-0161 D2): a release build refuses a switch that is on while its token is
+/// unfinished, so a staging variable never reaches a release in a usable state. `Err` is the whole
+/// `fatal:` line.
+pub(crate) fn release_gate(token: &str, ready: bool, release_build: bool, switch_on: bool) -> Result<(), String> {
+    if ready || !release_build || !switch_on {
+        return Ok(());
+    }
+    let (var, what) = match token {
+        TOKEN_HANDLERS => (ENV_HANDLERS, "HTTP-shaped verbs are"),
+        TOKEN_WEBHOOK => (ENV_WEBHOOK, "webhook verification is"),
+        other => (other, "this feature is"),
+    };
+    Err(format!("fatal: {var}=on, but {what} not finished in this release; unset the variable or set it to off"))
+}
+
+/// The tokens a record's shape implies; the server stamps them into `requires` (ADR-0161 D4).
+pub(crate) fn implied_tokens(http: Option<&HttpDecl>) -> Vec<&'static str> {
+    http.map(|_| TOKEN_HANDLERS).into_iter().collect()
+}
+
+/// `requires` merged with the tokens the shape implies, sorted and without duplicates. The deployer's
+/// own tokens stay, and a deployer cannot remove a stamp.
+pub(crate) fn stamped(requires: &[String], http: Option<&HttpDecl>) -> Vec<String> {
+    let mut out: Vec<String> = requires.to_vec();
+    out.extend(implied_tokens(http).into_iter().map(String::from));
+    out.sort();
+    out.dedup();
+    out
+}
 
 /// A redirect grant a verb declares (`redirects=`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -138,15 +182,17 @@ fn is_field_name(s: &str) -> bool {
 }
 
 /// The defaults, less any a configured identity header now names, then the operator's names.
-fn parse_ceiling(raw: &str, deny: &BTreeSet<String>, identity: &[IdentityHeader]) -> Result<Vec<String>, String> {
+fn parse_ceiling(raw: &str, deny: &BTreeSet<String>, identity: &[IdentityHeader], log: bool) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for d in DEFAULT_CEILING {
         if deny.contains(d) {
             let var = identity.iter().find(|i| i.name.trim().eq_ignore_ascii_case(d)).map_or("the authentication configuration", |i| i.source);
-            tracing::info!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "'{d}' leaves the default request-header ceiling: {var} names it as a header the server reads identity from"
-            );
+            if log {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: '{d}' leaves the default request-header ceiling: {var} names it as a header the server reads identity from; a deployment that declares it is refused, and a stored verb that declares it answers 501"
+                );
+            }
         } else {
             out.push(d.to_string());
         }
@@ -207,23 +253,43 @@ fn parse_origins(raw: &str) -> Result<Vec<String>, String> {
 }
 
 /// Parse the switches and the two lists. `Ok(None)` when `RESTACT_VERB_HTTP_HANDLERS` is off, so
-/// a host that never enables it is unchanged (ADR-0161 D1).
+/// a host that never enables it is unchanged (ADR-0161 D1). The lists are validated whatever the
+/// switches say, so a typo shows at boot.
 pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsConfig>, String> {
-    let sw = |key, raw: Option<&str>| raw.map_or(Ok(false), |r| crate::parse_switch(key, r));
-    let handlers = sw(ENV_HANDLERS, v.handlers)?;
-    let webhook = sw(ENV_WEBHOOK, v.webhook)?;
+    let (handlers, webhook) = switches(v)?;
+    let deny = fixed_deny(&v.identity);
+    let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity, handlers)?;
+    let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
     if !handlers {
+        let inert = [(ENV_REQUEST_HEADERS, v.request_headers), (ENV_REDIRECT_ORIGINS, v.redirect_origins)]
+            .into_iter()
+            .filter(|(_, raw)| raw.is_some_and(|r| !r.trim().is_empty()))
+            .map(|(var, _)| var)
+            .chain(webhook.then_some(ENV_WEBHOOK));
+        for var in inert {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while {ENV_HANDLERS} is off");
+        }
         return Ok(None);
     }
-    let deny = fixed_deny(&v.identity);
-    let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity)?;
-    let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
+    tracing::info!(target: crate::telemetry::facade::TARGET_BOOT, "HTTP verbs: request-header ceiling is {}", ceiling.join(", "));
+    if webhook && !v.secrets_mount {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
+        );
+    }
     Ok(Some(HttpVerbsConfig {
         ceiling,
         redirect_origins,
         deny,
         webhooks: (webhook && v.secrets_mount).then(WebhookConfig::default),
     }))
+}
+
+/// Each switch as set, or its token's readiness when unset.
+fn switches(v: &EnvValues<'_>) -> Result<(bool, bool), String> {
+    let sw = |key, raw: Option<&str>, default| raw.map_or(Ok(default), |r| crate::parse_switch(key, r));
+    Ok((sw(ENV_HANDLERS, v.handlers, VERB_HTTP_HANDLER_READY)?, sw(ENV_WEBHOOK, v.webhook, WEBHOOK_VERIFICATION_READY)?))
 }
 
 impl HttpVerbsConfig {
@@ -267,22 +333,20 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
-    let cfg = config_from_values(&EnvValues {
+    let values = EnvValues {
         handlers: handlers.as_deref(),
         webhook: webhook.as_deref(),
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
         identity: identity_headers,
         secrets_mount,
-    })?;
-    // Not an error: the token is simply not offered (ADR-0161 D1).
-    if cfg.is_some() && !secrets_mount && webhook.as_deref().is_some_and(|w| crate::parse_switch(ENV_WEBHOOK, w) == Ok(true)) {
-        tracing::info!(
-            target: crate::telemetry::facade::TARGET_BOOT,
-            "{ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
-        );
-    }
-    Ok(cfg)
+    };
+    // Read once, here: a build without `debug_assertions` is a release build.
+    let release_build = !cfg!(debug_assertions);
+    let (handlers_on, webhook_on) = switches(&values)?;
+    release_gate(TOKEN_HANDLERS, VERB_HTTP_HANDLER_READY, release_build, handlers_on)?;
+    release_gate(TOKEN_WEBHOOK, WEBHOOK_VERIFICATION_READY, release_build, webhook_on)?;
+    config_from_values(&values)
 }
 
 /// The first value of each HTTP deploy parameter, as the query carried it (`None` = absent).

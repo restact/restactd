@@ -68,6 +68,30 @@ refused even when listed, so a receiver never deploys unverified.
 A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
 deployment states it again, so omitting the parameters declares none.
 
+## The stamp, the off switch and the release gate
+
+The server stamps the tokens a record's shape implies into `requires`: `http_verb::stamped` merges
+them with the deployer's own, sorted and without duplicates, so a deployer cannot remove one. It
+runs where a record is built or rewritten (`wasm_exec/deploy.rs` for deploy, profile and options
+redeploy, code replacement and rollback; `wasm_exec/manage.rs` for a profile write), and again when a
+record is loaded into the registry, so a record written without a stamp carries it in memory. The
+registry's `requires` is always the union, which the one `requires` check in `invoke_core` reads
+(the worker runs the same function), so a stored HTTP verb answers `501 unsupported-feature` on
+every path when `verb-http-handler` is not advertised. Discovery advertises the token exactly when
+`http_verbs` is `Some`, and `visible_descriptors` leaves out a verb whose `requires` holds an
+unadvertised token, which hides it from discovery, `/openapi.json` and `list_verbs`.
+
+Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, `WEBHOOK_VERIFICATION_READY`), both
+false, and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
+on, for a token that is not ready, in a release build (no `debug_assertions`); `config_from_env`
+calls it once with `!cfg!(debug_assertions)`. `scripts/check-release-gate.sh` is the static half: no
+release-artifact Cargo profile sets `debug-assertions`, and a tree holding `wit/http.wit` is not
+taggable while the handlers constant is false. The switch variables get a configuration row only when
+their constant is true.
+
+The dependent variables are validated whatever the switches say. A valid one with no effect logs
+`warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`.
+
 ## Response rules
 
 `response.rs` is pure: it takes the verb's record (kind, accessor name, redirect grant, the

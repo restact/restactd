@@ -513,6 +513,7 @@ impl WasmtimeExecutor {
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
             &crate::store::StampCtx { via, rollback_of: None },
         );
+        rec.requires = crate::http_verb::stamped(&rec.requires, rec.http.as_ref());
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }

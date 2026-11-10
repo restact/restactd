@@ -518,6 +518,8 @@ impl WasmtimeExecutor {
             http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
@@ -828,6 +830,8 @@ impl WasmtimeExecutor {
             http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
