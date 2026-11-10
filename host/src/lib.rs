@@ -745,7 +745,8 @@ fn select_fs_coordinator(
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
 /// for a public read). The in-flight slot is billed to the request's caller; the quotas
-/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given.
+/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
@@ -818,9 +819,9 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call against
-    /// its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not charged. Values must be strings until
-    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
+    /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
+    /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,

@@ -30995,6 +30995,39 @@ mod route_executor_quota {
         assert_quota(re.object_put("q/ok3", &subj("alice"), props()), "only the two accepted writes counted");
     }
 
+    /// `RouteContext::caller()` is the principal the host verified: the bearer's subject, or
+    /// anonymous when no credential was presented.
+    #[tokio::test]
+    async fn caller_is_the_host_verified_principal() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let s2 = seen.clone();
+        let routes = crate::HostBuilder::new()
+            .register_route(
+                "GET",
+                "/probe/who",
+                Arc::new(move |rc: crate::RouteContext| {
+                    s2.lock().unwrap().push(rc.caller().subject.clone());
+                    Ok(crate::RouteResponse::json(b"{}".to_vec()))
+                }),
+            )
+            .take_routes();
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        let app = crate::build_router(st, routes);
+        let (alice, _) = alice_bob();
+        for bearer in [Some(alice), None] {
+            let mut req = Request::builder().method("GET").uri("/probe/who");
+            if let Some(t) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].as_deref(), Some("alice"));
+        assert!(seen[1].is_none() || seen[1].as_deref() == Some("anonymous"), "no credential: {:?}", seen[1]);
+    }
+
     macro_rules! on_both_backends {
         ($($name:ident),* $(,)?) => {
             mod in_process { $(#[tokio::test] async fn $name() { super::$name(false).await } )* }
