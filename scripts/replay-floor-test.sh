@@ -24,8 +24,9 @@
 #   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4): its descendants' earlier events stop
 #       replaying even though the default policy now lets anyone read them, re-creating the path without
 #       a policy does not lift it, an unmarked policy leaves none, the reserved key is unreachable and
-#       unlisted, and (durable, then not) it survives a restart that retains the events and is swept by one
-#       that does not.
+#       unlisted, and it is swept only once no retained event at or under its path remains anywhere a boot
+#       serves from: it survives a restart that retains the events, a boot without the log while the durable
+#       log holds the subtree's events, and a small ring budget over a larger log; it is swept with events off.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -302,6 +303,8 @@ durable_cases() {
   durable_toggle_cases "$p" "$env"
   tombstone_durable_cases "$p" "$env"
   tombstone_budget_cases "$p" "$env"
+  tombstone_nondurable_cases "$p" "$env"
+  tombstone_events_off_cases "$p" "$env"
 }
 
 
@@ -361,14 +364,65 @@ tombstone_budget_cases() {
   code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
   code "[$p] noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$p/bnoise"
   for i in $(seq 1 40); do pub "$AH" "$p/bnoise" "n$i" >/dev/null; done
+  # A sweepable tombstone that sorts after $a's, made on a boot that keeps no log: once the small-budget boot has
+  # swept it, that boot's sweep has passed $a.
+  KEEP_DATA=1 start_host $env || return
+  code "[$p] (no log) anchor $p/bz" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$p/bz"
+  code "[$p] (no log) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$p/bz"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 RESTACT_EVENT_TOTAL_MAX_BYTES=4000 || return
-  sleep 2
+  wait_gone "@replay-floor/$p/bz" && ok "[$p] the small-budget boot's sweep ran (the sibling tombstone is gone)" || bad "[$p] the boot sweep never removed the sibling tombstone"
   on_disk "@replay-floor/$a" && ok "[$p] the small-budget boot keeps the tombstone" || bad "[$p] the sweep read only the rings and removed a tombstone the log still needs"
   KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
   pub "$AH" "$x" B3-after >/dev/null
   out="$(sse "$CH" "$x" - hdr)"
   has "[$p] a default-budget boot: carol's fresh subscribe gets the live tail" B3-after "$out"
   lacks "[$p] ...and nothing the deleted anchor withheld" B1-secret "$out"
+}
+
+# A durable log's events outlive the boots that keep no log: a tombstone written on one such boot, then
+# swept by the next, would let a later durable boot replay what it withheld.
+tombstone_nondurable_cases() {
+  local p="$1" env="$2" a x e0 out
+  say "[$p] (8) durable, then two boots without the log: the deleted anchor's tombstone stays while the log holds its subtree's events"
+  start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  a="$p/na"; x="$p/na/x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  e0="$(pubid "$AH" "$x" N0)"; pub "$AH" "$x" N1-secret >/dev/null
+  KEEP_DATA=1 start_host $env || return
+  code "[$p] (no log) alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  on_disk "@replay-floor/$a" && ok "[$p] (no log) the tombstone is stored" || bad "[$p] (no log) no tombstone"
+  KEEP_DATA=1 start_host $env || return
+  sleep 2
+  on_disk "@replay-floor/$a" && ok "[$p] a second boot without the log keeps it (the log holds events under the path)" || bad "[$p] the boot sweep removed a tombstone whose subtree the durable log still holds"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  pub "$AH" "$x" N3-after >/dev/null
+  out="$(sse "$CH" "$x" - hdr)"
+  has "[$p] the durable boot: carol's fresh subscribe gets the live tail" N3-after "$out"
+  lacks "[$p] ...and nothing the deleted anchor withheld (N1)" N1-secret "$out"
+  lacks "[$p] ...nor the earlier N0" N0 "$out"
+  resume "[$p] bob's resume on the durable boot" "$(sse "$BH" "$x" "$e0" hdr)" N3-after N1-secret
+}
+
+# With events off nothing is published, so a delete's tombstone has no event to withhold and the next sweep
+# removes it; otherwise a writer could grow the store by creating and deleting a marked anchor in a loop.
+tombstone_events_off_cases() {
+  local p="$1" env="$2" a i
+  say "[$p] (8) with events off a deleted anchor's tombstone is swept: the store does not grow with create/delete cycles"
+  start_host $env RESTACT_DISABLE_EVENTS=1 || return
+  for i in 1 2 3; do
+    a="$p/oa$i"
+    code "[$p] (events off) anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+    code "[$p] (events off) alice deletes it" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  done
+  on_disk "@replay-floor/$p/oa1" && ok "[$p] (events off) the tombstones are stored" || bad "[$p] (events off) no tombstone"
+  KEEP_DATA=1 start_host $env RESTACT_DISABLE_EVENTS=1 || return
+  for i in 1 2 3; do
+    wait_gone "@replay-floor/$p/oa$i" && ok "[$p] (events off) the next boot sweeps oa$i" || bad "[$p] (events off) the tombstone of oa$i is still stored 10 s after boot"
+  done
 }
 
 durable_toggle_cases() {

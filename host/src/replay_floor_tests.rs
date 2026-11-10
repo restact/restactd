@@ -1069,76 +1069,101 @@ fn no_lock(_: &str, body: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::R
     body()
 }
 
-/// The sweep removes a tombstone that can no longer withhold anything (ADR-0158 D4): one of another epoch
-/// once nothing from before the boot is retained, and one whose seq is at or below the highest seq no longer
-/// retained (`trimmed_to`). It keeps a live one and touches no object or other `@` key, and a second run
-/// removes nothing. Exclusive on PostgreSQL: the sweep takes every tombstone in the store, other tests'
-/// included.
+/// The retained events of one epoch: `(topic, seq)` pairs.
+fn src(epoch: Option<&str>, events: &[(&str, u64)]) -> crate::events::RetainedSource {
+    let mut s = crate::events::RetainedSource::new(epoch.map(str::to_string));
+    for (t, q) in events {
+        s.add(t, *q);
+    }
+    s
+}
+
+/// The durable log record as a store holds it: the epoch and the events as JSON.
+fn put_log(s: &dyn Store, epoch: Option<&str>, events: &[(&str, u64)]) {
+    let log: Vec<Value> = events.iter().map(|(t, q)| json!({"seq": q, "topic": t, "name": "n", "data": "{}"})).collect();
+    let mut a = Attrs::new();
+    a.insert("log".to_string(), json!(serde_json::to_string(&log).expect("log")));
+    if let Some(e) = epoch {
+        a.insert("epoch".to_string(), json!(e));
+    }
+    s.put_attrs("@events/log", &a).expect("log record");
+}
+
+/// The sweep removes a tombstone only when no retained event at or under its path is one it withholds
+/// (ADR-0158 D4): its own epoch's events at or below its seq, any event of another epoch. An event above the
+/// mark, one on a sibling path that shares the prefix, and one elsewhere withhold nothing. It touches no
+/// object or other `@` key, and a second run removes nothing. Exclusive on PostgreSQL: the sweep takes every
+/// tombstone in the store, other tests' included.
 #[tokio::test]
-async fn the_sweep_removes_only_tombstones_that_can_no_longer_withhold() {
-    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
+    use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
-        seed(&**s, "@replay-floor/sw/foreign", Some("some-other-epoch:500"));
-        seed(&**s, "@replay-floor/sw/trimmed", Some("cur:10"));
-        seed(&**s, "@replay-floor/sw/below", Some("cur:3"));
+        seed(&**s, "@replay-floor/sw/gone", Some("cur:10"));
         seed(&**s, "@replay-floor/sw/live", Some("cur:11"));
-        seed(&**s, "@replay-floor/sw/live/deep", Some("cur:900"));
+        seed(&**s, "@replay-floor/sw/above", Some("cur:3"));
+        seed(&**s, "@replay-floor/sw/sib", Some("cur:50"));
+        seed(&**s, "@replay-floor/sw/foreign", Some("some-other-epoch:500"));
+        seed(&**s, "@replay-floor/sw/foreign-none", Some("some-other-epoch:500"));
+        seed(&**s, "@replay-floor/sw/corrupt", Some("nocolon"));
         seed(&**s, "@shared/sw-def", None);
         seed(&**s, "sw/object", Some("cur:1"));
-        let r = Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None };
+        let r = crate::events::Retained::new(vec![src(
+            Some("cur"),
+            &[("sw/live/x", 5), ("sw/above/x", 9), ("sw/sibling-of-sib", 2), ("sw/sib2/x", 1), ("sw/foreign", 1)],
+        )]);
         let removed = sweep_tombstones_locked(&**s, &r, &no_lock).expect("sweep");
-        assert!(!kept(&**s, "@replay-floor/sw/foreign"), "[{n}] a tombstone of another epoch is removed");
-        assert!(!kept(&**s, "@replay-floor/sw/trimmed"), "[{n}] one at the retention floor is removed (every event at or below it is gone)");
-        assert!(!kept(&**s, "@replay-floor/sw/below"), "[{n}] one below it is removed");
-        assert!(kept(&**s, "@replay-floor/sw/live") && kept(&**s, "@replay-floor/sw/live/deep"), "[{n}] a live tombstone is kept");
+        assert!(!kept(&**s, "@replay-floor/sw/gone"), "[{n}] nothing retained under it: removed");
+        assert!(kept(&**s, "@replay-floor/sw/live"), "[{n}] an event below its mark is retained under it: kept");
+        assert!(!kept(&**s, "@replay-floor/sw/above"), "[{n}] the only event under it is above its mark: removed");
+        assert!(!kept(&**s, "@replay-floor/sw/sib"), "[{n}] events only under a sibling path that shares its prefix: removed");
+        assert!(kept(&**s, "@replay-floor/sw/foreign"), "[{n}] another epoch's tombstone is kept while any event is retained under it");
+        assert!(!kept(&**s, "@replay-floor/sw/foreign-none"), "[{n}] ...and removed when none is");
+        assert!(kept(&**s, "@replay-floor/sw/corrupt"), "[{n}] a mark that cannot be read withholds everything");
         assert!(kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"), "[{n}] nothing but tombstones is touched (an object's own mark included)");
-        assert!(removed >= 3, "[{n}] the sweep reports what it removed ({removed})");
+        assert_eq!(removed, 4, "[{n}] the sweep reports what it removed");
         assert_eq!(sweep_tombstones_locked(&**s, &r, &no_lock).expect("second sweep"), 0, "[{n}] idempotent");
-        for k in ["@replay-floor/sw/live", "@replay-floor/sw/live/deep", "@shared/sw-def", "sw/object"] {
+        for k in ["@replay-floor/sw/live", "@replay-floor/sw/foreign", "@replay-floor/sw/corrupt", "@shared/sw-def", "sw/object"] {
             s.delete_attrs(k).expect("cleanup");
         }
     }
 }
 
-/// A tombstone of another epoch is removed only when that epoch can never come back. It withholds up to the
-/// boot high-water, so it stays while an event from before the boot is retained; and an epoch recorded in the
-/// durable log is resumed by a later durable boot even after a boot that kept no log, so it stays whatever
-/// this boot retains. The foreign-epoch cases would be removed by a rule of "the epoch is not current" alone.
+/// Every place a current or later boot serves events from holds an event the tombstone withholds, or none:
+/// a source of an unrecorded epoch has no comparable seqs, so it withholds whatever it holds.
 #[tokio::test]
-async fn a_foreign_tombstone_goes_only_when_its_epoch_cannot_return() {
-    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+async fn a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds() {
+    use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
-        let cells: [(&str, Retention<'_>, bool); 5] = [
-            ("durable epoch, nothing pre-boot retained", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: Some("durable") }, true),
-            ("another epoch, nothing pre-boot retained", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: Some("elsewhere") }, false),
-            ("another epoch, no log recorded", Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None }, false),
-            ("another epoch, a pre-boot event retained", Retention { epoch: "cur", trimmed_to: 4, boot_seq: 20, resumable: None }, true),
-            ("this epoch's seq above trimmed_to", Retention { epoch: "durable", trimmed_to: 4, boot_seq: 0, resumable: Some("durable") }, true),
+        let cells: [(&str, Vec<crate::events::RetainedSource>, bool); 5] = [
+            ("a log of another epoch holds an event under the path", vec![src(Some("cur"), &[]), src(Some("elsewhere"), &[("fe/t/x", 40)])], true),
+            ("a log of the tombstone's epoch holds one below its seq", vec![src(Some("logged"), &[("fe/t/x", 7)])], true),
+            ("...and one above its seq", vec![src(Some("logged"), &[("fe/t/x", 8)])], false),
+            ("a log of an unrecorded epoch holds one", vec![src(None, &[("fe/t", 99)])], true),
+            ("every source holds events elsewhere only", vec![src(Some("cur"), &[("fe/u", 1)]), src(Some("logged"), &[("fe/tt/x", 1)])], false),
         ];
-        for (what, r, keeps) in cells {
-            seed(&**s, "@replay-floor/fe/t", Some("durable:7"));
-            sweep_tombstones_locked(&**s, &r, &no_lock).expect("sweep");
+        for (what, sources, keeps) in cells {
+            seed(&**s, "@replay-floor/fe/t", Some("logged:7"));
+            sweep_tombstones_locked(&**s, &crate::events::Retained::new(sources), &no_lock).expect("sweep");
             assert_eq!(kept(&**s, "@replay-floor/fe/t"), keeps, "[{n}] {what}");
             s.delete_attrs("@replay-floor/fe/t").expect("cleanup");
         }
     }
 }
 
-/// A delete of the path between the scan and the removal rewrites the tombstone with a fresher mark; the
-/// sweep re-reads under the path's lock and keeps it. Already held by the first implementation; pins the
-/// re-read.
+/// A delete of the path between the gathering and the removal rewrites the tombstone with a fresher mark and
+/// an event the gathered set predates; the sweep re-reads under the path's lock and keeps it.
 #[tokio::test]
 async fn the_sweep_rereads_a_tombstone_under_the_lock() {
-    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+    use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = b.store.clone();
         seed(&*s, "@replay-floor/rr/a", Some("cur:3"));
-        let r = Retention { epoch: "cur", trimmed_to: 10, boot_seq: 0, resumable: None };
+        let r = crate::events::Retained::new(vec![src(Some("cur"), &[])]);
         let s2 = s.clone();
         let rewrite = move |_: &str, body: &mut dyn FnMut() -> std::io::Result<()>| {
             seed(&*s2, "@replay-floor/rr/a", Some("cur:50"));
@@ -1155,7 +1180,7 @@ async fn the_sweep_rereads_a_tombstone_under_the_lock() {
 /// past one page of them. Kills: `list_objects` (the fault would fail it) and a sweep that stops at page one.
 #[tokio::test]
 async fn the_sweep_pages_through_a_prefix_query() {
-    use crate::replay_floor::{sweep_tombstones_locked, Retention};
+    use crate::replay_floor::sweep_tombstones_locked;
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let faulty = FaultStore::new(b.store.clone());
@@ -1164,7 +1189,7 @@ async fn the_sweep_pages_through_a_prefix_query() {
         }
         seed(&*faulty, "pg-object", Some("gone:1"));
         faulty.fail_list_objects();
-        let r = Retention { epoch: "cur", trimmed_to: 0, boot_seq: 0, resumable: None };
+        let r = crate::events::Retained::new(vec![]);
         let removed = sweep_tombstones_locked(&*faulty, &r, &no_lock).expect("the sweep does not list every object");
         assert!(removed >= 450, "[{n}] removed {removed}");
         faulty.heal();
@@ -1174,12 +1199,13 @@ async fn the_sweep_pages_through_a_prefix_query() {
     }
 }
 
-/// `sweep_once` end to end on a bus that keeps no log, the state of a boot with `RESTACT_DURABLE_EVENTS` off
-/// and of a host serving with events off (nothing is published, so nothing is retained): a tombstone of this
-/// epoch and one of an epoch no log names go; one whose epoch the durable log records stays, because the
-/// next durable boot resumes it. An unreadable log keeps every foreign tombstone.
+/// `sweep_once` end to end on a bus that keeps no log (a boot without `RESTACT_DURABLE_EVENTS`) over a store
+/// whose durable record holds events of another epoch, which a later durable boot resumes and serves: a
+/// tombstone that withholds one of them stays, whatever its epoch. One with nothing under its path, or whose
+/// path only shares a prefix with an event's topic, goes. A record that cannot be read or parsed keeps every
+/// tombstone. Kills: a rule that judges only this bus's rings.
 #[tokio::test]
-async fn a_boot_without_a_log_keeps_the_tombstone_of_the_logged_epoch() {
+async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let faulty = FaultStore::new(b.store.clone());
@@ -1187,28 +1213,82 @@ async fn a_boot_without_a_log_keeps_the_tombstone_of_the_logged_epoch() {
         let bus = crate::events::EventBus::new();
         let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
         let epoch = bus.floor_basis().expect("basis").0;
-        let mut log = Attrs::new();
-        log.insert("log".to_string(), json!("[]"));
-        log.insert("epoch".to_string(), json!("logged-epoch"));
-        store.put_attrs("@events/log", &log).expect("log record");
         let seed_all = || {
+            put_log(&*store, Some("logged-epoch"), &[("so/a/x", 2), ("so/z/y", 3), ("so/s/x", 4)]);
             seed(&*store, "@replay-floor/so/own", Some(&format!("{epoch}:0")));
-            seed(&*store, "@replay-floor/so/logged", Some("logged-epoch:9"));
-            seed(&*store, "@replay-floor/so/other", Some("other-epoch:9"));
+            seed(&*store, "@replay-floor/so/a", Some("other-epoch:9"));
+            seed(&*store, "@replay-floor/so/z", Some("logged-epoch:1"));
+            seed(&*store, "@replay-floor/so/zz", Some("logged-epoch:9"));
+            seed(&*store, "@replay-floor/so/q", Some("other-epoch:9"));
+            seed(&*store, "@replay-floor/so/s", Some("logged-epoch:4"));
         };
         seed_all();
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!(!kept(&*store, "@replay-floor/so/own"), "[{n}] this boot's own tombstone has nothing to withhold");
-        assert!(kept(&*store, "@replay-floor/so/logged"), "[{n}] the logged epoch can return, so its tombstone stays");
-        assert!(!kept(&*store, "@replay-floor/so/other"), "[{n}] an epoch nothing can resume goes");
+        assert!(!kept(&*store, "@replay-floor/so/own"), "[{n}] nothing retained under this boot's own tombstone");
+        assert!(kept(&*store, "@replay-floor/so/a"), "[{n}] a tombstone of another epoch stays while the log holds an event under it");
+        assert!(!kept(&*store, "@replay-floor/so/z"), "[{n}] the log's only event under so/z is above the mark");
+        assert!(!kept(&*store, "@replay-floor/so/zz"), "[{n}] so/z is a sibling of so/zz, not under it");
+        assert!(!kept(&*store, "@replay-floor/so/q"), "[{n}] nothing under so/q anywhere");
+        assert!(kept(&*store, "@replay-floor/so/s"), "[{n}] the log's event at the mark's seq is withheld");
         assert_eq!(store.get_attrs("@events/log").expect("read").get("epoch"), Some(&json!("logged-epoch")), "[{n}] the sweep never writes the log");
         seed_all();
         faulty.fail_get_attrs("@events/log");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         faulty.heal();
-        assert!(kept(&*store, "@replay-floor/so/other"), "[{n}] a log that cannot be read keeps every tombstone");
-        for k in ["@replay-floor/so/own", "@replay-floor/so/logged", "@replay-floor/so/other", "@events/log"] {
-            store.delete_attrs(k).expect("cleanup");
+        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be read keeps every tombstone");
+        seed_all();
+        let mut bad = Attrs::new();
+        bad.insert("log".to_string(), json!("not json"));
+        store.put_attrs("@events/log", &bad).expect("corrupt record");
+        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be parsed keeps every tombstone");
+        for k in ["own", "a", "z", "zz", "q", "s"] {
+            store.delete_attrs(&format!("@replay-floor/so/{k}")).expect("cleanup");
         }
+        store.delete_attrs("@events/log").expect("cleanup");
+    }
+}
+
+/// With events off nothing publishes, so nothing is retained under any path and a create, delete cycle's
+/// tombstone goes at the next sweep; the store does not grow with the cycles. The bus here is one that has
+/// published nothing, as a host serving with `RESTACT_DISABLE_EVENTS` has.
+#[tokio::test]
+async fn with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep() {
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let store = b.store.clone();
+        let bus = crate::events::EventBus::new();
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+        let epoch = bus.floor_basis().expect("basis").0;
+        for i in 0..60 {
+            seed(&*store, &format!("@replay-floor/off/{i}"), Some(&format!("{epoch}:0")));
+        }
+        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+        assert!((0..60).all(|i| !kept(&*store, &format!("@replay-floor/off/{i}"))), "[{n}] no tombstone survives a sweep with no event retained");
+    }
+}
+
+/// Through the data plane, then a sweep on the bus the writes used: the deleted anchor's tombstone stays
+/// while the ring holds its subtree's events, and a childless anchor's stays while its own `onDelete` is
+/// retained. Kills: a sweep that removes by age alone.
+#[tokio::test]
+async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
+    for b in crate::grants_tests::backends_exclusive() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), true);
+        let coord = crate::coordinator::InProcessCoordinator::new(fx.st.store.clone());
+        let (a, x, q) = (fx.p("a"), fx.p("a/x"), fx.p("q"));
+        fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
+        fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
+        fx.publish(&x, "T0");
+        fx.delete(&fx.alice, &a).await;
+        fx.must_put(&fx.alice, &q, &policy(&["owner", "sub:bob"], true)).await;
+        fx.delete(&fx.alice, &q).await;
+        assert!(fx.tomb(&a).is_some() && fx.tomb(&q).is_some(), "[{n}] both deletes left a tombstone");
+        crate::replay_floor::sweep_once(&*fx.st.store, &fx.st.event_bus, &coord);
+        assert!(fx.tomb(&a).is_some(), "[{n}] the ring still holds the subtree's events");
+        assert!(fx.tomb(&q).is_some(), "[{n}] and the anchor's own onDelete, which its mark covers");
+        fx.st.store.delete_attrs(&format!("@replay-floor/{a}")).expect("cleanup");
+        fx.st.store.delete_attrs(&format!("@replay-floor/{q}")).expect("cleanup");
     }
 }

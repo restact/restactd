@@ -52,8 +52,8 @@ before authentication. Handlers are split per concern over the shared `AppState`
   highest floor on the object and the ancestors its governance walk reads (`Executor::replay_floor`, which
   shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a marked anchor writes a tombstone
   key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads the tombstone at every path
-  the walk crosses, and `replay_floor::spawn_sweeper` removes tombstones that no retained event, in a ring or the durable log, can be below and whose epoch no
-  durable boot can resume (at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term.
+  the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained event at or under its path is one it withholds, in the rings, the
+  durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

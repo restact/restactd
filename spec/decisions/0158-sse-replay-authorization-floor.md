@@ -175,16 +175,17 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   That only withholds more history, which is safe.
 - **Re-creating the path does not remove it.** A re-created object without a policy no longer governs
   anything, but the tombstone still records when its descendants changed hands.
-- **Sweep.** A tombstone is removed only once it can no longer withhold anything. One of the current
-  epoch goes once every event at or below its `seq` has left retention everywhere it is held: the rings
-  and the durable log (on PostgreSQL the ledger's `trimmed_to` has passed it). One of another epoch
-  withholds up to the boot high-water (D2), so it goes only when both hold: its epoch is not the epoch
-  recorded in `@events/log`, which a later durable boot resumes even after a boot that kept no log, and
-  every event at or below the boot high-water is gone. The sweep only reads `@events/log`, and a read
-  fault keeps every tombstone. (maintainer review pending) The sweep runs at boot and hourly on every
-  serving parent, whether or not events are served; it reads the tombstones through a paginated prefix
-  query, never a listing of every object. With events off and no durable log nothing is retained, so a
-  tombstone of that boot is removed at the next sweep.
+- **Sweep.** A tombstone at a path withholds only events on that path or below it, so it is removed once no
+  such event that it withholds is retained anywhere a current or later boot can serve one. Those places are
+  this bus's rings, the durable `@events/log` record whatever epoch it records (a later durable boot resumes
+  it even after a boot that kept no log), and on PostgreSQL the retained `event_log` rows. An event is one the
+  tombstone withholds when it is of the tombstone's epoch at or below its `seq`, or of any other epoch, whose
+  seqs cannot be compared (D2). The sweep only reads `@events/log`; a record or log that cannot be read or
+  parsed keeps every tombstone. It runs at boot and hourly on every serving parent, whether or not events
+  are served, and reads the tombstones through a paginated prefix query, never a listing of every object.
+  With events off nothing is published under any path, so a tombstone goes at the next sweep. On
+  PostgreSQL the check is one indexed range lookup on the topic per tombstone, and the sweep sees only
+  this node's rings, so an event a peer's ring alone still holds is not counted.
 - **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
   leaves nothing.
 
@@ -305,7 +306,8 @@ committed write that changes such a property is an authorization change under D1
   govern that object's replay. A floor only reaches the object and the subtree that inherits from it,
   so no one can cut replay outside what they govern.
 - **Tombstone growth.** Each tombstone costs creating a marked anchor, which counts against the object
-  quota, and deleting it. D4's sweep keeps them only while events they could withhold are retained.
+  quota, and deleting it. D4's sweep keeps one only while an event under its path that it withholds is
+  retained, so with events off, or for a path nothing was published under, it goes at the next sweep.
 - **Lowering a floor.** Nothing can. Marks only move forward within an epoch, and only a
   maintainer-run restore can bring back older ones.
 - **Object values** cannot write a mark directly. A write to a property a `prop:` matcher reads moves

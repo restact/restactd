@@ -355,14 +355,25 @@ impl EventTransport for PgEventTransport {
         sequence_mark(&self.backend)
     }
 
-    fn trimmed_to(&self) -> Option<u64> {
+    fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
         let pool = self.backend.pool();
-        // The ledger's committed value, moved under its lock with every trim. The sequence's last value is not
-        // used: it counts a seq an in-flight append has allocated and not yet committed.
-        let r: io::Result<i64> = self.backend.block(async move {
-            sqlx::query_scalar("SELECT trimmed_to FROM event_log_ledger WHERE id = 1").fetch_one(&pool).await.map_err(to_io)
+        // Byte-order ranges on the topic, served by `event_log_topic_c_seq`; `0` is `/` + 1.
+        let (exact, from, to) = (path.to_string(), format!("{path}/"), format!("{path}0"));
+        let up_to = i64::try_from(up_to).unwrap_or(i64::MAX);
+        let r: io::Result<bool> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic COLLATE \"C\" = $1 AND seq <= $4) \
+                     OR EXISTS (SELECT 1 FROM event_log WHERE topic COLLATE \"C\" >= $2 AND topic COLLATE \"C\" < $3 AND seq <= $4)",
+            )
+            .bind(exact)
+            .bind(from)
+            .bind(to)
+            .bind(up_to)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
         });
-        r.ok().map(|n| n.max(0) as u64)
+        r.ok()
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
@@ -1093,33 +1104,84 @@ mod tests {
         .await;
     }
 
-    /// The sweep's `trimmed_to` is the ledger's committed value: one below the oldest retained row while rows are
-    /// held, and, with the log emptied, not the sequence's last value, which counts a seq an in-flight append
-    /// has allocated and not committed.
-    /// Kills: a `trimmed_to` read from the sequence's last value.
+    /// The sweep asks whether a retained row at or under a path has a seq within a bound: the exact topic and
+    /// the topics below it, never a sibling that shares the prefix.
+    /// Kills: a `LIKE 'path%'` match (`t/ab` under `t/a`); a bound ignored; a trimmed row still counted.
     #[tokio::test(flavor = "multi_thread")]
-    async fn pg_trimmed_to_reads_the_ledger() {
+    async fn pg_retains_under_matches_the_subtree_within_the_bound() {
         scratch(|url| async move {
-            let pg = node(&url, bounds(1 << 30, 2));
-            let mut c = conn(&url).await;
+            let pg = node(&url, bounds(1 << 30, 3));
+            let t = pg.event_transport.clone();
+            let s1 = t.publish("ru/a/x", "n", "{}");
+            let s2 = t.publish("ru/ab", "n", "{}");
+            let ask = |p: &'static str, b: u64| {
+                let t = t.clone();
+                async move { tokio::task::spawn_blocking(move || t.retains_under(p, b)).await.expect("join") }
+            };
+            assert_eq!(ask("ru/a", s1).await, Some(true), "a row below the path within the bound");
+            assert_eq!(ask("ru/a", s1 - 1).await, Some(false), "past the bound");
+            assert_eq!(ask("ru/ab", s2).await, Some(true), "the exact topic");
+            assert_eq!(ask("ru/a", s2).await, Some(true), "ru/a/x is still within a larger bound");
+            assert_eq!(ask("ru/ab/c", u64::MAX).await, Some(false), "no row under a longer path");
+            assert_eq!(ask("ru", s2).await, Some(true), "any depth below");
+            assert_eq!(ask("r", u64::MAX).await, Some(false), "a bare prefix of the first segment is not a path");
+            // Trim ru/a/x out of the log (3 rows kept).
+            for i in 0..3 {
+                t.publish("ru/other", "n", &format!("{{\"i\":{i}}}"));
+            }
+            assert_eq!(ask("ru/a", u64::MAX).await, Some(false), "a trimmed row is not retained");
+        })
+        .await;
+    }
+
+    /// `sweep_once` over a PostgreSQL log: a tombstone stays while a retained row at or under its path is at or
+    /// below its mark, goes once the log trims that row, and a path with no row goes at once (a host with events
+    /// off, whose mark sits above rows other paths left). A tombstone of another epoch stays while any row is
+    /// under its path. Kills: a sweep that ignores the log's rows; one that removes by the ledger alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sweep_keeps_a_tombstone_while_a_row_under_its_path_is_retained() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 4));
+            let bus = Arc::new(EventBus::new());
+            bus.set_transport(pg.event_transport.clone());
+            let store = pg.store.clone();
+            let t = pg.event_transport.clone();
+            let epoch = bus.floor_basis().expect("basis").0;
+            let row = t.publish("sw/a/x", "n", "{}");
+            t.publish("sw/f/x", "n", "{}");
+            t.publish("sw/other", "n", "{}");
+            let head = t.publish("sw/other", "n", "{}");
+            let mark = |key: &str, e: &str, seq: u64| {
+                let mut a = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut a, &(e.to_string(), seq));
+                store.put_attrs(key, &a).expect("seed");
+            };
+            let has = |key: &str| store.get_attrs(key).expect("read").contains_key(crate::replay_floor::ATTR);
+            mark("@replay-floor/sw/a", &epoch, head);
+            mark("@replay-floor/sw/off", &epoch, head);
+            mark("@replay-floor/sw/f", "other-epoch", 1);
+            mark("@replay-floor/sw/g", "other-epoch", 1);
+            let sweep = || {
+                let (store, bus) = (store.clone(), bus.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+                        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+                    })
+                    .await
+                    .expect("join")
+                }
+            };
+            sweep().await;
+            assert!(has("@replay-floor/sw/a"), "a retained row {row} under it is at or below its mark");
+            assert!(!has("@replay-floor/sw/off"), "no row under the path: removed though the log holds rows");
+            assert!(has("@replay-floor/sw/f"), "another epoch's tombstone stays while any row is under its path");
+            assert!(!has("@replay-floor/sw/g"), "...and goes when none is");
             for i in 0..4 {
-                pg.event_transport.publish("pgev/trim", "n", &format!("{{\"i\":{i}}}"));
+                t.publish("sw/other", "n", &format!("{{\"i\":{i}}}"));
             }
-            async fn ledger(c: &mut sqlx::PgConnection) -> i64 {
-                sqlx::query_scalar("SELECT trimmed_to FROM event_log_ledger WHERE id = 1").fetch_one(c).await.expect("ledger")
-            }
-            let oldest: i64 = sqlx::query_scalar("SELECT min(seq) FROM event_log").fetch_one(&mut c).await.expect("oldest");
-            let t = pg.event_transport.clone();
-            let got = tokio::task::spawn_blocking(move || t.trimmed_to()).await.expect("join");
-            assert_eq!(got, Some((oldest - 1) as u64), "rows held: one below the oldest retained row");
-            assert_eq!(got, Some(ledger(&mut c).await as u64), "and the ledger's column");
-            // Emptied log, and a seq allocated by an append that has not committed.
-            sqlx::query("DELETE FROM event_log").execute(&mut c).await.expect("empty the log");
-            let in_flight: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("allocate");
-            let t = pg.event_transport.clone();
-            let got = tokio::task::spawn_blocking(move || t.trimmed_to()).await.expect("join");
-            assert_eq!(got, Some(ledger(&mut c).await as u64), "an emptied log answers the ledger's value");
-            assert!(got.is_some_and(|g| (g as i64) < in_flight), "never the uncommitted seq {in_flight}: {got:?}");
+            sweep().await;
+            assert!(!has("@replay-floor/sw/a"), "the log trimmed the row, so nothing under the path remains");
         })
         .await;
     }

@@ -7,7 +7,7 @@
 //! `$` name it never reaches a representation, a listing or `shape`, and a client or verb write that
 //! names it is refused.
 
-use crate::events::EventBus;
+use crate::events::{EventBus, Retained};
 use crate::store::{Attrs, Store};
 
 /// The reserved attribute that holds the mark.
@@ -55,32 +55,13 @@ pub(crate) fn tombstone_key(path: &str) -> String {
 /// tombstone a concurrent delete of that path has just written.
 pub type TombstoneLock<'a> = dyn Fn(&str, &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> + 'a;
 
-/// What the sweep knows about the bus it runs against (ADR-0158 D4).
-pub(crate) struct Retention<'a> {
-    /// The bus's own epoch.
-    pub epoch: &'a str,
-    /// The highest seq no longer retained anywhere.
-    pub trimmed_to: u64,
-    /// Every event from before the boot is at or below this seq.
-    pub boot_seq: u64,
-    /// The epoch recorded in the durable log, which a later durable boot resumes; `None` when none is
-    /// recorded. A log that could not be read is not a `Retention`: the caller keeps every foreign tombstone.
-    pub resumable: Option<&'a str>,
-}
-
-/// Whether a tombstone can no longer withhold anything. A mark of this epoch withholds up to its seq, so it
-/// goes once that is at or below `trimmed_to`. A mark of another epoch withholds up to the boot high-water,
-/// so it goes only once everything at or below `boot_seq` is trimmed, and only if its epoch can never come
-/// back: the epoch in the durable log is resumed by a later durable boot, even after a boot that kept no log.
-/// A mark that cannot be read withholds everything and stays.
-fn removable(attrs: &Attrs, r: &Retention<'_>) -> bool {
+/// Whether a tombstone can no longer withhold anything (ADR-0158 D4): no retained event at or under its path is
+/// one it withholds, anywhere a current or later boot serves from. A mark that cannot be read withholds
+/// everything and stays, and so does one the retained events cannot be checked against.
+fn removable(attrs: &Attrs, path: &str, r: &Retained) -> bool {
     let Some((e, seq)) = attrs.get(ATTR).and_then(|v| v.as_str()).and_then(|s| s.rsplit_once(':')) else { return false };
     let Ok(seq) = seq.parse::<u64>() else { return false };
-    if e == r.epoch {
-        seq <= r.trimmed_to
-    } else {
-        r.trimmed_to >= r.boot_seq && r.resumable != Some(e)
-    }
+    r.withholds(path, e, seq) == Some(false)
 }
 
 /// Tombstones read per page of the sweep's prefix query.
@@ -88,7 +69,7 @@ const SWEEP_PAGE: usize = 200;
 
 /// Remove the tombstones (`@replay-floor/<path>`) that can no longer withhold anything (see [`removable`]).
 /// `lock` serializes each removal with a delete of the same path. Returns how many it removed.
-pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retention<'_>, lock: &TombstoneLock<'_>) -> std::io::Result<usize> {
+pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retained, lock: &TombstoneLock<'_>) -> std::io::Result<usize> {
     let mut removed = 0;
     let mut cursor = None;
     loop {
@@ -96,12 +77,14 @@ pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retention<'_>, lock
         let (rows, next) = store.query(&q)?;
         for row in rows {
             let Some(path) = row.path.strip_prefix(TOMBSTONE_PREFIX) else { continue };
-            if !removable(&row.attrs, r) {
+            if !removable(&row.attrs, path, r) {
                 continue;
             }
             lock(path, &mut || {
-                // Re-read under the lock: a delete of the path may have rewritten the tombstone.
-                if removable(&store.get_attrs(&row.path)?, r) {
+                // Re-read under the lock: a delete of the path may have rewritten the tombstone with a newer mark
+                // and an event the gathered set predates, so only the mark that was judged is removed.
+                let now = store.get_attrs(&row.path)?;
+                if now.get(ATTR) == row.attrs.get(ATTR) && removable(&now, path, r) {
                     store.delete_attrs(&row.path)?;
                     removed += 1;
                 }
@@ -116,18 +99,28 @@ pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retention<'_>, lock
 }
 
 /// Sweep once against `bus`. Nothing to do for a bus with no readable retention (a worker's, or a transport
-/// that cannot say). A durable log that cannot be read keeps every foreign tombstone: its epoch may be the
-/// one a later boot resumes.
+/// that cannot say). The durable log record is read too, since a later durable boot serves it whatever this
+/// boot keeps; a record that cannot be read keeps every tombstone. The retained events are gathered once per
+/// sweep, and only when a tombstone exists.
 pub(crate) fn sweep_once(store: &dyn Store, bus: &EventBus, coordinator: &dyn crate::coordinator::Coordinator) {
-    let Some((epoch, trimmed_to, boot_seq)) = bus.retention() else { return };
-    let resumable = match crate::events::logged_epoch(store) {
-        Ok(e) => e,
+    let probe = crate::store::Query { prefix: TOMBSTONE_PREFIX.to_string(), limit: 1, ..Default::default() };
+    match store.query(&probe) {
+        Ok((rows, _)) if rows.is_empty() => return,
+        Ok(_) => {}
         Err(e) => {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot read the durable event epoch, keeping replay-floor tombstones: {e}");
+            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot sweep replay-floor tombstones: {e}");
             return;
         }
-    };
-    let r = Retention { epoch: &epoch, trimmed_to, boot_seq, resumable: resumable.as_deref() };
+    }
+    let Some(mut r) = bus.retained() else { return };
+    match crate::events::stored_log(store) {
+        Ok(Some(log)) => r.add_source(log),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot read the durable event log, keeping replay-floor tombstones: {e}");
+            return;
+        }
+    }
     let lock = |path: &str, body: &mut dyn FnMut() -> std::io::Result<()>| {
         coordinator
             .with_locks(&[path], &mut || body().map_err(|e| crate::wasm_exec::InvokeError::Trap(e.to_string())))
