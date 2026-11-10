@@ -80,6 +80,7 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod http_verb;
 mod install_layout;
 mod invoke;
 mod runner_pin;
