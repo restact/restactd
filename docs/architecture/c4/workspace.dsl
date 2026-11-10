@@ -64,7 +64,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
-                    http_verb = component "http_verb" "HTTP-shaped verbs: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
+                    http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
                     install_layout = component "install_layout" "Install layout and script-runner lookup." "Rust module" "Component"
                     keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"

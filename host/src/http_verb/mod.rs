@@ -1,4 +1,4 @@
-//! HTTP-shaped verbs: the switches, the request-header ceiling and the deployment declaration.
+//! HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration.
 //!
 //! Also the fixed deny, the redirect origins and the deploy-parameter checks (ADR-0161 D1, D2,
 //! D4-D7, D12); the response rules live in `response`.
@@ -13,6 +13,10 @@ pub(crate) mod response;
 
 #[cfg(test)]
 mod response_tests;
+
+// Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
+#[allow(dead_code)]
+pub mod webhook;
 
 pub(crate) const ENV_HANDLERS: &str = "RESTACT_VERB_HTTP_HANDLERS";
 pub(crate) const ENV_WEBHOOK: &str = "RESTACT_WEBHOOK_VERIFICATION";
