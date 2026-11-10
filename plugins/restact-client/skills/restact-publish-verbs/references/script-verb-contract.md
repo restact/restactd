@@ -44,7 +44,8 @@ def invoke(input):
   this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
-  transforms, author the verb in Rust/wasm.
+  transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
