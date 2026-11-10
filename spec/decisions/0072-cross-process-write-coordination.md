@@ -173,7 +173,7 @@ machine, but cross-host coordination is the PostgreSQL backend's.
 
 ## Amendment (2026-11-04, restactd#956): the stripe hash is keyed
 
-Proposed; it takes effect when a maintainer accepts it.
+Accepted 2026-11-10 by Chris Byrd.
 
 D-1's shared `stripe_index` was an unkeyed hash, so every host mapped a storage key to the same
 stripe. A caller who can create objects could choose keys that land on one stripe and slow every
