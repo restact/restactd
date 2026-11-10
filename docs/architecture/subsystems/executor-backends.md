@@ -29,7 +29,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
+  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere.
 
@@ -37,7 +38,8 @@ Storage is the `Store` trait in `host/src/store.rs` (property values are typed `
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`); Postgres keeps a striped array of its own for its
+fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
+`RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
 verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.

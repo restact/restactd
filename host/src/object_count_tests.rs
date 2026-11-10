@@ -75,11 +75,7 @@ fn pg_url() -> Option<String> {
 
 #[cfg(feature = "postgres")]
 fn pg_store(url: &str, cap: Option<u64>) -> Arc<dyn Store> {
-    let backend = {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::PgBackend::connect(url).expect("connect the PostgreSQL test backend")
-    };
+    let backend = crate::pg::test_support::backend(url).expect("connect the PostgreSQL test backend");
     Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, cap))
 }
 
@@ -1158,6 +1154,7 @@ async fn h14b_counts_kept_without_a_cap_bind_when_a_cap_is_set_later() {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url() {
         let _g = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _nodes = crate::pg::test_support::scope_for(2, 0);
         let first = plain(pg_store(&url, None), Cfg::PLAIN, None);
         for p in &paths {
             assert_created(&put_json(&first, &alice, p).await, "[postgres] created with no cap in force");

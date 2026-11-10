@@ -353,9 +353,10 @@ check_code "If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $ETAG" --d
 check_code "POST a function -> 405"  405    -X POST --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' "$B/v1/text:wc"
 # Query-string function input (ADR-0021): browsers can't put a body on a GET, so
-# `?input=` carries it; a present body still wins (a non-browser GET-with-body).
+# `?input=` carries it; both `?input=` and a body is refused 400 (draft, Verb invocation).
 check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
-check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+check_code "?input= plus a body -> 400" 400 -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
+check_body "?input= plus a body is invalid-input" "invalid-input" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
 # Hook names (#1092): `on` + an ASCII uppercase letter names a hook, and a verb under such a name is
 # accepted only as an ACTION (`onCreate`/`onChange`/`onDelete` are the defined hooks; `onFoo` is a hook
 # name this server defines no behaviour for). `on`, `online`, `onboardUser` are ordinary names.

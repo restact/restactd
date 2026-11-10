@@ -1236,7 +1236,7 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
                 &st,
                 "verb=ih/%7Bid%7D:rd&kind=action&exec=public",
                 &alice,
-                r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+                r#"function invoke(i){ obj.set("note","x"); return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
             )
             .await;
             let r = call(&st, "PUT", "/v1/ih/%7Bid%7D:rd/props", Some(&alice), Some(props.clone())).await;
@@ -1246,6 +1246,18 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             assert_eq!(s, StatusCode::OK, "[{tag}] {b}");
             assert!(b.contains("OPEN"), "[{tag}] vacuity: {b}");
             assert!(!b.contains("S3CRET"), "[{tag}] bob read the holder's owner-only value: {b}");
+
+            // No write first: an absent child inherits nothing and has no default.
+            deploy_js(
+                &st,
+                "verb=ih/%7Bid%7D:nw&kind=action&exec=public",
+                &alice,
+                r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+            )
+            .await;
+            let (s, b) = invoke_as(&st, "ih/10:nw", &bob).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] {b}");
+            assert!(b.contains("undefined|undefined"), "[{tag}] absent child must inherit nothing: {b}");
 
             let r = call(&st, "PUT", "/v1/ih/8", Some(&bob), Some(json!({"x": "1"}))).await;
             assert_eq!(r.status, StatusCode::CREATED, "[{tag}] child: {}", r.text);

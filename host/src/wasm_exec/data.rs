@@ -2891,6 +2891,11 @@ impl ExecCtx {
                 // restact#451: `inherited` also carries members only ANOTHER verb
                 // declares (resolved on first `get`, see `inherit_candidate`).
                 // restact#449: record the holder that supplied the value.
+                // An absent object (nothing stored or buffered) has no inherited value
+                // and no default (restact#539).
+                if p.scope != PropScope::Shared && p.inherit && instance_attrs.is_empty() {
+                    return Ok(None);
+                }
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
@@ -4873,6 +4878,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![prop],
             runs_as_owner: false,
@@ -5432,6 +5438,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -8474,6 +8481,7 @@ mod tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -9666,11 +9674,19 @@ mod tests {
         who: &Principal,
         name: &str,
     ) -> Option<String> {
+        // Resolve inheritance lazily once the invocation's own write makes the object
+        // exist, as `HostState::get_value` does.
+        let mut inherited = d.inherited.clone();
+        if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
+            if let Some(Some(hv)) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name) {
+                inherited.insert(name.to_string(), hv);
+            }
+        }
         exec.ctx.buffered_prop_read(
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            &inherited,
             &d.def_path,
             who,
             name,
@@ -9707,21 +9723,18 @@ mod tests {
         exec
     }
 
-    /// RED on 758ce3b: `sec` reads `S3CRET` for bob, because the seeded inherited value
-    /// sits in `instance_attrs` where the pending creator (bob) is the ACL `owner`.
-    /// The `pv`/`pub`/`dflt` bob assertions and alice's `sec` already hold (alice's
-    /// `pv` does not: today `prop:reader` is matched against the child, so it is
-    /// RED too, after the first failure).
+    /// The holder gate on an EXISTING child: `h/c` is bob's and stores only `x`, so bob is
+    /// its owner but not the holder's, and the holder's `read:[owner]` members stay out of reach.
     #[test]
-    fn s407_bound_get_on_absent_child_gates_at_the_holder() {
+    fn s407_bound_get_on_existing_child_gates_at_the_holder() {
         let exec = inh_fixture();
         let dv = probe_dv();
-        let snap = |who: &Principal| super::load_object_snapshot(&exec.ctx, "h/new", "h/{id}", &dv, who);
+        let snap = |who: &Principal| super::load_object_snapshot(&exec.ctx, "h/c", "h/{id}", &dv, who);
         let b = snap(&bob());
         assert_eq!(
             bound_get(&exec, &b, &bob(), "sec"),
             None,
-            "bob is only the pending creator of h/new; alice's read:[owner] value must not reach him"
+            "bob owns h/c; alice's read:[owner] value must not reach him"
         );
         assert_eq!(bound_get(&exec, &b, &bob(), "pv"), None, "prop:reader names alice on the holder");
         assert_eq!(
@@ -9732,11 +9745,67 @@ mod tests {
         assert_eq!(
             bound_get(&exec, &b, &bob(), "dflt").as_deref(),
             Some("DEF"),
-            "the declared default is gated against the child: bob is its creator"
+            "the declared default is gated against the child: bob owns it"
         );
         let a = snap(&alice());
         assert_eq!(bound_get(&exec, &a, &alice(), "sec").as_deref(), Some("S3CRET"));
         assert_eq!(bound_get(&exec, &a, &alice(), "pv").as_deref(), Some("PVSECRET"));
+    }
+
+    /// An absent object (it holds none of its own data) yields no inherited value and no
+    /// declared default to a verb's bound `get`, for the creator and for the holder's owner
+    /// alike; `get-at` and the data plane say the same (restact#539).
+    #[test]
+    fn s539_bound_get_on_absent_object_reads_nothing_inherited() {
+        let exec = inh_fixture();
+        let dv = probe_dv();
+        for who in [bob(), alice()] {
+            let d = super::load_object_snapshot(&exec.ctx, "h/new", "h/{id}", &dv, &who);
+            for name in ["sec", "pub", "pv", "dflt"] {
+                assert_eq!(
+                    bound_get(&exec, &d, &who, name),
+                    None,
+                    "{name}: an absent h/new inherits nothing and has no default"
+                );
+            }
+            assert_eq!(
+                exec.ctx.object_get_at("h/new", "pub", &who),
+                None,
+                "get-at agrees (pin: green before the change)"
+            );
+            assert_eq!(
+                exec.ctx.object_get_at("h/new", "dflt", &who),
+                None,
+                "get-at of a declared default agrees (pin: green before the change)"
+            );
+            assert!(
+                exec.object_get("h/new", &who).is_none(),
+                "the data plane reads the object as absent (pin: green before the change)"
+            );
+        }
+    }
+
+    /// The invocation's own buffered write makes the object exist: a bound `get` of an
+    /// inherited member after the verb's first `set` returns the inherited value
+    /// (restact#539, read-your-writes), and the committed object then inherits as usual.
+    #[test]
+    fn s539_own_write_makes_the_object_exist_for_inheritance() {
+        let exec = inh_fixture();
+        let dv = probe_dv();
+        let mut d = super::load_object_snapshot(&exec.ctx, "h/new", "h/{id}", &dv, &bob());
+        assert_eq!(bound_get(&exec, &d, &bob(), "pub"), None, "absent before the write");
+        d.instance_attrs.insert("note".into(), "mine".into());
+        d.wrote_instance.insert("note".into());
+        assert_eq!(
+            bound_get(&exec, &d, &bob(), "pub").as_deref(),
+            Some("OPEN"),
+            "after the verb's own write the object exists and inherits"
+        );
+        assert_eq!(bound_get(&exec, &d, &bob(), "dflt").as_deref(), Some("DEF"));
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let repr = exec.object_get("h/new", &bob()).expect("committed object is readable");
+        assert_eq!(repr.str_of("pub"), Some("OPEN"), "the committed object inherits");
+        assert_eq!(repr.str_of("note"), Some("mine"));
     }
 
     /// RED on 758ce3b: `h/c` is owned by bob, so `read:[owner]` evaluated against the
@@ -9999,6 +10068,7 @@ mod tests {
             fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
                 self.inner.lock_for(key)
             }
+            fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
             fn with_locks(
                 &self,
                 keys: &[&str],

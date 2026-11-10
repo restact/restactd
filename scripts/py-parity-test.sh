@@ -557,6 +557,33 @@ def invoke(i):
   code "[$p] the host is still healthy" 200 "$B/healthz"
 }
 
+# An absent object (none of its own data) yields no inherited value and no declared default on the bound
+# get, get_at and the data plane; the verb's own set makes it exist for the rest of the invocation (restact#539).
+absent_matrix() {
+  local p="$1" props='[{"name":"pub","inherit":true},{"name":"dflt","inherit":true,"default":"DEF"}]' g
+  say "[$p] absent object: no inherited value, no declared default (bound get, get_at, data plane)"
+  dep "[$p] deploy ab:decl" 'ab:decl' action 'def invoke(i):
+    return "d"'
+  code "[$p] declare ab props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab:decl/props"
+  code "[$p] seed the holder ab" 201 -X PUT -H 'Content-Type: application/json' --data '{"pub":"OPEN"}' "$B/v1/ab"
+  dep "[$p] deploy ab/{id}:r" 'ab/%7Bid%7D:r' action 'def invoke(i):
+    return {"g": obj.get("pub"), "d": obj.get("dflt"), "ga": obj.get_at("ab/9", "pub"), "gd": obj.get_at("ab/9", "dflt")}'
+  code "[$p] declare ab/{id}:r props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab/%7Bid%7D:r/props"
+  code "[$p] control: the holder's own data plane read" 200 "$B/v1/ab"
+  g="$(curl -gs -X POST "$B/v1/ab/9:r")"
+  case "$g" in *'"g"'*) ok "[$p] vacuity: the verb ran and answered ($g)";; *) bad "[$p] the verb did not answer as expected: '$g'";; esac
+  for k in g d ga gd; do
+    case "$g" in *"\"$k\":null"*) ok "[$p] $k reads None on the absent ab/9";; *) bad "[$p] $k did not read None on absent ab/9: '$g'";; esac
+  done
+  code "[$p] the data plane reads absent ab/9 as 404" 404 "$B/v1/ab/9"
+  dep "[$p] deploy ab/{id}:w" 'ab/%7Bid%7D:w' action 'def invoke(i):
+    obj.set("wnote", "x")
+    return {"g": obj.get("pub"), "d": obj.get("dflt")}'
+  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '[{"name":"wnote"}]' "$B/v1/ab/%7Bid%7D:w/props"
+  exact "[$p] after its own set, bound get inherits and reads the default" '{"g":"OPEN","d":"DEF"}' -X POST "$B/v1/ab/10:w"
+  body "[$p] the committed ab/10 shows the inherited value" '"pub":"OPEN"' "$B/v1/ab/10"
+}
+
 identity_matrix() {
   local p="$1"
   say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
@@ -581,6 +608,7 @@ validation_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
 typed_matrix "inproc"
+absent_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
 sandbox_matrix "inproc"
@@ -643,6 +671,7 @@ validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
 typed_matrix "isolation"
+absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
 

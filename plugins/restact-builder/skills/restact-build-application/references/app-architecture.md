@@ -55,7 +55,7 @@ Two places state can live; choose deliberately:
 - **Object properties** (data plane) — declared properties with per-property ACLs (`read`/`write`
   matcher lists), scope (`instance` default, or `shared` = one value on the definition ancestor),
   `final` (write-once), `inherit` (opt-in value inheritance up the ancestry; a caller gets an inherited value only if
-  they could read it on the ancestor that holds it), and a `default`.
+  they could read it on the ancestor that holds it, and only on an object that has stored data of its own), and a `default`.
   Directly `GET`/`PUT`-able (subject to ACLs). Use for the object's own durable fields.
 - **Verb-managed state** — a verb reads/writes properties via the `object` capability under
   run-as-caller rules (it can never write what the caller couldn't). Use when a write needs

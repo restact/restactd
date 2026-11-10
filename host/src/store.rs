@@ -143,6 +143,9 @@ pub struct DeploymentRecord {
     // `wasm_exec/deploy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    // Feature tokens the verb requires; absent means none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     // ADR-0137: declared input/output JSON Schemas; absent = none (legacy records reload as none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<serde_json::Value>,
@@ -5660,6 +5663,7 @@ mod tests {
             granted_llm: true,
             produces: Some("text/html".to_string()),
             description: None,
+            requires: Vec::new(),
             input_schema: None,
             output_schema: None,
             source_sha256: None,
