@@ -1243,6 +1243,222 @@ impl CountMap for BTreeMap<String, u64> {
 /// count. Written under `locks/object-index.lock`.
 pub const OBJECT_COUNTS_FILE: &str = "object-counts.json";
 
+/// Directory under the Fs data directory holding one [`BlobMeta`] file per blob.
+const BLOB_REFS_DIR: &str = "blob-refs";
+
+/// Directory under the Fs data directory holding, per pin scope, one empty file per pinned blob
+/// (`blob-pins/<scope-escaped>/<sha>`). It lets a scope release read one directory instead of every
+/// meta file. Derived state like `blob-refs/`: the boot rebuild wipes it.
+const BLOB_PINS_DIR: &str = "blob-pins";
+
+/// A scope as a directory name: anything outside `[A-Za-z0-9_-]` is `%XX`, so `/` and a leading `.`
+/// cannot leave or hide the directory.
+fn escape_pin_scope(scope: &str) -> String {
+    let mut out = String::with_capacity(scope.len() + 1);
+    out.push('s');
+    for b in scope.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Who holds a pending (written-through, not yet committed) data blob: the process `scope` and the
+/// invocation `tree` within it. A pin keeps the bytes from being reclaimed until its holder releases it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPin {
+    /// The process scope: the node instance id, or in an isolation worker the id the parent sent.
+    pub scope: String,
+    /// One `run_tree` within the scope (composed children share their root's tree).
+    pub tree: String,
+}
+
+/// The process scope, set once: a worker takes the id its parent sent, any other process draws a random
+/// one on first use.
+static BLOB_SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static BLOB_TREE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This process's blob-pin scope (the node instance id).
+pub fn process_blob_scope() -> &'static str {
+    BLOB_SCOPE.get_or_init(|| {
+        let mut raw = [0u8; 8];
+        if getrandom::fill(&mut raw).is_err() {
+            // No entropy source: the pid and the clock still keep two live processes apart.
+            let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            raw = (t as u64 ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes();
+        }
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        format!("n{hex}")
+    })
+}
+
+/// A worker adopts the scope its parent chose. It must run before the worker's first frame; a scope
+/// already in use is kept.
+pub(crate) fn set_worker_blob_scope(scope: &str) {
+    if BLOB_SCOPE.set(scope.to_string()).is_err() {
+        debug_assert_eq!(BLOB_SCOPE.get().map(String::as_str), Some(scope), "a worker's blob scope was already set to another value");
+    }
+}
+
+impl BlobPin {
+    /// A pin for a new tree in this process's scope (an invocation tree, or one call of the blob funnel).
+    pub fn new_tree() -> Self {
+        let n = BLOB_TREE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { scope: process_blob_scope().to_string(), tree: format!("t{n}") }
+    }
+}
+
+/// What a release or reclaim freed, for the reclaim metric.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// Blobs deleted.
+    pub blobs: u64,
+    /// Their total size in bytes.
+    pub bytes: u64,
+}
+
+/// What the store tracks per data blob: how many rows name it, whether a deployment does (code is never
+/// reclaimed) and who has bytes written through but not yet committed. Reclaimable exactly when nothing
+/// holds it. Written under the per-blob lock (Mem: the `blob_meta` mutex; Fs: the index flock).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BlobMeta {
+    #[serde(default)]
+    refs: u64,
+    #[serde(default)]
+    code: bool,
+    #[serde(default)]
+    pins: BTreeSet<(String, String)>,
+}
+
+impl BlobMeta {
+    fn reclaimable(&self) -> bool {
+        self.refs == 0 && !self.code && self.pins.is_empty()
+    }
+
+    /// Drop the pins of `scope` (only `tree` of it when given); whether any was held.
+    fn unpin(&mut self, scope: &str, tree: Option<&str>) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|(s, t)| !(s == scope && tree.is_none_or(|want| want == t)));
+        self.pins.len() != before
+    }
+}
+
+/// A row that names a blob whose bytes are not stored: the commit is refused (Rule C), so a stored row
+/// never dangles. Carried inside an `io::Error` of kind `NotFound`.
+#[derive(Debug)]
+pub struct BlobGoneFault(String);
+
+impl std::fmt::Display for BlobGoneFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlobGoneFault {}
+
+pub(crate) fn blob_gone_error(sha256: &str) -> io::Error {
+    // Rule C: a pin expired, or a node that does not pin raced a reclaim (ADR-0151). Rare; the caller answers 503.
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        "warning: a write named blob {sha256}, whose bytes are not stored, and was refused"
+    );
+    io::Error::new(io::ErrorKind::NotFound, BlobGoneFault(format!("blob {sha256} is not stored")))
+}
+
+/// Whether `e` is the refusal of a row that names an absent blob.
+pub fn is_blob_gone_fault(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BlobGoneFault>())
+}
+
+/// The blob a row names (`$blob` as a string; any other type names nothing).
+fn row_blob(attrs: &Attrs) -> Option<&str> {
+    attrs.str_of("$blob")
+}
+
+/// What the Fs write path needs of a stored row, read once: its owner, its blob and the owner's charge
+/// for it (`$blob-size` as a `u64` when `$owner` is a string, else 0).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RowKey {
+    owner: Option<String>,
+    blob: Option<String>,
+    charge: u64,
+}
+
+impl RowKey {
+    fn of(attrs: &Attrs) -> Self {
+        let owner = row_owner(attrs).map(str::to_string);
+        let charge = if owner.is_some() { attrs.get("$blob-size").and_then(|v| v.as_u64()).unwrap_or(0) } else { 0 };
+        Self { owner, blob: row_blob(attrs).map(str::to_string), charge }
+    }
+}
+
+/// Count one row against its owner.
+fn count_owner(counts: &mut BTreeMap<String, u64>, attrs: &Attrs) {
+    if let Some(owner) = row_owner(attrs) {
+        *counts.entry(owner.to_string()).or_insert(0) += 1;
+    }
+}
+
+/// A blob name is joined into a path: refuse anything that could leave its directory.
+fn check_blob_name(sha256: &str) -> io::Result<()> {
+    if sha256.is_empty() || sha256.contains(['/', '\\', '\0']) || sha256.starts_with('.') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a blob name"));
+    }
+    Ok(())
+}
+
+/// The net per-blob reference change of a set of row writes, each given as (old `$blob`, new `$blob`).
+fn blob_deltas<'a>(moves: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>) -> BTreeMap<String, i64> {
+    owner_deltas(moves)
+}
+
+/// Warn that a reference count would have gone below zero. The count is clamped and the blob is kept.
+fn warn_blob_ref_drift(sha256: &str) {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        "warning: the reference count of blob {sha256} was already zero; it is kept until the next rebuild"
+    );
+}
+
+/// Test seam for the blob reclaim races (cfg(test)). The store calls
+/// [`fire_after_pin`](Self::fire_after_pin) inside `put_data_blob` between the pin and the bytes write, and
+/// [`fire_after_reclaim_decision`](Self::fire_after_reclaim_decision) in a reclaim between deciding the blob
+/// is unreferenced and deleting it. Both run while the per-blob lock is held, so a hook parks the thread and
+/// lets the test drive another thread against it. Each hook fires once.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct BlobGcHooks {
+    after_pin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_reclaim_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(test)]
+impl BlobGcHooks {
+    /// Run `f` the next time a `put_data_blob` has pinned and not yet written the bytes.
+    pub(crate) fn after_next_pin(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_pin.lock_safe() = Some(f);
+    }
+    /// Run `f` the next time a reclaim has decided to delete a blob and not yet deleted it.
+    pub(crate) fn after_next_reclaim_decision(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_reclaim_decision.lock_safe() = Some(f);
+    }
+    pub(crate) fn fire_after_pin(&self) {
+        let f = self.after_pin.lock_safe().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+    pub(crate) fn fire_after_reclaim_decision(&self) {
+        let f = self.after_reclaim_decision.lock_safe().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
 /// The default `bound` of the foreign-descendant probe.
 pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 
@@ -1251,6 +1467,23 @@ pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 pub trait Store: Send + Sync {
     /// Store component bytes under their content hash (write-once; idempotent).
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Data bytes: under the per-blob lock, pin `pin` on the blob, then write the bytes if absent. The
+    /// pin keeps a reclaim from deleting them before the row that names them commits.
+    /// No trait default: every store and wrapper decides.
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
+    /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
+    /// unreferenced. Idempotent. Returns what was freed.
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
+    /// Rebuild the blob reference counts and code flags from the rows and the deployments: the repair
+    /// path (Mem has nothing to repair). It never deletes bytes.
+    // A repair and test method: boot rebuilds the counts through its own walk and nothing in production calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn recount_blob_refs(&self) -> io::Result<()>;
+    /// The boot pass, run once after the bootstrap and before the listener binds: delete every stored
+    /// blob that no row references and no deployment, history entry or runner marks as code. Only the
+    /// filesystem store has stray blobs to find; the others free nothing here.
+    /// No trait default: every store and wrapper decides.
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
     /// Record (or replace) a verb deployment, keyed by route.
@@ -1391,6 +1624,7 @@ pub trait Store: Send + Sync {
     /// from its rows under an exclusive lock; Mem has nothing to repair and does nothing. The
     /// server calls it at boot for the filesystem store only, under the data-directory lock,
     /// before serving; the PostgreSQL table is kept exact by the writes themselves.
+    #[cfg_attr(not(test), allow(dead_code))] // the Fs boot rebuilds the counts in one pass with the blob metadata
     fn recount_owner_objects(&self) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever
@@ -2017,6 +2251,12 @@ impl GrantRecord {
 #[derive(Default)]
 pub struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
+    /// Reference count, code flag and pins per blob; this mutex is the per-blob lock. Lock order:
+    /// `attrs`, then `counts`, then `blob_meta`, then `blobs`.
+    blob_meta: Mutex<HashMap<String, BlobMeta>>,
+    /// The blobs each (scope, tree) pinned, so a release touches those blobs and not every blob. Taken
+    /// only while `blob_meta` is held, and after it.
+    pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, Attrs>>,
     /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
@@ -2041,9 +2281,18 @@ pub struct MemStore {
     /// (timing is flaky; a call count is exact and portable).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    blob_gc_hooks: BlobGcHooks,
 }
 
 impl MemStore {
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    pub(crate) fn blob_gc_hooks(&self) -> &BlobGcHooks {
+        &self.blob_gc_hooks
+    }
+
     #[cfg_attr(not(test), allow(dead_code))] // the server opens with the cap; plain constructors are for tests
     pub fn new() -> Self {
         Self::default()
@@ -2054,22 +2303,80 @@ impl MemStore {
         Self { object_cap: cap, ..Self::default() }
     }
 
+    /// Delete `sha256`'s bytes and meta if nothing holds it. The caller holds `blob_meta` (the per-blob
+    /// lock), which this takes as `meta`.
+    fn reclaim_locked(&self, meta: &mut HashMap<String, BlobMeta>, sha256: &str, out: &mut Reclaimed) {
+        if !meta.get(sha256).is_some_and(BlobMeta::reclaimable) {
+            return;
+        }
+        #[cfg(test)]
+        self.blob_gc_hooks.fire_after_reclaim_decision();
+        meta.remove(sha256);
+        if let Some(bytes) = self.blobs.lock_safe().remove(sha256) {
+            out.blobs += 1;
+            out.bytes += bytes.len() as u64;
+        }
+    }
+
+    /// Apply net reference changes under the per-blob lock: gains first, then drops, each drop
+    /// reclaiming a blob it leaves unheld. A drop below zero clamps and keeps the blob (the count is
+    /// known wrong). A blob with no meta is never reclaimed here.
+    fn apply_ref_deltas(&self, meta: &mut HashMap<String, BlobMeta>, net: &BTreeMap<String, i64>) {
+        for (sha, d) in net.iter().filter(|(_, d)| **d > 0) {
+            let m = meta.entry(sha.clone()).or_default();
+            m.refs = m.refs.saturating_add(*d as u64);
+        }
+        let mut freed = Reclaimed::default();
+        for (sha, d) in net.iter().filter(|(_, d)| **d < 0) {
+            let Some(m) = meta.get_mut(sha) else { continue };
+            let n = d.unsigned_abs();
+            if m.refs < n {
+                m.refs = 0;
+                warn_blob_ref_drift(sha);
+                continue;
+            }
+            m.refs -= n;
+            self.reclaim_locked(meta, sha, &mut freed);
+        }
+        crate::telemetry::facade::record_blob_reclaimed("mem", crate::telemetry::facade::BlobReclaimPath::Overwrite, &freed);
+    }
+
+    /// Rule C: every blob a row gains must have its bytes. The caller holds `blob_meta`.
+    fn require_blob_bytes<'a>(&self, gains: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+        let blobs = self.blobs.lock_safe();
+        match gains.into_iter().find(|h| !blobs.contains_key(*h)) {
+            Some(h) => Err(blob_gone_error(h)),
+            None => Ok(()),
+        }
+    }
+
     /// The single-row write, with the cap enforced unless `enforce` is false (a reown).
     fn put_counted(&self, object_path: &str, attrs: &Attrs, enforce: bool) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
-        let old = rows.get(object_path).and_then(|a| row_owner(a)).map(str::to_string);
+        let old_row = rows.get(object_path);
+        let old = old_row.and_then(|a| row_owner(a)).map(str::to_string);
+        let old_blob = old_row.and_then(row_blob).map(str::to_string);
+        let new_blob = row_blob(attrs);
         let deltas = owner_deltas([(old.as_deref(), row_owner(attrs))]);
-        if !deltas.is_empty() {
-            let mut counts = self.counts.lock_safe();
-            if enforce {
-                check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
-            }
-            apply_deltas(&mut *counts, &deltas);
+        let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
+        if let (Some(counts), true) = (counts.as_mut(), enforce) {
+            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+        }
+        let net = blob_deltas([(old_blob.as_deref(), new_blob)]);
+        let mut meta = (!net.is_empty()).then(|| self.blob_meta.lock_safe());
+        if let (Some(_), Some(h)) = (meta.as_ref(), new_blob) {
+            self.require_blob_bytes([h])?;
+        }
+        if let Some(counts) = counts.as_mut() {
+            apply_deltas(&mut **counts, &deltas);
         }
         rows.insert(object_path.to_string(), attrs.clone());
         // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
         // path-ordered resume ranges this, not `attrs` itself (a `HashMap`, unordered).
         self.index.lock_safe().insert(object_path.to_string());
+        if let Some(meta) = meta.as_mut() {
+            self.apply_ref_deltas(meta, &net);
+        }
         Ok(())
     }
 
@@ -2084,8 +2391,50 @@ impl MemStore {
 
 impl Store for MemStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut meta = self.blob_meta.lock_safe();
+        meta.entry(sha256.to_string()).or_default().code = true;
         self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
         Ok(())
+    }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
+        let mut meta = self.blob_meta.lock_safe();
+        meta.entry(sha256.to_string()).or_default().pins.insert((pin.scope.clone(), pin.tree.clone()));
+        self.pin_index
+            .lock_safe()
+            .entry((pin.scope.clone(), pin.tree.clone()))
+            .or_default()
+            .insert(sha256.to_string());
+        #[cfg(test)]
+        self.blob_gc_hooks.fire_after_pin();
+        self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
+        let mut meta = self.blob_meta.lock_safe();
+        let mut held: BTreeSet<String> = BTreeSet::new();
+        self.pin_index.lock_safe().retain(|(s, t), shas| {
+            let mine = s == scope && tree.is_none_or(|want| want == t);
+            if mine {
+                held.append(shas);
+            }
+            !mine
+        });
+        let mut freed = Reclaimed::default();
+        for sha in held {
+            if let Some(m) = meta.get_mut(&sha) {
+                m.unpin(scope, tree);
+            }
+            self.reclaim_locked(&mut meta, &sha, &mut freed);
+        }
+        crate::telemetry::facade::record_blob_reclaimed("mem", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
+        Ok(freed)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
+        // Nothing survives a restart, and every write reclaims as it drops the last reference.
+        Ok(Reclaimed::default())
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         Ok(self.blobs.lock_safe().get(sha256).cloned())
@@ -2228,28 +2577,53 @@ impl Store for MemStore {
     /// lands.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         let mut rows = self.attrs.lock_safe();
-        // The owner each path holds as the batch is applied in order (a path may repeat).
-        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
+        // The owner and blob each path holds as the batch is applied (a path may repeat).
+        let mut seen: HashMap<&str, (Option<String>, Option<String>)> = HashMap::new();
+        let mut first_blob: HashMap<&str, Option<String>> = HashMap::new();
         let mut moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
+        let mut blob_moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
         for (key, attrs) in writes {
-            let old = match seen.get(key.as_str()) {
+            let (old, old_blob) = match seen.get(key.as_str()) {
                 Some(o) => o.clone(),
-                None => rows.get(key).and_then(|a| row_owner(a)).map(str::to_string),
+                None => {
+                    let row = rows.get(key);
+                    (row.and_then(|a| row_owner(a)).map(str::to_string), row.and_then(row_blob).map(str::to_string))
+                }
             };
-            let new = row_owner(attrs);
-            seen.insert(key.as_str(), new.map(str::to_string));
+            first_blob.entry(key.as_str()).or_insert_with(|| old_blob.clone());
+            let (new, new_blob) = (row_owner(attrs), row_blob(attrs));
+            seen.insert(key.as_str(), (new.map(str::to_string), new_blob.map(str::to_string)));
             moves.push((old, new));
+            blob_moves.push((old_blob, new_blob));
         }
         let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
-        if !deltas.is_empty() {
-            let mut counts = self.counts.lock_safe();
+        let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
+        if let Some(counts) = counts.as_mut() {
             check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
-            apply_deltas(&mut *counts, &deltas);
+        }
+        let net = blob_deltas(blob_moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
+        let gains: Vec<&str> = seen
+            .iter()
+            .filter_map(|(key, (_, fin))| {
+                let fin = fin.as_deref()?;
+                (first_blob.get(key).and_then(|o| o.as_deref()) != Some(fin)).then_some(fin)
+            })
+            .collect();
+        let mut meta = (!net.is_empty() || !gains.is_empty()).then(|| self.blob_meta.lock_safe());
+        if meta.is_some() {
+            self.require_blob_bytes(gains)?;
+        }
+        if let Some(counts) = counts.as_mut() {
+            apply_deltas(&mut **counts, &deltas);
         }
         let mut index = self.index.lock_safe();
         for (key, attrs) in writes {
             rows.insert(key.clone(), attrs.clone());
             index.insert(key.clone());
+        }
+        if let Some(meta) = meta.as_mut() {
+            self.apply_ref_deltas(meta, &net);
         }
         Ok(())
     }
@@ -2261,6 +2635,10 @@ impl Store for MemStore {
             if let Some(owner) = row_owner(&gone) {
                 let deltas = owner_deltas([(Some(owner), None)]);
                 apply_deltas(&mut *self.counts.lock_safe(), &deltas);
+            }
+            if let Some(h) = row_blob(&gone) {
+                let net = blob_deltas([(Some(h), None)]);
+                self.apply_ref_deltas(&mut self.blob_meta.lock_safe(), &net);
             }
         }
         self.index.lock_safe().remove(object_path);
@@ -2307,11 +2685,16 @@ impl Store for MemStore {
         probe_over_index(&window, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
-        self.blobs.lock_safe().clear();
         self.deployments.lock_safe().clear();
         let mut rows = self.attrs.lock_safe();
         rows.clear();
         self.counts.lock_safe().clear();
+        {
+            let mut meta = self.blob_meta.lock_safe();
+            meta.clear();
+            self.pin_index.lock_safe().clear();
+            self.blobs.lock_safe().clear();
+        }
         drop(rows);
         self.registrations.lock_safe().clear();
         self.grants.lock_safe().clear();
@@ -2327,7 +2710,9 @@ impl Store for MemStore {
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
         // ADR-0048 records the asymmetry). Blobs are hex-encoded: the dump is a
-        // diagnostic artifact, not a hot path.
+        // diagnostic artifact, not a hot path. It is not reference-closed: each map is read under its own
+        // lock, so a write or a reclaim between them can leave a row naming a blob the dump lacks. It has
+        // no restore, so nothing depends on it being closed (ADR-0151 D7).
         fs::create_dir_all(dest)?;
         let blobs: BTreeMap<String, String> = self
             .blobs
@@ -2391,6 +2776,19 @@ pub struct FsStore {
     index_lock_path: PathBuf,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
     object_cap: Option<u64>,
+    /// Per-blob metadata (`blob-refs/<sha>.json`: [`BlobMeta`]). Derived state, outside the store
+    /// artifacts: the boot rebuild recreates it from the rows and the deployments. Read and written only
+    /// under the index flock, which is the per-blob lock across processes, and never cached.
+    blob_refs_dir: PathBuf,
+    /// The per-scope pin index (`blob-pins/<scope>/<sha>`), written under the index flock beside the meta
+    /// pin, so a scope release reads one directory.
+    blob_pins_dir: PathBuf,
+    /// The blobs each (scope, tree) pinned through this handle, so releasing a tree touches those
+    /// blobs only. The pins themselves live in the meta files.
+    pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
+    /// Set when the boot rebuild met a state file it could not read: that row's blob would look
+    /// unreferenced, so the boot pass deletes nothing.
+    rebuild_incomplete: std::sync::atomic::AtomicBool,
     /// The last parse of `objects.json`, stamped with the `index_gen` value that
     /// was current when the read started (ADR-0077 amendment 2). Served to
     /// `list_objects`/`query` only while that stamp still matches `index_gen`.
@@ -2415,6 +2813,18 @@ pub struct FsStore {
     /// read is unaffected), so a test can reach "state file landed, index write failed".
     #[cfg(test)]
     fail_index_write: std::sync::atomic::AtomicBool,
+    /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
+    /// test can reach "counts moved, state file did not".
+    #[cfg(test)]
+    fail_state_write: std::sync::atomic::AtomicBool,
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    blob_gc_hooks: BlobGcHooks,
+    /// Test-only: a directory in which the next live `checkpoint` parks between `state/` and `blobs/`
+    /// (the same `reached` / `release` protocol as `RESTACT_TEST_CHECKPOINT_PAUSE_DIR`, but per store,
+    /// so it cannot stall the other checkpoint tests of this process).
+    #[cfg(test)]
+    checkpoint_pause_dir: Mutex<Option<PathBuf>>,
 }
 
 // ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
@@ -2612,6 +3022,8 @@ impl FsStore {
         let regs_path = root.join("registrations.json");
         let grants_path = root.join("grants.json");
         let counts_path = root.join(OBJECT_COUNTS_FILE);
+        let blob_refs_dir = root.join(BLOB_REFS_DIR);
+        let blob_pins_dir = root.join(BLOB_PINS_DIR);
         let index_lock_path = root.join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock");
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
@@ -2724,6 +3136,10 @@ impl FsStore {
             counts_path,
             index_lock_path,
             object_cap,
+            blob_refs_dir,
+            blob_pins_dir,
+            pin_index: Mutex::new(HashMap::new()),
+            rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2732,7 +3148,38 @@ impl FsStore {
             index_parses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_state_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            blob_gc_hooks: BlobGcHooks::default(),
+            #[cfg(test)]
+            checkpoint_pause_dir: Mutex::new(None),
         })
+    }
+
+    /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
+    #[cfg(test)]
+    pub(crate) fn set_fail_index_write(&self, on: bool) {
+        self.fail_index_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the state-file write of `put_row` fail (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_state_write(&self, on: bool) {
+        self.fail_state_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The reclaim race hooks (test-only).
+    #[cfg(test)]
+    pub(crate) fn blob_gc_hooks(&self) -> &BlobGcHooks {
+        &self.blob_gc_hooks
+    }
+
+    /// Park the next live `checkpoint` of this store between `state/` and `blobs/`, writing `reached` in
+    /// `dir` and waiting (up to 60 s) for `release` there.
+    #[cfg(test)]
+    pub(crate) fn pause_next_checkpoint_in(&self, dir: PathBuf) {
+        *self.checkpoint_pause_dir.lock_safe() = Some(dir);
     }
 
     /// See [`MemStore::read_calls`] — the same test-only instrumentation, for `FsStore`.
@@ -2803,11 +3250,26 @@ impl FsStore {
         Ok(f)
     }
 
-    /// The owner of the row now stored at `object_path`; a missing or unreadable file has none.
-    fn stored_owner(&self, object_path: &str) -> Option<String> {
-        let data = fs::read(self.state_path(object_path)).ok()?;
-        let attrs: Attrs = serde_json::from_slice(&data).ok()?;
-        row_owner(&attrs).map(str::to_string)
+    /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
+    /// shared holder. The lock-free write paths hold it across their check and their write, so a
+    /// writer that moves a count or a reference can never have its row overwritten from a stale read.
+    fn index_lock_shared(&self) -> io::Result<fs::File> {
+        if let Some(dir) = self.index_lock_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
+        f.lock_shared()?;
+        Ok(f)
+    }
+
+    /// The owner, blob and charge of the row now stored at `object_path`; a missing or unreadable file
+    /// has none.
+    fn stored_row_key(&self, object_path: &str) -> RowKey {
+        fs::read(self.state_path(object_path))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Attrs>(&data).ok())
+            .map(|attrs| RowKey::of(&attrs))
+            .unwrap_or_default()
     }
 
     /// The counts file as written. A missing file reads as no counts (the server recounts at
@@ -2834,10 +3296,11 @@ impl FsStore {
         write_atomic(&self.counts_path, &data)
     }
 
-    /// Rebuild the counts from the state files, which are the truth (not `objects.json`, which a
-    /// crash can leave short of a row). Caller holds the index lock.
-    fn recount_locked(&self) -> io::Result<BTreeMap<String, u64>> {
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    /// Visit every readable row under `state/`, once. An unreadable file is warned about and skipped;
+    /// the return value says whether any was. One pass feeds every derived tally, so a new tally adds a
+    /// visitor rather than another walk.
+    fn walk_state_rows(&self, mut visit: impl FnMut(&Attrs)) -> io::Result<bool> {
+        let mut skipped = false;
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -2847,20 +3310,286 @@ impl FsStore {
                 .ok()
                 .and_then(|data| serde_json::from_slice::<Attrs>(&data).ok());
             match attrs {
-                Some(a) => {
-                    if let Some(owner) = row_owner(&a) {
-                        *counts.entry(owner.to_string()).or_insert(0) += 1;
-                    }
+                Some(a) => visit(&a),
+                None => {
+                    skipped = true;
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: state file {} is unreadable and is not counted",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                    );
                 }
-                None => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: state file {} is unreadable and is not counted",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                ),
             }
         }
+        Ok(skipped)
+    }
+
+    /// Rebuild the counts from the state files, which are the truth (not `objects.json`, which a
+    /// crash can leave short of a row). Caller holds the index lock.
+    fn recount_locked(&self) -> io::Result<BTreeMap<String, u64>> {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        self.walk_state_rows(|a| count_owner(&mut counts, a))?;
         self.write_counts(&counts)?;
         Ok(counts)
+    }
+
+    /// The boot rebuild of every derived tally from one pass over `state/`: the per-owner counts and the
+    /// blob metadata. Caller holds the index lock, and no other process may hold a pin (the data-directory
+    /// lock guarantees it at boot). The blob metadata is rebuilt from nothing: the reference counts from the
+    /// rows, the code flags from the deployments and their history; pins and a stale reclaim hold are dropped.
+    fn rebuild_derived_locked(&self, owners: bool, blobs: bool) -> io::Result<()> {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut refs: BTreeMap<String, u64> = BTreeMap::new();
+        let skipped = self.walk_state_rows(|a| {
+            if owners {
+                count_owner(&mut counts, a);
+            }
+            if blobs {
+                if let Some(h) = row_blob(a) {
+                    *refs.entry(h.to_string()).or_insert(0) += 1;
+                }
+            }
+        })?;
+        if owners {
+            self.write_counts(&counts)?;
+        }
+        if !blobs {
+            return Ok(());
+        }
+        let mut metas: BTreeMap<String, BlobMeta> =
+            refs.into_iter().map(|(h, refs)| (h, BlobMeta { refs, ..BlobMeta::default() })).collect();
+        for rec in self.manifest.lock_safe().values() {
+            let hashes = [Some(&rec.sha256), rec.source_sha256.as_ref()]
+                .into_iter()
+                .chain(rec.history.iter().flat_map(|h| [Some(&h.sha256), h.source_sha256.as_ref()]))
+                .flatten();
+            for h in hashes {
+                metas.entry(h.clone()).or_default().code = true;
+            }
+        }
+        // A checkpoint cannot be running at boot, so a hold left by a crash is stale.
+        match fs::remove_file(self.reclaim_hold_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match fs::remove_dir_all(&self.blob_refs_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::create_dir_all(&self.blob_refs_dir)?;
+        match fs::remove_dir_all(&self.blob_pins_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        for (sha, meta) in &metas {
+            check_blob_name(sha)?;
+            // Derived and rebuilt at every boot: no fsync per file.
+            fs::write(self.meta_path(sha), serde_json::to_vec(meta).map_err(io::Error::other)?)?;
+        }
+        self.pin_index.lock_safe().clear();
+        self.rebuild_incomplete.store(skipped, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The boot rebuild of all derived state in one pass (see [`Self::rebuild_derived_locked`]). Run at
+    /// open, under the data-directory lock, before anything is served or bootstrapped.
+    pub(crate) fn rebuild_derived_state(&self) -> io::Result<()> {
+        let _guard = self.index_lock()?;
+        self.rebuild_derived_locked(true, true)
+    }
+
+    fn meta_path(&self, sha256: &str) -> PathBuf {
+        self.blob_refs_dir.join(format!("{sha256}.json"))
+    }
+
+    /// The meta of `sha256`; `None` when it has none. An unparsable file is an error (never read as
+    /// "unheld"). Caller holds the index lock.
+    fn read_meta(&self, sha256: &str) -> io::Result<Option<BlobMeta>> {
+        check_blob_name(sha256)?;
+        match fs::read(self.meta_path(sha256)) {
+            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("blob-refs/{sha256}.json: {e}"))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Caller holds the index lock.
+    fn write_meta(&self, sha256: &str, meta: &BlobMeta) -> io::Result<()> {
+        check_blob_name(sha256)?;
+        fs::create_dir_all(&self.blob_refs_dir)?;
+        // The meta is derived state that the boot rebuild recreates, so it is replaced atomically but not
+        // fsynced: a torn file after a crash is discarded with the rest.
+        let path = self.meta_path(sha256);
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let staged = fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?)
+            .and_then(|()| fs::rename(&tmp, &path));
+        if staged.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        staged
+    }
+
+    fn pin_scope_dir(&self, scope: &str) -> PathBuf {
+        self.blob_pins_dir.join(escape_pin_scope(scope))
+    }
+
+    /// Record `sha256` in `scope`'s pin index. Caller holds the index lock.
+    fn index_pin(&self, scope: &str, sha256: &str) -> io::Result<()> {
+        check_blob_name(sha256)?;
+        let dir = self.pin_scope_dir(scope);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(sha256), b"")
+    }
+
+    /// Drop `sha256` from `scope`'s pin index; an emptied directory goes too. Caller holds the index lock.
+    fn unindex_pin(&self, scope: &str, sha256: &str) {
+        let dir = self.pin_scope_dir(scope);
+        if fs::remove_file(dir.join(sha256)).is_ok() {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    /// Caller holds the index lock.
+    fn restore_meta(&self, sha256: &str, meta: Option<&BlobMeta>) -> io::Result<()> {
+        match meta {
+            Some(m) => self.write_meta(sha256, m),
+            None => match fs::remove_file(self.meta_path(sha256)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Delete `sha256`'s bytes and meta if nothing holds it. Caller holds the index lock (the per-blob
+    /// lock) and `meta` is what it read under it.
+    fn reclaim_locked(&self, sha256: &str, meta: &BlobMeta, out: &mut Reclaimed) -> io::Result<()> {
+        if !meta.reclaimable() {
+            return Ok(());
+        }
+        // A live checkpoint is copying `state/`, which may still name this blob: keep the bytes and the
+        // meta (refs 0, no pins) for the pass that runs when the hold ends (ADR-0151 D7).
+        if self.reclaim_hold_path().exists() {
+            return self.write_meta(sha256, meta);
+        }
+        #[cfg(test)]
+        self.blob_gc_hooks.fire_after_reclaim_decision();
+        let path = self.blob_path(sha256);
+        let len = fs::metadata(&path).map(|m| m.len()).ok();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                out.blobs += 1;
+                out.bytes += len.unwrap_or(0);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.restore_meta(sha256, None)
+    }
+
+    /// The reclaim hold a live checkpoint keeps while it copies. It sits beside the index lock, outside
+    /// the store artifacts, so a snapshot never carries it.
+    fn reclaim_hold_path(&self) -> PathBuf {
+        self.index_lock_path.with_file_name("blob-reclaim.hold")
+    }
+
+    /// Start a reclaim hold for a live checkpoint; the guard ends it, also when the copy fails.
+    fn begin_reclaim_hold(&self) -> io::Result<ReclaimHold<'_>> {
+        let _guard = self.index_lock()?;
+        fs::write(self.reclaim_hold_path(), b"")?;
+        Ok(ReclaimHold { store: self })
+    }
+
+    /// Reclaim every blob whose reclaim a hold deferred. Caller holds the index lock.
+    fn reclaim_deferred_locked(&self) -> io::Result<Reclaimed> {
+        let mut freed = Reclaimed::default();
+        let entries = match fs::read_dir(&self.blob_refs_dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(freed),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(sha) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+            if let Some(meta) = self.read_meta(sha)? {
+                self.reclaim_locked(sha, &meta, &mut freed)?;
+            }
+        }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Checkpoint, &freed);
+        Ok(freed)
+    }
+
+    /// Rule C: every blob a row gains must have its bytes. Caller holds the index lock.
+    fn require_blob_bytes<'a>(&self, gains: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+        for h in gains {
+            check_blob_name(h)?;
+            if !self.blob_path(h).is_file() {
+                return Err(blob_gone_error(h));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the net gains to the reference counts, returning each blob's previous meta so a failed row
+    /// write can put them back. Caller holds the index lock.
+    fn add_refs_locked(&self, net: &BTreeMap<String, i64>) -> io::Result<Vec<(String, Option<BlobMeta>)>> {
+        let mut prior = Vec::new();
+        for (sha, d) in net.iter().filter(|(_, d)| **d > 0) {
+            let old = self.read_meta(sha)?;
+            let mut m = old.clone().unwrap_or_default();
+            m.refs = m.refs.saturating_add(*d as u64);
+            if let Err(e) = self.write_meta(sha, &m) {
+                self.put_back_refs(prior);
+                return Err(e);
+            }
+            prior.push((sha.clone(), old));
+        }
+        Ok(prior)
+    }
+
+    fn put_back_refs(&self, prior: Vec<(String, Option<BlobMeta>)>) {
+        for (sha, old) in prior {
+            if let Err(e) = self.restore_meta(&sha, old.as_ref()) {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot restore the meta of blob {sha}: {e}");
+            }
+        }
+    }
+
+    /// Drop the net losses from the reference counts and reclaim each blob left unheld. A fault leaves
+    /// the count high (the boot rebuild repairs it), so it is logged, not surfaced: the row write it
+    /// follows has landed. Caller holds the index lock.
+    fn drop_refs_locked(&self, net: &BTreeMap<String, i64>) -> Reclaimed {
+        let mut freed = Reclaimed::default();
+        for (sha, d) in net.iter().filter(|(_, d)| **d < 0) {
+            let mut step = || -> io::Result<()> {
+                let Some(mut m) = self.read_meta(sha)? else { return Ok(()) };
+                let n = d.unsigned_abs();
+                if m.refs < n {
+                    m.refs = 0;
+                    warn_blob_ref_drift(sha);
+                    return self.write_meta(sha, &m);
+                }
+                m.refs -= n;
+                if m.reclaimable() {
+                    self.reclaim_locked(sha, &m, &mut freed)
+                } else {
+                    self.write_meta(sha, &m)
+                }
+            };
+            if let Err(e) = step() {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot drop a reference to blob {sha}: {e}");
+            }
+        }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Overwrite, &freed);
+        freed
     }
 
     /// Add `object_path` to `objects.json` if it is not there. Caller holds the index lock and
@@ -2904,62 +3633,106 @@ impl FsStore {
 
     /// The single-row write. The count follows `$owner`; a creation (or a change of owner) that
     /// would carry the new owner past the cap is refused before anything is written, unless
-    /// `enforce` is false (a reown). Order under the index lock: counts, state file, index, so a
-    /// crash leaves a count too high (fixed by a recount), never too low.
+    /// `enforce` is false (a reown). A row that gains a `$blob` is refused unless the bytes are stored
+    /// (Rule C).
+    ///
+    /// Order under the index lock, so a crash leaves each counter too high, never too low: the owner
+    /// increments, the new blob's count, the state file, the index, then the old blob's count (and its
+    /// reclaim) and the owner decrements. A failed state write puts the first two back.
     fn put_row(&self, object_path: &str, attrs: &Attrs, enforce: bool) -> io::Result<()> {
         // Compact (not pretty): per-object attribute state is machine-only and
         // rewritten on every property write — avoid the pretty-printer's cost and
         // bytes (review M-perf4). The deployments manifest stays pretty.
         let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
-        let new_owner = row_owner(attrs);
-        let prelim = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
-        // A repeat write that moves no count and adds no index entry needs no lock (the common case).
-        if prelim.is_empty() && self.objects.lock_safe().contains(object_path) {
-            return write_atomic(&self.state_path(object_path), &data);
+        let new = RowKey::of(attrs);
+        // A repeat write that moves no count, no blob and no charge, and adds no index entry, needs no
+        // exclusive lock (the common case). It holds the lock shared so that no writer that does move
+        // one is between its read of the row and its write.
+        {
+            let _shared = self.index_lock_shared()?;
+            if self.stored_row_key(object_path) == new && self.objects.lock_safe().contains(object_path) {
+                return self.write_state_file(object_path, &data);
+            }
         }
         let _guard = self.index_lock()?;
         // The fresh index, read before anything is written: a damaged one refuses here, with the
         // counts and the state file untouched.
         let mut idx = read_object_index(&self.objects_path)?;
         // Re-read under the lock: the decision above was only a hint.
-        let deltas = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
+        let old = self.stored_row_key(object_path);
+        let deltas = owner_deltas([(old.owner.as_deref(), new.owner.as_deref())]);
+        let net = blob_deltas([(old.blob.as_deref(), new.blob.as_deref())]);
         let mut before = None;
         if !deltas.is_empty() {
-            let mut counts = self.counts_locked()?;
+            let counts = self.counts_locked()?;
             if enforce {
                 check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
             }
-            let snapshot = counts.clone();
-            apply_deltas(&mut counts, &deltas);
-            self.write_counts(&counts)?;
-            before = Some(snapshot);
+            before = Some(counts);
         }
+        if let Some(h) = new.blob.as_deref().filter(|_| !net.is_empty()) {
+            self.require_blob_bytes([h])?;
+        }
+        let (rises, falls): (BTreeMap<_, _>, BTreeMap<_, _>) = deltas.into_iter().partition(|(_, d)| *d > 0);
+        let mut moved_counts = false;
+        if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
+            let mut counts = snapshot.clone();
+            apply_deltas(&mut counts, &rises);
+            self.write_counts(&counts)?;
+            moved_counts = true;
+        }
+        let prior = match self.add_refs_locked(&net) {
+            Ok(p) => p,
+            Err(e) => {
+                if let (Some(b), true) = (before.as_ref(), moved_counts) {
+                    let _ = self.write_counts(b);
+                }
+                return Err(e);
+            }
+        };
         // The state file is written first so a crash between the two writes just leaves the
         // path unindexed until its next write (`write_atomic` is rename-atomic and syncs the
         // file). The index is read-merge-written under the lock, so a parent and an isolation
         // worker (each its own `FsStore`) never clobber each other's additions.
-        if let Err(e) = write_atomic(&self.state_path(object_path), &data) {
-            // Nothing landed: put the count back. Once the state file is stored the owner stays
+        if let Err(e) = self.write_state_file(object_path, &data) {
+            // Nothing landed: put the counts back. Once the state file is stored the owner stays
             // charged even if the index write below fails (never an undercount).
-            if let Some(b) = before {
-                let _ = self.write_counts(&b);
+            self.put_back_refs(prior);
+            if let (Some(b), true) = (before.as_ref(), moved_counts) {
+                let _ = self.write_counts(b);
             }
             return Err(e);
         }
-        self.index_add_with(object_path, &mut idx)
+        let indexed = self.index_add_with(object_path, &mut idx);
+        self.drop_refs_locked(&net);
+        if let Some(mut counts) = before {
+            apply_deltas(&mut counts, &rises);
+            apply_deltas(&mut counts, &falls);
+            self.write_counts(&counts)?;
+        }
+        indexed
     }
 
-    /// The (old, new) owner of every write of a batch, applied in order (a path may repeat).
-    fn batch_moves<'a>(&self, writes: &'a [(String, Attrs)]) -> Vec<(Option<String>, Option<&'a str>)> {
-        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
+    /// The state-file write of `put_row` (a seam for the test fault flag).
+    fn write_state_file(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_state_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected state write failure"));
+        }
+        write_atomic(&self.state_path(object_path), data)
+    }
+
+    /// The (old, new) row key of every write of a batch, applied in order (a path may repeat).
+    fn batch_moves(&self, writes: &[(String, Attrs)]) -> Vec<(RowKey, RowKey)> {
+        let mut seen: HashMap<&str, RowKey> = HashMap::new();
         let mut moves = Vec::with_capacity(writes.len());
         for (key, attrs) in writes {
             let old = match seen.get(key.as_str()) {
                 Some(o) => o.clone(),
-                None => self.stored_owner(key),
+                None => self.stored_row_key(key),
             };
-            let new = row_owner(attrs);
-            seen.insert(key.as_str(), new.map(str::to_string));
+            let new = RowKey::of(attrs);
+            seen.insert(key.as_str(), new.clone());
             moves.push((old, new));
         }
         moves
@@ -2997,11 +3770,129 @@ impl FsStore {
 
 impl Store for FsStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        // Mark the blob as code first, under the per-blob lock: a reclaim that comes later sees the flag,
+        // and one that came earlier has deleted the bytes, which are then written again below.
+        {
+            let _guard = self.index_lock()?;
+            let mut meta = self.read_meta(sha256)?.unwrap_or_default();
+            if !meta.code {
+                meta.code = true;
+                self.write_meta(sha256, &meta)?;
+            }
+        }
         let path = self.blob_path(sha256);
         if path.exists() {
             return Ok(()); // content-addressed: identical bytes, write once
         }
         write_atomic(&path, bytes)
+    }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> {
+        let path = self.blob_path(sha256);
+        {
+            // Pin before the bytes, under the per-blob lock. From here until the pin is released no
+            // reclaim can delete them, so they may be written after the lock is let go.
+            let _guard = self.index_lock()?;
+            let mut meta = self.read_meta(sha256)?.unwrap_or_default();
+            meta.pins.insert((pin.scope.clone(), pin.tree.clone()));
+            // The index first: an entry without a pin is harmless, a pin without an entry would leak.
+            self.index_pin(&pin.scope, sha256)?;
+            self.write_meta(sha256, &meta)?;
+            self.pin_index
+                .lock_safe()
+                .entry((pin.scope.clone(), pin.tree.clone()))
+                .or_default()
+                .insert(sha256.to_string());
+            #[cfg(test)]
+            self.blob_gc_hooks.fire_after_pin();
+            if path.is_file() {
+                return Ok(()); // content-addressed: identical bytes, write once
+            }
+        }
+        write_atomic(&path, bytes)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
+        let held: BTreeSet<String> = match tree {
+            Some(t) => {
+                let held = self.pin_index.lock_safe().remove(&(scope.to_string(), t.to_string()));
+                match held {
+                    Some(h) => h,
+                    None => return Ok(Reclaimed::default()),
+                }
+            }
+            // A scope also holds the pins a worker took through its own handle, which only the
+            // on-disk index knows. A scope that wrote no blob has no directory.
+            None => {
+                self.pin_index.lock_safe().retain(|(s, _), _| s != scope);
+                match fs::read_dir(self.pin_scope_dir(scope)) {
+                    Ok(rd) => {
+                        let mut held = BTreeSet::new();
+                        for entry in rd {
+                            if let Some(sha) = entry?.file_name().to_str() {
+                                held.insert(sha.to_string());
+                            }
+                        }
+                        held
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Reclaimed::default()),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let _guard = self.index_lock()?;
+        let mut freed = Reclaimed::default();
+        let mut first_err = None;
+        for sha in held {
+            let mut step = || -> io::Result<()> {
+                let Some(mut m) = self.read_meta(&sha)? else {
+                    self.unindex_pin(scope, &sha);
+                    return Ok(());
+                };
+                let changed = m.unpin(scope, tree);
+                if !m.pins.iter().any(|(s, _)| s == scope) {
+                    self.unindex_pin(scope, &sha);
+                }
+                if !changed {
+                    return Ok(());
+                }
+                if m.reclaimable() {
+                    self.reclaim_locked(&sha, &m, &mut freed)
+                } else {
+                    self.write_meta(&sha, &m)
+                }
+            };
+            if let Err(e) = step() {
+                first_err.get_or_insert(e);
+            }
+        }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(freed),
+        }
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        let _guard = self.index_lock()?;
+        self.rebuild_derived_locked(false, true)
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
+        let mut freed = Reclaimed::default();
+        if self.rebuild_incomplete.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: a state file could not be read at boot, so no unreferenced blob is deleted"
+            );
+            return Ok(freed);
+        }
+        let _guard = self.index_lock()?;
+        for entry in fs::read_dir(&self.blobs_dir)? {
+            let name = entry?.file_name();
+            let Some(sha) = name.to_str().and_then(|n| n.strip_suffix(".wasm")) else { continue };
+            // No meta after the rebuild means no row and no deployment names it.
+            let meta = self.read_meta(sha)?.unwrap_or_default();
+            self.reclaim_locked(sha, &meta, &mut freed)?;
+        }
+        crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Boot, &freed);
+        Ok(freed)
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.blob_path(sha256)) {
@@ -3299,40 +4190,69 @@ impl Store for FsStore {
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_row(object_path, attrs, false)
     }
-    /// The whole batch is checked against the cap, under the index lock, before any row is
-    /// written; per-key writes then proceed best-effort, as the trait default does.
+    /// The whole batch is checked against the cap, and every blob it gains against the stored bytes,
+    /// under the index lock, before any row is written; per-key writes then proceed best-effort, as the
+    /// trait default does. The batch's references net out across its rows.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
         if writes.is_empty() {
             return Ok(());
         }
-        // A batch that moves no count and adds no index entry needs no index lock (as `put_row`).
-        let prelim = self.batch_moves(writes);
-        if owner_deltas(prelim.iter().map(|(o, n)| (o.as_deref(), *n))).is_empty() && {
-            let cached = self.objects.lock_safe();
-            writes.iter().all(|(k, _)| cached.contains(k.as_str()))
-        } {
-            let mut result = Ok(());
-            for (key, attrs) in writes {
-                let one = serde_json::to_vec(attrs)
-                    .map_err(io::Error::other)
-                    .and_then(|data| write_atomic(&self.state_path(key), &data));
-                if let Err(e) = one {
-                    result = Err(e);
+        // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
+        // lock (as `put_row`).
+        {
+            let _shared = self.index_lock_shared()?;
+            let prelim = self.batch_moves(writes);
+            if prelim.iter().all(|(o, n)| o == n) && {
+                let cached = self.objects.lock_safe();
+                writes.iter().all(|(k, _)| cached.contains(k.as_str()))
+            } {
+                let mut result = Ok(());
+                for (key, attrs) in writes {
+                    let one = serde_json::to_vec(attrs)
+                        .map_err(io::Error::other)
+                        .and_then(|data| write_atomic(&self.state_path(key), &data));
+                    if let Err(e) = one {
+                        result = Err(e);
+                    }
                 }
+                return result;
             }
-            return result;
         }
         let _guard = self.index_lock()?;
         // A damaged index refuses the whole batch before any count or state file is written.
         let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
-        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.owner.as_deref(), n.owner.as_deref())));
+        let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
+        let mut before = None;
         if !deltas.is_empty() {
-            let mut counts = self.counts_locked()?;
+            let counts = self.counts_locked()?;
             check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
-            apply_deltas(&mut counts, &deltas);
+            before = Some(counts);
+        }
+        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
+        let mut first: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut last: HashMap<&str, Option<&str>> = HashMap::new();
+        for ((key, _), (old, new)) in writes.iter().zip(&moves) {
+            first.entry(key.as_str()).or_insert(old.blob.as_deref());
+            last.insert(key.as_str(), new.blob.as_deref());
+        }
+        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))?;
+        let (rises, falls): (BTreeMap<_, _>, BTreeMap<_, _>) = deltas.into_iter().partition(|(_, d)| *d > 0);
+        if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
+            let mut counts = snapshot.clone();
+            apply_deltas(&mut counts, &rises);
             self.write_counts(&counts)?;
         }
+        let prior = match self.add_refs_locked(&net) {
+            Ok(p) => p,
+            Err(e) => {
+                if let (Some(b), false) = (before.as_ref(), rises.is_empty()) {
+                    let _ = self.write_counts(b);
+                }
+                return Err(e);
+            }
+        };
         let mut result = Ok(());
         for (key, attrs) in writes {
             let one = serde_json::to_vec(attrs)
@@ -3343,16 +4263,27 @@ impl Store for FsStore {
                 result = Err(e); // attempt all keys (per-key best-effort), surface an error
             }
         }
-        if result.is_err() && !deltas.is_empty() {
-            // Which rows landed is not tracked: rebuild the counts from the rows.
-            let _ = self.recount_locked();
+        drop(prior);
+        if result.is_err() {
+            // Which rows landed is not tracked: the owner counts are rebuilt from the rows, and the
+            // reference counts stay as raised (high, never low) until the next rebuild.
+            if before.is_some() {
+                let _ = self.recount_locked();
+            }
+            return result;
+        }
+        self.drop_refs_locked(&net);
+        if let Some(mut counts) = before {
+            apply_deltas(&mut counts, &rises);
+            apply_deltas(&mut counts, &falls);
+            self.write_counts(&counts)?;
         }
         result
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
         read_object_index(&self.objects_path)?; // a damaged index refuses before anything is removed
-        let owner = self.stored_owner(object_path);
+        let old = self.stored_row_key(object_path);
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
         match fs::remove_file(self.state_path(object_path)) {
@@ -3360,9 +4291,10 @@ impl Store for FsStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        // Credit the row's owner after the file is gone: a crash in between leaves the count
-        // too high, never too low.
-        if let Some(owner) = owner {
+        // Drop the blob's reference, then credit the row's owner, after the file is gone: a crash in
+        // between leaves each count too high, never too low.
+        self.drop_refs_locked(&blob_deltas([(old.blob.as_deref(), None)]));
+        if let Some(owner) = old.owner {
             let mut counts = self.counts_locked()?;
             apply_deltas(&mut counts, &owner_deltas([(Some(owner.as_str()), None)]));
             self.write_counts(&counts)?;
@@ -3477,12 +4409,24 @@ impl Store for FsStore {
                     }
                 }
             }
-            // The per-owner counts go with the rows they tally.
+            // The per-owner counts go with the rows they tally, and the blob metadata and pins with
+            // the blobs.
             match fs::remove_file(&self.counts_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
+            match fs::remove_dir_all(&self.blob_refs_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            match fs::remove_dir_all(&self.blob_pins_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.pin_index.lock_safe().clear();
             // `page-token.key` is deliberately not removed: a wipe resets data, not the host's
             // key, and a running server holds it in memory (ADR-0071 A4).
             Ok(())
@@ -3523,13 +4467,46 @@ impl Store for FsStore {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
+        // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
+        let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
         copy_store_root_with(self.root_dir(), dest, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
+                #[cfg(test)]
+                if let Some(dir) = self.checkpoint_pause_dir.lock_safe().take() {
+                    let _ = fs::write(dir.join("reached"), b"");
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while !dir.join("release").exists() && std::time::Instant::now() < end {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
             }
         })
+    }
+}
+
+/// A live checkpoint's reclaim hold (ADR-0151 D7). Dropping it removes the hold file and reclaims what the
+/// hold deferred, so a failed copy clears it too.
+struct ReclaimHold<'a> {
+    store: &'a FsStore,
+}
+
+impl Drop for ReclaimHold<'_> {
+    fn drop(&mut self) {
+        let end = || -> io::Result<Reclaimed> {
+            let _guard = self.store.index_lock()?;
+            match fs::remove_file(self.store.reclaim_hold_path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.store.reclaim_deferred_locked()
+        };
+        if let Err(e) = end() {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot end the blob reclaim hold: {e}");
+        }
     }
 }
 

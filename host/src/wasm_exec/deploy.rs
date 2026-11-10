@@ -645,7 +645,7 @@ impl WasmtimeExecutor {
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             tree_deadline: Arc::new(super::TreeDeadline::new(std::time::Duration::from_millis(limits.wall_clock_ms))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),
