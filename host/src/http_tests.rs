@@ -23817,6 +23817,38 @@ async fn if_match_put_under_an_inherited_walk_fault_is_503_and_changes_nothing()
     assert!(d.contains("\"title\":\"t\""), "nothing may be written: {d}");
 }
 
+/// Creating a subscription reads the topic once through the requester's read gate: a store fault there
+/// is a 503 (also when it hits only once), not the 404 of an absent or unreadable topic.
+#[tokio::test]
+async fn subscription_create_under_a_store_fault_is_503_not_404() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    exec.register_native_verb(
+        "sub/{id}:run",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        ),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/tp/1", &alice, br#"{"a":"b"}"#).await, StatusCode::CREATED);
+    let body = br#"{"target":"sub/1:run","topic":"tp/1"}"#;
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::CREATED, "control: {b}");
+    fs.fail_get_attrs("tp/1");
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    fs.heal();
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("tp/1", 1);
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "one-shot: {b}");
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;

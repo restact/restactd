@@ -363,12 +363,7 @@ pub(crate) async fn mint_sub_token(
     let readable = match readable {
         Ok(r) => r,
         Err(_) => {
-            return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the object store could not be read; retry".into(),
-                ROUTE,
-            )
+            return crate::data_plane::store_fault_problem(ROUTE);
         }
     };
     if !readable {
