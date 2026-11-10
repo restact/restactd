@@ -4761,6 +4761,112 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     }
 }
 
+/// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (no `onCreate`), then enough
+/// of mallory's events to evict the old incarnation and the `onDelete`. Resuming with alice's cursor, the `gap`
+/// frame's `missed` is mallory's own evictions only, never alice's.
+#[tokio::test]
+async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/gf", &alice, pol).await, StatusCode::CREATED);
+    for _ in 0..5 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let cursor = hist[0].seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let del_seq = hist.iter().find(|e| e.name == "onDelete").expect("setup: the delete's boundary is recorded").seq;
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    for _ in 0..300 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let oldest = held[0].seq;
+    assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
+    let want = oldest - del_seq - 1;
+
+    let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
+    assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
+    assert!(
+        text.contains(&format!("\"missed\":{want}")),
+        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
+    );
+}
+
+/// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
+/// `onDelete` (a late cross-node delivery) belongs to the earlier incarnation; the replay must not carry it.
+#[tokio::test]
+async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/ooo", &alice, pol).await, StatusCode::CREATED);
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    let d = hist.iter().find(|e| e.name == "onDelete").expect("setup: boundary recorded").seq;
+    st.event_bus.publish_local(crate::events::Event {
+        seq: d - 1,
+        topic: "rooms/ooo".into(),
+        name: "late-note".into(),
+        data: "{\"msg\":\"alice-late-payload\"}".into(),
+        ..Default::default()
+    });
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    assert!(hist.iter().any(|e| e.name == "late-note"), "setup: the late entry sits in the ring");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/ooo")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    use tokio_stream::StreamExt;
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(!text.contains("late-note") && !text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
+}
+
 /// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
 /// incarnation's `onCreate` still resumes normally.
 #[tokio::test]

@@ -811,9 +811,9 @@ impl EventBus {
 
     /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
     /// bus — the LISTEN loop calls this for every event NOTIFYed cluster-wide. Never
-    /// re-enters the transport (so there is no INSERT/NOTIFY echo loop). PostgreSQL-only
-    /// (the only caller is the LISTEN loop).
-    #[cfg(feature = "postgres")]
+    /// re-enters the transport (so there is no INSERT/NOTIFY echo loop). PostgreSQL and tests
+    /// (the LISTEN loop is the only production caller).
+    #[cfg(any(test, feature = "postgres"))]
     pub fn publish_local(&self, ev: Event) {
         let _ = self.fan_out(ev);
     }
@@ -1164,7 +1164,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "postgres")]
     fn publish_local_fans_out_with_the_provided_seq() {
         // The cross-node fan-out entry (ADR-0050): the LISTEN loop injects an event
         // that ALREADY carries its cluster-assigned seq, and `publish_local` fans it
@@ -1490,6 +1489,55 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", 0).2, 0, "no cursor, no gap");
         // A cursor exactly at the last evicted event missed nothing either.
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
+    }
+
+    // ---- restact#1020 / ADR-0156 D2: a gap's missed count stops at the topic's last deletion ----
+
+    /// `before` events, an `onDelete`, then `after` more on one topic, small enough that the 256-event ring
+    /// evicts. Returns the delete's seq and the oldest seq the ring still holds.
+    fn fill_around_a_delete(bus: &EventBus, topic: &str, before: usize, after: usize) -> (u64, u64) {
+        for _ in 0..before {
+            bus.publish(topic, "n", "{}");
+        }
+        let del = bus.publish_delete(topic, "onDelete", "{}", std::sync::Arc::new(Default::default())).seq;
+        for _ in 0..after {
+            bus.publish(topic, "n", "{}");
+        }
+        let (held, _rx) = bus.subscribe(topic, 0);
+        (del, held[0].seq)
+    }
+
+    #[test]
+    fn a_resume_across_an_evicted_deletion_counts_only_the_later_evictions() {
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/df", 10, 300);
+        assert!(oldest > del, "premise: the ring evicted the onDelete itself");
+        let later = oldest - del - 1;
+        assert!(later > 0, "premise: events published after the deletion were evicted too");
+        // A cursor before the deletion (alice's) and one inside the old incarnation both see only what the
+        // new incarnation lost.
+        assert_eq!(bus.subscribe_with_gap("evb/df", 1).2, later, "the earlier incarnation's evictions are not counted");
+        assert_eq!(bus.subscribe_with_gap("evb/df", del - 1).2, later);
+    }
+
+    #[test]
+    fn a_resume_after_the_deletion_counts_its_own_evictions_as_before() {
+        // Guard: the floor only cuts what is at or below the deletion.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/dg", 10, 300);
+        let cursor = del + 5;
+        assert_eq!(bus.subscribe_with_gap("evb/dg", cursor).2, oldest - 1 - cursor);
+        assert_eq!(bus.subscribe_with_gap("evb/dg", del).2, oldest - del - 1);
+    }
+
+    #[test]
+    fn the_untracked_eviction_count_resets_at_a_deletion() {
+        // More evictions than the tracked window hold before the deletion, so the old incarnation sits in
+        // the untracked overflow; none of it may reach a resume's count.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/du", 256 + EVICTED_TRACKED + 200, 300);
+        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/du", 1);
+        assert_eq!(missed, oldest - del - 1, "untracked pre-deletion evictions are not counted");
     }
 
     // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----

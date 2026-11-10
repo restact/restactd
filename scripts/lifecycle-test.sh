@@ -271,6 +271,33 @@ kill_switch_floor_checks "kill-inproc"
 say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the durable log (process isolation)"
 kill_switch_floor_checks "kill-iso" RESTACT_ISOLATION=process
 
+# gap_floor_checks <label> [extra env...]: alice's events, her delete, mallory's binary re-create (no onCreate) and
+# enough JSON writes to push the whole old incarnation out of a tiny ring. Resuming with alice's cursor, the gap
+# frame's missed count is mallory's own evicted events only (restact#1020, ADR-0156 D2): N writes less the onChange
+# frames still replayed.
+gap_floor_checks() {
+  local p="$1" A M out n=25 kept missed; shift
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_EVENT_RING_MAX_BYTES=2048 "$@" || return 1
+  code "[$p] alice creates rooms1020/g" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"
+  for i in 1 2 3; do code "[$p] alice re-PUTs rooms1020/g ($i)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v$i\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"; done
+  code "[$p] alice deletes rooms1020/g" 204 -X DELETE -H "$A" "$B/v1/rooms1020/g"
+  code "[$p] mallory re-creates rooms1020/g with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "$B/v1/rooms1020/g"
+  for i in $(seq 1 "$n"); do curl -gs -o /dev/null -X PUT -H "$M" -H "$JA" -d "{\"k\":\"m$i\"}" "$B/v1/rooms1020/g"; done
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 1' "$B/v1/rooms1020/g" 2>/dev/null || true)"
+  kept="$(printf '%s\n' "$out" | grep -c '^event: onChange' || true)"
+  missed="$(printf '%s\n' "$out" | sed -n 's/.*"missed":\([0-9][0-9]*\).*/\1/p' | head -1)"
+  [ "${kept:-0}" -gt 0 ] && [ "${kept:-0}" -lt "$n" ] && ok "[$p] control: the ring kept $kept of mallory's $n writes, so it evicted" || bad "[$p] control: ring kept '$kept' of $n (got: $out)"
+  case "$out" in *alice*) bad "[$p] alice's subject crossed the deletion (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
+  [ "$missed" = "$((n - kept))" ] && ok "[$p] gap missed=$missed counts only mallory's evicted writes" || bad "[$p] gap missed='$missed', want $((n - kept)) (mallory's evictions only; alice's must not count)"
+}
+
+say "The gap frame's missed count excludes the earlier incarnation (in-process)"
+gap_floor_checks "gap-inproc"
+say "The gap frame's missed count excludes the earlier incarnation (process isolation)"
+gap_floor_checks "gap-iso" RESTACT_ISOLATION=process
+
 echo
-say "Results: $PASS passed, $FAIL failed"
+say "Results:$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
