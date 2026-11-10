@@ -820,3 +820,140 @@ fn cache_control_is_stored_trimmed_and_u0890_is_a_format_character() {
     refused(rebuild_content_disposition("attachment; filename*=UTF-8''a%E0%A2%90b"));
     refused(rebuild_content_disposition("attachment; filename*=UTF-8''a%E0%A2%91b"));
 }
+
+// ---- the Location that is sent is the checked serialization ---------------------------------
+
+fn sent(value: &str, grant: RedirectGrant, listed: &[&str]) -> String {
+    check_location(value, grant, listed).unwrap_or_else(|r| panic!("{value:?}: {}", r.detail))
+}
+
+#[test]
+fn dot_segments_are_resolved_in_the_value_that_is_sent() {
+    for (raw, want) in [
+        ("/a/./b/../c", "/a/c"),
+        ("/a/%2e%2e/b", "/b"),
+        ("/a/%2E%2E/b", "/b"),
+        ("/a/%2e/b", "/a/b"),
+        ("/a/b/..", "/a/"),
+        ("/../x", "/x"),
+        ("/a/../../b?q=1#f", "/b?q=1#f"),
+    ] {
+        assert_eq!(sent(raw, SameOrigin, &[]), want, "{raw}");
+    }
+}
+
+#[test]
+fn a_path_is_sent_without_the_placeholder_origin() {
+    assert_eq!(sent("/a/b?c=d#e", NoGrant, &[]), "/a/b?c=d#e");
+    assert_eq!(sent("/", NoGrant, &[]), "/");
+    assert_eq!(sent("/a//b", NoGrant, &[]), "/a//b");
+}
+
+#[test]
+fn a_listed_origin_is_sent_in_its_one_written_form() {
+    let l = ListedOrigins;
+    assert_eq!(sent("https://Example.COM:443/x", l, &["https://example.com"]), "https://example.com/x");
+    assert_eq!(sent("https://EXAMPLE.com/a/%2e%2e/b", l, &["https://example.com"]), "https://example.com/b");
+    assert_eq!(sent("https://Example.COM:8443/x#f", l, &["https://example.com:8443"]), "https://example.com:8443/x#f");
+    assert_eq!(sent("https://partner.example", l, &[PARTNER]), "https://partner.example/");
+    assert_eq!(sent("https://partner.example/cb?x=1#frag", l, &[PARTNER]), "https://partner.example/cb?x=1#frag");
+}
+
+#[test]
+fn normalising_never_lets_a_refused_origin_through() {
+    let l = ListedOrigins;
+    refused(check_location("https://Example.COM:8443/x", l, &["https://example.com"]));
+    refused(check_location("https://Example.COM/x", l, &[PARTNER]));
+}
+
+#[test]
+fn an_apostrophe_in_a_query_is_sent_as_percent_27() {
+    assert_eq!(sent("/a?q='x'", SameOrigin, &[]), "/a?q=%27x%27");
+    assert_eq!(sent("https://partner.example/a?q='x'", ListedOrigins, &[PARTNER]), "https://partner.example/a?q=%27x%27");
+    assert_eq!(sent("/a?x=%27", SameOrigin, &[]), "/a?x=%27");
+}
+
+#[test]
+fn the_serialization_is_what_validate_header_returns_to_store() {
+    let r = rules(Function, SameOrigin);
+    assert_eq!(validate_header(&r, "Location", "/a/./b/../c?q='").unwrap(), "/a/c?q=%27");
+    let r = rules(Action, ListedOrigins);
+    assert_eq!(validate_header(&r, "location", "https://PARTNER.example:443/x").unwrap(), "https://partner.example/x");
+}
+
+#[test]
+fn a_response_carries_the_serialized_location() {
+    let h = [f("Location", "/a/%2e%2e/b?q='")];
+    let stored = check_response(&rules(Function, SameOrigin), &resp(302, &h, 0)).unwrap();
+    assert_eq!(stored, vec![f("Location", "/b?q=%27")]);
+}
+
+#[test]
+fn a_serialization_past_2048_bytes_is_refused_like_a_longer_value() {
+    // Each apostrophe is one byte raw and three serialized: "/a?" + 10 of them + filler.
+    let pad = |n: usize| format!("/a?{}{}", "'".repeat(10), "x".repeat(n));
+    let ok = pad(2015);
+    assert_eq!(ok.len(), 2028, "raw length is under the cap");
+    assert_eq!(sent(&ok, SameOrigin, &[]).len(), 2048);
+    let over = pad(2016);
+    assert!(over.len() <= 2048, "raw length is under the cap");
+    refused(check_location(&over, SameOrigin, &[]));
+    let abs = |n: usize| format!("https://partner.example/a?{}{}", "'".repeat(10), "x".repeat(n));
+    let ok_abs = abs(2048 - "https://partner.example/a?".len() - 30);
+    assert_eq!(sent(&ok_abs, ListedOrigins, &[PARTNER]).len(), 2048);
+    refused(check_location(&abs(2048 - "https://partner.example/a?".len() - 29), ListedOrigins, &[PARTNER]));
+}
+
+#[test]
+fn a_location_that_pushes_the_stored_total_past_8192_is_refused() {
+    // The raw fields total 8189 bytes either way; only the apostrophes grow when stored.
+    let tags = format!("en{}", ", en".repeat(1890));
+    let loc = |c: &str| format!("/a?{}", c.repeat(600));
+    let headers = |c: &str| [f("Location", &loc(c)), f("Content-Language", &tags)];
+    let raw: usize = headers("x").iter().map(|(n, v)| n.len() + v.len()).sum();
+    assert_eq!(raw, 8189);
+    let r = rules(Function, SameOrigin);
+    let h = headers("x");
+    check_response(&r, &resp(302, &h, 0)).expect("the same set without apostrophes fits");
+    let h = headers("'");
+    let e = refused(check_response(&r, &resp(302, &h, 0)));
+    assert!(e.detail.contains("8192"), "{}", e.detail);
+}
+
+#[test]
+fn serializing_a_serialized_location_gives_it_back() {
+    let mut rows: Vec<(String, RedirectGrant)> = Vec::new();
+    for (value, g, ok) in vectors() {
+        if !ok {
+            continue;
+        }
+        for grant in grants_for(g) {
+            rows.push((value.clone(), grant));
+        }
+    }
+    assert!(!rows.is_empty());
+    rows.extend(
+        ["/a/./b/../c", "/a/%2e%2e/b?q='", "https://PARTNER.example:443/a/../b#f"]
+            .map(|v| (v.to_string(), ListedOrigins)),
+    );
+    for (value, grant) in rows {
+        let once = sent(&value, grant, &[PARTNER]);
+        assert_eq!(sent(&once, grant, &[PARTNER]), once, "{value:?} under {grant:?}");
+    }
+}
+
+#[test]
+fn every_vector_keeps_its_accept_or_refuse_result_and_accepted_rows_are_sent_as_a_checked_value() {
+    for (value, g, ok) in vectors() {
+        for grant in grants_for(g) {
+            match check_location(&value, grant, &[PARTNER]) {
+                Ok(out) => {
+                    assert!(ok, "{value:?} under {grant:?} was accepted");
+                    assert!(!out.is_empty() && out.len() <= 2048, "{value:?}: {out:?}");
+                    assert!(!out.contains('\\') && !out.bytes().any(|b| b < 0x20 || b == 0x7f), "{out:?}");
+                }
+                Err(r) => assert!(!ok, "{value:?} under {grant:?}: {}", r.detail),
+            }
+        }
+    }
+}
