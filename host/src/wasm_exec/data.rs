@@ -7446,6 +7446,73 @@ mod tests {
         );
     }
 
+    /// A durable (store-backed) bus over a fault store: the Fs `RESTACT_DURABLE_EVENTS` shape.
+    fn durable_exec(events_enabled: bool) -> (WasmtimeExecutor, Arc<crate::fault_store_tests::FaultStore>) {
+        let fault = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let mut exec = WasmtimeExecutor::new(fault.clone()).expect("executor");
+        exec.ctx.event_bus = Arc::new(crate::events::EventBus::with_store(fault.clone()));
+        exec.ctx.events_enabled = events_enabled;
+        (exec, fault)
+    }
+
+    fn recorded_names(exec: &WasmtimeExecutor, path: &str) -> Vec<String> {
+        let (replay, _rx) = exec.event_bus().subscribe(path, 0);
+        replay.into_iter().map(|e| e.name).collect()
+    }
+
+    /// restact#1020 / ADR-0156 D4: on a durable bus a boundary that cannot be persisted refuses the delete.
+    #[test]
+    fn issue_1020_durable_bus_delete_is_refused_when_the_boundary_cannot_be_persisted() {
+        let (exec, fault) = durable_exec(true);
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
+        fault.fail_put_attrs("@events/log");
+        let r = exec.object_delete("rooms/r1", &alice(), false, None);
+        assert!(fault.injected() >= 1, "the persist fault must have fired");
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert!(!crate::store::Store::get_attrs(&*fault, "rooms/r1").expect("read").is_empty(), "the object is kept");
+    }
+
+    /// restact#1020 / ADR-0156 D3: with events disabled a durable bus still records the deletion boundary.
+    #[test]
+    fn issue_1020_disabled_events_with_a_durable_bus_still_record_the_ondelete() {
+        let (exec, _f) = durable_exec(false);
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
+        exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+        assert_eq!(recorded_names(&exec, "rooms/r1"), ["onDelete"], "the boundary is recorded under the kill switch");
+    }
+
+    /// Same, through a cross-node transport (PostgreSQL's shape).
+    #[test]
+    fn issue_1020_disabled_events_with_a_transport_still_record_the_ondelete() {
+        let (mut exec, _mem, probe) = probed_exec(false);
+        exec.ctx.events_enabled = false;
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
+        exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+        let seen = probe.seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|(n, _)| n == "onDelete"), "the boundary reaches the transport: {seen:?}");
+    }
+
+    /// Its fail-closed side: a transport that cannot record the boundary refuses the delete even when disabled.
+    #[test]
+    fn issue_1020_disabled_events_with_a_failing_transport_refuse_the_delete() {
+        let (mut exec, mem, _probe) = probed_exec(true);
+        exec.ctx.events_enabled = false;
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
+        let r = exec.object_delete("rooms/r1", &alice(), false, None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert!(!crate::store::Store::get_attrs(&*mem, "rooms/r1").expect("read").is_empty());
+    }
+
+    /// Guard (passes today): disabled events and an in-memory bus record nothing; its history cannot outlive a restart.
+    #[test]
+    fn issue_1020_disabled_events_with_an_in_memory_bus_record_nothing() {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+        exec.ctx.events_enabled = false;
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("put");
+        exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
+        assert!(recorded_names(&exec, "rooms/r1").is_empty());
+    }
+
     /// restact#983 round 3: a coupled-mode (cascade) delete whose boundary cannot be recorded removes nothing, so the
     /// verb anchored at the object survives with it.
     #[test]

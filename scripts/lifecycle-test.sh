@@ -237,6 +237,40 @@ sse_replay_checks "sse-iso"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso-verb" verb
 
+# restart_keep [KEY=VAL...]: a host over the SAME data dir (start_host wipes it), so the persisted event log survives.
+restart_keep() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to restart (see $LOG)"; return 1
+}
+
+# kill_switch_floor_checks <label> [extra env...]: with the durable log on, a delete made while
+# RESTACT_DISABLE_EVENTS is set must still record its boundary (restact#1020, ADR-0156 D3), so mallory's replay after
+# events return holds nothing of alice's. The control proves the stream is live and shows mallory's own onCreate.
+kill_switch_floor_checks() {
+  local p="$1" A M out; shift
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
+  code "[$p] alice creates rooms1020/x (events on)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/x"
+  restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 RESTACT_DISABLE_EVENTS=1 "$@" || return 1
+  code "[$p] alice deletes rooms1020/x (events disabled)" 204 -X DELETE -H "$A" "$B/v1/rooms1020/x"
+  code "[$p] mallory re-creates rooms1020/x (events disabled)" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/v1/rooms1020/x"
+  restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
+  code "[$p] mallory updates rooms1020/x (events on)" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/x"
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)"
+  case "$out" in *"event: onChange"*) ok "[$p] control: mallory's replay shows her own onChange";; *) bad "[$p] control: no onChange on the stream (got: $out)";; esac
+  case "$out" in *alice*) bad "[$p] alice's subject crossed a delete made under the kill switch (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
+  case "$out" in *"event: onDelete"*) bad "[$p] alice's onDelete reached mallory's replay";; *) ok "[$p] no onDelete in mallory's replay";; esac
+}
+
+say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the durable log (in-process)"
+kill_switch_floor_checks "kill-inproc"
+say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the durable log (process isolation)"
+kill_switch_floor_checks "kill-iso" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

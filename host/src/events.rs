@@ -1416,6 +1416,20 @@ mod tests {
         assert_eq!(replay[0].seq, 145);
     }
 
+    /// restact#1020 / ADR-0156 D4: a durable bus whose persist fails cannot record a deletion boundary, so
+    /// the checked publish is an error; an ordinary publish stays best-effort and still returns its event.
+    #[test]
+    fn publish_delete_checked_fails_when_the_durable_log_cannot_persist() {
+        let fault = crate::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let bus = EventBus::with_store(fault.clone());
+        fault.fail_put_attrs(DURABLE_KEY);
+        let r = bus.publish_delete_checked("rooms/r1", "onDelete", "{}", std::sync::Arc::new(Default::default()));
+        assert!(fault.injected() >= 1, "the persist fault must have fired");
+        assert!(r.is_err(), "a boundary that did not reach the durable log must refuse the delete");
+        let ev = bus.publish("rooms/r1", "note", "{}");
+        assert!(ev.seq > 0, "an ordinary publish stays best-effort");
+    }
+
     #[test]
     fn the_durable_log_is_bounded_in_bytes_too() {
         let dir = tempfile::tempdir().unwrap();

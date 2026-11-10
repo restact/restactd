@@ -1686,5 +1686,29 @@ c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: applicati
 stop_hosts
 
 # ============================================================================
+# Phase U: restact#1020 (ADR-0156 D3) -- a delete made by a node running with RESTACT_DISABLE_EVENTS still
+# records its boundary in the shared event_log, so a re-creator's replay (on a node with events on) holds
+# nothing of the earlier owner.
+say "Phase U: a delete on an events-disabled node still records its boundary (restact#1020)"
+truncate_all
+MALLORY=$(mint mallory)
+UPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$UPOL}" "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: alice creates rooms1020/x with events on ($c)" || bad "U: create: HTTP $c (want 201)"
+start_one RESTACT_DISABLE_EVENTS=1 || exit 2
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: alice deletes on the events-disabled node ($c)" || bad "U: delete: HTTP $c (want 204)"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: mallory re-creates on the events-disabled node ($c)" || bad "U: re-create: HTTP $c (want 201)"
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine2"}' "$B/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: mallory updates on an events-enabled node ($c)" || bad "U: update: HTTP $c (want 204)"
+o1020=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)
+case "$o1020" in *"event: onChange"*) ok "U: control: mallory's replay shows her own onChange";; *) bad "U: control: no onChange on mallory's stream (got: $o1020)";; esac
+case "$o1020" in *alice*|*"event: onDelete"*) bad "U: alice's incarnation crossed a delete made under the kill switch (got: $o1020)";; *) ok "U: nothing of alice's incarnation in mallory's replay";; esac
+stop_hosts
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
