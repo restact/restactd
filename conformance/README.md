@@ -104,6 +104,8 @@ checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
+With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
+`Prefer: respond-async` for the anonymous principal.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.

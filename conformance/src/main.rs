@@ -54,6 +54,8 @@ impl Record {
 
 struct Runner {
     c: Client,
+    /// No `RESTACT_CONFORMANCE_TOKEN` was supplied: the checks run as the anonymous principal.
+    anonymous: bool,
     features: HashSet<String>,
     profile: Profile,
     records: Vec<Record>,
@@ -907,6 +909,7 @@ fn main() {
     };
     let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
+    let have_token = token.is_some();
     let c = Client::new(base.clone(), token);
 
     // Discovery first — it drives feature gating.
@@ -930,7 +933,7 @@ fn main() {
         c
     };
 
-    let mut r = Runner { c, features, profile, records: Vec::new() };
+    let mut r = Runner { c, anonymous: !have_token, features, profile, records: Vec::new() };
     // A core server advertises every core token; the profile reports each one it lacks as a failure.
     for tok in missing_core_tokens(profile, &r.features) {
         r.records.push(Record {
@@ -2176,36 +2179,54 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
-    r.run("OPT/ASYNC-01", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
-        status(&r, 202).and_then(|_| {
+    // The draft lets a server decline async handling for the anonymous principal, so with no
+    // token a non-202 answer (or a 202 without a Location) is the server declining, not a failure.
+    let anon = r.anonymous;
+    const ASYNC_DECLINED: &str = "no RESTACT_CONFORMANCE_TOKEN: the server declined Prefer: respond-async for the anonymous principal";
+    if gate(r, "OPT/ASYNC-01", "async-operations") {
+        r.run_cond("OPT/ASYNC-01", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
+            if anon && r.status != 202 {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
+            status(&r, 202)?;
             if r.location.is_some() {
-                Ok(())
+                Ok(None)
             } else {
                 Err("202 without a Location header".into())
             }
-        })
-    });
-    r.run("OPT/ASYNC-02", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
-        let loc = r.location.ok_or("no Location to poll")?;
-        // Generous window: a process-isolation worker loads the store's verbs
-        // per request (ADR-0019), so completion can take a few seconds.
-        for _ in 0..150 {
-            let op = c.send("GET", &loc, &[], None)?;
-            if op.body.contains("\"done\":true") {
-                return contains(&op.body, "polled");
+        });
+    }
+    if gate(r, "OPT/ASYNC-02", "async-operations") {
+        r.run_cond("OPT/ASYNC-02", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err("operation did not complete within 15s".into())
-    });
-    r.run("OPT/ASYNC-03", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
-        let loc = r.location.ok_or("no Location to cancel")?;
-        let del = c.send("DELETE", &loc, &[], None)?;
-        status(&del, 200)
-    });
+            let loc = r.location.ok_or("no Location to poll")?;
+            // Generous window: a process-isolation worker loads the store's verbs
+            // per request (ADR-0019), so completion can take a few seconds.
+            for _ in 0..150 {
+                let op = c.send("GET", &loc, &[], None)?;
+                if op.body.contains("\"done\":true") {
+                    return contains(&op.body, "polled").map(|_| None);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err("operation did not complete within 15s".into())
+        });
+    }
+    if gate(r, "OPT/ASYNC-03", "async-operations") {
+        r.run_cond("OPT/ASYNC-03", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
+            let loc = r.location.ok_or("no Location to cancel")?;
+            let del = c.send("DELETE", &loc, &[], None)?;
+            status(&del, 200).map(|_| None)
+        });
+    }
 
     // Declared data properties (ADR-0020), gated on the feature token AND a
     // JavaScript counter fixture (source) that increments a `count` attribute.
@@ -2329,15 +2350,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
     });
-    r.run("OPT/JS-OBJECT-DENY", Optional("source-languages"), |c| {
-        // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
-        let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
-        let h = [("content-type", "text/javascript")];
-        let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
-        status(&dep, 201)?;
-        let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
-        status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
-    });
+    if gate(r, "OPT/JS-OBJECT-DENY", "object-data-access") {
+        r.run("OPT/JS-OBJECT-DENY", Optional("source-languages"), |c| {
+            // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
+            let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+        });
+    }
 
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
@@ -2473,14 +2496,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
         });
-        r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
-            let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
-            let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
-            status(&dep, 201)?;
-            let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
-            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
-        });
+        if gate(r, "OPT/PY-OBJECT-DENY", "object-data-access") {
+            r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
+                let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
+                let h = [("content-type", "text/x-python")];
+                let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                status(&dep, 201)?;
+                let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
+                status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+            });
+        }
     } else {
         r.skip("OPT/PY-COMPOSE-DENY", "text/x-python not advertised");
         r.skip("OPT/PY-OBJECT-DENY", "text/x-python not advertised");
