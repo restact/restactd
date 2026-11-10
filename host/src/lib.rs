@@ -4476,6 +4476,8 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
+    // A late entry below the topic's deletion belongs to the earlier incarnation (ADR-0156).
+    let del_floor = state.event_bus.deletion_floor(topic);
     let gap_frame = (missed > 0 && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
@@ -4492,6 +4494,7 @@ fn sse_subscribe(
                 replay
                     .into_iter()
                     .skip(start)
+                    .filter(|ev| ev.seq > del_floor)
                     .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
                     .filter_map(event_to_sse),
             )

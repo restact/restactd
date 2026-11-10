@@ -142,6 +142,9 @@ struct Topic {
     evicted: VecDeque<u64>,
     /// Evicted events no longer in `evicted`.
     evicted_untracked: u64,
+    /// Seq of the topic's last `onDelete`, kept after the ring evicts it: nothing at or below it belongs to the
+    /// current incarnation, so neither the gap count nor the replay includes it (ADR-0156).
+    deleted_at: u64,
     /// ADR-0083 half 2: a SEPARATE broadcast channel fed only by descendant
     /// writes/deletes under this topic (the ancestor-walk mechanism), consumed
     /// only by connections that opted into `?scope=subtree`. Kept apart from `tx`
@@ -168,6 +171,7 @@ impl Topic {
             ring_bytes: 0,
             evicted: VecDeque::new(),
             evicted_untracked: 0,
+            deleted_at: 0,
             subtree_tx: None,
             evicted_max: 0,
             floor,
@@ -197,6 +201,7 @@ impl Topic {
     /// the (bytes, events) evicted. The newest event always stays here, so one event larger than the
     /// budget is still retained alone (the global budget may still take it).
     fn push(&mut self, ev: Event, arrival: u64, count_cap: usize, byte_cap: usize) -> (usize, usize) {
+        let deleted_at = (ev.name == "onDelete").then_some(ev.seq);
         self.ring_bytes += event_bytes(&ev);
         self.ring.push_back(ev);
         self.arrivals.push_back(arrival);
@@ -205,6 +210,14 @@ impl Topic {
             let Some(b) = self.evict_front() else { break };
             bytes += b;
             n += 1;
+        }
+        if let Some(at) = deleted_at {
+            if at > self.deleted_at {
+                self.deleted_at = at;
+                // Free the tracked window for the new incarnation (ADR-0156).
+                self.evicted.retain(|s| *s > at);
+                self.evicted_untracked = 0;
+            }
         }
         (bytes, n)
     }
@@ -216,6 +229,10 @@ impl Topic {
         self.evicted_max = self.evicted_max.max(old.seq);
         let b = event_bytes(&old);
         self.ring_bytes -= b;
+        // The earlier incarnation's leftovers are never counted, so they never reach the gap (ADR-0156).
+        if old.seq <= self.deleted_at {
+            return Some(b);
+        }
         if self.evicted.len() >= EVICTED_TRACKED {
             self.evicted.pop_front();
             self.evicted_untracked += 1;
@@ -232,6 +249,7 @@ impl Topic {
         if after == 0 {
             return 0;
         }
+        let after = after.max(self.deleted_at);
         let tracked = self.evicted.iter().filter(|s| **s > after).count() as u64;
         let counted = match self.evicted.front() {
             Some(first) if *first > after => tracked + self.evicted_untracked,
@@ -936,6 +954,11 @@ impl EventBus {
         }
     }
 
+    /// Seq of the topic's last `onDelete` seen by this bus's ring (0 if none): the replay drops anything at or below it.
+    pub fn deletion_floor(&self, topic: &str) -> u64 {
+        self.topics.lock_safe().map.get(topic).map_or(0, |t| t.deleted_at)
+    }
+
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         self.topics.lock_safe().bytes
@@ -1528,6 +1551,16 @@ mod tests {
         let cursor = del + 5;
         assert_eq!(bus.subscribe_with_gap("evb/dg", cursor).2, oldest - 1 - cursor);
         assert_eq!(bus.subscribe_with_gap("evb/dg", del).2, oldest - del - 1);
+    }
+
+    #[test]
+    fn post_deletion_evictions_past_the_tracked_window_do_not_count_the_old_incarnation() {
+        // The old events still in the ring at the deletion are evicted after it; once later evictions
+        // overflow the tracked window they spill into the untracked count, which must not re-add them.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/ds", 10, 256 + EVICTED_TRACKED + 200);
+        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/ds", 1);
+        assert_eq!(missed, oldest - del - 1, "only evictions after the deletion count");
     }
 
     #[test]

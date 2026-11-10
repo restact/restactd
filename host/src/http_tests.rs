@@ -4844,6 +4844,7 @@ async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
         .body(Body::from(vec![1u8]))
         .unwrap();
     assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    st.event_bus.publish("rooms/ooo", "mine-note", "{\"msg\":\"mallory-own\"}");
     let resp = router(&st)
         .oneshot(
             Request::builder()
@@ -4864,7 +4865,8 @@ async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
     while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
         text.push_str(&String::from_utf8_lossy(&chunk));
     }
-    assert!(!text.contains("late-note") && !text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
+    assert!(text.contains("event: mine-note"), "control: the replay still carries the new incarnation's own event: {text:?}");
+    assert!(!text.contains("late-note") &&!text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
 }
 
 /// restact#983 guards: an object never deleted replays its full history, and a cursor past the current

@@ -299,5 +299,5 @@ say "The gap frame's missed count excludes the earlier incarnation (process isol
 gap_floor_checks "gap-iso" RESTACT_ISOLATION=process
 
 echo
-say "Results:$PASS passed, $FAIL failed"
+say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
