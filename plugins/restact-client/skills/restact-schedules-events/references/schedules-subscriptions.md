@@ -18,8 +18,11 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - `target` (required): a deployed **action** route — the registration is
   validated against the live registry and your execute rights
   (`400 invalid-input` if it doesn't resolve).
-- `intervalSeconds` (required): positive integer; servers enforce a floor
-  (`400` below it) and per-tenant caps on live registrations.
+- `intervalSeconds`: positive integer; servers enforce a floor (`400` below it) and per-tenant
+  caps on live registrations (`429 quota`).
+- The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
+- A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
+  until the first firing.
 - Firing survives restarts (no burst catch-up). Fires once cluster-wide on
   multi-node servers.
 
@@ -39,7 +42,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - The delivered `data` carries the event's `$publisher` stamp, but anyone who may execute the target can
   call it with forged data, so it is only as trustworthy as the target's execute policy.
 - `event` (optional): filter to one event name; omit for all. A data-plane
-  write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
+  write (JSON or binary) publishes `onCreate` or `onChange` and a delete publishes `onDelete`
   (the names a lifecycle hook verb uses); a name nothing publishes,
   such as `change`, registers fine and never fires.
 - Read-gated (feature `verb-subscriptions-read-gate`, advertised with `verb-subscriptions`): the
@@ -54,8 +57,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 ## Last firing outcome (both kinds)
 
 A record shows how its last firing went; read it with `GET /v1/schedules/$ID` or
-`GET /v1/subscriptions/$ID`. The members are host-written and read-only; a body that sets them
-creates nothing special (they are ignored).
+`GET /v1/subscriptions/$ID`. The members are host-written and read-only; a create body that names one is `400`.
 
 - `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
 - `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
@@ -63,7 +65,7 @@ creates nothing special (they are ignored).
   a code the target chose itself reads `application-error`; other host-side failures read
   `internal`. Never any message text. It stays after a later `ok`.
 - `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.
-- `nextFireAt`: schedules only, `lastFiredAt + intervalSeconds`, computed on read.
+- `nextFireAt`: schedules only, one interval after the last firing (or creation); computed on read.
 - `skipped` = the host did not run the target: over quota (`quota`) or a dead or read-only
   delegation (`delegation-bound`). A full queue, a deleted registration and a read-gate refusal
   record nothing.

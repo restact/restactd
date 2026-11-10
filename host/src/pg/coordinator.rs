@@ -127,7 +127,7 @@ impl Coordinator for PgCoordinator {
         result
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<Option<u64>> {
         let pool = self.backend.pool();
         let id = rec.id.clone();
         let now = rec.last_fired_unix as i64; // the caller advanced this to "now"
@@ -141,9 +141,15 @@ impl Coordinator for PgCoordinator {
             // denormalized column (review P-M6: no full-jsonb rewrite per fire — a
             // frequently-firing schedule changed one bigint); `registrations()` reads
             // `last_fired_unix` from the column so a reload sees the authoritative value.
+            // The row is locked and its previous `last_fired_unix` read in a CTE, so the winner
+            // learns the value it replaced: the firing's `dueAt` comes from that, not from this
+            // node's possibly stale copy. A loser matches nothing.
             let won: Option<i64> = sqlx::query_scalar(
-                "UPDATE registrations SET last_fired_unix = $2 \
-                 WHERE id = $1 AND last_fired_unix + $3 <= $2 RETURNING last_fired_unix",
+                "WITH cur AS (SELECT id, last_fired_unix AS prev FROM registrations \
+                   WHERE id = $1 FOR UPDATE) \
+                 UPDATE registrations r SET last_fired_unix = $2 FROM cur \
+                 WHERE r.id = cur.id AND cur.prev + $3 <= $2 \
+                 RETURNING cur.prev",
             )
             .bind(&id)
             .bind(now)
@@ -151,7 +157,7 @@ impl Coordinator for PgCoordinator {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            Ok(won.is_some())
+            Ok(won.map(|p| p.max(0) as u64))
         })
     }
 

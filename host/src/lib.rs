@@ -312,6 +312,9 @@ mod blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 mod blob_write_tests;
+/// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
+#[cfg(test)]
+mod binary_reaction_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.

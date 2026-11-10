@@ -175,6 +175,7 @@ curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
 curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
 ```
 
+- A binary `PUT` fires the same lifecycle hooks and publishes the same events as a JSON `PUT`: `onCreate` for a new object, `onChange` for an existing one, and the payload is unchanged (no content type, size or hash). A refused write fires nothing.
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
   opaque `ETag` so `If-None-Match` → `304`, and `nosniff`; the tag is not the content hash: it also covers the stored content type, any readable JSON members, `$owner` and `$policy`, and is bound to the path) — there is no JSON view of it.
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
@@ -818,17 +819,30 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
+### Registration bodies and the schedule firing input
+
+A registration body is strict. `POST /v1/schedules` takes `target` and `intervalSeconds`;
+`POST /v1/subscriptions` takes `target`, `topic` and `event`. An unknown member (host-owned ones such as
+`id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
+nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
+`DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+
+`lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
+members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows
+both. `registration-outcomes` is advertised alongside `schedules` or `verb-subscriptions` and promises the members below.
+
 ### Registration firing outcome
 
 A schedule or subscription record carries the outcome of its last firing, as read-only members the
-host writes. A caller cannot set them: `POST` ignores them and there is no `PATCH`.
+host writes. A caller cannot set them: a `POST` body naming one is `400 invalid-input`, and `PUT` and `PATCH` on an item are `405`.
 
 | Member | Meaning |
 |---|---|
 | `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
 | `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
 | `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
-| `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
+| `nextFireAt` | Schedules only: the next due time in unix seconds, one interval after the last firing (after creation, before the first). Computed when read, never stored. |
 
 `error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
 refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota

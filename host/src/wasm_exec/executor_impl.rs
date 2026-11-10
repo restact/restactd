@@ -368,9 +368,6 @@ impl Executor for WasmtimeExecutor {
     fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
     }
-    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
-        WasmtimeExecutor::quota_debit_storage(self, tenant, bytes)
-    }
     fn secret_mount_put(
         &self,
         object_path: &str,
