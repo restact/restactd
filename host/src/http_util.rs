@@ -338,12 +338,15 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// The detail of the host-saturated refusal, shared with the embedder seam.
+pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry later";
+
 /// 503 `unavailable` + `Retry-After`: the host is at its in-flight wasm cap.
 pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
     let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
-        "too many verbs executing; retry later".to_string(),
+        WASM_SATURATED_DETAIL.to_string(),
         verb,
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));

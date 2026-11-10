@@ -352,8 +352,10 @@ since it never has the grant `deny` would withhold.
 >
 > The policy ends in a bare `sandbox`, which gives the response an opaque origin (it cannot read or
 > write same-origin storage or cookies) and stops a `<meta http-equiv="refresh">` in verb-authored
-> HTML from navigating the reader, a channel no other directive covers. It does not stop the page
-> sending data to a remote image or stylesheet URL (`img-src` stays open), so the rule above holds.
+> HTML from navigating the reader, a channel no other directive covers. It also blocks popups
+> (`target="_blank"`), downloads started from the page, and media autoplay, so those links and
+> buttons in a verb's HTML do nothing. It does not stop the page sending data to a remote image URL,
+> including a CSS `url()` in inline style (`img-src` stays open), so the rule above holds.
 >
 > The policy's `frame-ancestors 'self'` lets only a page on the host's own origin frame a verb
 > response or a served blob; an `<iframe>` on any other origin is refused. An app served from a

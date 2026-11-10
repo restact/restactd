@@ -1,8 +1,8 @@
 //! restact#1026: one principal cannot hold every `RESTACT_MAX_WASM_INFLIGHT` permit.
 //!
 //! The sleepers are `examples/clock-probe-sdk` in its `sleep:<ms>` mode (restact#976): they hold
-//! a slot for a known wall time while burning no fuel. Every cell here goes through the real
-//! router; the cap is configured on the state (`with_caps`), not through the environment.
+//! a slot for a known wall time while burning no fuel. Every cell here but the `route_executor_invoke`
+//! module goes through the real router; the cap is configured on the state (`with_caps`), not through the environment.
 //! The gate sits above the `Executor` seam, so the process-isolation backend is covered by the
 //! black-box section of `scripts/quota-test.sh`, not duplicated here.
 use crate::app_state::AppState;
@@ -366,64 +366,178 @@ async fn data_plane_delete_at_the_cap_is_429() {
     assert!(del.status.is_success(), "released: {} {}", del.status, del.body);
 }
 
-/// An embedder route runs a verb through `RouteExecutor::invoke`; it takes the same permit and
-/// per-principal slot as a built-in invocation (restact#1078).
+/// Embedder routes run guest code through `RouteExecutor`, so its methods take the same permit and
+/// per-principal slot as a built-in request, billed to the requester (ADR-0144 D1, D6).
 mod route_executor_invoke {
     use super::*;
     use crate::wasm_exec::VerbKind;
 
-    fn call(st: &Arc<AppState>, who: &str) -> Result<Vec<u8>, crate::InvocationError> {
-        crate::RouteExecutor::new(st).invoke("wcsdk:count", Some(VerbKind::Function), &principal(who), b"alpha beta".to_vec())
+    fn exec(st: &Arc<AppState>, requester: Principal) -> crate::RouteExecutor {
+        crate::RouteExecutor::new(st, requester)
     }
 
-    fn quota(r: Result<Vec<u8>, crate::InvocationError>, what: &str) {
+    /// A call from `requester`, running as `runs_as`, on the quick word-count function.
+    fn count(st: &Arc<AppState>, requester: Principal, runs_as: &str) -> Result<Vec<u8>, crate::InvocationError> {
+        exec(st, requester).invoke("wcsdk:count", Some(VerbKind::Function), &principal(runs_as), b"alpha beta".to_vec())
+    }
+
+    fn sleeper(st: &Arc<AppState>, requester: Principal, runs_as: &str) -> tokio::task::JoinHandle<Result<Vec<u8>, crate::InvocationError>> {
+        let (st, runs_as) = (st.clone(), runs_as.to_string());
+        tokio::task::spawn_blocking(move || {
+            exec(&st, requester).invoke("pi:sleep", Some(VerbKind::Action), &principal(&runs_as), format!("sleep:{HOLD_MS}").into_bytes())
+        })
+    }
+
+    fn code(r: Result<Vec<u8>, crate::InvocationError>, what: &str) -> String {
         match r {
-            Err(e) => assert_eq!(e.code, "quota", "{what}: {}", e.message),
-            Ok(_) => panic!("{what}: expected a quota refusal"),
+            Err(e) => e.code,
+            Ok(_) => panic!("{what}: expected a refusal"),
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn at_the_global_cap_is_refused_immediately_and_releases_after_a_call() {
-        let wc = need!(WC);
-        let mut st = Arc::try_unwrap(with_caps(true, None, None)).unwrap_or_else(|_| panic!("shared"));
-        st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(1));
-        let st = Arc::new(st);
-        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+    async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(f).await.unwrap()
+    }
 
-        let held = st.wasm_limiter.clone().try_acquire_owned().expect("the one permit");
-        let t = Instant::now();
-        let (s2, r) = (st.clone(), tokio::task::spawn_blocking({
-            let st = st.clone();
-            move || call(&st, "alice")
-        }).await.unwrap());
-        quota(r, "global permit held");
-        assert!(t.elapsed() < Duration::from_secs(1), "refused without queueing: {:?}", t.elapsed());
-        drop(held);
-
-        let s3 = s2.clone();
-        let r = tokio::task::spawn_blocking(move || call(&s3, "alice")).await.unwrap();
-        assert!(r.is_ok(), "a normal call runs: {r:?}");
-        assert_eq!(s2.wasm_limiter.available_permits(), 1, "the permit is released after the call");
+    fn with_global(st: Arc<AppState>, n: usize) -> Arc<AppState> {
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
+        st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(n));
+        Arc::new(st)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn at_the_principal_cap_is_refused_and_the_slot_is_released_after_a_call() {
+    async fn the_permit_and_slot_are_held_while_the_verb_runs() {
+        let clock = need!(CLOCK);
+        let st = with_global(with_caps(true, Some(1), Some(1)), 4);
+        deploy_ok(&st, Some("alice"), "verb=pi:sleep&kind=action&exec=public", &clock).await;
+
+        let h = sleeper(&st, principal("alice"), "alice");
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(st.wasm_limiter.available_permits(), 3, "the embedder call holds a global permit");
+        assert_eq!(st.principal_inflight.live_keys(), 1, "the embedder call holds a slot");
+        let builtin = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        assert_quota_429(&builtin, "a built-in call by the same principal while the embedder call runs");
+
+        assert!(h.await.unwrap().is_ok());
+        assert_eq!(st.wasm_limiter.available_permits(), 4, "the permit is released");
+        assert_eq!(st.principal_inflight.live_keys(), 0, "the slot is released");
+        let after = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_requester_at_its_cap_is_refused_quota_at_once_and_others_are_not() {
         let wc = need!(WC);
         let st = with_caps(true, Some(1), Some(1));
         deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+        let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "x").expect("slot").expect("capped");
+        let t = Instant::now();
+        let s = st.clone();
+        let r = blocking(move || count(&s, principal("alice"), "alice")).await;
+        assert_eq!(code(r, "alice at her cap"), "quota");
+        assert!(t.elapsed() < Duration::from_secs(1), "refused without queueing: {:?}", t.elapsed());
+        let s = st.clone();
+        assert!(blocking(move || count(&s, principal("bob"), "bob")).await.is_ok(), "another requester is unaffected");
+        drop(held);
+        let s = st.clone();
+        assert!(blocking(move || count(&s, principal("alice"), "alice")).await.is_ok());
+        assert_eq!(st.principal_inflight.live_keys(), 0);
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_saturated_host_is_unavailable_and_the_slot_is_given_back() {
+        let wc = need!(WC);
+        let st = with_global(with_caps(true, Some(1), Some(1)), 1);
+        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+        let held = st.wasm_limiter.clone().try_acquire_owned().expect("the one permit");
+        let s = st.clone();
+        let r = blocking(move || exec(&s, principal("alice")).invoke("wcsdk:count", Some(VerbKind::Function), &principal("alice"), b"a".to_vec())).await;
+        match r {
+            Err(e) => assert_eq!((e.code.as_str(), e.message.as_str()), ("unavailable", crate::http_util::WASM_SATURATED_DETAIL)),
+            Ok(_) => panic!("expected a refusal"),
+        }
+        assert_eq!(st.principal_inflight.live_keys(), 0, "the slot is released on the global refusal");
+        drop(held);
+        let s = st.clone();
+        assert!(blocking(move || count(&s, principal("alice"), "alice")).await.is_ok(), "released");
+        assert_eq!(st.wasm_limiter.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_slot_is_billed_to_the_requester_not_the_identity_it_runs_as() {
+        let clock = need!(CLOCK);
+        let st = with_caps(true, Some(1), Some(1));
+        deploy_ok(&st, Some("alice"), "verb=pi:sleep&kind=action&exec=public", &clock).await;
+
+        // An anonymous request whose route runs the verb as alice parks in the anonymous bucket.
+        let h = sleeper(&st, Principal::anonymous(), "alice");
+        tokio::time::sleep(SETTLE).await;
+        let s = st.clone();
+        let again = blocking(move || {
+            exec(&s, Principal::anonymous()).invoke("pi:sleep", Some(VerbKind::Action), &principal("alice"), b"sleep:10".to_vec())
+        })
+        .await;
+        assert_eq!(code(again, "a second anonymous request"), "quota");
+        let alice = send(&st, "POST", "/v1/pi:sleep", Some("alice"), None, b"sleep:10".to_vec()).await;
+        assert_eq!((alice.status, alice.body.as_str()), (StatusCode::OK, "slept:10"), "alice's own slots are untouched: {}", alice.body);
+        assert!(h.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn object_writes_take_the_same_bounds() {
+        let st = with_global(with_caps(true, Some(1), Some(1)), 1);
+        let attrs = || std::collections::BTreeMap::from([("n".to_string(), serde_json::json!("v"))]);
         let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "x").expect("slot").expect("capped");
         let s = st.clone();
-        quota(tokio::task::spawn_blocking(move || call(&s, "alice")).await.unwrap(), "alice at her cap");
+        let r = blocking(move || exec(&s, principal("alice")).object_put("pi/w", &principal("alice"), attrs())).await;
+        assert_eq!(r.unwrap_err().code, "quota", "object_put at the slot cap");
         let s = st.clone();
-        let bob = tokio::task::spawn_blocking(move || call(&s, "bob")).await.unwrap();
-        assert!(bob.is_ok(), "another principal is unaffected: {bob:?}");
+        let r = blocking(move || exec(&s, principal("alice")).object_put_blob("pi/b", &principal("alice"), "text/plain", b"x".to_vec())).await;
+        assert_eq!(r.unwrap_err().code, "quota", "object_put_blob at the slot cap");
         drop(held);
 
+        let permit = st.wasm_limiter.clone().try_acquire_owned().expect("the one permit");
         let s = st.clone();
-        let r = tokio::task::spawn_blocking(move || call(&s, "alice")).await.unwrap();
-        assert!(r.is_ok(), "a normal call runs: {r:?}");
-        assert_eq!(st.principal_inflight.live_keys(), 0, "the slot is released after the call");
+        let r = blocking(move || exec(&s, principal("alice")).object_put("pi/w", &principal("alice"), attrs())).await;
+        assert_eq!(r.unwrap_err().code, "unavailable", "object_put on a saturated host");
+        assert_eq!(st.principal_inflight.live_keys(), 0);
+        drop(permit);
+
+        let s = st.clone();
+        let r = blocking(move || exec(&s, principal("alice")).object_put("pi/w", &principal("alice"), attrs())).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(st.wasm_limiter.available_permits(), 1);
+        assert_eq!(st.principal_inflight.live_keys(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_registered_route_is_bounded_through_the_router() {
+        let wc = need!(WC);
+        let st = with_caps(true, Some(1), Some(1));
+        deploy_ok(&st, Some("alice"), "verb=wcsdk:count&kind=function&exec=public", &wc).await;
+        let handler: crate::RouteHandler = Arc::new(|rc: crate::RouteContext| {
+            let who = rc.principal.clone();
+            match rc.exec.invoke("wcsdk:count", Some(VerbKind::Function), &who, b"a b".to_vec()) {
+                Ok(_) => Ok(crate::RouteResponse::json(b"{}".to_vec())),
+                Err(e) if e.code == "quota" => Err(crate::RouteError::new(429, e.message)),
+                Err(e) => Err(crate::RouteError::new(500, e.message)),
+            }
+        });
+        let mut hb = crate::HostBuilder::new().register_route("POST", "/pi-route", handler);
+        let app = crate::build_router_with(st.clone(), hb.take_routes(), false);
+        let call = |app: axum::Router| async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/pi-route")
+                .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        };
+        assert_eq!(call(app.clone()).await, StatusCode::OK, "control");
+        let held = st.principal_inflight.try_acquire(&st, &principal("alice"), "x").expect("slot").expect("capped");
+        assert_eq!(call(app.clone()).await, StatusCode::TOO_MANY_REQUESTS, "the route at alice's cap");
+        drop(held);
+        assert_eq!(call(app).await, StatusCode::OK, "released");
     }
 }
