@@ -626,6 +626,9 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
 /// The text for a host-call error. A deadline overrun names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`,
 /// the variable that sets the deadline; anything else is the error's own message.
 pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
+    if let Some(over) = err.downcast_ref::<restact::host::BodyTooLarge>() {
+        return body_too_large_text(over.cap);
+    }
     match err.downcast_ref::<restact::host::RequestTimedOut>() {
         Some(timeout) => format!(
             "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
@@ -648,6 +651,15 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// Why an over-cap success body is refused; it names the knob and the tool that reads a
+/// large object to a file.
+fn body_too_large_text(cap: usize) -> String {
+    format!(
+        "the response body is larger than {cap} bytes (RESTACT_MCP_MAX_BLOB_BYTES), so it was \
+         not returned inline; use get_blob to fetch it to a file"
+    )
+}
+
 /// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
 fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
     let detail = host_err_text(err);
@@ -666,6 +678,15 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
         return Ok(timeout_tool_error(&err));
+    }
+    if let Some(over) = err.downcast_ref::<restact::host::BodyTooLarge>() {
+        let detail = body_too_large_text(over.cap);
+        let mut result = CallToolResult::structured_error(json!({
+            "title": "body too large",
+            "detail": detail,
+        }));
+        result.content = vec![ContentBlock::text(detail)];
+        return Ok(result);
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.

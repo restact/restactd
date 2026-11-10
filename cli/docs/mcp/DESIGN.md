@@ -1701,7 +1701,9 @@ misleading 400). The refusal names `application/octet-stream` and `put_object`.
 **Bounds.** `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
 checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
 what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
-and the read is abandoned the moment it passes the cap; `cli/src/host.rs`'s `BlobTooLarge`). `inline: true`
+and the read is abandoned the moment it passes the cap; `cli/src/host.rs`'s `BlobTooLarge`). The same cap bounds a 2xx body returned inline by `get_object`, `resources/read`
+and a verb's tool (`HostCall::with_max_body`, `BodyTooLarge`): the read stops at the cap and the
+refusal names the variable and `get_blob`. `inline: true`
 returns `base64` (standard alphabet, padded) and writes nothing, for at most 64 KiB; `file` stays
 required by the schema and is ignored. The host's own 413 on an upload is a tool error carrying
 the problem.

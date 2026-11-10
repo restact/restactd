@@ -888,7 +888,12 @@ impl BridgeServer {
             ));
         }
 
-        match host.with_bearer(bearer).read_object(&path_and_query).await {
+        match host
+            .with_bearer(bearer)
+            .with_max_body(self.max_blob_bytes)
+            .read_object(&path_and_query)
+            .await
+        {
             Ok(Invocation::Ok { bytes, content_type, .. }) => {
                 Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
@@ -1018,7 +1023,10 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        let call = host.with_bearer(bearer).with_options(options);
+        let call = host
+            .with_bearer(bearer)
+            .with_options(options)
+            .with_max_body(self.max_blob_bytes);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
@@ -1220,6 +1228,7 @@ impl BridgeServer {
         match host
             .with_bearer(bearer)
             .with_options(options)
+            .with_max_body(self.max_blob_bytes)
             .invoke(&args.route, kind, input.as_ref())
             .await
         {
@@ -1332,6 +1341,7 @@ impl BridgeServer {
         };
         match host
             .with_bearer(bearer)
+            .with_max_body(self.max_blob_bytes)
             .invoke(&route, entry.kind, input.as_ref())
             .await
         {
