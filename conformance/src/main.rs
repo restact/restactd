@@ -2959,7 +2959,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let has_sub_reg = r.features.contains("verb-subscriptions");
     let has_schedules = r.features.contains("schedules");
     if has_js_for_regs {
-        r.run("REG/SCHEDULE-STRICT", "§Registration resources", Level::Optional("schedules"), |c| {
+        r.run("REG/SCHEDULE-STRICT", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
             let h = [("content-type", "text/javascript")];
             status(&c.send("POST", "/v1/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
@@ -3011,7 +3011,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
             Ok(())
         });
-        r.run("REG/OUTCOMES", "§Firing outcomes", Level::Optional("registration-outcomes"), move |c| {
+        r.run("REG/OUTCOMES", Level::Optional("registration-outcomes"), move |c| {
             // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
             if !has_schedules {
                 return Err(format!("{UNAVAILABLE}observing a firing here needs schedules"));
@@ -3068,8 +3068,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     } else {
         let why = "needs a JS source tier to author the target";
-        r.skip("REG/SCHEDULE-STRICT", "§Registration resources", why);
-        r.skip("REG/OUTCOMES", "§Firing outcomes", why);
+        r.skip("REG/SCHEDULE-STRICT", why);
+        r.skip("REG/OUTCOMES", why);
     }
 
     // ADR-0110 / draft §Verb subscriptions: a server that advertises

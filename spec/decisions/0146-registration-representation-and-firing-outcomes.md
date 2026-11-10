@@ -61,7 +61,7 @@ land after an `ok` that wrote nothing; the ordering rule is a SHOULD for that re
 
 **D7. Feature token `registration-outcomes`.** A host that records nothing is indistinguishable from one that has not
 recorded a firing yet, so a client treats every member as optional; the token tells it the members will appear. A host
-advertises it, only alongside `schedules` or `verb-subscriptions`.
+advertises it, and only alongside `schedules` or `verb-subscriptions`.
 
 **D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
 `POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
