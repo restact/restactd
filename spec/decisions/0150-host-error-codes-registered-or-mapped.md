@@ -5,14 +5,14 @@ summary: >-
   Every restact_code the host sends is a registered code or a documented host-only one. Store faults
   and capacity refusals answer 503 unavailable, other host faults 500 internal, a missing setting 501
   unsupported-feature, request content over a cap 413 payload-too-large. host-error, store-error,
-  egress-busy and six more names are gone; route-error and quota-exceeded stay host-only.
+  egress-busy and six more names are gone; route-error stays host-only; quota-exceeded maps to quota.
 ---
 # ADR-0150 — The host's error codes are registered or mapped (restactd#1088)
 
 **Status.** Accepted 2026-11-05 by Chris Byrd on restactd#1088; documented 2026-11-09. **Origin.** restactd#1088.
 **Feature token:** none; each registered code is covered by the feature that defines its condition. **No `wit/`,
 x-restact schema or feature-token change.** The core and connectors drafts register the codes (the spec change is
-a separate pull request to stackumi/restact).
+stackumi/restact#84, merged).
 
 **What this ADR amends**
 
@@ -56,13 +56,13 @@ registered one names the condition.
 
 **D2. The mediated-call and secret refusals keep their names.** The other 19 codes of the family
 (`egress-*`, `secret-*`, `splice-*`, `placeholder-in-caller-data`, `connector-birth-ungoverned`) are registered
-in the connectors draft with the statuses the host already sent, so a portable `llm` verb can tell a policy
+in the connectors draft with the statuses the host sends (`secret-not-utf8` moves from `503` to `422`), so a portable `llm` verb can tell a policy
 refusal from a bound or an upstream failure.
 
-**D3. Two codes stay host-only.** `route-error` carries whatever status the embedder's handler chose, often a
-`4xx`, so no registered code names it. `quota-exceeded`, the cap on one owner's registrations, remains a host
-code until its own change maps it. A registration records both as `internal`. The host-only codes are
-documented in one table in `docs/reference/errors.md`, with plain names: no prefix (RFC 6648) and no reserved
+**D3. One code stays host-only.** `route-error` carries whatever status the embedder's handler chose, often a
+`4xx`, so no registered code names it. A registration records it as `internal`. `quota-exceeded`, the cap on one
+owner's schedules or subscriptions, maps to `quota`: `429` with no `Retry-After`, since waiting does not help. The
+host-only code is documented in one table in `docs/reference/errors.md`, with plain names: no prefix (RFC 6648) and no reserved
 registry block, so a later registration needs no rename. `script-error`, the runners' code for an uncaught
 exception, is a verb's own code and answers `422`.
 
@@ -87,9 +87,10 @@ response status; the member stays because the stored problem shape carries six m
 ## Consequences
 
 - A client matches fewer names and falls back on the status for any it does not know.
-- No deployments exist, so there is no alias for a retired name. A verb that returns one gets `422 invalid-input`
-  naming it ([ADR-0147](0147-only-the-host-attests-host-codes.md)).
-- `internal` and `unavailable` stay honoured when a verb returns them ([ADR-0147](0147-only-the-host-attests-host-codes.md)).
+- No deployments exist, so there is no alias for a retired name. A verb that returns one keeps it as its own code and
+  gets a plain `422`, like any code the host does not reserve.
+- `internal` and `unavailable` are host-attested: a verb that returns one gets `422 invalid-input` unless the host
+  raised that code in the same request tree ([ADR-0147](0147-only-the-host-attests-host-codes.md)).
 
 ## Channel reach
 
@@ -99,8 +100,8 @@ HTTP, the `restact mcp` bridge (it relays the problem document), the registratio
 
 ## Residual risk
 
-A verb can return `internal`, `unavailable` or `trap` and pass for a host fault; this predates the record and
-is tracked separately. A lasting store fault answers a retryable `503`.
+A verb whose call tree holds a host-raised `internal` or `unavailable` can return that code for a fault of its
+own, since ADR-0147's record is keyed by code. A lasting store fault answers a retryable `503`.
 
 ## References
 

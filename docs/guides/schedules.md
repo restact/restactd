@@ -146,8 +146,8 @@ Delete any anonymous registrations, such as the ones made earlier in this guide,
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Smallest accepted `intervalSeconds`. |
-| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. |
-| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. |
+| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`. |
+| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. |

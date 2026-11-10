@@ -28,7 +28,7 @@ content-type: application/problem+json
 
 Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
 
-A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: it is always a `413` problem document.
+A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
 
 ## Status codes
 
@@ -45,7 +45,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `413` | The input is over a size limit: a request body or module over its size cap (a module is over 10 MiB), an object or value over the per-object cap, the set of objects one invocation writes over its cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `payload-too-large`, `object-too-large` |
 | `415` | The upload names a source language the host has no runtime for, or, on a path no `:update` accessor serves, a non-empty data-plane `PUT` body carries no usable `Content-Type` (none, blank, or not a single `type/subtype`, or has a comma anywhere in it); more than one `Content-Type` line is refused whatever the body. | `unsupported-language`, `invalid-input` |
 | `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
-| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or a registration cap. | `cpu-budget`, `quota`, `quota-exceeded` |
+| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or a registration cap. | `cpu-budget`, `quota` |
 | `500` | The host or the verb failed in a way the caller did not cause: a trap, a binary value whose stored bytes are missing or corrupt, a host-side failure that is not the store while serving the request (a failed task, no source of randomness), a script runner that fails (including while validating an upload, for a reason other than a syntax error or the parse exhausting its limits), or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `internal`, `verb-unlinkable` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off, or a token issuer that is not configured. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
@@ -109,12 +109,11 @@ A verb returns an error as an `invocation-error` with a `code` and a `message`; 
 
 ## Codes outside the registry
 
-A few codes belong to restactd alone. A client should treat them as its status and not rely on the spelling.
+One code belongs to restactd alone. A client should act on its status and not rely on the spelling.
 
 | Code | Status | Meaning |
 |---|---|---|
 | `route-error` | the status the embedder's route chose | A route an embedding application mounted failed. See [Building applications](../building-applications.md). |
-| `quota-exceeded` | `429` | An owner already holds the most schedules or subscriptions the host allows. Delete one first. |
 
 `script-error` is not a host code. It is the code a script runner gives an uncaught exception in a verb, so it is the verb's own and answers `422`.
 
