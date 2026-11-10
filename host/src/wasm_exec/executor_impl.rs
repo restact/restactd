@@ -297,14 +297,6 @@ impl Executor for WasmtimeExecutor {
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
-    }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_egress_exceeded(self, tenant)
     }
