@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [44, 57, 129, 151]
 summary: >-
   RESTACT_QUOTA_STORAGE_BYTES caps the binary-value bytes each owner holds, replacing the per-node
@@ -253,7 +253,7 @@ The check only refuses, so the capability never exceeds the caller's authority.
 - **R1, filesystem overcount.** A crash or a killed worker leaves the bytes high until the next
   boot, as ADR-0129 R1.
 - **R2, PostgreSQL drift.** An older node during a rolling upgrade, or a hand edit, moves rows
-  without moving the bytes; older nodes do not enforce the cap. The documented recount repairs it.
+  without moving the bytes; older nodes do not enforce the cap. The recount in docs/operate/storage.md repairs it.
 - **R3, transient disk use above the cap.** Concurrent trees of one principal (at most ADR-0144's
   per-principal cap per node) each write through up to the cap, and a data-plane `PUT` writes its
   bytes before the row check. ADR-0151 reclaims them when each call ends. Another writer that

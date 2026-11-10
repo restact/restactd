@@ -26,7 +26,7 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
+Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 
 A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document.
 
