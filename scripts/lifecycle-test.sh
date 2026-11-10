@@ -254,8 +254,8 @@ sse_replay_checks() {
     case "$out" in *"event: onDelete"*) bad "[$p] ($cur): alice's onDelete reached mallory's replay";; *) ok "[$p] ($cur): no onDelete in mallory's replay";; esac
     case "$out" in *"event: onChange"*) bad "[$p] ($cur): alice's onChange reached mallory's replay";; *) ok "[$p] ($cur): no onChange in mallory's replay";; esac
   done
-  # Binary re-create: a non-JSON PUT publishes no onCreate, so alice's onDelete boundary alone separates the two
-  # objects. The stream must open (200, the control) and carry nothing of alice and no onDelete.
+  # Binary re-create: the non-JSON PUT publishes mallory's own onCreate, and alice's onDelete boundary separates
+  # the two objects. The stream must open (200) and carry nothing of alice and no onDelete.
   code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"

@@ -1438,8 +1438,6 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
-                // A commit that changed only the binary reference fires no event (#227).
-                let blob_only = admitted.iter().all(|(n, _)| data::is_blob_ref_key(n));
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1515,7 +1513,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         object_path_esc
                     );
                     claim = Some(commit_fault("write", &e));
-                } else if !blob_only {
+                } else {
                     instance_change = Some(created);
                 }
             }
@@ -1910,11 +1908,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     if committed.is_ok() {
         for (p, (_, created, effective)) in pending.iter().zip(&staged) {
             if !*effective {
-                continue;
-            }
-            // A commit that changed only the binary reference fires no event, as a binary PUT
-            // fires none (#227; whether it should is #1099).
-            if p.written.iter().all(|n| data::is_blob_ref_key(n)) {
                 continue;
             }
             if let Some(op) = p.object_path {

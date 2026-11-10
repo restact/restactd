@@ -88,6 +88,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Refusing a caller who may not read",
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
+        "Binary values",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -726,10 +727,8 @@ fn the_limit_checks_are_core_limits() {
 
 /// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
 /// The section is the feature token the check is gated on in `main.rs`.
-const RESTACTD_ROWS: [(&str, &str); 4] = [
+const RESTACTD_ROWS: [(&str, &str); 2] = [
     ("OPT/ADMIN-RESET-01", "admin-reset"),
-    ("OPT/EVENT-BINARY", "binary-values"),
-    ("OPT/HOOK-BINARY", "binary-values"),
     ("OPT/OPS-LIST-01", "operations-listing"),
 ];
 

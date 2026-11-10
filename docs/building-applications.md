@@ -262,6 +262,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
   `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
+- A binary write fires the same hooks and events as a JSON write: `onCreate` for a new object, `onChange` otherwise, with the payload unchanged. This holds for the data plane and for `object_put_blob`.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the
   additive `object.get-bytes` / `get-bytes-at` methods (SDK: `object::get_bytes()`).
 - A store fault while reading a binary value answers `503`, and a `$blob` reference whose bytes are

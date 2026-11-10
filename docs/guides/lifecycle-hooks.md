@@ -80,7 +80,7 @@ After each data-plane write, the host looked up a verb with the reserved name on
 | `object` | the concrete path of the object that changed |
 | `subject` | the caller who made the write, for information only |
 
-Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
+A binary `PUT` fires the same hooks as a JSON `PUT`, with the same payload, and a refused write fires none. Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
 
 A hook fired by a verb's write runs only within what is left of that request's wall-clock limit, even when the hook declares a longer one. If the request's time runs out, the hook stops with a timeout and the host logs it like any other failed hook; the write still stands. A writer who controls the triggering verb can therefore leave a hook little or no time, so do not rely on a hook running to completion. A hook fired by a data-plane write has its own full wall-clock limit, unless an accessor verb such as `:update` or `:set` handles that write, which makes it a verb's write.
 

@@ -173,6 +173,7 @@ curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
 curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
 ```
 
+- A binary `PUT` fires the same lifecycle hooks and publishes the same events as a JSON `PUT`: `onCreate` for a new object, `onChange` for an existing one, and the payload is unchanged (no content type, size or hash). A refused write fires nothing.
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
   opaque `ETag` so `If-None-Match` → `304`, and `nosniff`; the tag is not the content hash: it also covers the stored content type, any readable JSON members, `$owner` and `$policy`, and is bound to the path) — there is no JSON view of it.
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +

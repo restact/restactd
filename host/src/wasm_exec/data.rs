@@ -2277,8 +2277,8 @@ impl ExecCtx {
             if let Some(owner) = owner {
                 attrs.entry("$owner".to_string()).or_insert(owner.into());
             }
-            // ADR-0109 D10: a blob write is a committed mutation (no lifecycle
-            // event, but provenance), stamped into the map written below.
+            // ADR-0109 D10: a blob write is a committed mutation (provenance; the
+            // lifecycle reaction runs after the lock), stamped into the map written below.
             crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
             self.store
                 .put_attrs(path, &attrs)
@@ -2292,6 +2292,9 @@ impl ExecCtx {
             );
         }
         written?;
+        // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
+        // the object's lock.
+        on_object_write(self, path, created, principal.subject.as_deref());
         Ok(created)
     }
 
