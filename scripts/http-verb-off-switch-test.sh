@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+# Port knob + port-scoped cleanup: RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # The off switch for HTTP-shaped verbs (ADR-0161 D2, D3, D4), end to end on a durable data directory,
 # on both executor backends (in-process and RESTACT_ISOLATION=process).

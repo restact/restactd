@@ -357,7 +357,9 @@ lifecycle hook, and a schedule or subscription firing. An asynchronous start is 
 operation ends with the same error.
 
 The server adds to `requires` the tokens a verb's declared shape implies, and a deployer cannot
-remove them. The stored record, `:verb/meta`, discovery and `/openapi.json` show the merged list.
+remove them. The host enforces the merged list on every invocation. The `requires` list a registered
+verb answers with (`:verb/meta`, discovery and `/openapi.json`) shows it, as does a verb deployed or
+rewritten by this host; a record stored by an earlier host is merged when it loads.
 A verb whose required token this host does not advertise is also left out of discovery,
 `/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
 again.

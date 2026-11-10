@@ -976,6 +976,9 @@ impl Executor for ProcessExecutor {
     fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
         self.inner.set_advertised_features(features)
     }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
+        self.inner.advertised_features()
+    }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
     }

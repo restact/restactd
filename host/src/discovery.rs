@@ -66,12 +66,12 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    let advertised = advertised_features(state);
+    let advertised = state.exec.advertised_features();
     state
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| vi.requires.iter().all(|t| advertised.contains(t)))
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
         .filter(|vi| vi.policy.visible_to(principal, &readers))
         .collect()
 }

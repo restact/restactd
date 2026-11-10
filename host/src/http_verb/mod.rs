@@ -67,6 +67,12 @@ pub(crate) fn stamped(requires: &[String], http: Option<&HttpDecl>) -> Vec<Strin
     out
 }
 
+/// Stamps a record in place. Every write of a deployment record goes through this, so the stored
+/// `requires` always holds the tokens the shape implies (ADR-0161 D4).
+pub(crate) fn stamp_record(rec: &mut crate::store::DeploymentRecord) {
+    rec.requires = stamped(&rec.requires, rec.http.as_ref());
+}
+
 /// A redirect grant a verb declares (`redirects=`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]

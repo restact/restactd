@@ -193,11 +193,18 @@ if [ -n "$RELEASE" ]; then
 
   # The release gate (ADR-0161 D2): each unfinished token's switch, on, stops the release image. A token is
   # unfinished while its readiness constant is false; deleting the gate deletes the constants and this cell.
+  # The image binds 0.0.0.0, which the host refuses without authentication before it reaches the gate, so the
+  # run carries the secret the other legs use. The timeout makes a gate that no longer refuses fail, not serve forever.
   gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
   for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
     gvar="${pair%%:*}"; gconst="${pair##*:}"
-    [ -f "$gate_src" ] && grep -Eq "const $gconst: bool = false;" "$gate_src" || continue
-    GL="$(docker run --rm -e "$gvar=on" "$IMAGE" 2>&1)"; grc=$?
+    # Skipped only when the gate is deleted (the constant is gone) or the token is finished; an unreadable constant fails.
+    if [ ! -f "$gate_src" ]; then bad "[gate] cannot read $gate_src to decide whether $gvar is unfinished"; continue; fi
+    gline="$(grep -E "const $gconst: bool = (true|false);" "$gate_src")"
+    case "$gline" in *"= true;"*) continue ;; "") continue ;; esac
+    CG="$TAG-gate"
+    GL="$(timeout 60 docker run --rm --name "$CG" -e RESTACT_JWT_SECRET="$SECRET" -e "$gvar=on" "$IMAGE" 2>&1 </dev/null)"; grc=$?
+    docker rm -f "$CG" >/dev/null 2>&1
     if [ "$grc" = 1 ] && printf '%s\n' "$GL" | grep -q "^fatal: $gvar=on, but .* not finished in this release"; then ok "[gate] the release image refuses $gvar=on"
     else bad "[gate] the release image did not refuse $gvar=on with the fatal line (exit $grc): $(printf '%s' "$GL" | tail -2 | tr '\n' '|')"; fi
   done

@@ -9,12 +9,9 @@
 //! - the boot lines (exact texts) and the inert-variable warnings.
 //!
 //! A "restart" is a second state over the same store: its executor reloads the records, and the
-//! switch is whatever `AppState.http_verbs` says. Entries that need a script verb (composition,
-//! hooks, accessor dispatch) are in `scripts/http-verb-off-switch-test.sh`.
-//!
-//! Expected to fail until the stamp, the advertised token and the union check exist. Notes for the
-//! implementer: discovery advertises `verb-http-handler` exactly when `http_verbs` is `Some`; the
-//! stamp is listed in `requiresFeatures`, merged with the declared tokens.
+//! switch is whatever `AppState.http_verbs` says. The composition and accessor-dispatch cells live
+//! in this file; the end-to-end run on a durable data directory is
+//! `scripts/http-verb-off-switch-test.sh`.
 
 use std::sync::Arc;
 

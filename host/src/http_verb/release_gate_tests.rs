@@ -1,17 +1,7 @@
 //! The release gate (ADR-0161 D2): readiness constants, the switch defaults that follow them, the
 //! pure refusal and its texts, and the documentation rows that appear exactly when a token is ready.
 //!
-//! Contract these tests pin, for the implementer (this file is not in the module tree until the
-//! names exist; add `#[cfg(test)] mod release_gate_tests;` to `http_verb/mod.rs`):
-//!
-//! - `pub(crate) const VERB_HTTP_HANDLER_READY: bool` and `pub(crate) const WEBHOOK_VERIFICATION_READY: bool`,
-//!   both `false`;
-//! - `pub(crate) fn release_gate(token: &str, ready: bool, release_build: bool, switch_on: bool) -> Result<(), String>`
-//!   where `token` is `"verb-http-handler"` or `"webhook-verification"`; `Err` is the whole
-//!   `fatal:` line;
-//! - `config_from_values` takes the default of each switch from its constant.
-//!
-//! The gate in a real release binary, and its inert-variable warnings, are covered by `scripts/release-gate-test.sh`.
+//! The gate in a real release binary is covered by `scripts/release-gate-test.sh`.
 
 use super::{
     config_from_values, release_gate, EnvValues, VERB_HTTP_HANDLER_READY, WEBHOOK_VERIFICATION_READY,
@@ -51,13 +41,6 @@ fn the_handlers_refusal_names_its_variable_and_says_the_feature_is_not_finished(
     assert!(e.contains("not finished in this release"), "{e}");
     assert!(e.contains("unset the variable or set it to off"), "{e}");
     assert!(!e.contains("RESTACT_WEBHOOK_VERIFICATION"), "names only its own variable: {e}");
-}
-
-#[test]
-// The constants are the unfinished state until a token ships; the assertion is meant to be constant.
-#[allow(clippy::assertions_on_constants)]
-fn both_constants_are_false_until_a_token_is_finished() {
-    assert!(!VERB_HTTP_HANDLER_READY && !WEBHOOK_VERIFICATION_READY);
 }
 
 #[test]

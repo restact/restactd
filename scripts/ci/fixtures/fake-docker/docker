@@ -87,6 +87,9 @@ case "$sub" in
     if [ "$detach" = 0 ]; then
       for e in "${envs[@]:-}"; do
         case "$e" in RESTACT_VERB_HTTP_HANDLERS=on|RESTACT_WEBHOOK_VERIFICATION=on)
+          # The image binds 0.0.0.0, and the real binary refuses that without authentication before it reaches the gate.
+          authed=0; for a in "${envs[@]:-}"; do case "$a" in RESTACT_JWT_SECRET=*) authed=1 ;; esac; done
+          [ "$authed" = 1 ] || { echo "fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address and no authentication is configured" >&2; exit 1; }
           [ "${FAKE_GATE:-refuse}" = refuse ] || exit 0
           echo "fatal: ${e}, but this feature is not finished in this release; unset the variable or set it to off" >&2; exit 1 ;;
         esac

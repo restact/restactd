@@ -9,6 +9,9 @@ sources:
   - path: host/src/management.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/manage.rs
+  - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/discovery.rs
+  - path: host/src/reown.rs
   - path: spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md
 ---
 

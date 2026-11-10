@@ -186,7 +186,10 @@ kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
 gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
 for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
   gvar="${pair%%:*}"; gconst="${pair##*:}"
-  [ -f "$gate_src" ] && grep -Eq "const $gconst: bool = false;" "$gate_src" || continue
+  # Skipped only when the gate is deleted (the constant is gone) or the token is finished; an unreadable constant fails.
+  if [ ! -f "$gate_src" ]; then bad "cannot read $gate_src to decide whether $gvar is unfinished"; continue; fi
+  gline="$(grep -E "const $gconst: bool = (true|false);" "$gate_src")"
+  case "$gline" in *"= true;"*) continue ;; "") continue ;; esac
   start_host "gate-$gvar" "$prefix" "$gvar=on"
   i=0; while kill -0 "$cur" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$cur" 2>/dev/null; then

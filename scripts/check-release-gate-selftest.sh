@@ -4,8 +4,11 @@
 #       without it, so a profile that sets it would switch the gate off): `release`, `dist` and every
 #       other profile except dev, test and bench, in any Cargo.toml under the root, package
 #       overrides included;
-#   (b) a tree holding wit/http.wit refuses to be tagged while the `verb-http-handler` readiness
-#       constant (VERB_HTTP_HANDLER_READY in host/src/http_verb/mod.rs) is false.
+#   (b) with --tag (the tag path, run by scripts/release/preflight.sh), a tree holding wit/http.wit
+#       refuses to be tagged while the `verb-http-handler` readiness constant
+#       (VERB_HTTP_HANDLER_READY in host/src/http_verb/mod.rs) is false; without it the file is not
+#       checked, because main holds it legitimately between its landing and the flip;
+#   (c) a readiness constant set to true needs its bridge suite and its guide section.
 # The guard derives its root from its own location, so each row copies it into a throwaway tree.
 # Exit 0 clean, 1 on a violation, with the offending file and profile or path on stderr.
 set -u
@@ -27,7 +30,15 @@ tree() {
   [ "${2:-}" = with-wit ] && printf 'interface request {}\n' > "$D/wit/http.wit"
   return 0
 }
-run() { OUT="$("$D/scripts/check-release-gate.sh" 2>&1)"; RC=$?; }
+# ready handlers|webhook: give the tree the suite and the guide section that token's constant needs.
+ready() {
+  mkdir -p "$D/cli/scripts/mcp" "$D/docs/guides"; : > "$D/cli/scripts/mcp/m13-http-verbs.sh"
+  case "$1" in
+    handlers) printf '# Authoring\n\n## HTTP verbs\n' > "$D/docs/authoring-verbs.md" ;;
+    *) : > "$D/docs/guides/webhooks.md" ;;
+  esac
+}
+run() { OUT="$("$D/scripts/check-release-gate.sh" "$@" 2>&1)"; RC=$?; }
 # expect pass|fail LABEL NEEDLE
 expect() {
   if [ "$1" = pass ]; then [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
@@ -53,18 +64,34 @@ tree false; mkdir -p "$D/examples/x"; printf '[profile.release]\ndebug-assertion
 tree false; mkdir -p "$D/target/x"; printf '[profile.release]\ndebug-assertions = true\n' > "$D/target/x/Cargo.toml"; run; expect pass "a manifest under target/ is not scanned"
 
 # ---- (b) the tag check ----
-tree false with-wit; run; expect fail "wit/http.wit with the constant false" "wit/http.wit"
-tree true with-wit; run; expect pass "wit/http.wit with the constant true"
-tree false; run; expect pass "no wit/http.wit, constant false"
-tree true; run; expect pass "no wit/http.wit, constant true"
-tree false with-wit; printf 'pub(crate) const OTHER: bool = true;\n' > "$D/host/src/http_verb/mod.rs"; run
-expect fail "wit/http.wit and no constant to read" ""
+tree false with-wit; run; expect pass "wit/http.wit with the constant false is not a CI failure"
+tree false with-wit; run --tag; expect fail "tag: wit/http.wit with the constant false" "wit/http.wit"
+tree true with-wit; ready handlers; run --tag; expect pass "tag: wit/http.wit with the constant true"
+tree false; run --tag; expect pass "tag: no wit/http.wit, constant false"
+tree true; ready handlers; run --tag; expect pass "tag: no wit/http.wit, constant true"
+tree false with-wit; printf 'pub(crate) const OTHER: bool = true;\n' > "$D/host/src/http_verb/mod.rs"; run --tag
+expect fail "tag: wit/http.wit and no constant to read" ""
 # The webhook constant does not release wit/http.wit.
-tree false with-wit; printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\npub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;\n' > "$D/host/src/http_verb/mod.rs"; run
-expect fail "the webhook constant true does not release verb-http-handler's WIT" "wit/http.wit"
+tree false with-wit; printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\npub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;\n' > "$D/host/src/http_verb/mod.rs"
+ready webhook; run --tag; expect fail "tag: the webhook constant true does not release verb-http-handler's WIT" "wit/http.wit"
+
+# ---- (c) a set constant needs its suite and its guide section ----
+tree true; run; expect fail "handlers constant true, no suite and no section" "m13-http-verbs.sh"
+tree true; run; expect fail "handlers constant true, no section" "authoring-verbs.md"
+tree true; mkdir -p "$D/cli/scripts/mcp"; : > "$D/cli/scripts/mcp/m13-http-verbs.sh"; run; expect fail "handlers constant true, a suite but no section" "authoring-verbs.md"
+tree true; ready handlers; run; expect pass "handlers constant true, with its suite and its section"
+tree true; ready handlers; printf '# Authoring\n\n## Request headers\n' > "$D/docs/authoring-verbs.md"; run; expect fail "an authoring guide without an HTTP section" "authoring-verbs.md"
+tree false; printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\npub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;\n' > "$D/host/src/http_verb/mod.rs"
+run; expect fail "webhook constant true, no suite and no guide" "WEBHOOK_VERIFICATION_READY"
+ready webhook; run; expect pass "webhook constant true, with its suite and its guide"
 
 # ---- the real tree ----
 OUT="$("$real/scripts/check-release-gate.sh" 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] && ok "the real tree passes" || bad "the real tree fails: $OUT"
+OUT="$("$real/scripts/check-release-gate.sh" --tag 2>&1)"; RC=$?
+# Until the flip, a tree holding wit/http.wit is correctly not taggable, so only a tree without it must pass.
+if [ ! -e "$real/wit/http.wit" ]; then
+  [ "$RC" -eq 0 ] && ok "the real tree passes on the tag path" || bad "the real tree fails on the tag path: $OUT"
+fi
 
 exit "$fail"

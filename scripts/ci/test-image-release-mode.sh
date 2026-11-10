@@ -185,6 +185,13 @@ if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qi '^FAIL.*docs'; then ok "dev 
 smoke_ok "a good slim image passes (installed layout, no docs line, refuses the database url)" slim "$SLIM_V" "${REL_SLIM[@]}"
 smoke_ok "a good full image passes (installed layout, fails on the database connection)" full "$FULL_V" "${REL_FULL[@]}"
 
+# -- the fake refuses what the real binary refuses: an unauthenticated 0.0.0.0 bind comes before the gate, so a
+# gate cell that omitted the secret would fail with this line and never see the gate's.
+n=$((n + 1)); mkdir -p "$TMP/state-$n"
+OUT="$(env PATH="$FAKEBIN:$PATH" FAKE_DOCKER_STATE="$TMP/state-$n" docker run --rm -e RESTACT_VERB_HTTP_HANDLERS=on restactd:fake 2>&1)"; RC=$?
+if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'no authentication is configured' && ! printf '%s' "$OUT" | grep -q 'not finished in this release'; then ok "an unfinished switch without a secret meets the unauthenticated-bind refusal, not the gate"
+else bad "the fake's unauthenticated-bind refusal" "rc=$RC out=[$OUT]"; fi
+
 # -- release mode: --version tokens -------------------------------------------------------------------
 smoke_bad "a wrong version token is reported"           'version' slim "$(vline 0.1.1 "$C12" none "$JS" "$PY")" "${REL_SLIM[@]}"
 smoke_bad "a wrong commit token is reported"            'commit'  slim "$(vline $VER aaaaaaaaaaaa none "$JS" "$PY")" "${REL_SLIM[@]}"
