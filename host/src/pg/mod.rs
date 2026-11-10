@@ -570,7 +570,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         cutoff,
     )
     .await;
-    // A pin outlives its holder only if the node died. An expired pin goes, and the blob it kept is
+    // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
     // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
     // left dangling.
     match sqlx::query_scalar::<_, String>("DELETE FROM blob_pins WHERE pinned_at < $1 RETURNING sha256")

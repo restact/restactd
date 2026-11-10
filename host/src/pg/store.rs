@@ -570,7 +570,7 @@ impl Store for PgStore {
         self.backend.block(async move {
             // Writers wait, so the recount sees one state. Counts are rebuilt from the rows; the code
             // marks are only ever added to (a code blob stored by an older node has no deployment to
-            // derive its mark from). The table lock keeps live writers out, so the order the statements lock rows in cannot deadlock.
+            // derive its mark from). Writers of `object_attrs` wait at the table lock, but a full-path writer already holding `blob_refs` rows, and every pin write and release, can still deadlock with these statements; PostgreSQL aborts one. Run it on a quiet database.
             // Nothing in production calls this; it is the repair path an operator or a test runs.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("LOCK TABLE object_attrs, deployments IN SHARE ROW EXCLUSIVE MODE")

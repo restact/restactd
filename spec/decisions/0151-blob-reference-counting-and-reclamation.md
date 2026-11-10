@@ -241,6 +241,7 @@ change. The `/mcp` facet is invoke-only and unaffected.
 - PostgreSQL has no boot orphan pass, so blobs leaked before the migration stay until something writes the
   same hash.
 - The PostgreSQL trigger path is invisible in the metrics.
+- `release_blob_pins` and the pin expiry in `prune_tick` commit the pin `DELETE` before the reclaim, in separate transactions. If the reclaim then fails (pool acquire, statement timeout, deadlock victim), nothing holds the bytes and nothing on PostgreSQL looks at them again: a leak, never a loss. Merging the transactions in `prune_tick` would hold expired pin rows while waiting on a `blob_refs` row that a concurrent `put_data_blob` holds, so they stay separate.
 - Two overlapping holds would share one file; the admin lock prevents it today.
 
 ## References

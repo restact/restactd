@@ -2473,10 +2473,8 @@ impl ExecCtx {
         Some(crate::provenance::body(&attrs))
     }
 
-    /// Read a bare object's representation in a SINGLE `get_attrs`: reads attrs once,
-    /// branches on `$blob`, and applies the same gate each kind needs — the
-    /// object-level `$policy.read` for a blob (as `object_get_blob_checked`), the per-property
-    /// ACL for JSON (as `read_object_from_attrs`). One security implementation, one read.
+    /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
+    /// reclaimed under it (ADR-0151 D4); each pass is gated and tagged once (ADR-0148 D1/D6).
     pub(crate) fn object_get_repr(
         &self,
         path: &str,

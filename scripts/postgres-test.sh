@@ -1792,7 +1792,7 @@ t_put() { # <node> <path> <bytes> -> status
   printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @- "$1/v1/$2"
 }
 start_two || exit 2
-# T1: written on A, overwritten through B.
+# V1: written on A, overwritten through B.
 ta="t1-a-$VTAG"; tb="t1-b-$VTAG"
 c=$(t_put "$A" "gct/t1" "$ta"); [ "$c" = 201 ] && ok "V1: PUT A on node A" || bad "V1: PUT A: HTTP $c"
 t_blob "V1: A is stored" present "$(t_sha "$ta")"
@@ -1801,11 +1801,11 @@ t_blob "V1: A is reclaimed by the overwrite through the other node" absent "$(t_
 t_blob "V1: B is present" present "$(t_sha "$tb")"
 got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1")
 [ "$got" = "$tb" ] && ok "V1: node A serves B" || bad "V1: node A serves '$got'"
-t_closed "after T1"
-# T2: a delete through the other node.
+t_closed "after V1"
+# V2: a delete through the other node.
 c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1"); [ "$c" = 204 ] && ok "V2: DELETE on node A" || bad "V2: DELETE: HTTP $c"
 t_blob "V2: B is reclaimed by the delete" absent "$(t_sha "$tb")"
-# T3: dedup across two paths, one written on each node.
+# V3: dedup across two paths, one written on each node.
 tc="t3-$VTAG"
 t_put "$A" "gct/t3a" "$tc" >/dev/null; t_put "$B" "gct/t3b" "$tc" >/dev/null
 code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/gct/t3a" >/dev/null
@@ -1813,7 +1813,7 @@ t_blob "V3: the shared blob stays while one path holds it" present "$(t_sha "$tc
 got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b"); [ "$got" = "$tc" ] && ok "V3: the other path still serves it" || bad "V3: other path serves '$got'"
 code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b" >/dev/null
 t_blob "V3: the blob goes with the last reference" absent "$(t_sha "$tc")"
-t_closed "after T3"
+t_closed "after V3"
 tprobe() { # <node> <verb> <body> -> response body
   curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary "$3" "$1/v1/$2"
 }
@@ -1823,18 +1823,18 @@ if [ -n "$TOP" ]; then
     c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/$o:probe&kind=action&exec=public&$WALL")
     [ "$c" = 201 ] && ok "V: deploy gct/$o:probe" || bad "V: deploy gct/$o:probe: HTTP $c"
   done
-  # T4: two set-bytes in one invocation keep the last.
+  # V4: two set-bytes in one invocation keep the last.
   one="t4-one-$VTAG"; two="t4-two-$VTAG"
   r=$(tprobe "$A" "gct/t4:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")
   [ "$r" = $'ok\nok' ] && ok "V4: the invocation succeeds" || bad "V4: invocation answered '$r'"
   t_blob "V4: the first write is reclaimed" absent "$(t_sha "$one")"
   t_blob "V4: the last write is present" present "$(t_sha "$two")"
-  # T5: a trapped write is never committed, so it is reclaimed.
+  # V5: a trapped write is never committed, so it is reclaimed.
   trapped="t5-$VTAG"
   r=$(tprobe "$B" "gct/t5:probe" "setbytes-trap text/plain $trapped")
   case "$r" in *probe-trap*) ok "V5: the invocation ends in the probe's trap";; *) bad "V5: answered '$r'";; esac
   t_blob "V5: the trapped write is reclaimed" absent "$(t_sha "$trapped")"
-  # T6: a data value byte-identical to a deployed component shares its blob; deleting the value keeps it.
+  # V6: a data value byte-identical to a deployed component shares its blob; deleting the value keeps it.
   csha=$(sha256sum "$TOP" | cut -d' ' -f1)
   t_blob "V6: control: the component's blob is stored" present "$csha"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/octet-stream' --data-binary @"$TOP" "$A/v1/gct/t6v")
@@ -1843,13 +1843,13 @@ if [ -n "$TOP" ]; then
   t_blob "V6: the component's blob remains" present "$csha"
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
   [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
-  t_closed "after T4-T6"
+  t_closed "after V4-V6"
 else
-  echo "  (skip) obj-probe not built: T4-T6 and the isolation leg's verb cells"
+  echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
 stop_hosts
 
-# T7: the isolation leg. Workers write through their own PostgreSQL store; a worker killed at the
+# V7: the isolation leg. Workers write through their own PostgreSQL store; a worker killed at the
 # deadline reports nothing, and the parent still reclaims what it wrote.
 [ -n "$PHASE_C_DATA" ] || PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-t.XXXXXX")"
 if [ -n "$TOP" ]; then
@@ -1875,7 +1875,7 @@ if [ -n "$TOP" ]; then
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"
   t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
-  t_closed "after T7"
+  t_closed "after V7"
   stop_hosts
 fi
 # The end of the section: nothing dangles and no pin outlives its invocation.
