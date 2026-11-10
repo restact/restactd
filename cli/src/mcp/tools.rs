@@ -629,7 +629,7 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
 pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     if let Some(over) = err.downcast_ref::<restact::host::BodyTooLarge>() {
         return format!(
-            "the host's response body is larger than {} bytes; it was not read",
+            "the host's response body is larger than {} bytes; it was not returned",
             over.cap
         );
     }
@@ -665,7 +665,8 @@ fn body_too_large_text(cap: usize, object: bool) -> String {
     );
     if object {
         text.push_str(
-            ", or use get_blob (needs RESTACT_MCP_FILE_ROOT) to write a large binary object to a file",
+            "; once it is raised, get_blob (needs RESTACT_MCP_FILE_ROOT) writes a large binary object \
+             to a file instead of returning it inline",
         );
     }
     text
