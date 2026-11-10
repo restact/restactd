@@ -402,6 +402,29 @@ run_etag_round() {
     bad "ETag should change after a write (before='$tool_etag' after='$etag2')"
   fi
 
+  # ADR-0148 cell 20 (restact#252): a `$policy` write moves the ETag, so a member put_object
+  # guarded by the tag taken before it is a 412 tool error and writes nothing.
+  mcp_req tools/call '{"name":"put_object","arguments":{"path":"etag/doc","value":{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object {\$policy} on etag/doc succeeds"
+  else
+    bad "put_object {\$policy} setup ($BODY)"
+  fi
+  mcp_req tools/call "$(jq -nc --arg e "$etag2" '{name:"put_object", arguments:{path:"etag/doc", value:{title:"four"}, if_match:$e}}')"
+  if [ -n "$etag2" ] && [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError == true and (.result.structuredContent.status? == 412)
+    ' >/dev/null 2>&1; then
+    ok "ADR-0148: a member put_object with the pre-\$policy ETag is a 412 tool error"
+  else
+    bad "ADR-0148: a member put_object with the pre-\$policy ETag should be a 412 tool error ($BODY)"
+  fi
+  mcp_req tools/call '{"name":"get_object","arguments":{"path":"etag/doc"}}'
+  if printf '%s' "$BODY" | jq -e '.result.structuredContent.title == "two"' >/dev/null 2>&1; then
+    ok "ADR-0148: the refused put_object wrote nothing"
+  else
+    bad "ADR-0148: title should still be 'two' ($BODY)"
+  fi
+
   mcp_stop
   stop_host
 }

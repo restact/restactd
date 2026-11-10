@@ -229,9 +229,12 @@ impl WasmtimeExecutor {
 
         let tick_ms = 10;
         {
-            let engine = engine.clone();
+            // Weak, so dropping the executor frees the engine and its pool reservation, and the
+            // ticker ends (restact#828).
+            let engine = engine.weak();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                let Some(engine) = engine.upgrade() else { break };
                 engine.increment_epoch();
             });
         }
@@ -922,5 +925,24 @@ impl BlobMemo {
         };
         self.0.insert(sha.to_string(), fresh.clone());
         fresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
+    /// reservation (restact#828).
+    #[test]
+    fn a_dropped_executor_frees_its_engine() {
+        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        let weak = exec.ctx.engine.weak();
+        drop(exec);
+        let start = std::time::Instant::now();
+        while weak.upgrade().is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "the engine outlived its executor");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
