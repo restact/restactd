@@ -30,6 +30,8 @@ macro_rules! log_head_sql {
     };
 }
 
+#[cfg(test)]
+mod blob_gc_tests;
 mod coordinator;
 mod events;
 mod shared;
@@ -548,7 +550,7 @@ fn spawn_prune_loop(backend: &PgBackend) {
     });
 }
 
-/// One leader prune tick on the held connection: idempotency keys and settled operations older than
+/// One leader prune tick on the held connection: idempotency keys, settled operations and blob pins older than
 /// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
 /// never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
@@ -568,6 +570,34 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         cutoff,
     )
     .await;
+    // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
+    // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
+    // left dangling.
+    match sqlx::query_scalar::<_, String>("DELETE FROM blob_pins WHERE pinned_at < $1 RETURNING sha256")
+        .bind(cutoff)
+        .fetch_all(&mut *conn)
+        .await
+    {
+        Ok(shas) => {
+            match store::reclaim_unheld_blobs(conn, shas).await {
+                Ok(freed) => crate::telemetry::facade::record_blob_reclaimed(
+                    "pg",
+                    crate::telemetry::facade::BlobReclaimPath::PinExpiry,
+                    &freed,
+                ),
+                Err(e) => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "{} reclaim_failed err={e}",
+                    crate::telemetry::facade::LOG_PG_PRUNE
+                ),
+            }
+        }
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
+            "{} delete_failed sql=\"expire blob pins\" err={e}",
+            crate::telemetry::facade::LOG_PG_PRUNE
+        ),
+    }
 }
 
 /// Rows per prune statement: each batch is its own transaction, so it stays far under

@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0048 — Durable checkpoints + host lifecycle events (`POST /admin/checkpoint`, `@host/…`, feature `admin-checkpoint`)
 
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): a live Fs checkpoint holds blob reclaim while it copies.
+
 ## Context
 
 A durable REST:ACT host persists every write as it happens (`FsStore`, ADR-0016), so in one sense
