@@ -344,18 +344,22 @@ impl EventTransport for PgEventTransport {
         let after_i = after as i64;
         let limit = max_events as i64;
         let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
+            // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
             // One statement, so the newest rows, the count of the topic's rows after the cursor, its
             // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
             // read stops at the count cap whatever the log holds.
-            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64);
+            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64);
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT e.seq, e.topic, e.name, e.data, \
-                        CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > $3) ELSE 0 END, \
-                        m.seq, m.n, l.marks_floor \
+                        CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > GREATEST($3, d.f)) ELSE 0 END, \
+                        m.seq, m.n, l.marks_floor, d.f \
                  FROM event_log_ledger l \
                  LEFT JOIN event_prune_marks m ON m.topic_key = $1 \
+                 CROSS JOIN LATERAL (SELECT GREATEST(COALESCE((SELECT seq FROM event_log \
+                                         WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' ORDER BY seq DESC LIMIT 1), 0), \
+                                         COALESCE(m.del_seq, 0)) AS f OFFSET 0) d \
                  LEFT JOIN LATERAL (SELECT seq, topic, name, data FROM event_log \
-                                    WHERE topic_key = $1 AND topic = $2 AND seq > $3 ORDER BY seq DESC LIMIT $4) e ON true \
+                                    WHERE topic_key = $1 AND topic = $2 AND seq > GREATEST($3, d.f) ORDER BY seq DESC LIMIT $4) e ON true \
                  ORDER BY e.seq DESC",
             )
             .bind(&key[..])
@@ -365,10 +369,12 @@ impl EventTransport for PgEventTransport {
             .fetch_all(&pool)
             .await
             .map_err(to_io)?;
-            let (total, mark, floor) = rows
+            // The topic's last deletion (a retained onDelete row, or the one its prune mark kept) floors the count
+            // (ADR-0156): the earlier incarnation's events are not the re-creator's gap.
+            let (total, mark, floor, del_floor) = rows
                 .first()
-                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64))
-                .unwrap_or((0, None, 0));
+                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64, r.8.max(0) as u64))
+                .unwrap_or((0, None, 0, 0));
             let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
             let mut bytes = 0usize;
             for (seq, topic, name, data, ..) in rows {
@@ -385,7 +391,7 @@ impl EventTransport for PgEventTransport {
             // marks floor).
             let mut missed = 0u64;
             if after > 0 {
-                missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after, mark, floor));
+                missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after.max(del_floor), mark, floor));
             }
             Ok((kept, missed))
         });
@@ -981,6 +987,56 @@ mod tests {
             assert_eq!(t.replay("pgev/trim", a[0], 256, 1 << 20).1, 2, "m0 and m1 only");
             // Guard (passes before the fix): a cursor past the trimmed delete sees only later trims.
             assert_eq!(t.replay("pgev/trim", m[0], 256, 1 << 20).1, 1, "m1");
+        })
+        .await;
+    }
+
+    /// ADR-0156: another topic's rows interleaved around the trimmed `onDelete` are not the re-creator's gap, and
+    /// the mark's `n` restarts at the deletion (the rows trimmed before it are not carried over).
+    /// Kills: a mark `n` that accumulates across the deletion; a bound (`m.seq - floor`) standing in for the count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_gap_count_is_exact_with_another_topic_interleaved_around_the_delete() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let a0 = t.publish("pgev/il", "onChange", "{}");
+            let _a1 = t.publish("pgev/il", "onChange", "{}");
+            let del = t.publish("pgev/il", "onDelete", "{}");
+            for _ in 0..3 {
+                t.publish("pgev/other", "onChange", "{}");
+            }
+            let m0 = t.publish("pgev/il", "onChange", "{}");
+            for _ in 0..3 {
+                t.publish("pgev/other", "onChange", "{}");
+            }
+            assert!(m0 - del >= 4, "the fixture interleaves the other topic ({del}..{m0})");
+            // Only m0 is the re-creator's trimmed row; a0, a1 and the delete are the earlier incarnation's.
+            assert_eq!(t.replay("pgev/il", a0, 256, 1 << 20).1, 1, "m0 only");
+        })
+        .await;
+    }
+
+    /// ADR-0156: with the marks floor above the deletion, the floor's span starts at the deletion, not at the
+    /// earlier incarnation's cursor, so the prune mark's `del_seq` keeps the count exact after the delete row is trimmed.
+    /// Kills: a floor span measured from the cursor; `del_seq` not recorded; a mark `n` that survives the deletion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_gap_count_floor_span_starts_at_the_delete_when_the_floor_is_above_it() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
+            let t = &pg.event_transport;
+            let a0 = t.publish("pgev/fl", "onChange", "{}");
+            let _a1 = t.publish("pgev/fl", "onChange", "{}");
+            let del = t.publish("pgev/fl", "onDelete", "{}");
+            let x: Vec<u64> = (0..3).map(|_| t.publish("pgev/x", "e", "{}")).collect();
+            let m0 = t.publish("pgev/fl", "onChange", "{}");
+            // More topics: the marks (cap 3) overflow and the lowest, X's, folds into the floor.
+            for k in 0..5 {
+                t.publish(&format!("pgev/f{k}"), "e", "{}");
+            }
+            let mut c = conn(&url).await;
+            let floor = ledger(&mut c).await.floor as u64;
+            assert_eq!(floor, x[2], "setup: X's mark folded; the floor is above the deletion ({del})");
+            assert!(mark_seqs(&mut c).await.contains(&m0), "setup: the topic's own mark is retained");
+            // m0 (1 row) after the deletion, plus the floor's span from the deletion.
+            assert_eq!(t.replay("pgev/fl", a0, 256, 1 << 20).1, 1 + (floor - del));
         })
         .await;
     }
