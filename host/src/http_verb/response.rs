@@ -409,8 +409,9 @@ fn check_uri_text(v: &str, host: std::ops::Range<usize>) -> Result<(), Refusal> 
 }
 
 /// The `Location` grammar, both forms. The grant decides whether form 2 is open; whether a status
-/// needs a grant at all is `check_status`.
-pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: &[&str]) -> Result<(), Refusal> {
+/// needs a grant at all is `check_status`. Returns the `url` crate's serialization, which is what is
+/// sent, so a `..` segment or an escape cannot reach a client that resolves it differently.
+pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: &[&str]) -> Result<String, Refusal> {
     if value.is_empty() || value.len() > MAX_LOCATION_BYTES {
         return refuse(format!("Location is empty or longer than {MAX_LOCATION_BYTES} bytes"));
     }
@@ -434,7 +435,18 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
             return refuse("Location is a network-path reference (second character is /)");
         }
         return match base.join(value) {
-            Ok(u) if u.origin() == base.origin() => Ok(()),
+            Ok(u) if u.origin() == base.origin() => {
+                let mut out = u.path().to_string();
+                if let Some(q) = u.query() {
+                    out.push('?');
+                    out.push_str(q);
+                }
+                if let Some(f) = u.fragment() {
+                    out.push('#');
+                    out.push_str(f);
+                }
+                serialized_within_limit(out)
+            }
             _ => refuse("Location does not resolve to the server's origin"),
         };
     }
@@ -452,7 +464,14 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
     if !listed_origins.iter().any(|o| *o == origin) {
         return refuse("Location names an origin the operator has not listed");
     }
-    Ok(())
+    serialized_within_limit(u.to_string())
+}
+
+fn serialized_within_limit(out: String) -> Result<String, Refusal> {
+    if out.len() > MAX_LOCATION_BYTES {
+        return refuse(format!("Location is longer than {MAX_LOCATION_BYTES} bytes once serialized"));
+    }
+    Ok(out)
 }
 
 /// The media types the server owns: a verb's response never carries one, declared or not.
@@ -540,7 +559,7 @@ pub(crate) fn validate_header(rules: &ResponseRules<'_>, name: &str, value: &str
         "content-disposition" => rebuild_content_disposition(value),
         "cache-control" => check_cache_control(rules.kind, value).map(|()| value.trim_matches([' ', '\t']).to_string()),
         "content-language" => check_content_language(value).map(|()| value.to_string()),
-        "location" => check_location(value, rules.grant, rules.listed_origins).map(|()| value.to_string()),
+        "location" => check_location(value, rules.grant, rules.listed_origins),
         _ => refuse(format!("response header field {} is not one a verb may set", printable(name))),
     }
 }
