@@ -210,6 +210,9 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// Give the executor the feature tokens the server advertises, so it refuses a verb that
+    /// requires one outside the set (draft, Deployment profile, "Required features").
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>);
     /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
     /// Meta-only; never in `VerbInfo` or discovery.
     fn verb_paused(&self, route: &str) -> bool;
