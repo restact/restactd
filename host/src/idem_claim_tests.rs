@@ -374,7 +374,8 @@ mod cross_principal {
     }
 
     fn replays(s: &InProcessSharedState, principal: &str, i: impl std::fmt::Display + Copy) -> bool {
-        // A miss claims the key (a side effect), so release it to leave the table as found.
+        // A miss claims the key, which on a full table evicts one entry; the release then frees
+        // the slot, so a miss costs at most one extra eviction, once.
         match s.idem_claim(&ck(principal, i)) {
             IdemOutcome::Replay(_) => true,
             IdemOutcome::Claimed => {
@@ -415,7 +416,7 @@ mod cross_principal {
             settle(&s, "alice", i);
         }
         assert!(replays(&s, "alice", n - 1), "alice's newest result must be kept");
-        // Recent ones first: probing the oldest claims (then releases) its key, which is harmless.
+        // Probe oldest to newest; a miss claims then releases its key, which only frees a slot.
         let kept: Vec<usize> = (0..n).filter(|&i| replays(&s, "alice", i)).collect();
         assert!(!kept.is_empty() && kept.len() < n, "alice keeps some but not all of {n} results: kept {}", kept.len());
         let first_kept = *kept.first().unwrap();
@@ -423,8 +424,8 @@ mod cross_principal {
         assert!(!replays(&s, "alice", 0), "alice's oldest result must be evicted");
     }
 
-    /// A principal under its share is also not starved by the flood in the other direction:
-    /// the flooder keeps a full window of its own newest results, not a sliver.
+    /// The flooder is not starved either: it keeps a window of its own newest results at least
+    /// as large as the victim's, not a sliver.
     #[test]
     fn a_flooding_principal_still_keeps_at_least_the_victim_sized_window() {
         let s = InProcessSharedState::new();
@@ -458,9 +459,10 @@ mod cross_principal {
         }
     }
 
-    /// Every principal at an equal share, then a newcomer: the newcomer is stored (Done entries are
-    /// evictable, so this is never Saturated) and the table stays bounded, evicting one entry.
-    /// DESIGN-DEPENDENT: which principal pays for the slot is not asserted, only the minimum.
+    /// Every principal at an equal share, then a newcomer: the newcomer is stored (settled entries
+    /// are evictable, so this is never Saturated) and costs one existing entry. DESIGN-DEPENDENT:
+    /// which principal pays is not asserted. Probing a missing key on a full table evicts one more
+    /// entry, so a single real loss shows as one or two misses.
     #[test]
     fn a_new_principal_is_stored_when_every_principal_is_at_its_share() {
         let s = InProcessSharedState::new();
@@ -476,15 +478,14 @@ mod cross_principal {
         assert!(matches!(o, IdemOutcome::Claimed), "a settled-only table must make room for a newcomer, not refuse it");
         s.idem_commit(&k, b"new".to_vec());
         assert!(matches!(s.idem_claim(&k), IdemOutcome::Replay(_)), "the newcomer's result must be stored");
-        let total_kept: usize = ps.iter().map(|p| (0..share).filter(|&i| replays(&s, p, i)).count()).sum::<usize>() + 1;
-        assert!(total_kept <= MAX_IDEMPOTENCY_ENTRIES, "the table must stay within its cap");
-        assert!(total_kept >= MAX_IDEMPOTENCY_ENTRIES - 1, "a single newcomer should cost one entry, lost {}", MAX_IDEMPOTENCY_ENTRIES + 1 - total_kept);
+        let misses: usize = ps.iter().map(|p| (0..share).filter(|&i| !replays(&s, p, i)).count()).sum();
+        assert!(misses >= 1, "the table was full, so the newcomer must have displaced an entry");
+        assert!(misses <= 2, "one newcomer must cost one entry (two misses allow for the probe's own eviction), got {misses}");
     }
 
-    /// Boundary: a principal exactly at its share (a quarter of the table) keeps all of it while
-    /// another principal churns the rest of the table, and a principal over its share loses only
-    /// its own. DESIGN-DEPENDENT on the share size: assumes the share is at least a quarter, the
-    /// per-principal in-flight ceiling.
+    /// Boundary: a principal holding a quarter of the table (the per-principal in-flight ceiling)
+    /// keeps all of it while another principal churns. DESIGN-DEPENDENT: assumes the share is at
+    /// least a quarter.
     #[test]
     fn a_principal_exactly_at_a_quarter_share_keeps_all_of_it() {
         let s = InProcessSharedState::new();
@@ -499,8 +500,31 @@ mod cross_principal {
         assert_eq!(lost, 0, "bob, at a quarter of the table, lost {lost} settled results to alice");
     }
 
-    /// A flood of held (Pending) claims by one principal must not evict another's settled results
-    /// either: claiming makes room only from the claimant's own entries.
+    /// A lone principal may use the whole table: a hard per-principal limit is not the design.
+    #[test]
+    fn a_lone_principal_keeps_a_full_table_of_settled_results() {
+        let s = InProcessSharedState::new();
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+            settle(&s, "alice", i);
+        }
+        let lost = (0..MAX_IDEMPOTENCY_ENTRIES).filter(|&i| !replays(&s, "alice", i)).count();
+        assert_eq!(lost, 0, "a lone principal lost {lost} of a full table of its own results");
+    }
+
+    /// A held claim is never a victim, even when it is its owner's oldest entry and the owner is
+    /// the largest holder.
+    #[test]
+    fn a_held_claim_survives_its_owners_own_churn() {
+        let s = InProcessSharedState::new();
+        assert!(matches!(s.idem_claim(&ck("alice", "held")), IdemOutcome::Claimed));
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES * 2 {
+            settle(&s, "alice", i);
+        }
+        assert!(matches!(s.idem_claim(&ck("alice", "held")), IdemOutcome::InProgress), "alice's held claim was evicted");
+    }
+
+    /// A principal's held (Pending) claims on a full table must not evict another principal's
+    /// settled results: the slot comes from the largest holder, here the claimant.
     #[test]
     fn one_principals_held_claims_do_not_evict_another_principals_settled_results() {
         let s = InProcessSharedState::new();
@@ -545,7 +569,7 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
 }
 
 /// Anonymous callers under auth: their keyed calls store nothing (the key is ignored), so a flood
-/// of them cannot touch an authenticated principal's results. Holds today; guards the design.
+/// of them cannot touch an authenticated principal's results. Not red: it guards the fix's design.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
     use crate::shared_state::IdemOutcome;
@@ -572,4 +596,61 @@ async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
         st.shared.idem_release(&k);
     }
     assert!(matches!(st.shared.idem_claim("bob\u{0}idem:anon\u{0}k-bob"), IdemOutcome::Replay(_)), "bob's result is intact");
+}
+
+// ---- the async operations table: one principal's churn cannot evict another's ----
+
+/// End to end through `respond-async` and the poll route: bob's settled operation still polls after
+/// alice fills the table with her own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_victims_settled_operation_still_polls_after_another_principal_floods_the_table() {
+    use crate::shared_state::{OpCreate, MAX_OPERATIONS};
+    let Some(wasm) = clock() else { return };
+    let st = state();
+    deploy(&st, "idem:ops", "&wall_ms=30000", &wasm).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/idem:ops")
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint("bob")))
+        .header("prefer", "respond-async")
+        .body(Body::from("sleep:10"))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED, "respond-async start");
+    let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let id = v["callId"].as_str().expect("callId").to_string();
+
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let (status, body) = call_get(&st, "bob", &format!("/operations/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body.contains("\"done\":true") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "bob's operation never finished");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for _ in 0..MAX_OPERATIONS * 2 {
+        let OpCreate::Created(op) = st.shared.op_create("alice") else { panic!("alice's operation refused") };
+        st.shared.op_settle(&op, Ok(b"x".to_vec()));
+    }
+
+    let (status, body) = call_get(&st, "bob", &format!("/operations/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "bob's settled operation was evicted by alice's churn: {body}");
+    assert!(body.contains("\"done\":true"), "{body}");
+}
+
+async fn call_get(st: &Arc<AppState>, who: &str, uri: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)))
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
 }

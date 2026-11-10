@@ -402,6 +402,56 @@ mod tests {
         assert_eq!(m.get("done2"), Some(&true));
     }
 
+    fn prefix(k: &str) -> &str {
+        k.split(':').next().unwrap_or(k)
+    }
+
+    #[test]
+    fn fair_eviction_keeps_a_non_evictable_entry_even_as_its_largest_owners_oldest() {
+        // `a` holds the most entries and `a1` is its oldest, but `a1` is in flight: the victim
+        // is `a`'s oldest EVICTABLE entry.
+        let mut m: BoundedMap<bool> = BoundedMap::new(4);
+        m.insert_evicting_fair("a:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("a:2".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("a:3".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:2".into(), true, |&done| done, prefix);
+        assert_eq!(m.get("a:1"), Some(&false), "an in-flight entry is never evicted");
+        assert!(m.get("a:2").is_none(), "the largest owner's oldest evictable entry goes");
+        assert_eq!(m.get("a:3"), Some(&true));
+        assert_eq!(m.get("b:1"), Some(&true));
+        assert_eq!(m.get("b:2"), Some(&true));
+    }
+
+    #[test]
+    fn fair_eviction_breaks_a_tie_by_the_older_oldest_entry() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("a:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("b:1").is_none(), "equal counts: the owner with the older entry pays");
+        assert_eq!(m.get("a:1"), Some(&true));
+        assert_eq!(m.get("c:1"), Some(&true));
+        // The same with the insertion order swapped, so the answer is not a fixed owner name.
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("a:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("a:1").is_none());
+        assert_eq!(m.get("b:1"), Some(&true));
+    }
+
+    #[test]
+    fn fair_eviction_with_nothing_evictable_drops_the_insert() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("a:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("c:1").is_none(), "the insert is dropped, not traded for an in-flight entry");
+        assert_eq!(m.get("a:1"), Some(&false));
+        assert_eq!(m.get("b:1"), Some(&false));
+    }
+
     #[test]
     fn count_non_evictable_tracks_in_flight_entries() {
         // MOD-C5: `start_async` gates on this so a flood of in-flight (non-evictable)
