@@ -553,7 +553,7 @@ async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
 
 /// A component that imports `request` or `response` is an HTTP verb only if it says so.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the http interfaces (T1)"]
+#[ignore = "needs the `request` and `response` interfaces in wit/"]
 async fn http_import_without_declaration_is_refused() {
     // Build a component importing `rest-act:plugin/request@0.1.0` once T1 adds it to `wit/`, then:
     // without `http=true` it is `400 invalid-input` naming `http`, nothing deployed; with

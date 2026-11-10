@@ -24,11 +24,15 @@ is `Some` exactly when the first switch is on; its `webhooks` member is `Some` w
 secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
-- **The ceiling** (`RESTACT_VERB_HTTP_REQUEST_HEADERS`) is a list of exact, lowercased header field
-  names, empty by default, so the operator names every field a verb may read. A name that is not an
-  RFC 9110 token, or is `*` or holds one, refuses boot.
+- **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
+  `accept`, `content-type`, `x-hub-signature-256` and the GitHub, Stripe, Slack and Standard
+  Webhooks signature and delivery fields). `RESTACT_VERB_HTTP_REQUEST_HEADERS` adds exact,
+  lowercased names after them; a name that is not an RFC 9110 token, or is or holds `*`, refuses
+  boot. A default that a configured identity header also names leaves the ceiling, so the operator
+  is never refused for a name they did not write.
 - **The fixed deny** is the draft's credential and proxy-assertion fields, the connection-specific
-  fields and every configured `RESTACT_TRUSTED_*_HEADER` name. A ceiling that names one refuses boot.
+  fields and every header the host reads identity from: the four `RESTACT_TRUSTED_*_HEADER` names and
+  `RESTACT_OIDC_JWT_HEADER`. A ceiling entry the operator writes that names one refuses boot.
 - **Redirect origins** (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`) are `https` origins with no path,
   query, fragment or credentials, stored as the `url` crate serializes them (a default port is
   dropped), so the edge compares them by equality.
@@ -48,7 +52,9 @@ refused even when listed, so a receiver never deploys unverified.
 - `request_headers` is at most 16 names, each inside the ceiling and off the deny. A name outside
   the ceiling and a name on the deny are refused in the same words, so the refusal does not map
   the deny.
-- `http_produces` is single media types, none of them a type only the server writes.
+- `http_produces` is at most 16 single media types of at most 256 bytes, in the grammar the
+  response setter applies, each kept once, none of them a type only the server writes. The verb's
+  core `produces` may not be such a type either.
 - `redirects` is `none`, `same-origin` or `listed-origins`, and must be `none` on an accessor name.
 - An HTTP verb may not declare a call to a deployed action or a `*:` pattern (`invalid-call-graph`),
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.

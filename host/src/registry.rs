@@ -154,8 +154,8 @@ pub struct VerbInfo {
     pub granted_data: bool,
     pub granted_event: bool,
     pub granted_llm: bool,
-    /// The HTTP-verb declaration (ADR-0161 D4), mirrored from the deployment record; discovery
-    /// reads it.
+    /// The HTTP-verb declaration (ADR-0161 D4), mirrored from the deployment record; nothing reads
+    /// it until discovery lists HTTP verbs.
     #[allow(dead_code)]
     pub http: Option<crate::http_verb::HttpDecl>,
     /// Output media type the invocation response carries (ADR-0023); `None` →

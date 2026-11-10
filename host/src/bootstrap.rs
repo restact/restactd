@@ -136,7 +136,7 @@ impl BootVerb {
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
-    /// (a grant is the capability the component declares AND the option), produces, description, the declared input/output
+    /// (a grant is the capability the component declares AND the option), produces, no HTTP declaration, description, the declared input/output
     /// schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
     /// property. The times, the provenance of the version and the history ring are not compared.
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
@@ -165,7 +165,7 @@ impl BootVerb {
             granted_data,
             granted_event,
             granted_llm,
-            http: _,
+            http,
             produces,
             description,
             requires,
@@ -188,7 +188,7 @@ impl BootVerb {
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
         let llm = declares_llm(imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
-        code && *kind == o.kind.as_str()
+        code && http.is_none() && *kind == o.kind.as_str()
             && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
             && *allowed_calls == calls
             && *source_media_type == o.source_media_type

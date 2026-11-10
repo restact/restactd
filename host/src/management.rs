@@ -72,7 +72,7 @@ pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
 ];
 
-/// The deploy parameters this server accepts: the core list plus those its advertised tokens add
+/// The deploy parameters this server accepts: the core list plus those the enabled switches add
 /// (ADR-0161 D5).
 pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
     let mut v = DEPLOY_PARAMS.to_vec();
@@ -247,11 +247,11 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
         Ok(all.into_iter().next())
     };
-    // Verification is declared with the webhook account; until it exists here, refuse rather than
-    // deploy a receiver that would run unverified.
+    // Deploy-time verification is not built here; refuse rather than deploy a receiver that
+    // would run unverified.
     for name in WEBHOOK_PARAMS {
         if !strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?.is_empty() {
-            return Err(bad(format!("{name} is not supported by this server yet")));
+            return Err(bad(format!("{name} is not supported by this server")));
         }
     }
     let p = crate::http_verb::DeclParams {
@@ -259,6 +259,7 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         request_headers: first("request_headers")?,
         http_produces: first("http_produces")?,
         redirects: first("redirects")?,
+        produces: first("produces")?,
     };
     crate::http_verb::declaration(&p, cfg, verb).map_err(bad)
 }

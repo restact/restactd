@@ -423,6 +423,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
         // Past the cheap name and call-graph checks: the compile below is validation work.
         note_validation_spend(0);
         // Validate + introspect the component.
@@ -521,7 +522,6 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
-        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -744,6 +744,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
         // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
         // here — see `validate_function_llm_purity`'s doc comment (scope
         // note, resolved in fix round 1): the shared runner's
@@ -830,7 +831,6 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
-        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);

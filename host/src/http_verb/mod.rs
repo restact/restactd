@@ -27,8 +27,8 @@ pub(crate) enum Redirects {
     ListedOrigins,
 }
 
-/// What a deployment declares about its HTTP shape (ADR-0161 D4). `verify` joins with the
-/// webhook tasks.
+/// What a deployment declares about its HTTP shape (ADR-0161 D4). Webhook verification adds
+/// `verify` later.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HttpDecl {
     /// Declared request header names, lowercased, in the order declared.
@@ -83,6 +83,20 @@ impl HttpVerbsConfig {
     }
 }
 
+/// The reference host's default ceiling (draft, "Reference-host defaults"): the fields a webhook
+/// receiver reads. `RESTACT_VERB_HTTP_REQUEST_HEADERS` adds to it (ADR-0161 D12).
+const DEFAULT_CEILING: [&str; 14] = [
+    "accept", "accept-language", "content-type", "x-hub-signature-256", "x-github-event",
+    "x-github-delivery", "x-github-hook-id", "stripe-signature", "x-slack-signature",
+    "x-slack-request-timestamp", "x-slack-retry-num", "webhook-id", "webhook-timestamp",
+    "webhook-signature",
+];
+
+/// The most `http_produces` entries one deployment may declare, and the longest entry in bytes
+/// (the bound `produces` has).
+const MAX_HTTP_PRODUCES: usize = 16;
+const MAX_MEDIA_TYPE_BYTES: usize = 256;
+
 /// The most request header names one deployment may declare.
 pub(crate) const MAX_REQUEST_HEADERS: usize = 16;
 
@@ -118,11 +132,12 @@ fn is_field_name(s: &str) -> bool {
         })
 }
 
+/// The defaults, less any a configured identity header now names, then the operator's names.
 fn parse_ceiling(raw: &str, deny: &BTreeSet<String>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = DEFAULT_CEILING.iter().filter(|d| !deny.contains(**d)).map(|d| d.to_string()).collect();
     if raw.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(out);
     }
-    let mut out: Vec<String> = Vec::new();
     for part in raw.split(',') {
         let name = part.trim().to_ascii_lowercase();
         if !is_field_name(&name) {
@@ -209,27 +224,37 @@ pub(crate) fn config_from_env(secrets_mount: bool) -> Result<Option<HttpVerbsCon
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
     let mut trusted_headers = Vec::new();
-    for k in TRUSTED_HEADER_ENV {
+    for k in IDENTITY_HEADER_ENV {
         if let Some(h) = get(k)?.filter(|h| !h.trim().is_empty()) {
             trusted_headers.push(h);
         }
     }
-    config_from_values(&EnvValues {
+    let cfg = config_from_values(&EnvValues {
         handlers: handlers.as_deref(),
         webhook: webhook.as_deref(),
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
         trusted_headers,
         secrets_mount,
-    })
+    })?;
+    // Not an error: the token is simply not offered (ADR-0161 D1).
+    if cfg.is_some() && !secrets_mount && webhook.as_deref().is_some_and(|w| crate::parse_switch(ENV_WEBHOOK, w) == Ok(true)) {
+        tracing::info!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "{ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
+        );
+    }
+    Ok(cfg)
 }
 
-/// Every variable that names a header the server reads the caller's identity from.
-const TRUSTED_HEADER_ENV: [&str; 4] = [
+/// Every variable that names a header the server reads the caller's identity from: the trusted
+/// identity headers and the one that carries the OIDC token.
+const IDENTITY_HEADER_ENV: [&str; 5] = [
     "RESTACT_TRUSTED_IDENTITY_HEADER",
     "RESTACT_TRUSTED_ROLES_HEADER",
     "RESTACT_TRUSTED_SCOPES_HEADER",
     "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_OIDC_JWT_HEADER",
 ];
 
 /// The first value of each HTTP deploy parameter, as the query carried it (`None` = absent).
@@ -239,6 +264,8 @@ pub(crate) struct DeclParams {
     pub(crate) request_headers: Option<String>,
     pub(crate) http_produces: Option<String>,
     pub(crate) redirects: Option<String>,
+    /// The verb's core `produces`, which an HTTP verb may not set to a type only the server writes.
+    pub(crate) produces: Option<String>,
 }
 
 /// Validate the HTTP deploy parameters of the verb `route` against this server's configuration
@@ -279,20 +306,34 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
         }
     }
 
+    // The verb's own type is one it declares, so it may not be one only the server writes either.
+    if let Some(core) = p.produces.as_deref() {
+        if response::SERVER_TYPES.contains(&crate::http_util::media_base(core).as_str()) {
+            return Err("produces may not name a type only the server writes".into());
+        }
+    }
+
     let mut produces: Vec<String> = Vec::new();
     if let Some(raw) = p.http_produces.as_deref() {
-        for m in raw.split(',').map(str::trim) {
-            let ok = !m.is_empty()
-                && m.is_ascii()
-                && !m.bytes().any(|b| b.is_ascii_control() && b != b'\t')
-                && crate::http_util::is_single_media_type(m);
-            if !ok {
+        let members: Vec<&str> = raw.split(',').collect();
+        if members.len() > MAX_HTTP_PRODUCES {
+            return Err(format!("http_produces names more than {MAX_HTTP_PRODUCES} media types"));
+        }
+        for m in members {
+            if m.len() > MAX_MEDIA_TYPE_BYTES {
+                return Err(format!("http_produces entries are at most {MAX_MEDIA_TYPE_BYTES} bytes"));
+            }
+            let m = m.trim_matches([' ', '\t']);
+            if response::SERVER_TYPES.contains(&crate::http_util::media_base(m).as_str()) {
+                return Err("http_produces may not name a type only the server writes".into());
+            }
+            // The grammar the response setter applies to a content type the verb sets.
+            if response::check_content_type(m, &[m]).is_err() {
                 return Err("http_produces must be a comma-separated list of single media types".into());
             }
-            if response::SERVER_TYPES.contains(&crate::http_util::media_base(m).as_str()) {
-                return Err(format!("http_produces may not name '{m}', a type only the server writes"));
+            if !produces.iter().any(|x| x == m) {
+                produces.push(m.to_string());
             }
-            produces.push(m.to_string());
         }
     }
 
