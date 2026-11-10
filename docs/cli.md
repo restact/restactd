@@ -65,6 +65,7 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 |---|---|
 | `--kind function\|action` | Left out, the server's default applies. |
 | `--calls ROUTE:VERB` | A verb this one composes. Repeat it or separate the values with commas. |
+| `--requires TOKEN,...` | Feature tokens the verb needs. Repeat it or separate the values with commas. A token the server does not advertise is refused with `501`. A POST redeploy that leaves the flag out clears the list on the server, so repeat it to keep it; `--requires ''` clears it explicitly. Not allowed with `--update`. |
 | `--produces TYPE`, `--description TEXT` | The output media type, and a description for people and models. |
 | `--input-schema FILE`, `--output-schema FILE` | A JSON Schema file for the verb's input or output, sent compact as `input_schema`/`output_schema`. The file is read and parsed first (subject to `--max-bytes`; not JSON is exit 2). A server that does not advertise `verb-schemas` is refused with exit 3. Not allowed with `--update`. |
 | `--exec public\|owner` | Who may invoke the verb. The default is `owner`. |

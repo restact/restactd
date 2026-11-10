@@ -39,6 +39,9 @@ pub struct DeployArgs {
     pub source: String,
     #[serde(default)]
     pub calls: Option<Vec<String>>,
+    /// Feature tokens the verb needs; `Some([])` clears the list, `None` keeps it.
+    #[serde(default)]
+    pub requires: Option<Vec<String>>,
     pub produces: Option<String>,
     /// D23 options. `runs_as`/`invoker`/`exec` are admin-gated (`check_deploy_args`).
     /// Values are closed at parse time (`parse_deploy_args`): a value the host would
@@ -85,6 +88,7 @@ impl Default for DeployArgs {
             language: None,
             source: String::new(),
             calls: None,
+            requires: None,
             produces: None,
             runs_as: None,
             invoker: None,
@@ -512,6 +516,7 @@ const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted t
 /// count — a declaration given for an existing route must never be silently ignored.
 fn has_option_arguments(args: &DeployArgs) -> bool {
     args.calls.is_some()
+        || args.requires.is_some()
         || args.produces.is_some()
         || args.runs_as.is_some()
         || args.invoker.is_some()
@@ -551,6 +556,13 @@ fn module_params(
     let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
     if let Some(d) = base {
         let caps = d.get("capabilities");
+        // The host clears the list on any POST that omits it, so re-send what it shows.
+        if let Some(r) = d.get("requiresFeatures").and_then(Value::as_array) {
+            let toks: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+            if !toks.is_empty() {
+                p.insert("requires", toks.join(","));
+            }
+        }
         if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
             let verbs: Vec<&str> = graph
                 .iter()
@@ -623,6 +635,9 @@ fn module_params(
             Some(csv) => p.insert("calls", csv),
             None => p.remove("calls"),
         };
+    }
+    if let Some(r) = &args.requires {
+        p.insert("requires", r.join(","));
     }
     for (key, value) in [
         ("produces", args.produces.clone()),
@@ -718,6 +733,7 @@ fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
 fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
     let named: Vec<&str> = [
         ("calls", args.calls.is_some()),
+        ("requires", args.requires.is_some()),
         ("produces", args.produces.is_some()),
         ("runs_as", args.runs_as.is_some()),
         ("invoker", args.invoker.is_some()),

@@ -840,6 +840,14 @@ fn deploy_verb_tool(
         }),
     );
     properties.insert(
+        "requires".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Feature tokens the host must advertise for this verb to run, e.g. [\"object-data-access\"]; an unadvertised token is refused 501. [] clears the list; omitted on a redeploy keeps it."
+        }),
+    );
+    properties.insert(
         "produces".to_string(),
         serde_json::json!({
             "type": "string",
