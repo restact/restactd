@@ -1,0 +1,636 @@
+//! The response rules (ADR-0161 D11, D23), each pinned against the draft's text.
+
+use super::response::*;
+use crate::http_util::{guest_raisable, is_host_code, CODES};
+use crate::wasm_exec::VerbKind::{Action, Function};
+use RedirectGrant::{ListedOrigins, None as NoGrant, SameOrigin};
+
+const MARK: &str = "SECRETMARKER";
+
+fn refused<T: std::fmt::Debug>(r: Result<T, Refusal>) -> Refusal {
+    r.expect_err("expected a refusal")
+}
+
+fn f(n: &str, v: &str) -> (String, String) {
+    (n.to_string(), v.to_string())
+}
+
+// ---- status ---------------------------------------------------------------------------------
+
+#[test]
+fn function_baseline_statuses_are_admitted() {
+    for s in [200, 204, 400, 403, 404, 409, 410, 415, 422] {
+        for g in [NoGrant, SameOrigin, ListedOrigins] {
+            check_status(Function, None, g, s).unwrap_or_else(|r| panic!("{s} {g:?}: {}", r.detail));
+        }
+    }
+}
+
+#[test]
+fn action_baseline_statuses_are_admitted() {
+    for s in [200, 201, 202, 204, 400, 403, 404, 409, 410, 415, 422] {
+        check_status(Action, None, NoGrant, s).unwrap_or_else(|r| panic!("{s}: {}", r.detail));
+    }
+}
+
+#[test]
+fn a_redirect_needs_its_grant_and_its_kind() {
+    for g in [SameOrigin, ListedOrigins] {
+        check_status(Function, None, g, 302).unwrap();
+        check_status(Action, None, g, 303).unwrap();
+    }
+    let r = refused(check_status(Function, None, NoGrant, 302));
+    assert!(r.detail.contains("302"), "{}", r.detail);
+    let r = refused(check_status(Action, None, NoGrant, 303));
+    assert!(r.detail.contains("303"), "{}", r.detail);
+}
+
+#[test]
+fn the_wrong_redirect_for_the_kind_names_the_right_one() {
+    for g in [NoGrant, SameOrigin, ListedOrigins] {
+        let a = refused(check_status(Action, None, g, 302));
+        assert!(a.detail.contains("303"), "an action's 302 names 303: {}", a.detail);
+        let fnc = refused(check_status(Function, None, g, 303));
+        assert!(fnc.detail.contains("302"), "a function's 303 names 302: {}", fnc.detail);
+    }
+}
+
+#[test]
+fn every_refused_status_is_refused_with_its_number_in_the_detail() {
+    let refused_all = [
+        100, 101, 102, 103, 206, 301, 304, 305, 307, 308, 401, 407, 408, 412, 413, 416, 418, 421, 425, 429, 500, 501,
+        502, 503, 504, 599, 300, 205, 207,
+    ];
+    for s in refused_all {
+        for kind in [Function, Action] {
+            for g in [NoGrant, SameOrigin, ListedOrigins] {
+                let r = refused(check_status(kind, None, g, s));
+                assert!(r.detail.contains(&s.to_string()), "{s}: {}", r.detail);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_status_outside_100_to_599_is_refused() {
+    for s in [0, 1, 99, 600, 999, 1000, 65535] {
+        refused(check_status(Function, None, SameOrigin, s));
+        refused(check_status(Action, None, SameOrigin, s));
+    }
+}
+
+#[test]
+fn a_function_cannot_create_and_an_action_has_no_302() {
+    for s in [201, 202, 303] {
+        refused(check_status(Function, None, ListedOrigins, s));
+    }
+    refused(check_status(Action, None, ListedOrigins, 302));
+}
+
+#[test]
+fn accessor_names_never_redirect_even_under_a_grant() {
+    for (name, kind) in [
+        ("get", Function),
+        ("list", Function),
+        ("create", Action),
+        ("update", Action),
+        ("set", Action),
+        ("delete", Action),
+    ] {
+        for s in [302, 303] {
+            for g in [SameOrigin, ListedOrigins] {
+                refused(check_status(kind, Some(name), g, s));
+            }
+        }
+        check_status(kind, Some(name), SameOrigin, 200).unwrap();
+        check_status(kind, Some(name), SameOrigin, 404).unwrap();
+    }
+}
+
+#[test]
+fn accessor_201_is_for_create_only() {
+    check_status(Action, Some("create"), NoGrant, 201).unwrap();
+    for name in ["update", "set", "delete"] {
+        refused(check_status(Action, Some(name), NoGrant, 201));
+    }
+    for name in ["get", "list"] {
+        refused(check_status(Function, Some(name), NoGrant, 201));
+    }
+}
+
+#[test]
+fn accessor_204_is_for_create_update_set_delete_only() {
+    for name in ["create", "update", "set", "delete"] {
+        check_status(Action, Some(name), NoGrant, 204).unwrap();
+    }
+    for name in ["get", "list"] {
+        refused(check_status(Function, Some(name), NoGrant, 204));
+    }
+}
+
+#[test]
+fn a_non_accessor_name_keeps_the_plain_baseline() {
+    check_status(Action, Some("transfer"), NoGrant, 201).unwrap();
+    check_status(Function, Some("lookup"), SameOrigin, 302).unwrap();
+}
+
+// ---- header fields --------------------------------------------------------------------------
+
+#[test]
+fn the_four_allowed_names_pass_case_insensitively() {
+    for n in ["Content-Disposition", "content-disposition", "Cache-Control", "CONTENT-LANGUAGE", "Location", "lOcAtIoN"] {
+        check_header_field(n, "x").unwrap_or_else(|r| panic!("{n}: {}", r.detail));
+    }
+}
+
+#[test]
+fn every_other_field_is_refused_and_named_without_its_value() {
+    let names = [
+        "Set-Cookie",
+        "Clear-Site-Data",
+        "Strict-Transport-Security",
+        "Alt-Svc",
+        "NEL",
+        "Report-To",
+        "Reporting-Endpoints",
+        "Refresh",
+        "WWW-Authenticate",
+        "Proxy-Authenticate",
+        "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Credentials",
+        "X-Accel-Redirect",
+        "X-Accel-Buffering",
+        "X-Sendfile",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "Keep-Alive",
+        "Restact-Anything",
+        "restact-trace",
+        "ETag",
+        "Last-Modified",
+        "Content-Type",
+        "X-Custom",
+        "set-cookie",
+    ];
+    for n in names {
+        let r = refused(check_header_field(n, MARK));
+        assert!(r.detail.to_lowercase().contains(&n.to_lowercase()), "{n}: {}", r.detail);
+        assert!(!r.detail.contains(MARK), "{n} echoed the value: {}", r.detail);
+    }
+}
+
+#[test]
+fn value_characters_are_visible_ascii_space_and_tab() {
+    check_header_field("Location", "a b\tc~!").unwrap();
+    for bad in ["a\nb", "a\rb", "a\r\n b", "a\0b", "a\x7fb", "caf\u{e9}", "a\u{85}b", "a\x0bb", "a\x1bb"] {
+        let r = refused(check_header_field("Location", bad));
+        assert!(r.detail.contains("Location") || r.detail.to_lowercase().contains("location"), "{}", r.detail);
+    }
+}
+
+#[test]
+fn a_field_set_twice_is_refused_whatever_the_case() {
+    let r = refused(check_header_set(&[f("Content-Language", "en"), f("content-language", "fr")]));
+    assert!(r.detail.to_lowercase().contains("content-language"), "{}", r.detail);
+    check_header_set(&[f("Content-Language", "en"), f("Location", "/a")]).unwrap();
+}
+
+#[test]
+fn header_total_is_8192_inclusive_with_names_counted() {
+    let name = "Content-Language";
+    let at = "a".repeat(8192 - name.len());
+    check_header_set(&[f(name, &at)]).expect("exactly 8192 bytes passes");
+    let over = "a".repeat(8192 - name.len() + 1);
+    let r = refused(check_header_set(&[f(name, &over)]));
+    assert!(r.detail.to_lowercase().contains("content-language"), "{}", r.detail);
+    assert!(!r.detail.contains(&over[..64]), "the detail repeats the value");
+}
+
+#[test]
+fn header_total_spans_fields() {
+    let a = f("Location", &"a".repeat(4000));
+    let ok = f("Content-Language", &"b".repeat(8192 - 8 - 4000 - 16));
+    check_header_set(&[a.clone(), ok]).unwrap();
+    let over = f("Content-Language", &"b".repeat(8192 - 8 - 4000 - 16 + 1));
+    refused(check_header_set(&[a, over]));
+}
+
+// ---- Content-Disposition --------------------------------------------------------------------
+
+#[test]
+fn disposition_types_inline_and_attachment_rebuild() {
+    assert!(rebuild_content_disposition("inline").unwrap().starts_with("inline"));
+    assert!(rebuild_content_disposition("attachment").unwrap().starts_with("attachment"));
+    assert!(rebuild_content_disposition("ATTACHMENT").unwrap().starts_with("attachment"));
+}
+
+#[test]
+fn disposition_is_built_by_the_host_not_echoed() {
+    let out = rebuild_content_disposition("Attachment;   FILENAME = \"a.txt\"").unwrap();
+    assert!(out.starts_with("attachment"), "{out}");
+    assert!(out.contains("a.txt"), "{out}");
+    assert!(!out.contains("FILENAME") && !out.contains("Attachment") && !out.contains("  "), "{out}");
+    let token = rebuild_content_disposition("attachment; filename=a.txt").unwrap();
+    assert!(token.contains("a.txt"), "{token}");
+}
+
+#[test]
+fn disposition_filename_star_is_decoded_and_rebuilt() {
+    let out = rebuild_content_disposition("attachment; filename*=UTF-8''na%C3%AFve.txt").unwrap();
+    assert!(out.contains("na%C3%AFve.txt"), "a non-ASCII name goes out as RFC 8187: {out}");
+    assert!(!out.contains('\r') && !out.contains('\n'));
+}
+
+#[test]
+fn disposition_refuses_other_types_and_parameters() {
+    for bad in [
+        "form-data",
+        "form-data; name=x",
+        "",
+        ";",
+        "attachment; creation-date=\"x\"",
+        "attachment; size=1",
+        "attachment; name=\"a\"",
+        "attachment; filename=\"a\"; foo=bar",
+    ] {
+        refused(rebuild_content_disposition(bad));
+    }
+}
+
+#[test]
+fn disposition_refuses_forbidden_filename_characters() {
+    for bad in [
+        "attachment; filename=\"a/b\"",
+        "attachment; filename=\"a\\\\b\"",
+        "attachment; filename=\"a\\\"b\"",
+        "attachment; filename=\"a%b\"",
+        "attachment; filename=\"a\x01b\"",
+        "attachment; filename=\"a\r\nSet-Cookie: x=1\"",
+        "attachment; filename*=UTF-8''a%2Fb",
+        "attachment; filename*=UTF-8''a%5Cb",
+        "attachment; filename*=UTF-8''a%22b",
+        "attachment; filename*=UTF-8''a%25b",
+        "attachment; filename*=UTF-8''a%00b",
+        "attachment; filename*=UTF-8''a%0Ab",
+        "attachment; filename*=UTF-8''a%7Fb",
+    ] {
+        refused(rebuild_content_disposition(bad));
+    }
+}
+
+#[test]
+fn disposition_filename_length_is_255_utf8_bytes_decoded() {
+    let ok = "a".repeat(255);
+    rebuild_content_disposition(&format!("attachment; filename=\"{ok}\"")).expect("255 bytes");
+    refused(rebuild_content_disposition(&format!("attachment; filename=\"{}\"", "a".repeat(256))));
+    let enc = |n: usize| "%C3%A9".repeat(n);
+    rebuild_content_disposition(&format!("attachment; filename*=UTF-8''{}", enc(127))).expect("254 bytes decoded");
+    refused(rebuild_content_disposition(&format!("attachment; filename*=UTF-8''{}", enc(128))));
+}
+
+#[test]
+fn disposition_refusal_never_repeats_the_verbs_text() {
+    for bad in [
+        format!("attachment; filename=\"a/{MARK}\""),
+        format!("attachment; {MARK}=1"),
+        format!("{MARK}; filename=\"a\""),
+        format!("attachment; filename*=UTF-8''{MARK}%2F"),
+    ] {
+        let r = refused(rebuild_content_disposition(&bad));
+        assert!(!r.detail.contains(MARK), "{bad}: {}", r.detail);
+        assert!(!r.detail.is_empty());
+    }
+}
+
+// ---- Cache-Control --------------------------------------------------------------------------
+
+#[test]
+fn a_function_may_add_the_two_directives() {
+    for v in ["no-store", "must-revalidate", "no-store, must-revalidate", "must-revalidate,no-store"] {
+        check_cache_control(Function, v).unwrap_or_else(|r| panic!("{v}: {}", r.detail));
+    }
+}
+
+#[test]
+fn any_other_directive_is_refused_listing_the_two_and_not_the_value() {
+    for v in ["public", "max-age=3600", "no-cache", "private", "no-store, max-age=1", "immutable", ""] {
+        let r = refused(check_cache_control(Function, v));
+        assert!(r.detail.contains("no-store") && r.detail.contains("must-revalidate"), "{v}: {}", r.detail);
+    }
+    let r = refused(check_cache_control(Function, &format!("max-age={MARK}")));
+    assert!(!r.detail.contains(MARK), "{}", r.detail);
+}
+
+#[test]
+fn an_action_may_not_set_cache_control_at_all() {
+    for v in ["no-store", "must-revalidate", "public"] {
+        refused(check_cache_control(Action, v));
+    }
+}
+
+// ---- Content-Language -----------------------------------------------------------------------
+
+#[test]
+fn language_tags_pass() {
+    for v in ["en", "en-US", "en, fr-CA", "zh-Hant-TW", "de-DE-1996"] {
+        check_content_language(v).unwrap_or_else(|r| panic!("{v}: {}", r.detail));
+    }
+}
+
+#[test]
+fn malformed_language_lists_are_refused() {
+    for v in ["", "en_US", "e", "en-", "en,", "*", "en us", "en-toolongsubtag9", "en;q=0.5"] {
+        refused(check_content_language(v));
+    }
+}
+
+// ---- Location -------------------------------------------------------------------------------
+
+const PARTNER: &str = "https://partner.example";
+
+#[derive(Clone, Copy, Debug)]
+enum G {
+    Any,
+    Same,
+    Listed,
+}
+
+/// The draft's test-vector table, row for row.
+fn vectors() -> Vec<(String, G, bool)> {
+    let v = |s: &str, g: G, ok: bool| (s.to_string(), g, ok);
+    vec![
+        v("/a/b", G::Any, true),
+        v("/a/b?c=d#e", G::Any, true),
+        v("//evil.example/", G::Any, false),
+        v("/\\evil.example/", G::Any, false),
+        v("/%5Cevil.example/", G::Any, false),
+        v("/%2F%2Fevil.example/", G::Any, false),
+        v("/\t/evil.example/", G::Any, false),
+        v("/\n/evil.example/", G::Any, false),
+        v("https:evil.example", G::Any, false),
+        v("javascript:alert(1)", G::Any, false),
+        v("evil.example/x", G::Any, false),
+        v("https://partner.example/cb", G::Same, false),
+        v("https://partner.example/cb", G::Listed, true),
+        v("https://user@partner.example/cb", G::Listed, false),
+        v("https://partner.example\\@evil.example/cb", G::Listed, false),
+    ]
+}
+
+fn grants_for(g: G) -> Vec<RedirectGrant> {
+    match g {
+        G::Any => vec![NoGrant, SameOrigin, ListedOrigins],
+        G::Same => vec![SameOrigin],
+        G::Listed => vec![ListedOrigins],
+    }
+}
+
+#[test]
+fn the_drafts_location_vectors() {
+    for (value, g, ok) in vectors() {
+        for grant in grants_for(g) {
+            let r = check_location(&value, grant, &[PARTNER]);
+            assert_eq!(r.is_ok(), ok, "{value:?} under {grant:?}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn an_absolute_url_needs_the_listed_origins_grant() {
+    for grant in [NoGrant, SameOrigin] {
+        refused(check_location("https://partner.example/cb", grant, &[PARTNER]));
+    }
+}
+
+#[test]
+fn a_listed_origin_is_compared_exactly() {
+    let l = ListedOrigins;
+    for bad in [
+        "http://partner.example/cb",
+        "https://partner.example:8443/cb",
+        "https://sub.partner.example/cb",
+        "https://partner.example.evil.example/cb",
+        "https://other.example/cb",
+        "https://PARTNER.example@evil.example/cb",
+    ] {
+        refused(check_location(bad, l, &[PARTNER]));
+    }
+    check_location("https://partner.example/cb?x=1#frag", l, &[PARTNER]).unwrap();
+    check_location("https://partner.example/cb", l, &[PARTNER, "https://other.example"]).unwrap();
+    refused(check_location("https://partner.example/cb", l, &[]));
+}
+
+#[test]
+fn an_absolute_form_refuses_the_same_hazards_as_a_path() {
+    let l = ListedOrigins;
+    for bad in [
+        "https://partner.example/a b",
+        "https://partner.example/\t",
+        "https://partner.example/%2Fx",
+        "https://partner.example/%5cx",
+        "https://partner.example/a\\b",
+    ] {
+        refused(check_location(bad, l, &[PARTNER]));
+    }
+}
+
+#[test]
+fn a_path_refuses_encoded_slashes_in_either_case_and_spaces() {
+    for bad in ["/%2f%2fevil.example/", "/a%5cb", "/a b", "/a\x01b", "/a\x7fb", ""] {
+        refused(check_location(bad, SameOrigin, &[]));
+    }
+    for ok in ["/", "/a//b", "/a/%20b", "/a?b=c/d", "/a#f"] {
+        check_location(ok, NoGrant, &[]).unwrap_or_else(|r| panic!("{ok}: {}", r.detail));
+    }
+}
+
+#[test]
+fn location_is_at_most_2048_bytes() {
+    let ok = format!("/{}", "a".repeat(2047));
+    check_location(&ok, SameOrigin, &[]).expect("2048 bytes");
+    let over = format!("/{}", "a".repeat(2048));
+    refused(check_location(&over, SameOrigin, &[]));
+    let long_abs = format!("https://partner.example/{}", "a".repeat(2048));
+    refused(check_location(&long_abs, ListedOrigins, &[PARTNER]));
+}
+
+#[test]
+fn a_location_refusal_does_not_repeat_the_value() {
+    let r = refused(check_location(&format!("//{MARK}.example/"), SameOrigin, &[]));
+    assert!(!r.detail.contains(MARK), "{}", r.detail);
+}
+
+#[test]
+fn the_placeholder_origin_is_the_invalid_tld() {
+    assert_eq!(PLACEHOLDER_ORIGIN, "https://origin.invalid");
+}
+
+// ---- content type ---------------------------------------------------------------------------
+
+const DECLARED: &[&str] = &["application/json", "text/html"];
+
+#[test]
+fn a_declared_type_passes_with_case_and_parameters() {
+    for v in ["application/json", "Application/JSON", "application/json; charset=utf-8", "text/html;charset=utf-8"] {
+        check_content_type(v, DECLARED).unwrap_or_else(|r| panic!("{v}: {}", r.detail));
+    }
+}
+
+#[test]
+fn an_undeclared_or_malformed_type_is_refused() {
+    for v in [
+        "text/plain",
+        "image/png",
+        "application/problem+json",
+        "text/event-stream",
+        "application/json, text/html",
+        "application/json\r\nX-Evil: 1",
+        "application/json\x01",
+        "application/json\0",
+        "",
+        "json",
+    ] {
+        refused(check_content_type(v, DECLARED));
+    }
+}
+
+// ---- the assembled response -----------------------------------------------------------------
+
+fn rules<'a>(kind: crate::wasm_exec::VerbKind, grant: RedirectGrant) -> ResponseRules<'a> {
+    ResponseRules { kind, accessor: None, grant, listed_origins: &[PARTNER], declared_types: DECLARED }
+}
+
+fn resp<'a>(status: u16, headers: &'a [(String, String)], body_len: usize) -> AssembledResponse<'a> {
+    AssembledResponse { status, headers, content_type: None, body_len }
+}
+
+#[test]
+fn a_plain_200_with_a_body_passes() {
+    check_response(&rules(Function, NoGrant), &resp(200, &[], 10)).unwrap();
+    check_response(&rules(Action, NoGrant), &resp(200, &[], 0)).unwrap();
+}
+
+#[test]
+fn a_204_has_an_empty_body() {
+    check_response(&rules(Action, NoGrant), &resp(204, &[], 0)).unwrap();
+    let r = refused(check_response(&rules(Action, NoGrant), &resp(204, &[], 1)));
+    assert!(r.detail.contains("204"), "{}", r.detail);
+}
+
+#[test]
+fn location_comes_only_with_201_302_303() {
+    let h = [f("Location", "/a")];
+    refused(check_response(&rules(Action, SameOrigin), &resp(200, &h, 0)));
+    refused(check_response(&rules(Action, SameOrigin), &resp(204, &h, 0)));
+    refused(check_response(&rules(Action, SameOrigin), &resp(409, &h, 0)));
+    check_response(&rules(Action, NoGrant), &resp(201, &h, 0)).unwrap();
+    check_response(&rules(Action, SameOrigin), &resp(303, &h, 0)).unwrap();
+    check_response(&rules(Function, SameOrigin), &resp(302, &h, 0)).unwrap();
+}
+
+#[test]
+fn a_redirect_needs_a_location_and_a_grant() {
+    refused(check_response(&rules(Action, SameOrigin), &resp(303, &[], 0)));
+    refused(check_response(&rules(Function, SameOrigin), &resp(302, &[], 0)));
+    let h = [f("Location", "/a")];
+    refused(check_response(&rules(Action, NoGrant), &resp(303, &h, 0)));
+    refused(check_response(&rules(Function, NoGrant), &resp(302, &h, 0)));
+}
+
+#[test]
+fn a_202_never_carries_a_location() {
+    let h = [f("Location", "/a")];
+    refused(check_response(&rules(Action, ListedOrigins), &resp(202, &h, 0)));
+    check_response(&rules(Action, ListedOrigins), &resp(202, &[], 0)).unwrap();
+}
+
+#[test]
+fn the_location_grammar_runs_inside_the_assembled_check() {
+    let evil = [f("Location", "//evil.example/")];
+    refused(check_response(&rules(Action, ListedOrigins), &resp(303, &evil, 0)));
+    refused(check_response(&rules(Action, NoGrant), &resp(201, &evil, 0)));
+    let abs = [f("Location", "https://partner.example/cb")];
+    check_response(&rules(Action, ListedOrigins), &resp(303, &abs, 0)).unwrap();
+    refused(check_response(&rules(Action, SameOrigin), &resp(303, &abs, 0)));
+    check_response(&rules(Action, ListedOrigins), &resp(201, &abs, 0)).unwrap();
+    refused(check_response(&rules(Action, NoGrant), &resp(201, &abs, 0)));
+}
+
+#[test]
+fn the_assembled_check_runs_every_field_rule() {
+    let r = rules(Function, NoGrant);
+    refused(check_response(&r, &resp(200, &[f("Set-Cookie", MARK)], 0)));
+    refused(check_response(&r, &resp(200, &[f("Cache-Control", "public")], 0)));
+    refused(check_response(&r, &resp(200, &[f("Content-Language", "en_US")], 0)));
+    refused(check_response(&r, &resp(200, &[f("Content-Disposition", "form-data")], 0)));
+    refused(check_response(&r, &resp(200, &[f("Content-Language", "en"), f("content-language", "fr")], 0)));
+    refused(check_response(&r, &resp(200, &[f("Content-Language", &"a".repeat(9000))], 0)));
+    check_response(
+        &r,
+        &resp(
+            200,
+            &[f("Cache-Control", "no-store"), f("Content-Language", "en"), f("Content-Disposition", "inline")],
+            3,
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_action_cache_control_is_refused_in_the_assembled_check() {
+    refused(check_response(&rules(Action, NoGrant), &resp(200, &[f("Cache-Control", "no-store")], 0)));
+}
+
+#[test]
+fn the_assembled_check_applies_the_status_table_and_the_accessor_subset() {
+    refused(check_response(&rules(Function, NoGrant), &resp(500, &[], 0)));
+    refused(check_response(&rules(Function, NoGrant), &resp(301, &[], 0)));
+    let mut r = rules(Action, SameOrigin);
+    r.accessor = Some("update");
+    refused(check_response(&r, &resp(201, &[], 0)));
+    check_response(&r, &resp(204, &[], 0)).unwrap();
+    let h = [f("Location", "/a")];
+    refused(check_response(&r, &resp(303, &h, 0)));
+}
+
+#[test]
+fn the_assembled_check_applies_the_declared_content_types() {
+    let r = rules(Function, NoGrant);
+    let mut ok = resp(200, &[], 1);
+    ok.content_type = Some("text/html; charset=utf-8");
+    check_response(&r, &ok).unwrap();
+    for bad in ["text/plain", "application/json, text/html", "text/html\r\nX: y"] {
+        let mut a = resp(200, &[], 1);
+        a.content_type = Some(bad);
+        refused(check_response(&r, &a));
+    }
+}
+
+#[test]
+fn an_assembled_refusal_never_repeats_a_header_value() {
+    let r = rules(Function, NoGrant);
+    for h in [
+        f("Cache-Control", &format!("max-age={MARK}")),
+        f("Content-Disposition", &format!("attachment; filename=\"{MARK}/x\"")),
+        f("Set-Cookie", MARK),
+        f("Location", &format!("//{MARK}")),
+    ] {
+        let e = refused(check_response(&r, &resp(200, std::slice::from_ref(&h), 0)));
+        assert!(!e.detail.contains(MARK), "{}: {}", h.0, e.detail);
+    }
+}
+
+// ---- codes (D23) ----------------------------------------------------------------------------
+
+#[test]
+fn the_two_new_host_codes_have_rows_and_no_guest_can_raise_them() {
+    for (code, status) in [("invalid-verb-response", 500u16), ("signature-invalid", 403)] {
+        let row = CODES.iter().find(|r| r.0 == code).unwrap_or_else(|| panic!("CODES has no row for {code}"));
+        assert_eq!(row.1, status, "{code}");
+        assert!(!row.2, "{code} must not be guest-raisable");
+        assert!(is_host_code(code), "{code}");
+        assert!(!guest_raisable(code), "{code}");
+    }
+}
