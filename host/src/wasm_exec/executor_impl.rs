@@ -329,6 +329,21 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
+    fn object_policy_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+        WasmtimeExecutor::object_policy_checked(self, object_path, principal, raw)
+    }
+    fn object_provenance_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        WasmtimeExecutor::object_provenance_checked(self, object_path, principal)
+    }
     fn accessor_read_advisory(
         &self,
         route: &str,

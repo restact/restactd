@@ -648,8 +648,9 @@ pub(crate) fn meta_op(
         );
     }
     match facet {
-        "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Some((owner, rec, source)) => {
+        "policy" => match state.exec.object_policy_checked(object_path, principal, raw) {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
                     "read": rec.read,
@@ -670,10 +671,10 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
-            None if state.exec.object_governance_fault(object_path) => {
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no readable object policy at /v1/{object_path}"),
@@ -682,12 +683,13 @@ pub(crate) fn meta_op(
         },
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
-        "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Some(body) => json_response(StatusCode::OK, body),
-            None if state.exec.object_governance_fault(object_path) => {
+        "provenance" => match state.exec.object_provenance_checked(object_path, principal) {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some(body)) => json_response(StatusCode::OK, body),
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no object data at /v1/{object_path}"),

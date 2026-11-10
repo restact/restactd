@@ -534,6 +534,17 @@ pub(crate) trait Executor: Send + Sync {
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
+    /// [`Self::object_policy`] that reports a store fault (`Err`, `Unavailable`) instead of the
+    /// `None` of an absent or denied object, so a one-shot fault is not re-read into a `404`.
+    fn object_policy_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError> {
+        Ok(self.object_policy(object_path, principal, raw))
+    }
+
     /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
     /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
@@ -555,6 +566,15 @@ pub(crate) trait Executor: Send + Sync {
     /// (`404`). A legacy object (written before the feature) answers `Some({})`.
     fn object_provenance(&self, object_path: &str, principal: &Principal)
         -> Option<serde_json::Value>;
+
+    /// [`Self::object_provenance`] that reports a store fault (`Err`, `Unavailable`).
+    fn object_provenance_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        Ok(self.object_provenance(object_path, principal))
+    }
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default

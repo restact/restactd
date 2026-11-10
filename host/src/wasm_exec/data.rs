@@ -340,6 +340,15 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> Option<serde_json::Value> {
+        self.ctx.object_provenance(object_path, principal).ok().flatten()
+    }
+
+    /// [`object_provenance`](Self::object_provenance) that reports a store fault (`Err`, `Unavailable`).
+    pub fn object_provenance_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         self.ctx.object_provenance(object_path, principal)
     }
 
@@ -471,16 +480,25 @@ impl WasmtimeExecutor {
         principal: &Principal,
         raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+        self.object_policy_checked(object_path, principal, raw).ok().flatten()
+    }
+
+    /// [`object_policy`](Self::object_policy) that reports a store fault on the object's own record
+    /// or its governing-policy walk (`Err`, `Unavailable`), never the `None` of an absent or denied one.
+    pub fn object_policy_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
-            return None;
+            return Ok(None);
         }
-        // A store error is `None` too; the handler tells it from a denial through
-        // `object_governance_fault` and answers 503 (restact#205).
-        let attrs = self.ctx.store.get_attrs(object_path).ok()?;
+        let attrs = self.ctx.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
         // A non-existent object (no stored attrs) is indistinguishable from a denied
         // read: both `None` → 404.
         if attrs.is_empty() {
-            return None;
+            return Ok(None);
         }
         // The object's OWN owner (the `owner` field of the read-back), independent
         // of who governs it.
@@ -492,9 +510,12 @@ impl WasmtimeExecutor {
         // view requested — "if you can change it, you can read it" (ADR-0031). Under
         // inheritance (ADR-0062) the effective policy may come from a governing
         // anchor, so a workspace owner can read the policy of a governed child.
-        let eff = self.ctx.effective_object_policy(object_path, &attrs);
+        let eff = self
+            .ctx
+            .effective_object_policy_checked(object_path, &attrs)
+            .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
         if matches!(eff.source, PolicySource::Unresolvable) {
-            return None; // handler: `object_governance_fault` -> 503
+            return Ok(None); // handler: `object_governance_fault` -> 503
         }
         // ADR-0100 D4: `restact.policy` — the raw
         // `$policy` READ's manage-authority gate, mirroring
@@ -513,7 +534,7 @@ impl WasmtimeExecutor {
         }
         drop(_policy_entered);
         if !manage_allowed {
-            return None;
+            return Ok(None);
         }
         let record = if raw {
             // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
@@ -540,12 +561,12 @@ impl WasmtimeExecutor {
                 PolicySource::SelfPolicy => "self".to_string(),
                 PolicySource::Default => "default".to_string(),
                 PolicySource::Inherited(p) => p.clone(),
-                PolicySource::Unresolvable => return None, // returned above
+                PolicySource::Unresolvable => return Ok(None), // returned above
             })
         } else {
             None
         };
-        Some((owner, record, source))
+        Ok(Some((owner, record, source)))
     }
 
     /// Remove the shared state stored against definition path `def_path`. The
@@ -1188,6 +1209,23 @@ impl crate::policy::ReadersResolver for ExecCtx {
 /// A governing anchor: its path and stored attributes.
 type AnchorRecord = (String, crate::store::Attrs);
 
+/// Why the governing-anchor walk could not resolve: the store failed (the server's fault, 503), or a
+/// stored record is malformed (data its owner controls, so it denies rather than faulting).
+#[derive(Debug)]
+pub(crate) enum AnchorWalkError {
+    Store(String),
+    Malformed(&'static str),
+}
+
+impl std::fmt::Display for AnchorWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(m) => f.write_str(m),
+            Self::Malformed(m) => f.write_str(m),
+        }
+    }
+}
+
 impl ExecCtx {
     /// The page-token key (ADR-0071 A4), read by tests that open an issued token.
     #[cfg(test)]
@@ -1397,7 +1435,9 @@ impl ExecCtx {
                 if !is_addressable_object_path(&row.path) {
                     continue;
                 }
-                let Some((readable, holders)) =
+                // A row whose walk faulted is omitted (the fault is logged); the page is a
+                // best-effort listing, unlike a single-object read.
+                let Ok(Some((readable, holders))) =
                     self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
                 else {
                     continue;
@@ -1515,7 +1555,7 @@ impl ExecCtx {
             return Ok(None);
         }
         let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        Ok(self.read_object_from_attrs(object_path, &attrs, principal))
+        self.read_object_from_attrs(object_path, &attrs, principal)
     }
 
     /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
@@ -1549,12 +1589,16 @@ impl ExecCtx {
     /// (condition 2, which can only remove values). A holder that fails any
     /// condition is skipped and the walk continues. Never returns the default: the
     /// caller applies it, gated at the child.
+    ///
+    /// `Err` is a store fault on any ancestor record or on its governing policy
+    /// (`Unavailable`): the walk never continues past it to a farther holder, whose
+    /// value would be the wrong answer rather than a fallback.
     pub(crate) fn inherited_holder_value(
         &self,
         object_path: &str,
         decl: &PropertyDef,
         principal: &Principal,
-    ) -> Option<(String, serde_json::Value)> {
+    ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         for ancestor in ancestor_paths(object_path) {
             // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
             if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
@@ -1563,7 +1607,7 @@ impl ExecCtx {
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
                     let Some(v) = attrs.get(&decl.name) else { continue };
-                    if !self.object_read_allowed(&ancestor, &attrs, principal) {
+                    if !self.object_read_allowed_checked(&ancestor, &attrs, principal)? {
                         continue;
                     }
                     let h_owner = acl_owner_of(&attrs, None);
@@ -1587,17 +1631,12 @@ impl ExecCtx {
                     if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
-                    return Some((ancestor, v.clone()));
+                    return Ok(Some((ancestor, v.clone())));
                 }
-                // restact#205: an unreadable ancestor contributes no value (it never
-                // discloses one); logged content-free.
-                Err(e) => tracing::warn!(
-                    "value inheritance skipped an unreadable ancestor of '{}': {e}",
-                    crate::egress::escape_field(object_path)
-                ),
+                Err(e) => return Err(store_fault(&ancestor, "read", &e)),
             }
         }
-        None
+        Ok(None)
     }
 
     /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
@@ -1611,19 +1650,22 @@ impl ExecCtx {
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
-        self.read_object_from_attrs_held(object_path, attrs, principal).map(|(readable, _)| readable)
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        Ok(self.read_object_from_attrs_held(object_path, attrs, principal)?.map(|(readable, _)| readable))
     }
 
     /// [`read_object_from_attrs`](Self::read_object_from_attrs) that also returns the
     /// path of each holder that supplied an inherited value, so a capability read
     /// surface can record exactly those in the read set (restact#449).
+    ///
+    /// `Err` is a store fault on the governing-policy or inherited-value walk (`Unavailable`),
+    /// never an absent or denied read.
     pub(crate) fn read_object_from_attrs_held(
         &self,
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
-    ) -> Option<(crate::store::Attrs, Vec<String>)> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /v1` listing (`list_objects`, which only enumerates objects
@@ -1633,7 +1675,7 @@ impl ExecCtx {
         // some ancestor/prototype declares an `inherit` default. (`object_policy`
         // and `object_delete` apply the same `attrs.is_empty()` existence test.)
         if attrs.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
         // effective `$policy.read` — the object's own, else the nearest marked
@@ -1643,8 +1685,8 @@ impl ExecCtx {
         // `$policy` (or a governing anchor does). A denial reads as `None` → 404
         // (and the object is omitted from `GET /v1` listing), matching the
         // absent-indistinguishable convention — no existence oracle.
-        if !self.object_read_allowed(object_path, attrs, principal) {
-            return None;
+        if !self.object_read_allowed_checked(object_path, attrs, principal)? {
+            return Ok(None);
         }
         // Per-property read filter. We resolve each name's declaration individually
         // because a concrete object's stored keys may be declared by DIFFERENT
@@ -1691,7 +1733,7 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if let Some((holder, v)) = self.inherited_holder_value(object_path, &p, principal) {
+            if let Some((holder, v)) = self.inherited_holder_value(object_path, &p, principal)? {
                 if !holders.contains(&holder) {
                     holders.push(holder);
                 }
@@ -1708,7 +1750,7 @@ impl ExecCtx {
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /v1`
         // (which requires a non-empty readable map).
-        Some((readable, holders))
+        Ok(Some((readable, holders)))
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -2459,18 +2501,18 @@ impl ExecCtx {
         &self,
         path: &str,
         principal: &Principal,
-    ) -> Option<serde_json::Value> {
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path) {
-            return None;
+            return Ok(None);
         }
-        let attrs = self.store.get_attrs(path).ok()?;
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
         // Existence and the object-level read gate, the very test a JSON or a
         // binary GET of this object applies first: a stranger gets what a GET
         // gets, and the facet is no existence or authorization oracle.
-        if attrs.is_empty() || !self.object_read_allowed(path, &attrs, principal) {
-            return None;
+        if attrs.is_empty() || !self.object_read_allowed_checked(path, &attrs, principal)? {
+            return Ok(None);
         }
-        Some(crate::provenance::body(&attrs))
+        Ok(Some(crate::provenance::body(&attrs)))
     }
 
     /// Read a bare object's representation from one `get_attrs`, read again only when its blob was
@@ -2527,8 +2569,10 @@ impl ExecCtx {
             };
             // One read gate and one tag for both kinds (ADR-0148 D1/D6), taken on THIS pass's attrs so
             // a re-resolved read tags the value it serves. A mount slot answers as one with no blob.
-            let Some((readable, etag)) = self.read_object_tagged_from(path, &attrs, principal) else {
-                return denied(&attrs);
+            let (readable, etag) = match self.read_object_tagged_from(path, &attrs, principal) {
+                Ok(Some(r)) => r,
+                Ok(None) => return denied(&attrs),
+                Err(_) => return ObjectRepr::Fault,
             };
             if !self.serves_blob(path, &attrs) {
                 return ObjectRepr::Json(readable, etag);
@@ -2596,7 +2640,7 @@ impl ExecCtx {
         observe_read(object_path);
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-            self.read_object_from_attrs_held(object_path, &attrs, principal)
+            self.read_object_from_attrs_held(object_path, &attrs, principal)?
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
                     holders.iter().for_each(|h| observe_read(h));
@@ -2745,7 +2789,7 @@ impl ExecCtx {
                     if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
                         return Ok(None);
                     }
-                    if !self.object_read_allowed(path, attrs, principal) {
+                    if !self.object_read_allowed_checked(path, attrs, principal)? {
                         return Ok(None);
                     }
                     let key = format!("@shared/{def_path}");
@@ -2753,7 +2797,7 @@ impl ExecCtx {
                 }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
                 // same whole-object baseline the data plane's `read_object` applies).
-                if !self.object_read_allowed(path, attrs, principal) {
+                if !self.object_read_allowed_checked(path, attrs, principal)? {
                     return Ok(None);
                 }
                 let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
@@ -2766,7 +2810,7 @@ impl ExecCtx {
                     // read on the holder (ADR-0112 Amendment), else the default gated
                     // here. The inherited branch is NOT gated by the child's ACL alone.
                     None if p.inherit && !attrs.is_empty() => self
-                        .inherited_holder_value(path, &p, principal)
+                        .inherited_holder_value(path, &p, principal)?
                         .map(|(holder, v)| {
                             // restact#449: the read depends on the holder.
                             observe_read(&holder);
@@ -2785,7 +2829,7 @@ impl ExecCtx {
             // phantom path stores nothing, so this is `None` — no inheritance for an
             // undeclared property, hence no existence oracle here either.
             None => {
-                if !self.object_read_allowed(path, attrs, principal) {
+                if !self.object_read_allowed_checked(path, attrs, principal)? {
                     return Ok(None);
                 }
                 attrs.get(name).cloned()
@@ -2804,13 +2848,14 @@ impl ExecCtx {
         instance_attrs: &crate::store::Attrs,
         principal: &Principal,
         name: &str,
-    ) -> Option<Option<(String, serde_json::Value)>> {
+    ) -> std::result::Result<Option<Option<(String, serde_json::Value)>>, InvokeError> {
         if is_reserved_property(name) || instance_attrs.contains_key(name) {
-            return None;
+            return Ok(None);
         }
-        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
+        let Some((p, _, _)) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
         (p.scope != PropScope::Shared && p.inherit)
             .then(|| self.inherited_holder_value(object_path, &p, principal))
+            .transpose()
     }
 
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
@@ -2843,7 +2888,7 @@ impl ExecCtx {
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
         observe_read(object_path);
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
-        if !self.object_read_allowed(object_path, instance_attrs, principal) {
+        if !self.object_read_allowed_checked(object_path, instance_attrs, principal)? {
             return Ok(None);
         }
         Ok(match self.registry.resolve_property(object_path, name) {
@@ -3371,7 +3416,7 @@ impl ExecCtx {
             WritePrecondition::IfMatch(want) => {
                 // The tag is the one `GET` serves (ADR-0148), so `If-Match` here means exactly
                 // what it meant in the old handler-level check, just now under the lock.
-                let tag = self.current_etag(object_path, principal, current);
+                let tag = self.current_etag(object_path, principal, current)?;
                 if !crate::data_plane::if_match_satisfied(&tag, want) {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "If-Match did not match the current state of /v1/{object_path}"
@@ -3419,8 +3464,8 @@ impl ExecCtx {
         object_path: &str,
         principal: &Principal,
         current: &crate::store::Attrs,
-    ) -> Option<String> {
-        self.read_object_tagged_from(object_path, current, principal).map(|(_, t)| t)
+    ) -> std::result::Result<Option<String>, InvokeError> {
+        Ok(self.read_object_tagged_from(object_path, current, principal)?.map(|(_, t)| t))
     }
 
     /// Does `attrs` hold a binary value this object serves as one? A secrets-mount slot never does.
@@ -3438,7 +3483,7 @@ impl ExecCtx {
             return None;
         }
         let attrs = self.store.get_attrs(object_path).unwrap_or_default();
-        self.read_object_tagged_from(object_path, &attrs, principal)
+        self.read_object_tagged_from(object_path, &attrs, principal).ok().flatten()
     }
 
     /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
@@ -3451,8 +3496,10 @@ impl ExecCtx {
         object_path: &str,
         attrs: &crate::store::Attrs,
         principal: &Principal,
-    ) -> Option<(crate::store::Attrs, String)> {
-        let mut basis = self.read_object_from_attrs(object_path, attrs, principal)?;
+    ) -> std::result::Result<Option<(crate::store::Attrs, String)>, InvokeError> {
+        let Some(mut basis) = self.read_object_from_attrs(object_path, attrs, principal)? else {
+            return Ok(None);
+        };
         let mut extra: Vec<&str> = vec!["$owner", "$policy"];
         if self.serves_blob(object_path, attrs) {
             extra.extend(["$blob", "$blob-type"]);
@@ -3468,7 +3515,7 @@ impl ExecCtx {
         for k in extra {
             basis.remove(k);
         }
-        Some((basis, tag))
+        Ok(Some((basis, tag)))
     }
 
     /// Evaluate the data-plane `If-Match` / `If-None-Match` pair against the
@@ -3492,7 +3539,7 @@ impl ExecCtx {
         if let Some(m) = &pre.invalid {
             return Err(InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail: m.clone() });
         }
-        let etag = self.current_etag(object_path, principal, current);
+        let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
             // `*` asks only whether a current representation exists, the same
             // test `If-None-Match: *` uses, so a caller who may write an object
@@ -3543,27 +3590,27 @@ impl ExecCtx {
     pub(crate) fn nearest_marked_anchor(
         &self,
         object_path: &str,
-    ) -> std::result::Result<Option<AnchorRecord>, String> {
+    ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
         if !self.policy_inheritance {
             return Ok(None);
         }
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.store.get_attrs(&anc).map_err(|e| e.to_string())?;
+            let a_attrs = self.store.get_attrs(&anc).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
                 // evaluation", never "not an anchor". Fixed text: no record content.
                 // A non-string `$policy` is malformed (ADR-0136 D6).
                 let Some(raw) = raw.as_str() else {
-                    return Err("an ancestor's stored $policy is malformed".to_string());
+                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
                 };
                 if !crate::store::object_policy_parseable(raw) {
-                    return Err("an ancestor's stored $policy is malformed".to_string());
+                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
                 }
                 if crate::store::object_policy_marked_inherit(raw) {
                     // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every
                     // gate (data plane AND bound-verb creation) answers the same 503, never "anonymous".
                     if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
-                        return Err("an ancestor's stored $owner is malformed".to_string());
+                        return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed"));
                     }
                     return Ok(Some((anc, a_attrs)));
                 }
@@ -3576,7 +3623,7 @@ impl ExecCtx {
     /// The refusal a gate returns when [`nearest_marked_anchor`](Self::nearest_marked_anchor)
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
-    fn anchor_walk_refusal(&self, object_path: &str, e: &str) -> InvokeError {
+    fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
         emit_fault_record((
             format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
             e.to_string(),
@@ -3609,11 +3656,23 @@ impl ExecCtx {
         object_path: &str,
         own_attrs: &'a crate::store::Attrs,
     ) -> EffectivePolicy<'a> {
+        self.effective_object_policy_checked(object_path, own_attrs)
+            .unwrap_or_else(|_| EffectivePolicy::unresolvable(own_attrs))
+    }
+
+    /// [`effective_object_policy`](Self::effective_object_policy) that tells a store fault on the
+    /// anchor walk (`Err`) from a malformed record (`Ok` with an unresolvable, deny-all policy):
+    /// a store fault is the server's, a malformed record is data its owner controls.
+    pub(crate) fn effective_object_policy_checked<'a>(
+        &self,
+        object_path: &str,
+        own_attrs: &'a crate::store::Attrs,
+    ) -> std::result::Result<EffectivePolicy<'a>, AnchorWalkError> {
         if own_attrs.contains_key("$policy") {
-            return self.effective_object_policy_from(own_attrs, None);
+            return Ok(self.effective_object_policy_from(own_attrs, None));
         }
         match self.nearest_marked_anchor(object_path) {
-            Ok(anchor) => self.effective_object_policy_from(own_attrs, anchor),
+            Ok(anchor) => Ok(self.effective_object_policy_from(own_attrs, anchor)),
             Err(e) => {
                 // restact#205: an unreadable or malformed ancestor record is
                 // "cannot tell who governs", which denies; it never resolves to the
@@ -3622,7 +3681,10 @@ impl ExecCtx {
                     format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
                     e.to_string(),
                 ));
-                EffectivePolicy::unresolvable(own_attrs)
+                match e {
+                    AnchorWalkError::Store(_) => Err(e),
+                    AnchorWalkError::Malformed(_) => Ok(EffectivePolicy::unresolvable(own_attrs)),
+                }
             }
         }
     }
@@ -3683,19 +3745,35 @@ impl ExecCtx {
         attrs: &crate::store::Attrs,
         principal: &Principal,
     ) -> bool {
+        self.object_read_allowed_checked(object_path, attrs, principal).unwrap_or(false)
+    }
+
+    /// [`object_read_allowed`](Self::object_read_allowed) that reports a store fault on the
+    /// governing-policy walk: `Err` is `Unavailable`, never a denial. A malformed policy record
+    /// still denies (`Ok(false)`).
+    pub(crate) fn object_read_allowed_checked(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         // ADR-0100 D4: `restact.policy` — the data-plane arm's object-
         // level `$policy.read` decision.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();
-        let allowed = self
-            .effective_object_policy(object_path, attrs)
-            .allows_read(principal);
+        let allowed = match self.effective_object_policy_checked(object_path, attrs) {
+            Ok(eff) => eff.allows_read(principal),
+            Err(_) => {
+                crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
+                return Err(InvokeError::Unavailable("the governing policy could not be resolved".to_string()));
+            }
+        };
         if allowed {
             crate::telemetry::facade::record_policy_allow(&span);
         } else {
             crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
-        allowed
+        Ok(allowed)
     }
 
     /// restact#205: did a denial of `path` come from the store failing (own record
@@ -3808,7 +3886,7 @@ impl ExecCtx {
             match self.nearest_marked_anchor(path) {
                 Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
                 Err(e) => {
-                    warn(&e);
+                    warn(&e.to_string());
                     return false;
                 }
             }
@@ -9607,7 +9685,7 @@ mod tests {
         // exist, as `HostState::get_value` does.
         let mut inherited = d.inherited.clone();
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
-            if let Some(Some(hv)) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name) {
+            if let Ok(Some(Some(hv))) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name) {
                 inherited.insert(name.to_string(), hv);
             }
         }

@@ -897,12 +897,13 @@ fn get_at_governing_policy_store_fault_fails_503_not_no_value() {
         store.heal();
     }
     // A one-shot fault on the walk is a fault too.
+    let before = store.injected();
     store.fail_get_attrs_nth("ws", 1);
     match st.get_at("ws/p1".into(), "body".into()).out() {
         Err(e) => assert_eq!(status_of(e), 503),
         Ok(v) => panic!("a one-shot policy-walk fault must fail the read, got {v:?}"),
     }
-    assert_eq!(store.injected(), 1, "the one-shot fault never fired");
+    assert_eq!(store.injected(), before + 1, "the one-shot fault never fired");
 }
 
 /// A MALFORMED policy record is data a record's owner controls, not a store fault: `get-at` answers

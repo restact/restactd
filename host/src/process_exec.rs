@@ -1238,6 +1238,21 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(object_path, principal, raw)
     }
+    fn object_policy_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+        self.inner.object_policy_checked(object_path, principal, raw)
+    }
+    fn object_provenance_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.inner.object_provenance_checked(object_path, principal)
+    }
     fn accessor_read_advisory(
         &self,
         route: &str,
