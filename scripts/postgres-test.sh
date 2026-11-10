@@ -530,6 +530,82 @@ done
 [ -n "$gone" ] && ok "verb removed on A becomes unresolvable on B after propagation (HTTP $c)" \
   || bad "cross-node remove: B still resolved xnode:echo (HTTP $c)"
 
+# restact#204: create-only deploy and verb policy writes are atomic ACROSS nodes. The per-node
+# serialization used to decide on each node's own (stale) registry, so two nodes both answered 201.
+# Both nodes are live and unsynchronised here (no sleep between the two requests).
+say "Phase D: create-only deploy and policy write are cluster-wide atomic (restact#204)"
+RACE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-race.XXXXXX")
+for i in $(seq 1 10); do
+  for n in A B; do
+    base=$A; [ "$n" = B ] && base=$B
+    ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
+        -H 'If-None-Match: *' -H 'Content-Type: text/javascript' --data-binary "function invoke(i){return \"co$n\";}" \
+        "$base/v1/modules?verb=cohort$i:go&kind=function&lang=text/javascript&$WALL" >"$RACE_DIR/code-$i-$n" ) &
+  done
+  wait
+done
+co_bad=0
+for i in $(seq 1 10); do
+  ca=$(cat "$RACE_DIR/code-$i-A" 2>/dev/null); cb=$(cat "$RACE_DIR/code-$i-B" 2>/dev/null)
+  case "$ca $cb" in "201 412"|"412 201") ;; *) co_bad=$((co_bad+1)); echo "    route cohort$i:go -> A=$ca B=$cb (want one 201 and one 412)";; esac
+done
+[ "$co_bad" = 0 ] && ok "10 concurrent create-only deploys over two nodes: exactly one 201 and one 412 per route" \
+  || bad "create-only: $co_bad of 10 routes did not get exactly one 201 and one 412"
+
+# Policy write on B racing an owner re-upload on A: neither write may be lost.
+pol_bad=0
+for i in $(seq 1 5); do
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "v1";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL"
+  setup_ok "Phase D policy setup: deploy polrace$i:go" || { pol_bad=$((pol_bad+1)); continue; }
+  poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/polrace$i:go/code" || { bad "polrace$i:go did not propagate to B"; pol_bad=$((pol_bad+1)); continue; }
+  ( curl -s -m 20 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "v2";}' "$A/v1/modules?verb=polrace$i:go&kind=function&lang=text/javascript&$WALL" ) &
+  ( curl -s -m 20 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '{"execute":"public"}' "$B/v1/polrace$i:go/policy" ) &
+  wait
+  # Each node's registry converges on the committed record through the LISTEN loop, so poll (up to
+  # POLL_CAP) until the code is v2 and the policy is public before judging a lost write.
+  for node in "$A" "$B"; do
+    end=$((SECONDS + POLL_CAP))
+    while :; do
+      code=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/code")
+      pol=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$node/v1/polrace$i:go/policy")
+      case "$code" in *v2*) case "$pol" in *public*) break;; esac;; esac
+      [ "$SECONDS" -ge "$end" ] && break
+      sleep 0.2
+    done
+    case "$code" in *v2*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: re-upload lost (code='$code')";; esac
+    case "$pol" in *public*) ;; *) pol_bad=$((pol_bad+1)); echo "    polrace$i on $node: policy write lost (policy='$pol')";; esac
+  done
+done
+[ "$pol_bad" = 0 ] && ok "policy PUT on B racing a re-upload on A: neither write lost, on both nodes" \
+  || bad "policy/re-upload race lost a write ($pol_bad finding(s))"
+
+# restact#1168: two verbs on one object (`propsN:a` via A, `propsN:b` via B) declaring the same data
+# property at once: the per-object-pattern props: lock plus the store-backed check admit exactly one.
+props_bad=0
+for i in $(seq 1 10); do
+  for v in a b; do
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "p";}' "$A/v1/modules?verb=props$i:$v&kind=function&lang=text/javascript&$WALL"
+    setup_ok "Phase D props setup: deploy props$i:$v" || { props_bad=$((props_bad+1)); continue 2; }
+  done
+  for v in a b; do
+    poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/props$i:$v/code" || { bad "props$i:$v did not propagate to B"; props_bad=$((props_bad+1)); continue 2; }
+  done
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$A/v1/props$i:a/props" >"$RACE_DIR/props-$i-A" ) &
+  ( curl -s -m 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      -d '[{"name":"count"}]' "$B/v1/props$i:b/props" >"$RACE_DIR/props-$i-B" ) &
+  wait
+  pa=$(cat "$RACE_DIR/props-$i-A" 2>/dev/null); pb=$(cat "$RACE_DIR/props-$i-B" 2>/dev/null)
+  case "$pa $pb" in "204 409"|"409 204") ;; *) props_bad=$((props_bad+1)); echo "    object props$i -> A(props$i:a)=$pa B(props$i:b)=$pb (want one 204 and one 409)";; esac
+done
+[ "$props_bad" = 0 ] && ok "D/props: 10 concurrent same-name property declarations across two nodes: exactly one 204 and one 409 per object" \
+  || bad "D/props: $props_bad of 10 objects did not get exactly one 204 and one 409"
+rm -rf "$RACE_DIR"
+
 # ============================================================================
 # Phase E: atomic-invocation over PG (review TEST-C1 — the C1 fix's only coverage).
 # Under RESTACT_CONSISTENCY=atomic-invocation a verb's whole write set (its bound object
@@ -1231,8 +1307,8 @@ else
   start_two || exit 2
   CAP=6291456
   ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
-  head -c "$CAP" /dev/zero | tr '\0' '\253' > "$ncap"
-  head -c $((CAP + 1)) /dev/zero | tr '\0' '\253' > "$nover"
+  head -c "$CAP" /dev/zero | LC_ALL=C tr '\0' '\253' > "$ncap"
+  head -c $((CAP + 1)) /dev/zero | LC_ALL=C tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
   [ "$c" = 201 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 201)"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$nover" "$A/v1/media/over")
@@ -1308,7 +1384,7 @@ not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase P needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
   # own LISTEN connection was re-established can heal it.
   for sub in reconnect periodic; do
@@ -1363,7 +1439,7 @@ say "Phase Q: nodes converge on the stored registrations after a lost notificati
 if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
   bad "Phase Q needs docker or psql on PATH to edit the store directly"
 else
-  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  PG_B_URL="${RESTACT_DATABASE_URL}$([[ $RESTACT_DATABASE_URL == *\?* ]] && echo '&' || echo '?')application_name=restact-pg-b"
   for sub in reconnect periodic; do
     truncate_all
     if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi
@@ -1583,6 +1659,109 @@ p999_read "deleted row (dangling ref)" 500
 c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
 [ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
 rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+stop_hosts
+
+# ============================================================================
+# Phase T: schedules and subscriptions record their last firing outcome across nodes (restact#1002).
+# A failing schedule and a failing subscription show lastOutcome=error with a code from the fixed
+# vocabulary on BOTH nodes, the streak counts once per firing (the claim winner writes, so two nodes do
+# not double it), the guest's own message is in no column of the row, a row written before outcomes
+# existed (no outcome members) still loads and renders, and an ok streak does not rewrite the row
+# (xmin, which every UPDATE changes, stays put) while a failing one does.
+say "Phase T: last firing outcome of schedules and subscriptions (restact#1002)"
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase T needs docker or psql on PATH to inspect the store directly"
+else
+  truncate_all
+  start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=0 RESTACT_PG_RESYNC_INTERVAL_SECS=3 || exit 2
+  TH="Authorization: Bearer $ALICE"
+  TJ='Content-Type: application/json'
+  deploy_t() { hreq -X POST -H "$TH" -H 'Content-Type: text/javascript' --data-binary "$2" "$A/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; setup_ok "Phase T setup: deploy $1"; }
+  deploy_t outt:boom 'function invoke(i){ throw new Error("SECRET-BOOM-TEXT-9c1e"); }' || exit 2
+  deploy_t outt:fine 'function invoke(i){ return "ok"; }' || exit 2
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:boom/code" || bad "T setup: outt:boom did not propagate to B"
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:fine/code" || bad "T setup: outt:fine did not propagate to B"
+  tjson() { curl -s -m 10 -H "$TH" "$1" | python3 -c "import sys,json
+v=json.load(sys.stdin)
+print($2)" 2>/dev/null; }
+  # A row written before outcomes existed: only the original members, inserted straight into the table.
+  pg_sql "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('sch-0-legacy', '{\"id\":\"sch-0-legacy\",\"kind\":\"schedule\",\"owner\":\"alice\",\"target\":\"outt:fine\",\"interval_seconds\":86400,\"created_at_unix\":1,\"last_fired_unix\":4000000000}', 'schedule', 86400, 4000000000)" >/dev/null
+  poll_eq "schedule" tjson "$B/v1/schedules/sch-0-legacy" "v['kind']" \
+    && ok "T: a row from before outcomes loads and renders on node B" || bad "T: the legacy row is not served by node B (got '$POLL_GOT')"
+  [ "$(tjson "$B/v1/schedules/sch-0-legacy" "v.get('lastOutcome')")" = None ] \
+    && ok "T: ... with no outcome yet" || bad "T: the legacy row shows an outcome it never had"
+
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","intervalSeconds":1}' "$A/v1/schedules"
+  setup_ok "Phase T setup: failing schedule" || exit 2
+  tsch=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/1"; setup_ok "Phase T setup: bellt/1" || exit 2
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/2"; setup_ok "Phase T setup: bellt/2" || exit 2
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","topic":"bellt/1","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: failing subscription" || exit 2
+  tbad=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:fine","topic":"bellt/2","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: ok subscription" || exit 2
+  tok=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+
+  # The failing schedule: error on both nodes, a code from the vocabulary, a streak that counts once per firing.
+  for n in "$A" "$B"; do
+    poll_eq error tjson "$n/v1/schedules/$tsch" "v.get('lastOutcome')" \
+      && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
+  done
+  code=$(tjson "$A/v1/schedules/$tsch" "v['lastError']['code']")
+  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  f1=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']")
+  d=$((f2 - f1))
+  [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \
+    || bad "T: the streak went $f1 -> $f2 over 4s at a 1s interval (single-fire is ~4; ~8 means both nodes counted)"
+  # Nothing of the guest's text is in any column of any row.
+  n=$(pg_sql "SELECT count(*) FROM registrations r WHERE r::text LIKE '%SECRET-BOOM%'")
+  [ "$n" = 0 ] && ok "T: the guest's message is in no column of the registrations table" || bad "T: the guest's message reached the registrations table (rows=$n)"
+
+  # The failing subscription records on a delivery; the ok subscription records once and then stops writing.
+  xmin() { pg_sql "SELECT xmin FROM registrations WHERE id = '$1'"; }
+  put_t() { curl -s -m 10 -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/v1/$1"; }
+  put_t bellt/1 1; put_t bellt/2 1
+  # Sample the baselines only once both first deliveries are recorded (never on a timer), so the later
+  # comparison cannot race the delivery, the 3 s resync, or a slow runner: from here the ok row must
+  # not change at all, and the failing row must change on every failure.
+  poll_eq 1 tjson "$A/v1/subscriptions/$tbad" "v.get('consecutiveFailures')" || bad "T: the first failed delivery was not recorded"
+  poll_eq ok tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')" || bad "T: the first ok delivery was not recorded"
+  xb1=$(xmin "$tbad"); xo1=$(xmin "$tok")
+  for i in 2 3 4; do put_t bellt/1 $i; put_t bellt/2 $i; sleep 1.5; done
+  poll_eq 4 tjson "$A/v1/subscriptions/$tbad" "v['consecutiveFailures']" \
+    && ok "T: the failing subscription counted its four failed deliveries" || bad "T: the failing subscription's streak is '$POLL_GOT' (want 4)"
+  # Sampled after the fourth failure is confirmed, and after the later ok deliveries have had time to land.
+  sleep 2
+  xb2=$(xmin "$tbad"); xo2=$(xmin "$tok")
+  [ "$xb1" != "$xb2" ] && ok "T: a failing subscription rewrites its row on every failure (xmin $xb1 -> $xb2)" || bad "T: the failing subscription's row never changed (xmin $xb1)"
+  [ "$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")" = ok ] && ok "T: the ok subscription shows lastOutcome=ok" || bad "T: the ok subscription shows '$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")'"
+  [ -n "$xo1" ] && [ "$xo1" = "$xo2" ] && ok "T: an ok streak did not rewrite the row (xmin stayed $xo1)" || bad "T: the ok subscription's row was rewritten during an ok streak (xmin $xo1 -> $xo2)"
+  stop_hosts
+fi
+
+# ============================================================================
+# Phase U: ADR-0148 cell 19 (restact#252) -- the object ETag is keyed by the shared host key, so
+# both nodes serve ONE tag for one object and caller; a `$policy` write on A changes the tag B
+# serves, and the tag taken before it is refused (412) on B.
+say "Phase U: the object ETag is one value across nodes and covers \$policy (ADR-0148)"
+truncate_all
+start_two || exit 2
+tetag() { curl -gs -o /dev/null -D - -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/etag/pg" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"a":"1"}' "$A/v1/etag/pg")
+[ "$c" = 201 ] && ok "U: alice creates etag/pg on A ($c)" || bad "U: create: HTTP $c (want 201)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "U: nodes A and B serve one tag ($TA)" || bad "U: tags differ across nodes (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TA" --data '{"a":"2"}' "$B/v1/etag/pg")
+[ "$c" = 204 ] && ok "U: B commits a PUT with A's tag ($c)" || bad "U: B refused A's tag (HTTP $c, want 204)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "U: the nodes still agree after the write" || bad "U: tags differ after the write (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$A/v1/etag/pg")
+[ "$c" = 204 ] && ok "U: a \$policy write on A ($c)" || bad "U: \$policy write: HTTP $c (want 204)"
+TB2=$(tetag "$B")
+[ -n "$TB2" ] && [ "$TB2" != "$TB" ] && ok "U: ADR-0148: B's tag changed after the \$policy write on A" || bad "U: ADR-0148: B's tag is unchanged by the \$policy write ($TB -> $TB2)"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TB" --data '{"a":"3"}' "$B/v1/etag/pg")
+[ "$c" = 412 ] && ok "U: ADR-0148: A's pre-policy tag is 412 on B ($c)" || bad "U: ADR-0148: pre-policy tag on B: HTTP $c (want 412)"
 stop_hosts
 
 # ============================================================================

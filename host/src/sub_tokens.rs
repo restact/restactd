@@ -405,8 +405,14 @@ pub(crate) async fn mint_sub_token(
     )
 }
 
+const MINT_METHODS: &[&str] = &["POST", "OPTIONS"];
+
 pub(crate) async fn options_mint_sub_token() -> Response {
-    options_response(&["POST", "OPTIONS"])
+    options_response(MINT_METHODS)
+}
+
+pub(crate) async fn mint_not_allowed() -> Response {
+    crate::http_util::not_allowed(MINT_METHODS)
 }
 
 // ---- D2: per-principal mint rate limit --------------------------------------

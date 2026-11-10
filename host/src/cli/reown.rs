@@ -219,6 +219,8 @@ fn execute(args: &Args) -> Result<(), Failure> {
         verbs: &verbs,
         secrets_mount: mount.as_deref(),
         updated_by: ACTOR,
+        // Locks only when nodes can differ (PostgreSQL): the CLI cannot know the servers' binding. On Fs the data-dir lock excludes servers.
+        lock_anchors: opened.coordinator.spans_nodes(),
     };
 
     // A real move asks first, after selecting (the lock is held through the prompt).

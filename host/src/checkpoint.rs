@@ -24,7 +24,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 
 use crate::app_state::AppState;
-use crate::http_util::{json_response, options_response, problem};
+use crate::http_util::{json_response, problem};
 use crate::store::now_unix;
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
@@ -37,8 +37,20 @@ pub(crate) const HOST_CHECKPOINT_TOPIC: &str = "@host/checkpoint";
 /// `RESTACT_CHECKPOINT_KEEP` overrides (0 → keep everything).
 const DEFAULT_KEEP: usize = 8;
 
+/// Route-level off-gate: off -> 404 for every method, so a stray verb never reveals the route.
+pub(crate) async fn off_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.checkpoint_policy.is_none() {
+        return not_configured();
+    }
+    next.run(req).await
+}
+
 fn not_configured() -> Response {
-    problem(StatusCode::NOT_FOUND, "not-found", "no such endpoint".into(), ROUTE)
+    crate::site::not_found_response(ROUTE)
 }
 
 /// Is the interval loop configured (`RESTACT_CHECKPOINT_INTERVAL_SECS` > 0)?
@@ -263,13 +275,6 @@ pub(crate) fn prune_old(dir: &std::path::Path) {
             let _ = std::fs::remove_dir_all(old);
         }
     }
-}
-
-pub(crate) async fn options_admin_checkpoint(State(state): State<Arc<AppState>>) -> Response {
-    if state.checkpoint_policy.is_none() {
-        return not_configured();
-    }
-    options_response(&["POST", "OPTIONS"])
 }
 
 pub(crate) async fn admin_checkpoint(

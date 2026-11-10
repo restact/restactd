@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::auth::Principal;
-use crate::data_plane::object_etag;
 use crate::store::ObjectPolicyRecord;
 use crate::wasm_exec::{registrant_principal, ExecCtx, InvokeError, WritePrecondition};
 
@@ -463,10 +462,9 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let attrs = exec.read_object(&budget.state_path, &owner_principal).ok_or_else(|| {
+        let (attrs, etag) = exec.read_object_tagged(&budget.state_path, &owner_principal).ok_or_else(|| {
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
@@ -717,10 +715,9 @@ fn reconcile_totals(
         if Instant::now() >= dl {
             return Err(busy("reconcile could not win its compare-and-swap within the call's wall budget"));
         }
-        let attrs = exec
-            .read_object(&budget.state_path, owner_principal)
+        let (attrs, etag) = exec
+            .read_object_tagged(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
 
@@ -1064,11 +1061,10 @@ fn release_reservation(
                 "releasing a refused reservation could not win its compare-and-swap within the call's wall budget",
             ));
         }
-        let attrs = exec
-            .read_object(&budget.state_path, owner_principal)
+        let (attrs, etag) = exec
+            .read_object_tagged(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
 
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
         let seq_key = seq.to_string();
@@ -1214,13 +1210,12 @@ fn release_row(
                 "releasing a pre-send-failed reservation's row could not win its compare-and-swap within the call's wall budget",
             ));
         }
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
             return Ok(());
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from("0".to_string()));
         incoming.insert("calls".to_string(), serde_json::Value::from("0".to_string()));
@@ -1262,11 +1257,10 @@ fn stamp_folded_rows(
 ) {
     for (seq, _principal, usd) in folded {
         let row_path = format!("{}/{}", budget.ledger_prefix, seq);
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else { continue };
+        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else { continue };
         if row_is_terminal(&attrs) {
             continue;
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from(usd.to_string()));
         incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
@@ -1306,13 +1300,12 @@ fn update_row(
         if Instant::now() >= dl {
             return Err(busy("the ledger row update could not win its compare-and-swap within the call's wall budget"));
         }
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
             return Ok(());
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from(actual.to_string()));
         let (estimate_flag, cache_state) = match outcome {
@@ -1547,6 +1540,20 @@ mod tests {
 
     const WALL: Duration = Duration::from_millis(500);
     const FOLD_AFTER: u128 = 60_000;
+
+    /// ADR-0148 D1: a state object that also holds `$blob` keeps a tag covering its members, so
+    /// `reserve` commits its CAS (it does not end `busy`) and every call is counted.
+    #[test]
+    fn reserve_on_a_state_that_holds_a_blob_commits_and_counts_every_call() {
+        let e = exec();
+        e.object_put_blob("ws/b/state", &owner_p("alice"), "application/octet-stream", vec![1], None).expect("blob");
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r1 = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("first reserve commits");
+        let r2 = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("second reserve commits");
+        assert_eq!((r1.seq, r2.seq), (1, 2));
+        assert_eq!(json_dec0(&read_totals(&e, "ws/b", "alice"), "calls"), 2);
+    }
 
     #[test]
     fn reserve_then_reconcile_tier0_never_tracks_usd() {
@@ -2534,8 +2541,8 @@ mod tests {
             spammers.push(std::thread::spawn(move || {
                 let p = owner_p("alice");
                 while !stop2.load(Ordering::Relaxed) {
-                    if let Some(attrs) = e2.object_get("ws/b/state", &p) {
-                        let etag = object_etag(&attrs);
+                    // ADR-0148 D6: the attributes and the tag from ONE snapshot.
+                    if let Some((attrs, etag)) = e2.ctx().read_object_tagged("ws/b/state", &p) {
                         let mut env = parse_totals(&attrs, "t").expect("totals parses");
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
@@ -3050,8 +3057,8 @@ mod tests {
     /// current representation's ETag, the same primitive an HTTP
     /// `PUT /v1/ws/b/state` with an `If-Match` header drives.
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
-        let attrs = exec.object_get("ws/b/state", p).expect("state readable");
-        let etag = object_etag(&attrs);
+        // ADR-0148 D6: the attributes and the tag from ONE snapshot.
+        let (attrs, etag) = exec.ctx().read_object_tagged("ws/b/state", p).expect("state readable");
         let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);

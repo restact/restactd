@@ -307,9 +307,12 @@ Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.ma
 typed_query_matrix() {
   local p="$1" g want J=(-H 'Content-Type: application/json')
   say "[$p] (13) typed rows and the D4 rank order"
-  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
-    && ok "[$p] obj-probe builds against the typed WIT" \
-    || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  if guests_prebuilt; then require_guest "$PROBE" || exit 2; ok "[$p] obj-probe prebuilt"
+  else
+    GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
+      && ok "[$p] obj-probe builds against the typed WIT" \
+      || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  fi
   code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"
   code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/v1/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".

@@ -75,20 +75,28 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
             "/v1/tokens/grants",
             post(create_grant)
                 .get(list_grants)
-                .options(options_collection),
+                .options(options_collection)
+                .fallback(collection_not_allowed),
         )
         .route(
             "/v1/tokens/grants/{id}",
             get(get_grant)
                 .patch(patch_grant)
                 .delete(delete_grant)
-                .options(options_item),
+                .options(options_item)
+                .fallback(item_not_allowed),
         )
         // The exchange (D3) and the client-actor redeem (D8). The static
         // `redeem` segment wins over `{id}`.
-        .route("/v1/tokens/exchange", post(exchange).options(options_post))
-        .route("/v1/tokens/grants/redeem", post(redeem).options(options_post))
-        // The framework's own 405 / 413 / path-rejection responses are `no-store`
+        .route(
+            "/v1/tokens/exchange",
+            post(exchange).options(options_post).fallback(post_not_allowed),
+        )
+        .route(
+            "/v1/tokens/grants/redeem",
+            post(redeem).options(options_post).fallback(post_not_allowed),
+        )
+        // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move {
             ns(r)
@@ -1361,16 +1369,33 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
     )
 }
 
+// OPTIONS and the 405 `Allow` read the same slice; `ns` comes from the router layer.
+const POST_METHODS: &[&str] = &["POST", "OPTIONS"];
+const COLLECTION_METHODS: &[&str] = &["POST", "GET", "HEAD", "OPTIONS"];
+const ITEM_METHODS: &[&str] = &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"];
+
 async fn options_post() -> Response {
-    ns(options_response(&["POST", "OPTIONS"]))
+    ns(options_response(POST_METHODS))
 }
 
 async fn options_collection() -> Response {
-    ns(options_response(&["POST", "GET", "OPTIONS"]))
+    ns(options_response(COLLECTION_METHODS))
 }
 
 async fn options_item() -> Response {
-    ns(options_response(&["GET", "PATCH", "DELETE", "OPTIONS"]))
+    ns(options_response(ITEM_METHODS))
+}
+
+async fn post_not_allowed() -> Response {
+    crate::http_util::not_allowed(POST_METHODS)
+}
+
+async fn collection_not_allowed() -> Response {
+    crate::http_util::not_allowed(COLLECTION_METHODS)
+}
+
+async fn item_not_allowed() -> Response {
+    crate::http_util::not_allowed(ITEM_METHODS)
 }
 
 #[cfg(test)]

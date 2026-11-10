@@ -513,13 +513,12 @@ jobs:
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
-      # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
-      # would otherwise surface it as a test failure).
+      # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       # The black-box suites below deploy the Rust example verbs (demo, obj-probe, word-count, ...),
       # and a host started with bootstrap_demo reads examples/demo. build-examples.sh builds all of
-      # them, netizen included, so spike-smoke's and conformance's own netizen build is a cargo no-op.
+      # them, netizen included; lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so no suite rebuilds one.
       - name: Build example verbs (for demo bootstrap) — required
         run: bash scripts/build-examples.sh
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
@@ -706,8 +705,10 @@ jobs:
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
         # `nul_937_` is the read-side U+0000 tests (restactd#937): `filter=`, native/verb `query` and the exchange `subject_token` answer as on Mem and Fs.
         # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
+        # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
+        # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component

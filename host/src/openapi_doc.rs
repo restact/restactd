@@ -389,8 +389,8 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
     }
 }
 
-/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Mirrors the
-/// data plane's content-hash ETag (`data_plane.rs`), driving `If-None-Match` 304
+/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Same shape as
+/// the data plane's quoted-hex ETag, driving `If-None-Match` 304
 /// revalidation. Deterministic for a given body.
 fn body_etag(body: &[u8]) -> String {
     format!("\"{}\"", store::sha256_hex(body))

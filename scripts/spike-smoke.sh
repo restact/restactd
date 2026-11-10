@@ -103,25 +103,28 @@ say "Building host + guests"
 # have this suite reuse it (scripts/coverage-functional.sh) instead of rebuilding — a
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 fi
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
-( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
-( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
-( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
+build_guest component summarize || { echo "summarize build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component render-html || { echo "render-html build failed"; exit 2; }
+build_guest component render-pdf || { echo "render-pdf build failed"; exit 2; }
 # The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
-if ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
+if guests_prebuilt; then require_guest examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm || exit 2
+elif ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
   [ "$REQUIRE_JS" = 1 ] && { echo "js-runner build failed and RESTACT_REQUIRE_JS=1"; exit 2; }
   echo "  (warn) js-runner build failed; JavaScript checks will skip"
 fi
 # The shared Python runtime (ADR-0025); if it can't build, the Python checks SKIP.
-if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
+if guests_prebuilt; then require_guest examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm || exit 2
+elif ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
   [ "$REQUIRE_PY" = 1 ] && { echo "py-runner build failed and RESTACT_REQUIRE_PY=1"; exit 2; }
   echo "  (warn) py-runner build failed; Python checks will skip"
 fi
@@ -130,7 +133,6 @@ say "Starting host"
 # Defensive: a leftover restactd on the suite's port (from an interrupted prior run) would
 # taint this run's assertions. Kill only a restactd LISTENING on RESTACT_TEST_PORT (restact#300);
 # anything else holding the port is a hard preflight failure.
-. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
 test_host_preflight
 # The delegation section's second host binds RESTACT_TEST_PORT+1 (or RESTACT_SPIKE_DELEG_PORT);
@@ -229,6 +231,70 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 # is honored exactly as a fresh deploy.
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# restactd#577: the registration routes (ADR-0045) take Allow from one list: OPTIONS answers 204, a
+# method-mismatch 405 carries the same string, and HEAD behaves as GET (200 empty / 404).
+_REGJ='Content-Type: application/json'
+check_code "reg topic PUT (setup for #577)" 201 -X PUT -H "$_REGJ" --data '{"v":1}' "$B/v1/reg577topic"
+_SCHED="$(curl -gs -X POST -H "$_REGJ" --data '{"target":"text:wc","intervalSeconds":3600}' "$B/v1/schedules")"
+_SCHED_ID="$(printf '%s' "$_SCHED" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+_SUB="$(curl -gs -X POST -H "$_REGJ" --data '{"topic":"reg577topic","target":"text:wc"}' "$B/v1/subscriptions")"
+_SUB_ID="$(printf '%s' "$_SUB" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$_SCHED_ID" ] && ok "#577 setup: schedule registered ($_SCHED_ID)" || bad "#577 setup: schedule not registered: $_SCHED"
+[ -n "$_SUB_ID" ] && ok "#577 setup: subscription registered ($_SUB_ID)" || bad "#577 setup: subscription not registered: $_SUB"
+for _R in "schedules::$_SCHED_ID" "subscriptions::$_SUB_ID"; do
+  _KIND="${_R%%::*}"; _RID="${_R##*::}"
+  for _P in "/v1/$_KIND" "/v1/$_KIND/$_RID"; do
+    check_code "#577 OPTIONS $_P -> 204" 204 -X OPTIONS "$B$_P"
+    _AO="$(_allow_of -X OPTIONS "$B$_P")"
+    for _M in PUT PATCH; do
+      _A4="$(_allow_of -X $_M --data-binary x "$B$_P")"
+      check_code "#577 $_M $_P -> 405" 405 -X $_M --data-binary x "$B$_P"
+      if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#577 $_M $_P 405 Allow matches OPTIONS ($_AO)"; else bad "#577 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
+    done
+    _AF="$(_allow_of -X FOO "$B$_P")"
+    check_code "#577 FOO $_P -> 405" 405 -X FOO "$B$_P"
+    if [ "$_AF" = "$_AO" ]; then ok "#577 FOO $_P 405 Allow matches OPTIONS"; else bad "#577 FOO $_P 405 Allow '$_AF' != OPTIONS '$_AO'"; fi
+    # axum's own 405 Allow omits OPTIONS, so this check keeps the equality above from passing vacuously.
+    case "$_AO" in *HEAD*OPTIONS*|*OPTIONS*HEAD*) ok "#577 $_P Allow lists HEAD and OPTIONS ($_AO)";; *) bad "#577 $_P Allow lacks HEAD/OPTIONS ('$_AO')";; esac
+  done
+  check_code "#577 HEAD /v1/$_KIND -> 200" 200 -I "$B/v1/$_KIND"
+  check_code "#577 HEAD /v1/$_KIND/<owned id> -> 200" 200 -I "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<missing id> -> 404" 404 -I "$B/v1/$_KIND/no-such-id-577"
+  check_code "#577 DELETE /v1/$_KIND/<owned id> -> 204" 204 -X DELETE "$B/v1/$_KIND/$_RID"
+  check_code "#577 HEAD /v1/$_KIND/<deleted id> -> 404" 404 -I "$B/v1/$_KIND/$_RID"
+done
+# restactd#1173: the other fixed routes agree the same way (OPTIONS 204, the 405 carries the same
+# Allow, listing HEAD wherever GET is served, and is a method-not-allowed problem). The grants and
+# exchange routes mount only with delegation live, so they are checked on the delegation host below.
+_NORM() { printf '%s' "$1" | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ','; }
+# _check_1173 BASE PATH WANT-SET [no-store]
+_check_1173() {
+  local _B="$1" _P="$2" _WANT="$3" _NS="${4:-}" _AO _A4 _BODY _M _CC
+  check_code "#1173 OPTIONS $_P -> 204" 204 -X OPTIONS "$_B$_P"
+  _AO="$(_allow_of -X OPTIONS "$_B$_P")"
+  if [ "$(_NORM "$_AO")" = "$(_NORM "$_WANT")" ] && case "$_AO" in *", "*|"OPTIONS") true;; *) false;; esac; then ok "#1173 OPTIONS $_P Allow ($_AO)"; else bad "#1173 OPTIONS $_P Allow '$_AO' != set '$_WANT' joined \", \""; fi
+  if [ -n "$_NS" ]; then
+    _CC="$(curl -gs -o /dev/null -D - -X OPTIONS "$_B$_P" | tr -d '\r' | awk 'tolower($1)=="cache-control:"{print}')"
+    case "$_CC" in *no-store*) ok "#1173 OPTIONS $_P is no-store";; *) bad "#1173 OPTIONS $_P lacks no-store ('$_CC')";; esac
+  fi
+  for _M in PUT FOO; do
+    check_code "#1173 $_M $_P -> 405" 405 -X $_M "$_B$_P"
+    _A4="$(_allow_of -X $_M "$_B$_P")"
+    if [ -n "$_AO" ] && [ "$_A4" = "$_AO" ]; then ok "#1173 $_M $_P 405 Allow matches OPTIONS"; else bad "#1173 $_M $_P 405 Allow '$_A4' != OPTIONS '$_AO'"; fi
+    _BODY="$(curl -gs -X $_M "$_B$_P")"
+    case "$_BODY" in *method-not-allowed*) ok "#1173 $_M $_P 405 body is method-not-allowed";; *) bad "#1173 $_M $_P 405 body lacks method-not-allowed: '$_BODY'";; esac
+    if [ -n "$_NS" ]; then
+      _CC="$(curl -gs -o /dev/null -D - -X $_M "$_B$_P" | tr -d '\r' | awk 'tolower($1)=="cache-control:"{print}')"
+      case "$_CC" in *no-store*) ok "#1173 $_M $_P 405 is no-store";; *) bad "#1173 $_M $_P 405 lacks no-store ('$_CC')";; esac
+    fi
+  done
+}
+for _E in "/v1::GET, HEAD, OPTIONS" "/v1/modules::POST, OPTIONS" "/operations::GET, HEAD, OPTIONS" \
+          "/operations/no-such-op::GET, HEAD, DELETE, OPTIONS" "/v1/tokens/sub::POST, OPTIONS" \
+          "/.well-known/restact::GET, HEAD, OPTIONS" "/openapi.json::GET, HEAD, OPTIONS" \
+          "/healthz::GET, HEAD, OPTIONS" "/readyz::GET, HEAD, OPTIONS"; do
+  _check_1173 "$B" "${_E%%::*}" "${_E##*::}"
+done
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
 check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus&$WALL"
@@ -241,6 +307,14 @@ check_body "discovery advertises verb-private-default" "verb-private-default" "$
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
 check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
 check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
+# restact#1153: an unrecognised deploy parameter is refused 400 invalid-input naming it, and nothing is deployed.
+UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/v1/modules?verb=sp1153:unk&frobnicate=1&$WALL")"
+case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
+check_code "the refused deploy left nothing deployed" 404 "$B/v1/sp1153:unk/meta"
+check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sp1153:typo&run_as=owner&$WALL"
+check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/v1/sp1153:typo/meta"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
 check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/policy"
@@ -1147,6 +1221,10 @@ else
   if ! curl -sf "$DB/healthz" >/dev/null 2>&1; then
     bad "delegation host did not start on :$DPORT"
   else
+    for _E in "/v1/tokens/grants::POST, GET, HEAD, OPTIONS" "/v1/tokens/grants/no-such-grant::GET, HEAD, PATCH, DELETE, OPTIONS" \
+              "/v1/tokens/exchange::POST, OPTIONS" "/v1/tokens/grants/redeem::POST, OPTIONS"; do
+      _check_1173 "$DB" "${_E%%::*}" "${_E##*::}" no-store
+    done
     check_json "discovery advertises delegated-tokens when signing is possible" \
       "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
       "$DB/.well-known/restact"

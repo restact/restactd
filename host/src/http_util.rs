@@ -27,6 +27,21 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
     resp
 }
 
+/// The 405 for a fixed route: `Allow` reads the same slice the route's OPTIONS does, so they agree.
+pub(crate) fn not_allowed(methods: &[&str]) -> Response {
+    let list = methods.join(", ");
+    let mut r = problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method-not-allowed",
+        format!("this path supports {list}"),
+        "",
+    );
+    if let Ok(hv) = HeaderValue::from_str(&list) {
+        r.headers_mut().insert(ALLOW, hv);
+    }
+    r
+}
+
 /// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
 /// `not-found` instead (the bare-path accessor arm, ADR-0138 A3) reads a typed marker, never the
 /// rendered body.
@@ -121,6 +136,48 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
     }
 }
 
+/// The `restact_code` values the draft's error table registers (plus `trap`). A registration
+/// records these as they are.
+const REGISTERED_CODES: &[&str] = &[
+    "timeout", "cpu-budget", "quota", "memory-limit", "composition-cycle", "disallowed-import",
+    "not-declared", "forbidden", "forbidden-side-effect", "invalid-call-graph", "unauthorized",
+    "unsupported-feature", "unsupported-consistency", "conflict", "precondition-failed",
+    "property-final", "object-too-large", "not-found", "verb-not-deployed", "method-not-allowed",
+    "object-binding", "invalid-filter", "invalid-component", "ancestor-claim", "verb-unlinkable",
+    "invalid-source", "invalid-input", "delegation-bound", "trap", "application-error",
+    // The `llm` discovery codes the draft registers.
+    "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
+    "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
+    "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
+    // Core and connectors codes (restact#1088).
+    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
+    "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
+    "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
+    "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",
+    "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
+    "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
+    "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+];
+
+/// Host-side failure codes that are not registered: a registration records them as `internal`.
+const HOST_SIDE_CODES: &[&str] = &["quota-exceeded", "route-error"];
+
+/// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
+/// after [`invoke_error_parts`]: a registered code stays as it is; a known host-side failure
+/// becomes `internal`; anything else arose in the verb (a guest's own code) and becomes
+/// `application-error`. Only these fixed strings are ever returned,
+/// so no guest-chosen text can reach a stored record.
+pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
+    let (_, code, _detail) = invoke_error_parts(e);
+    if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
+        c
+    } else if HOST_SIDE_CODES.contains(&code.as_str()) {
+        "internal"
+    } else {
+        "application-error"
+    }
+}
+
 /// HTTP status for a reserved `restact_code`, reachable from the sibling modules
 /// that mint their own codes rather than an `InvokeError` — today
 /// `egress::EgressError::status` (ADR-0094 D9), so the mediated call's refusals
@@ -183,8 +240,6 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("llm-upstream-error", 502, false),
     ("budget-ungoverned", 403, false),
     ("budget-exhausted", 429, false),
-    ("script-runtime", 500, false),
-    ("script-frame", 500, false),
     ("trap", 500, false),
     ("internal", 500, false),
     ("invalid-input", 422, true),
@@ -295,6 +350,23 @@ pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("2"));
     resp
+}
+
+/// A source validation that failed inside the runner (restact#1150): 500 `internal`. The detail
+/// (which can carry store error text) goes to the operator's log only, never the body.
+pub(crate) fn validation_internal_problem(verb: &str, detail: &str) -> Response {
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "source validation failed inside the runner for '{}': {}",
+        crate::egress::escape_field(verb),
+        crate::egress::escape_for_audit(detail)
+    );
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "source validation failed (see server log)".to_string(),
+        verb,
+    )
 }
 
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
@@ -640,7 +712,9 @@ mod tests {
         assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);
+        // No component raises the retired runner names any more, so they take the 422 default.
+        assert_eq!(restact_status("script-runtime"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("script-frame"), StatusCode::UNPROCESSABLE_ENTITY);
         // An unknown / application code falls back to 422 invalid-input.
         assert_eq!(restact_status("script-error"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("totally-made-up"), StatusCode::UNPROCESSABLE_ENTITY);
@@ -648,7 +722,7 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60) };
+        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -684,6 +758,67 @@ mod tests {
         }
         let (s, c, _) = invoke_error_parts(InvokeError::BadRequest("d".into()));
         assert_eq!((s, c.as_str()), (StatusCode::BAD_REQUEST, "invalid-input"));
+    }
+
+    #[test]
+    fn registration_error_code_is_reserved_or_application_error() {
+        assert_eq!(registration_error_code(InvokeError::Trap("x".into())), "trap");
+        assert_eq!(registration_error_code(InvokeError::Timeout), "timeout");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "quota".into(), message: "m".into() }), "quota");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "sold-out".into(), message: "m".into() }), "application-error");
+        assert_eq!(
+            registration_error_code(InvokeError::Remote { status: 422, code: "sold-out".into(), detail: "d".into(), over_limit: false }),
+            "application-error"
+        );
+        assert_eq!(registration_error_code(InvokeError::Refused { code: "route-error".into(), detail: "d".into() }), "internal");
+        for code in ["script-runtime", "script-frame", "totally-made-up"] {
+            assert_eq!(
+                registration_error_code(InvokeError::Remote { status: 500, code: code.into(), detail: "d".into(), over_limit: false }),
+                "application-error",
+                "{code}"
+            );
+        }
+        for code in ["quota-exceeded", "route-error"] {
+            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "internal", "{code}");
+        }
+        // The retired names are no host's code any more, so a verb's use of one is its own.
+        for code in ["store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
+            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
+        }
+        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
+        }
+        assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
+        assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
+        // Every variant the host mints on its own lands in the vocabulary.
+        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
+        for e in [
+            InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
+            InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,
+            InvokeError::MethodMismatch(VerbKind::Function), InvokeError::Unauthorized,
+            InvokeError::Forbidden("f".into()), InvokeError::PropertyFinal("p".into()),
+            InvokeError::PreconditionFailed("p".into()), InvokeError::Quota(hit()),
+            InvokeError::TooLarge("t".into()), InvokeError::FunctionSideEffect("s".into()),
+            ] {
+            let name = format!("{e:?}");
+            assert_ne!(registration_error_code(e), "application-error", "{name} is a host code");
+        }
+    }
+
+    #[test]
+    fn every_code_in_the_status_table_is_kept_or_internal_exactly_once() {
+        let codes: Vec<&str> = CODES.iter().map(|(c, _, _)| *c).collect();
+        assert!(codes.len() > 40, "the status table holds {} codes", codes.len());
+        for c in codes {
+            let kept = REGISTERED_CODES.contains(&c);
+            let internal = HOST_SIDE_CODES.contains(&c);
+            assert_eq!(
+                u8::from(kept) + u8::from(internal),
+                1,
+                "{c}: a status-table code must be in exactly one of kept or internal"
+            );
+        }
     }
 
     #[test]
