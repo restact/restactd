@@ -46,7 +46,6 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
-/// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
 /// The pre-write quota check for a blob write: the call quota, then the storage cap for `bytes`.
 /// Shared by the data plane and the embedder's `RouteExecutor` so both refuse alike.
 pub(crate) fn blob_put_quota_hit(
@@ -57,6 +56,7 @@ pub(crate) fn blob_put_quota_hit(
     exec.quota_exceeded(tenant).or_else(|| exec.quota_storage_exceeded(tenant, bytes))
 }
 
+/// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
 fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
     match e {
         InvokeError::Refused { code, detail } if code == crate::wasm_exec::MALFORMED_PRECONDITION => {

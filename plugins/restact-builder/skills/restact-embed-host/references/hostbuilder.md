@@ -119,7 +119,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` is also checked and debited against its storage quota, as on the data plane, with no operator exemption. Pass the request's caller to charge the caller.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` is also checked and debited against its storage quota, as on the data plane, with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A storage-cap `quota` is not retryable: send no `Retry-After` for it.
 
 A `(path, method)` collision with a built-in route panics at startup. On a default
 `HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they

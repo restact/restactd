@@ -744,7 +744,8 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read).
+/// for a public read). The in-flight slot is billed to the request's caller; the quotas
+/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given.
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
@@ -817,7 +818,8 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
+    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call against
+    /// its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not charged. Values must be strings until
     /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
@@ -828,7 +830,7 @@ impl RouteExecutor {
         check_addressable(path)?;
         // A write can fire a lifecycle hook, which is guest code.
         let _admitted = self.admit()?;
-        // The passed principal pays the call quota, as on the data plane (no operator exemption).
+        // The passed principal pays the call quota, as on the data plane.
         let tenant = principal.label();
         if let Some(hit) = self.inner.quota_exceeded(tenant) {
             return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
@@ -850,6 +852,8 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
+    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -863,7 +867,7 @@ impl RouteExecutor {
         check_addressable(path)?;
         let _admitted = self.admit()?;
         // Same call and storage pre-check and the same debits as the data plane's blob PUT,
-        // charged to the passed principal, with no operator exemption.
+        // charged to the passed principal; a request origin carries no creation exemption.
         let tenant = principal.label();
         if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
             return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
@@ -958,6 +962,12 @@ pub struct RouteContext {
 }
 
 impl RouteContext {
+    /// The caller the host verified for this request: anonymous when no credential was presented
+    /// (a failing one never reaches the handler). Pass it to `RouteExecutor` to run, and be
+    /// charged, as the request's caller.
+    pub fn caller(&self) -> &Principal {
+        &self.principal
+    }
     /// A request header by (case-insensitive) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();

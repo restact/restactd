@@ -1500,7 +1500,7 @@ impl Executor for ConflictExec {
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
-    fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
+    fn object_put_blob_origin(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> { self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin) }
     fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }

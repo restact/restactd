@@ -264,16 +264,6 @@ impl Executor for WasmtimeExecutor {
             self, prefix, order_by, descending, predicate, limit, token, principal,
         )
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,

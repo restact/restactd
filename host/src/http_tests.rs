@@ -29379,13 +29379,13 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     use crate::executors::Executor;
     let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
+    let r = Executor::object_put_blob_origin(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
     assert!(
         matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
         "{r:?}"
     );
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
-    let ok = Executor::object_put_blob(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None);
+    let ok = Executor::object_put_blob_origin(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
     assert!(ok.is_ok(), "{ok:?}");
 }
 
@@ -30851,20 +30851,27 @@ mod route_executor_quota {
     use super::*;
     use crate::wasm_exec::VerbKind;
 
-    fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal) -> crate::RouteExecutor {
-        crate::RouteExecutor::new(&mk_state(Arc::new(exec), None, Default::default()), requester)
+    /// `process` wraps the executor as `RESTACT_ISOLATION=process` does: these writes still run in
+    /// the parent, so only the delegation to the in-process executor is under test.
+    fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal, process: bool) -> crate::RouteExecutor {
+        let exec: Arc<dyn crate::executors::Executor> = if process {
+            Arc::new(crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor"))
+        } else {
+            Arc::new(exec)
+        };
+        crate::RouteExecutor::new(&mk_state(exec, None, Default::default()), requester)
     }
 
-    fn with_storage_cap(cap: u64) -> crate::RouteExecutor {
+    fn with_storage_cap(cap: u64, process: bool) -> crate::RouteExecutor {
         let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
         exec.set_storage_quota(Some(cap));
-        route_for(exec, crate::auth::Principal::anonymous())
+        route_for(exec, crate::auth::Principal::anonymous(), process)
     }
 
-    fn with_call_cap(calls: u64) -> crate::RouteExecutor {
+    fn with_call_cap(calls: u64, process: bool) -> crate::RouteExecutor {
         let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
         exec.set_quotas(None, Some(calls));
-        route_for(exec, crate::auth::Principal::anonymous())
+        route_for(exec, crate::auth::Principal::anonymous(), process)
     }
 
     fn props() -> crate::store::Attrs {
@@ -30882,16 +30889,14 @@ mod route_executor_quota {
         }
     }
 
-    #[tokio::test]
-    async fn blob_put_over_the_storage_cap_is_refused_and_stores_nothing() {
-        let re = with_storage_cap(10);
+    async fn blob_put_over_the_storage_cap_is_refused_and_stores_nothing(process: bool) {
+        let re = with_storage_cap(10, process);
         assert_quota(blob(&re, "alice", "q/big", 11), "11 bytes against a 10-byte cap");
         assert!(re.object_get_blob("q/big", &subj("alice")).unwrap().is_none(), "a refused blob stores nothing");
     }
 
-    #[tokio::test]
-    async fn blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused() {
-        let re = with_storage_cap(10);
+    async fn blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused(process: bool) {
+        let re = with_storage_cap(10, process);
         assert!(blob(&re, "alice", "q/one", 6).is_ok(), "under the cap");
         assert_quota(blob(&re, "alice", "q/two", 6), "6 + 6 bytes against a 10-byte cap");
         assert!(re.object_get_blob("q/two", &subj("alice")).unwrap().is_none(), "the refused write stores nothing");
@@ -30899,27 +30904,24 @@ mod route_executor_quota {
         assert!(blob(&re, "alice", "q/three", 4).is_ok(), "exactly filling the cap still fits");
     }
 
-    #[tokio::test]
-    async fn blob_storage_is_charged_to_the_passed_principal_only() {
-        let re = with_storage_cap(10);
+    async fn blob_storage_is_charged_to_the_passed_principal_only(process: bool) {
+        let re = with_storage_cap(10, process);
         assert!(blob(&re, "alice", "q/a1", 10).is_ok());
         assert_quota(blob(&re, "alice", "q/a2", 1), "alice is at her cap");
         assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "bob's own budget is untouched by alice's writes");
     }
 
-    #[tokio::test]
-    async fn blob_storage_follows_the_passed_principal_not_the_requester() {
+    async fn blob_storage_follows_the_passed_principal_not_the_requester(process: bool) {
         let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
         exec.set_storage_quota(Some(10));
-        let re = route_for(exec, subj("bob"));
+        let re = route_for(exec, subj("bob"), process);
         assert!(blob(&re, "alice", "q/a1", 10).is_ok());
         assert_quota(blob(&re, "alice", "q/a2", 1), "the passed principal pays");
         assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "the requester was not charged for alice's write");
     }
 
-    #[tokio::test]
-    async fn blob_put_past_the_call_cap_is_refused_and_counts_per_principal() {
-        let re = with_call_cap(2);
+    async fn blob_put_past_the_call_cap_is_refused_and_counts_per_principal(process: bool) {
+        let re = with_call_cap(2, process);
         assert!(blob(&re, "alice", "q/c1", 1).is_ok());
         assert!(blob(&re, "alice", "q/c2", 1).is_ok());
         assert_quota(blob(&re, "alice", "q/c3", 1), "the third metered write");
@@ -30927,9 +30929,8 @@ mod route_executor_quota {
         assert!(blob(&re, "bob", "q/c4", 1).is_ok(), "bob has his own call budget");
     }
 
-    #[tokio::test]
-    async fn json_put_past_the_call_cap_is_refused_and_stores_nothing() {
-        let re = with_call_cap(2);
+    async fn json_put_past_the_call_cap_is_refused_and_stores_nothing(process: bool) {
+        let re = with_call_cap(2, process);
         assert!(re.object_put("q/j1", &subj("alice"), props()).is_ok());
         assert!(re.object_put("q/j2", &subj("alice"), props()).is_ok());
         assert_quota(re.object_put("q/j3", &subj("alice"), props()), "the third metered write");
@@ -30937,11 +30938,10 @@ mod route_executor_quota {
         assert!(re.object_put("q/j4", &subj("bob"), props()).is_ok(), "the charge is per passed principal");
     }
 
-    #[tokio::test]
-    async fn json_put_follows_the_passed_principal_not_the_requester() {
+    async fn json_put_follows_the_passed_principal_not_the_requester(process: bool) {
         let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
         exec.set_quotas(None, Some(1));
-        let re = route_for(exec, subj("bob"));
+        let re = route_for(exec, subj("bob"), process);
         assert!(re.object_put("q/a1", &subj("alice"), props()).is_ok());
         assert_quota(re.object_put("q/a2", &subj("alice"), props()), "alice paid for her own write");
         assert!(re.object_put("q/b1", &subj("bob"), props()).is_ok(), "the requester was not charged");
@@ -30957,7 +30957,7 @@ mod route_executor_quota {
             crate::wasm_exec::NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous")),
             handler,
         );
-        route_for(exec, requester)
+        route_for(exec, requester, false)
     }
 
     fn ping(re: &crate::RouteExecutor, who: &str) -> Result<Vec<u8>, crate::InvocationError> {
@@ -30980,4 +30980,26 @@ mod route_executor_quota {
         assert_quota(ping(&re, "alice"), "alice paid for her own call");
         assert!(ping(&re, "bob").is_ok(), "the requester was not charged for alice's call");
     }
+
+    async fn refused_writes_are_not_charged(process: bool) {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(2));
+        let re = route_for(exec, crate::auth::Principal::anonymous(), process);
+        // Refused after the quota check: an invalid media type.
+        for _ in 0..3 {
+            let r = re.object_put_blob("q/bad", &subj("alice"), "not a media type", vec![1]);
+            assert_eq!(r.expect_err("invalid content type").code, "invalid-input");
+        }
+        assert!(blob(&re, "alice", "q/ok1", 1).is_ok(), "refused writes spent no calls");
+        assert!(re.object_put("q/ok2", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/ok3", &subj("alice"), props()), "only the two accepted writes counted");
+    }
+
+    macro_rules! on_both_backends {
+        ($($name:ident),* $(,)?) => {
+            mod in_process { $(#[tokio::test] async fn $name() { super::$name(false).await } )* }
+            mod process_isolation { $(#[tokio::test] async fn $name() { super::$name(true).await } )* }
+        };
+    }
+    on_both_backends!(blob_put_over_the_storage_cap_is_refused_and_stores_nothing, blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused, blob_storage_is_charged_to_the_passed_principal_only, blob_storage_follows_the_passed_principal_not_the_requester, blob_put_past_the_call_cap_is_refused_and_counts_per_principal, json_put_past_the_call_cap_is_refused_and_stores_nothing, json_put_follows_the_passed_principal_not_the_requester, refused_writes_are_not_charged);
 }

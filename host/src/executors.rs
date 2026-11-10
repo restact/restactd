@@ -415,19 +415,10 @@ pub(crate) trait Executor: Send + Sync {
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
-    /// write lock after the write authorization gate. Does not charge the storage quota.
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
-    /// entry: on the in-process executor it charges the bytes to `principal`'s storage quota
-    /// before the lifecycle reaction.
+    /// write lock after the write authorization gate. `origin` is the request's
+    /// creation-exemption status. Every implementation charges the stored bytes to
+    /// `principal`'s storage quota before the lifecycle reaction; the caller makes the
+    /// pre-check and the call debit (the data plane and `RouteExecutor` both do).
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -436,10 +427,7 @@ pub(crate) trait Executor: Send + Sync {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated against `principal`.
     /// `Ok(None)` if absent, not binary, or read-denied; a store fault (`Unavailable`, 503) or a dangling or
