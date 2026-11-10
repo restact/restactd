@@ -316,7 +316,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch). A delete still
   records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL) and is
-  refused `503` if it cannot, so the object's earlier events never replay after re-enabling (ADR-0156).
+  refused `503` if it cannot, so the object's earlier events never replay after re-enabling.
 
 A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
 also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F);
