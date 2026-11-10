@@ -106,7 +106,7 @@ fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         pool: Arc::new(AtomicU64::new(1_000_000)),
         llm_calls: Arc::new(AtomicU32::new(0)),
         delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-        call_stack: Arc::new(Mutex::new(Vec::new())),
+        call_stack: Arc::new(super::CallStack::new()),
         allowed_calls: HashSet::new(),
         verb: "ws/1/verbs/reader".to_string(),
         route_pattern: "ws/1/verbs/reader".to_string(),
