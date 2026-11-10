@@ -35,7 +35,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 
 say "Build + start host (RESTACT_QUOTA_CALLS=3)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -362,7 +362,7 @@ grep -q 'per-request worker process' "$LOG" || true
 # at 60 s here, so the kill cannot satisfy the cell), and must not hold the host's single wasm
 # in-flight permit (RESTACT_MAX_WASM_INFLIGHT=1): the next call runs.
 CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
-( cd examples/clock-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "clock-probe-sdk build failed"; exit 2; }
+build_guest sdk clock-probe-sdk || { echo "clock-probe-sdk build failed"; exit 2; }
 under() { # under <desc> <max-seconds> <curl-args...>: the call answered within that many seconds
   local d="$1" max="$2"; shift 2
   local t; t="$(curl -gs -m 30 -o /dev/null -w '%{time_total}' "$@")"

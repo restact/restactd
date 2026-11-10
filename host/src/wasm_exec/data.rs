@@ -833,6 +833,9 @@ impl WasmtimeExecutor {
             // is ABOUT to establish its own `$policy` below.
             self.ctx
                 .check_creation_gate(object_path, &fresh, principal, ownerless)?;
+            // After the stateless refusals and the creation gate, in the JSON core's order: an
+            // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
+            effective.require_resolved()?;
 
             // D6.2/D6.3: the SAME manage-tightening gate an ordinary
             // `$policy`-bearing PUT would clear — under a marked anchor this
@@ -2048,14 +2051,18 @@ impl ExecCtx {
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
+        // An unresolvable policy on any stored object, owned or not, is a store fault
+        // (503), answered before any span so a fault records no allow or deny.
+        let existing = (!current.is_empty()).then(|| self.effective_object_policy(path, current));
+        if let Some(e) = &existing {
+            e.require_resolved()?;
+        }
+        // A present `$owner` of any type means an owned object: a non-string one is
+        // unresolvable above, so it never reads as unowned.
         // ADR-0100 D4: `restact.policy` — the binary write's object-level decision.
-        if current.str_of("$owner").is_some() {
+        if let (true, Some(effective)) = (current.contains_key("$owner"), existing) {
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
-            let effective = self.effective_object_policy(path, current);
-            if buffered {
-                effective.require_resolved()?;
-            }
             let allowed = effective.allows_write(principal);
             // A caller who may not READ the object is answered as at a free
             // path; a reader who may not write gets the 403.
@@ -2079,7 +2086,7 @@ impl ExecCtx {
                 return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
             }
         }
-        // `If-Match` / `If-None-Match` against the blob ETag, after the two
+        // `If-Match` / `If-None-Match` against the object's tag, after the two
         // authorization gates above (RFC 9110 13.2.1).
         if let Some(pre) = pre {
             self.check_http_preconditions(path, principal, current, pre)?;
@@ -2124,6 +2131,8 @@ impl ExecCtx {
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
+        // The reserved delegation paths refuse every write route, whether or not the object exists.
+        write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
@@ -2347,13 +2356,12 @@ impl ExecCtx {
                 ObjectRepr::Absent
             }
         };
-        // A mount slot answers as one with no blob: the JSON branch below.
-        if attrs.contains_key("$blob") && !self.is_secret_mount_path(path) {
-            // Binary: the object-level read gate, exactly as `object_get_blob_checked`
-            // (own `$policy.read`, else a governing anchor's, else default).
-            if !self.object_read_allowed(path, &attrs, principal) {
-                return denied(&attrs);
-            }
+        // One read gate and one tag for both kinds (ADR-0148 D1/D6). A mount slot answers as one
+        // with no blob: the JSON branch below.
+        let Some((readable, etag)) = self.read_object_tagged_from(path, &attrs, principal) else {
+            return denied(&attrs);
+        };
+        if self.serves_blob(path, &attrs) {
             let Some(sha) = attrs.str_of("$blob") else {
                 return ObjectRepr::Absent;
             };
@@ -2362,7 +2370,7 @@ impl ExecCtx {
                 .map(String::from)
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             match self.store.get_blob(sha) {
-                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
+                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
                 // Past the read gate the object exists and the caller may read it, so a ref the
                 // store cannot serve is a fault, never "absent" (restact#999).
                 Ok(None) => {
@@ -2379,11 +2387,7 @@ impl ExecCtx {
                 }
             }
         } else {
-            // JSON: the per-property ACL filter on the attrs we already loaded.
-            match self.read_object_from_attrs(path, &attrs, principal) {
-                Some(readable) => ObjectRepr::Json(readable),
-                None => denied(&attrs),
-            }
+            ObjectRepr::Json(readable, etag)
         }
     }
 
@@ -2649,13 +2653,12 @@ impl ExecCtx {
                         .get_attrs(&format!("@shared/{p_def_path}"))
                         .ok()?
                         .get(name)
-                        .cloned()
-                        .or_else(|| p.default.clone());
+                        .cloned();
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACL,
-                // scope routing, and declared-default fallback are the same decision
-                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's `$owner` for
-                // instance scope, the declaring owner for `shared`, as resolved above).
+                // scope routing and the `inherit`-only default are the same decision
+                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's
+                // `$owner` for instance scope, the declaring owner for `shared`).
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
                 // restact#451: `inherited` also carries members only ANOTHER verb
@@ -2787,6 +2790,27 @@ impl ExecCtx {
         Ok(shared)
     }
 
+    /// A stored object whose governing policy cannot be resolved is a store fault for every
+    /// caller, readers and non-readers alike, so it is answered before the hidden or forbidden
+    /// rule. Only instance-scope writes reach it: shared state writes no object.
+    fn bound_policy<'a>(
+        &self,
+        object_path: &str,
+        instance_attrs: &'a crate::store::Attrs,
+        pending_create: bool,
+    ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
+        let stored = !pending_create && !instance_attrs.is_empty();
+        let eff = (stored || instance_attrs.contains_key("$owner"))
+            .then(|| self.effective_object_policy(object_path, instance_attrs));
+        if let (true, Some(e)) = (stored, &eff) {
+            e.require_resolved().map_err(|err| match err {
+                InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
+                other => Deny::Forbidden(other.to_string()),
+            })?;
+        }
+        Ok(eff)
+    }
+
     /// Creation admission for a bound write, decided AT THE CALL so the guest sees the
     /// refusal and no refused creation is lost at commit. A marked anchor's `write` policy
     /// must admit the caller, and with the governed-creation gate on and no anchor a verb's
@@ -2904,9 +2928,7 @@ impl ExecCtx {
                     decl_owner
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                    let eff = instance_attrs
-                        .contains_key("$owner")
-                        .then(|| self.effective_object_policy(object_path, instance_attrs));
+                    let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
                     if !data_member_object_grant(
                         instance_attrs,
                         eff.as_ref(),
@@ -2946,9 +2968,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                let eff = instance_attrs
-                    .contains_key("$owner")
-                    .then(|| self.effective_object_policy(object_path, instance_attrs));
+                let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
                 let write_allowed =
                     data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
@@ -3106,11 +3126,10 @@ impl ExecCtx {
         match pre {
             WritePrecondition::Http(_) => Ok(()),
             WritePrecondition::IfMatch(want) => {
-                // The ETag is over the CALLER-READABLE representation (the same view
-                // `GET`/`object_get` serves), so `If-Match` here means exactly what it
-                // meant in the old handler-level check — just now under the lock.
-                let readable = self.read_object_from_attrs(object_path, current, principal);
-                if !crate::data_plane::if_match_satisfied(&readable, want) {
+                // The tag is the one `GET` serves (ADR-0148), so `If-Match` here means exactly
+                // what it meant in the old handler-level check, just now under the lock.
+                let tag = self.current_etag(object_path, principal, current);
+                if !crate::data_plane::if_match_satisfied(&tag, want) {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "If-Match did not match the current state of /v1/{object_path}"
                     )));
@@ -3150,28 +3169,63 @@ impl ExecCtx {
         Ok(())
     }
 
-    /// The caller-visible ETag of the object's current representation, or `None`
-    /// when it is absent or not readable by `principal`. A binary value's ETag is
-    /// its content hash (what `GET` serves); a JSON object's is over the
-    /// caller-readable property map.
+    /// The caller-visible ETag of the object's current state (ADR-0148 D6), or `None`
+    /// when it is absent or not readable by `principal`.
     fn current_etag(
         &self,
         object_path: &str,
         principal: &Principal,
         current: &crate::store::Attrs,
     ) -> Option<String> {
-        if current.is_empty() {
+        self.read_object_tagged_from(object_path, current, principal).map(|(_, t)| t)
+    }
+
+    /// Does `attrs` hold a binary value this object serves as one? A secrets-mount slot never does.
+    fn serves_blob(&self, object_path: &str, attrs: &crate::store::Attrs) -> bool {
+        attrs.contains_key("$blob") && !self.is_secret_mount_path(object_path)
+    }
+
+    /// The caller-readable map and its tag from ONE `get_attrs` snapshot (ADR-0148 D6).
+    pub(crate) fn read_object_tagged(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(crate::store::Attrs, String)> {
+        if !is_addressable_object_path(object_path) {
             return None;
         }
-        // A mount slot never serves binary content, so its write-side ETag is the GET's
-        // representation ETag, whatever it stored before the mount.
-        if let Some(sha) = current.str_of("$blob").filter(|_| !self.is_secret_mount_path(object_path)) {
-            return self
-                .object_read_allowed(object_path, current, principal)
-                .then(|| format!("\"{sha}\""));
+        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+        self.read_object_tagged_from(object_path, &attrs, principal)
+    }
+
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
+    /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
+    /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
+    /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
+    /// added members are removed again before the map is returned.
+    fn read_object_tagged_from(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> Option<(crate::store::Attrs, String)> {
+        let mut basis = self.read_object_from_attrs(object_path, attrs, principal)?;
+        let mut extra: Vec<&str> = vec!["$owner", "$policy"];
+        if self.serves_blob(object_path, attrs) {
+            extra.extend(["$blob", "$blob-type"]);
         }
-        self.read_object_from_attrs(object_path, current, principal)
-            .map(|attrs| crate::data_plane::object_etag(&attrs))
+        extra.retain(|k| match attrs.get(*k) {
+            Some(v) => {
+                basis.insert((*k).to_string(), v.clone());
+                true
+            }
+            None => false,
+        });
+        let tag = self.page_token_key.object_tag(object_path, &crate::canonical_json::canonical_json_map(&basis));
+        for k in extra {
+            basis.remove(k);
+        }
+        Some((basis, tag))
     }
 
     /// Evaluate the data-plane `If-Match` / `If-None-Match` pair against the
@@ -3783,7 +3837,7 @@ pub(crate) type FreePre<'a> = Option<&'a dyn Fn(&crate::store::Attrs) -> std::re
 /// lock so the check and the write it guards are one compare-and-swap.
 pub(crate) enum WritePrecondition {
     /// An `If-Match` given as a raw header string, used by the budget ledger's
-    /// own conditional writes: the object's caller-readable-representation ETag
+    /// own conditional writes: the object's tag (`ExecCtx::current_etag`, ADR-0148)
     /// must satisfy `want` (a `*`, or a comma-list of validators, RFC 9110
     /// 13.1.1). An absent (or read-denied) object satisfies no validator and
     /// gives `PreconditionFailed`. No HTTP request reaches this variant; the
@@ -4861,6 +4915,35 @@ mod tests {
         ));
     }
 
+    /// A shared member another verb declares, with a default and no stored `@shared`
+    /// value, reads absent through the bound `get`; the default never applies to
+    /// shared state (ADR-0040).
+    #[test]
+    fn buffered_read_foreign_shared_default_is_absent() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut d = acl_pdef("tally", PropScope::Shared, Subject::Public, Subject::Public);
+        d.default = Some(serde_json::json!(0));
+        exec.ctx.registry.insert("doc/1", "edit", verb_owned_by("alice", d));
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
+        let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
+        // def_path names a different verb, so the foreign-shared arm runs.
+        assert_eq!(
+            exec.ctx.buffered_prop_read("doc/1", &instance, &BTreeMap::new(), &BTreeMap::new(), "other/1", &alice(), "tally", false),
+            None
+        );
+        // control: a stored foreign value is still returned
+        let mut sh = BTreeMap::new();
+        sh.insert("tally".to_string(), serde_json::json!(3));
+        exec.ctx.store.put_attrs("@shared/doc/1", &sh).expect("seed shared");
+        assert_eq!(
+            exec.ctx.buffered_prop_read("doc/1", &instance, &BTreeMap::new(), &BTreeMap::new(), "other/1", &alice(), "tally", false),
+            Some(serde_json::json!(3))
+        );
+    }
+
     /// ADR-0042 (`prop:` per-instance matcher) on the CAPABILITY path: a property
     /// declared `read:[prop:for]` is readable through the buffered `get` only by
     /// the subject the instance's `for` value names — same decision as the data
@@ -5506,12 +5589,32 @@ mod tests {
 
     // ---- ADR-0061: atomic conditional writes (If-Match) + per-property CAS -------
 
-    /// The whole-object ETag over the caller-readable representation — the same value
-    /// `data_plane`'s `If-Match` compares against — so a test can supply a valid /
-    /// stale validator.
+    /// The object's current tag (ADR-0148 D6), from one snapshot with the readable map.
     fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
-        let readable = exec.object_get(path, who).unwrap_or_default();
-        crate::data_plane::object_etag(&readable)
+        exec.ctx().read_object_tagged(path, who).map(|(_, tag)| tag).expect("a readable object")
+    }
+
+    /// A blob object that later gains a JSON member keeps a blob-basis tag, so the tag
+    /// `read_object_tagged` returns is the one `GET` serves and a ledger `IfMatch` commits.
+    #[test]
+    fn read_object_tagged_on_a_blob_object_matches_the_get_tag_and_satisfies_if_match() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        exec.object_put_blob("bl/1", &anon, "image/png", vec![1, 2, 3], None).expect("blob put");
+        let mut m = BTreeMap::new();
+        m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
+        exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
+        let (_, tag) = exec.ctx().read_object_tagged("bl/1", &anon).expect("readable");
+        match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
+            crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
+            _ => panic!("expected the binary representation"),
+        }
+        let mut n = BTreeMap::new();
+        n.insert("note".to_string(), serde_json::Value::from("y".to_string()));
+        exec.ctx()
+            .write_object_props_pre("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
+            .expect("IfMatch on its own tag commits");
     }
 
     /// A matching `If-Match` commits; a stale one is refused with `PreconditionFailed`
@@ -6386,12 +6489,30 @@ mod tests {
     /// would leave the counter short.
     #[test]
     fn if_match_retry_loop_has_no_lost_updates_under_contention() {
+        if_match_retry_loop(None);
+    }
+
+    /// ADR-0148 cell 12 variant: the same loop with `ctr/1` storing a `$policy` (which the tag now
+    /// covers), the map and the tag taken from ONE snapshot. A tag computed from the readable map
+    /// alone would miss its own `If-Match` and spin forever.
+    #[test]
+    fn if_match_retry_loop_has_no_lost_updates_when_the_object_stores_a_policy() {
+        if_match_retry_loop(Some(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+    }
+
+    fn if_match_retry_loop(policy: Option<&str>) {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
         let anon = Principal::anonymous();
         let mut seed = BTreeMap::new();
         seed.insert("n".to_string(), serde_json::Value::from("0".to_string()));
+        if let Some(p) = policy {
+            seed.insert("$policy".to_string(), serde_json::Value::from(p.to_string()));
+        }
         exec.object_put("ctr/1", &anon, seed, None).expect("seed");
+        if policy.is_some() {
+            assert!(store.get_attrs("ctr/1").unwrap().contains_key("$policy"), "control: the policy is stored");
+        }
 
         const WRITERS: usize = 8;
         const PER_WRITER: usize = 25;
@@ -6402,9 +6523,8 @@ mod tests {
                 let who = Principal::anonymous();
                 for _ in 0..PER_WRITER {
                     loop {
-                        let cur = exec.object_get("ctr/1", &who).unwrap();
+                        let (cur, tag) = exec.ctx().read_object_tagged("ctr/1", &who).expect("readable");
                         let n: u64 = cur.str_of("n").unwrap().parse().unwrap();
-                        let tag = crate::data_plane::object_etag(&cur);
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), serde_json::Value::from((n + 1).to_string()));
                         match exec.object_put("ctr/1", &who, next, Some(crate::Preconditions::if_match_value(&tag))) {
@@ -6419,13 +6539,7 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-        let final_n: u64 = exec
-            .object_get("ctr/1", &anon)
-            .unwrap()
-            .str_of("n")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let final_n: u64 = exec.object_get("ctr/1", &anon).unwrap().str_of("n").unwrap().parse().unwrap();
         assert_eq!(
             final_n,
             (WRITERS * PER_WRITER) as u64,
@@ -9837,5 +9951,380 @@ mod tests {
         let r = exec.object_set_at_if("doc/1", "pub", "x".into(), None, &bob());
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
         assert!(!exec.ctx.store.get_attrs("doc/1").unwrap().contains_key("pub"));
+    }
+
+    // ---- an object whose own governing policy cannot be resolved: every write path answers unavailable ----
+
+    /// The own `$policy` a store edit can leave behind: a string that is not a policy document.
+    const UNPARSEABLE_POLICY: &str = r#"{"read":["public"],"deny":[]}"#;
+
+    /// Seed `path` with one of the two corrupt shapes: a non-string `$owner`, or a string `$owner`
+    /// with an unparseable own `$policy`.
+    fn seed_unresolvable(exec: &WasmtimeExecutor, path: &str, bad_owner: bool) {
+        let mut attrs = BTreeMap::new();
+        if bad_owner {
+            attrs.insert("$owner".to_string(), serde_json::json!(7));
+        } else {
+            attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            attrs.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+        }
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.ctx.store.put_attrs(path, &attrs).expect("seed");
+    }
+
+    fn plain_exec() -> WasmtimeExecutor {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        WasmtimeExecutor::new(store).expect("executor")
+    }
+
+    /// Control: the JSON write on the same corrupt object is already unavailable.
+    #[test]
+    fn unresolvable_policy_json_put_is_unavailable() {
+        for bad_owner in [true, false] {
+            let exec = plain_exec();
+            seed_unresolvable(&exec, "media/x", bad_owner);
+            let mut body = BTreeMap::new();
+            body.insert("k".to_string(), serde_json::Value::from("w".to_string()));
+            let r = exec.object_put("media/x", &bob(), body, None);
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[bad_owner={bad_owner}] {r:?}");
+        }
+    }
+
+    /// A blob PUT on an object whose `$owner` is not a string is unavailable, never a landed write.
+    #[test]
+    fn blob_put_on_a_non_string_owner_is_unavailable() {
+        let exec = plain_exec();
+        seed_unresolvable(&exec, "media/x", true);
+        let r = exec.object_put_blob("media/x", &bob(), "image/png", b"PNG".to_vec(), None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "a corrupt owner must fail closed: {r:?}");
+        assert!(
+            !exec.ctx.store.get_attrs("media/x").unwrap().contains_key("$blob"),
+            "no blob reference may have landed"
+        );
+    }
+
+    /// A blob PUT on an owned object with an unparseable own `$policy` is unavailable for the owner
+    /// and for a stranger alike.
+    #[test]
+    fn blob_put_on_an_unparseable_own_policy_is_unavailable() {
+        for who in [alice(), bob()] {
+            let exec = plain_exec();
+            seed_unresolvable(&exec, "media/x", false);
+            let r = exec.object_put_blob("media/x", &who, "image/png", b"PNG".to_vec(), None);
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{:?}] {r:?}", who.subject);
+        }
+    }
+
+    /// The delegation paths are reserved on every write route, the blob PUT included.
+    #[test]
+    fn blob_put_on_a_reserved_delegation_path_is_forbidden() {
+        for path in ["tokens/grants/a/b", "tokens/exchange/a/b"] {
+            let exec = plain_exec();
+            let r = exec.object_put_blob(path, &alice(), "image/png", b"PNG".to_vec(), None);
+            assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{path}: {r:?}");
+            assert!(exec.ctx.store.get_attrs(path).unwrap().is_empty(), "{path}: nothing may be created");
+        }
+    }
+
+    /// A secrets-mount PUT on an object with an unresolvable own policy is unavailable.
+    #[test]
+    fn secret_mount_put_on_an_unresolvable_policy_is_unavailable() {
+        for bad_owner in [true, false] {
+            let (exec, _backend) = exec_secrets();
+            seed_unresolvable(&exec, MOUNT_PATH, bad_owner);
+            let r = exec.secret_mount_put(
+                MOUNT_PATH,
+                &bob(),
+                Zeroizing::new(b"v1".to_vec()),
+                BTreeMap::new(),
+                &crate::Preconditions::default(),
+            );
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[bad_owner={bad_owner}] {r:?}");
+        }
+    }
+
+    /// A bound `set` or `remove` (both decide through the buffered write check) is `unavailable` at the
+    /// call for the owner and for a stranger, not `not-found` / `forbidden`.
+    #[test]
+    fn bound_write_on_an_unresolvable_policy_is_unavailable() {
+        for bad_owner in [true, false] {
+            for who in [alice(), bob()] {
+                let exec = plain_exec();
+                seed_unresolvable(&exec, "ws/a", bad_owner);
+                let instance = exec.ctx.store.get_attrs("ws/a").expect("attrs");
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("ws/a", &instance, &BTreeMap::new(), "ws/a", &who, "x", false);
+                assert!(
+                    matches!(&r, Err(Deny::Refused { code, .. }) if code == "unavailable"),
+                    "[bad_owner={bad_owner} {:?}] not an unavailable refusal (ok={})",
+                    who.subject,
+                    r.is_ok()
+                );
+            }
+        }
+    }
+
+    /// The non-atomic commit must not swallow a write whose governing policy cannot be resolved: the
+    /// invocation reports `Unavailable` and the stored object is untouched. (A merely narrowed policy
+    /// still drops the racing write silently; only the unresolvable case is a fault.)
+    #[test]
+    fn non_atomic_commit_on_an_unresolvable_policy_reports_unavailable() {
+        let exec = plain_exec();
+        put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.instance_attrs.insert("ip".into(), "i".into());
+        d.wrote_instance.insert("ip".into());
+        // The policy is corrupted between the call-time check and the commit.
+        let mut cur = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+        cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+        exec.ctx.store.put_attrs("m1/1", &cur).expect("corrupt");
+        let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "nothing committed");
+    }
+
+    /// An existing object with no `$owner` member and an unparseable own `$policy`.
+    fn seed_ownerless_unresolvable(exec: &WasmtimeExecutor, path: &str) {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.ctx.store.put_attrs(path, &attrs).expect("seed");
+    }
+
+    /// Control: the JSON write of an ownerless object with an unparseable own `$policy` is already unavailable.
+    #[test]
+    fn ownerless_unresolvable_policy_json_put_is_unavailable() {
+        let exec = plain_exec();
+        seed_ownerless_unresolvable(&exec, "media/x");
+        let mut body = BTreeMap::new();
+        body.insert("k".to_string(), serde_json::Value::from("w".to_string()));
+        let r = exec.object_put("media/x", &bob(), body, None);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+    }
+
+    /// A blob PUT on an ownerless object with an unparseable own `$policy` is unavailable, never a landed write.
+    #[test]
+    fn blob_put_on_an_ownerless_unresolvable_policy_is_unavailable() {
+        for who in [alice(), bob()] {
+            let exec = plain_exec();
+            seed_ownerless_unresolvable(&exec, "media/x");
+            let before = exec.ctx.store.get_attrs("media/x").unwrap();
+            let r = exec.object_put_blob("media/x", &who, "image/png", b"PNG".to_vec(), None);
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{:?}] {r:?}", who.subject);
+            assert_eq!(exec.ctx.store.get_attrs("media/x").unwrap(), before, "nothing may land");
+        }
+    }
+
+    /// A bound `set` or `remove` on an ownerless object with an unparseable own `$policy` is `unavailable`
+    /// at the call.
+    #[test]
+    fn bound_write_on_an_ownerless_unresolvable_policy_is_unavailable() {
+        for who in [alice(), bob()] {
+            let exec = plain_exec();
+            seed_ownerless_unresolvable(&exec, "ws/a");
+            let instance = exec.ctx.store.get_attrs("ws/a").expect("attrs");
+            let r = exec
+                .ctx
+                .buffered_prop_write_check("ws/a", &instance, &BTreeMap::new(), "ws/a", &who, "x", false);
+            assert!(
+                matches!(&r, Err(Deny::Refused { code, .. }) if code == "unavailable"),
+                "[{:?}] not an unavailable refusal (ok={})",
+                who.subject,
+                r.is_ok()
+            );
+        }
+    }
+
+    /// The non-atomic commit of an ownerless object whose policy became unresolvable reports `Unavailable`
+    /// and commits nothing.
+    #[test]
+    fn non_atomic_commit_on_an_ownerless_unresolvable_policy_reports_unavailable() {
+        let exec = plain_exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        exec.ctx.store.put_attrs("m2/1", &attrs).expect("seed");
+        let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m2/1", "m2/1", &dv, &bob());
+        d.instance_attrs.insert("ip".into(), "i".into());
+        d.wrote_instance.insert("ip".into());
+        let mut cur = exec.ctx.store.get_attrs("m2/1").expect("attrs");
+        cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+        exec.ctx.store.put_attrs("m2/1", &cur).expect("corrupt");
+        let before = exec.ctx.store.get_attrs("m2/1").expect("attrs");
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
+        assert_eq!(exec.ctx.store.get_attrs("m2/1").expect("attrs"), before, "nothing committed");
+    }
+
+    /// A verb's own shared state is written and removed through the same check, and never consults the bound
+    /// object's policy, so a corrupt instance does not refuse it.
+    #[test]
+    fn shared_state_write_succeeds_when_the_bound_policy_is_unresolvable() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            for who in [alice(), bob()] {
+                let exec = plain_exec();
+                exec.ctx.registry.insert(
+                    "ws/a",
+                    "decl",
+                    verb_with("alice", vec![acl_pdef("sp", PropScope::Shared, Subject::Public, Subject::Public)]),
+                );
+                match shape {
+                    "bad-owner" => seed_unresolvable(&exec, "ws/a", true),
+                    "bad-policy" => seed_unresolvable(&exec, "ws/a", false),
+                    _ => seed_ownerless_unresolvable(&exec, "ws/a"),
+                }
+                let instance = exec.ctx.store.get_attrs("ws/a").expect("attrs");
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("ws/a", &instance, &BTreeMap::new(), "ws/a", &who, "sp", false);
+                assert!(matches!(r, Ok(true)), "[{shape} {:?}] shared state must stay writable (ok={})", who.subject, r.is_ok());
+            }
+        }
+    }
+
+    /// The state-independent refusals of a bound write answer before the unresolvable-policy check, as the
+    /// JSON write core orders them: a reserved name, a reserved delegation path, and another verb's shared
+    /// state are `forbidden` on a corrupt object, not `unavailable`.
+    #[test]
+    fn bound_write_stateless_refusals_answer_before_an_unresolvable_policy() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            let seed = |exec: &WasmtimeExecutor, path: &str| match shape {
+                "bad-owner" => seed_unresolvable(exec, path, true),
+                "bad-policy" => seed_unresolvable(exec, path, false),
+                _ => seed_ownerless_unresolvable(exec, path),
+            };
+            let exec = plain_exec();
+            exec.ctx.registry.insert(
+                "ws/b",
+                "decl",
+                verb_with("alice", vec![acl_pdef("sp", PropScope::Shared, Subject::Public, Subject::Public)]),
+            );
+            let cases = [
+                ("a reserved name", "ws/a", "ws/a", "$owner"),
+                ("a reserved delegation path", "tokens/grants/a/b", "tokens/grants/a/b", "x"),
+                ("another verb's shared state", "ws/b", "ws/other", "sp"),
+            ];
+            for (label, object_path, def_path, name) in cases {
+                seed(&exec, object_path);
+                let instance = exec.ctx.store.get_attrs(object_path).expect("attrs");
+                let r = exec.ctx.buffered_prop_write_check(
+                    object_path,
+                    &instance,
+                    &BTreeMap::new(),
+                    def_path,
+                    &bob(),
+                    name,
+                    false,
+                );
+                assert!(matches!(r, Err(Deny::Forbidden(_))), "[{shape}] {label}: not forbidden (got {})", match &r {
+                    Ok(_) => "ok".to_string(),
+                    Err(Deny::Refused { code, .. }) => code.clone(),
+                    Err(_) => "other".to_string(),
+                });
+            }
+        }
+    }
+
+    /// Control: `set-at` answers its stateless refusals before the unresolvable-policy check.
+    #[test]
+    fn set_at_stateless_refusals_answer_before_an_unresolvable_policy() {
+        let exec = plain_exec();
+        seed_unresolvable(&exec, "ws/a", false);
+        let r = exec.ctx.object_set_at("ws/a", "$owner", serde_json::json!("x"), &bob(), 0);
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "reserved name: {r:?}");
+        seed_unresolvable(&exec, "tokens/grants/a/b", false);
+        let r = exec.ctx.object_set_at("tokens/grants/a/b", "k", serde_json::json!("x"), &bob(), 0);
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "reserved path: {r:?}");
+        let r = exec.ctx.object_set_at("ws/a", "k", serde_json::json!("x"), &bob(), 0);
+        assert!(matches!(r, Err(InvokeError::Unavailable(_))), "instance write stays unavailable: {r:?}");
+    }
+
+    /// A blob PUT on a reserved delegation path is `forbidden` through the pending entry the verb tier
+    /// uses, even when the stored record at that path is corrupt.
+    #[test]
+    fn blob_put_pending_on_a_reserved_path_is_forbidden() {
+        let exec = plain_exec();
+        seed_unresolvable(&exec, "tokens/grants/a/b", false);
+        let r = exec.ctx.object_put_blob_pending(
+            "tokens/grants/a/b",
+            &bob(),
+            "image/png",
+            b"PNG".to_vec(),
+            None,
+            CreateOrigin::VerbFrame,
+            0,
+        );
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
+    }
+
+    /// A bound set or remove of a DECLARED instance-scope member on an object whose governing policy
+    /// cannot be resolved is `unavailable` at the call, as an undeclared name is.
+    #[test]
+    fn bound_write_of_a_declared_member_on_an_unresolvable_policy_is_unavailable() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            for who in [alice(), bob()] {
+                let exec = plain_exec();
+                exec.ctx.registry.insert(
+                    "ws/a",
+                    "decl",
+                    verb_with("alice", vec![acl_pdef("dm", PropScope::Instance, Subject::Public, Subject::Public)]),
+                );
+                match shape {
+                    "bad-owner" => seed_unresolvable(&exec, "ws/a", true),
+                    "bad-policy" => seed_unresolvable(&exec, "ws/a", false),
+                    _ => seed_ownerless_unresolvable(&exec, "ws/a"),
+                }
+                let instance = exec.ctx.store.get_attrs("ws/a").expect("attrs");
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("ws/a", &instance, &BTreeMap::new(), "ws/a", &who, "dm", false);
+                assert!(
+                    matches!(&r, Err(Deny::Refused { code, .. }) if code == "unavailable"),
+                    "[{shape} {:?}] not an unavailable refusal (ok={})",
+                    who.subject,
+                    r.is_ok()
+                );
+            }
+        }
+    }
+
+    /// The atomic-invocation commit refuses a write set whose bound object's governing policy became
+    /// unresolvable between the call and the commit: `Unavailable` (not a trap) on every shape, and
+    /// nothing is committed.
+    #[test]
+    fn atomic_commit_on_an_unresolvable_policy_reports_unavailable() {
+        for shape in ["bad-owner", "bad-policy", "ownerless"] {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_atomic_invocation(true);
+            if shape == "ownerless" {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+                exec.ctx.store.put_attrs("m3/1", &attrs).expect("seed");
+            } else {
+                put_protected(&exec, "m3/1", "alice", r#"{"write":["public"]}"#, &[]);
+            }
+            let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+            let mut d = super::load_object_snapshot(&exec.ctx, "m3/1", "m3/1", &dv, &bob());
+            d.instance_attrs.insert("ip".into(), "i".into());
+            d.wrote_instance.insert("ip".into());
+            let mut cur = exec.ctx.store.get_attrs("m3/1").expect("attrs");
+            match shape {
+                "bad-owner" => {
+                    cur.insert("$owner".to_string(), serde_json::json!(7));
+                }
+                _ => {
+                    cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
+                }
+            }
+            exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
+            let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+            assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
+            assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
+        }
     }
 }

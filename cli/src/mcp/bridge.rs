@@ -889,8 +889,8 @@ impl BridgeServer {
         }
 
         match host.with_bearer(bearer).read_object(&path_and_query).await {
-            Ok(Invocation::Ok { body, is_json, .. }) => {
-                Ok(resources::body_to_read_result(uri, &body, is_json))
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
@@ -1224,11 +1224,14 @@ impl BridgeServer {
             .await
         {
             // Identical success/problem shaping to a discovered verb's own tool
-            // (`call_tool`'s dynamic path) — same `json_success_result`, same
+            // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                let uri = resources::build_uri(host.base_url(), &args.route);
+                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
+            }
             Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
                 .unwrap_or_else(|| problem.into_tool_error())),
             Err(err) => tools::host_failure(err),
@@ -1333,12 +1336,15 @@ impl BridgeServer {
             .await
         {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
-            // success shape for a JSON host response (see `tools::json_success_result`),
+            // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
-            Ok(Invocation::Ok { body, is_json, .. }) if entry.declared_output_schema => {
-                Ok(tools::object_output_result(body, is_json, &entry.route))
+            Ok(Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
+                Ok(tools::object_output_result(&bytes, content_type.as_deref(), &entry.route))
             }
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                let uri = resources::build_uri(host.base_url(), &route);
+                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
+            }
             // A REST:ACT problem is the tool having run and failed — a tool-level
             // error the caller should see, not a protocol error (see the
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
@@ -3059,6 +3065,43 @@ mod tests {
         assert_eq!(captured[1].path, "/v1/demo:shout");
         let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
         assert_eq!(sent, serde_json::json!({"name": "forge"}));
+    }
+
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
+
+    fn assert_png_image(result: &CallToolResult) {
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        let img = result.content[0].as_image().expect("an image block");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, restact::cmdargs::base64_encode(PNG_BYTES));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: image/png\r\n".to_string(), PNG_BYTES),
+        ])
+        .await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        assert_png_image(&result);
+    }
+
+    #[tokio::test]
+    async fn dynamic_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", PNG_BYTES).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:shout".to_string(),
+            kind: VerbKind::Function,
+            wrapped_input: false,
+            declared_output_schema: false,
+        };
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_png_image(&result);
     }
 
     #[tokio::test]
@@ -9102,6 +9145,25 @@ mod discovery_http_failure_tests {
         for (label, result) in run_all(&srv).await {
             let err = result.expect_err(label);
             assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
+        }
+    }
+
+    /// A discovery document over the client's cap is not an HTTP answer to render: inside a tool
+    /// call it stays a protocol error, like a document that does not parse.
+    #[tokio::test]
+    async fn a_too_large_discovery_document_stays_a_protocol_error() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(restact::host::DISCOVERY_BODY_CAP + 1, b'a');
+        let host = host_with_discovery((
+            200,
+            "content-type: application/json\r\n".to_string(),
+            body,
+        ))
+        .await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("exceeds"), "{label}: {}", err.message);
         }
     }
 }

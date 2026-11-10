@@ -44,6 +44,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
+| `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
@@ -81,7 +82,7 @@ the advertised feature set.
 `restact-conformance --profile core` runs only the checks whose document is `core` and lists the
 ones it ran. A core token (`query-input`) must be advertised: a server that omits it fails, and a
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
-profile or flag exits 2 before any request. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
+profile or flag exits 2 before any request. Two core checks assert the reserved names: `CORE/RESERVED-READSET-01` (no `Restact-Read-Set` header without `targeted-invalidation`) and `CORE/RESERVED-DELEG-AUD-01` (a bearer whose `aud` has `restact-delegated` is `401` without `delegated-tokens`). Each skips on a server that advertises the feature, so `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and delegation off, on both backends, where they must PASS. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 
 ## Coverage (what it asserts)
 
