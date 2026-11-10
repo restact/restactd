@@ -4931,6 +4931,9 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod hook_gate_carried_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page_token::{QueryIdentity, TokenPlane};
