@@ -25,6 +25,17 @@ use std::time::{Duration, Instant};
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -334,6 +345,7 @@ fn a_worker_process_never_sweeps() {
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
         .env_remove("RESTACT_COMPILE_CACHE_DIR")
         .stdin(Stdio::piped())

@@ -534,6 +534,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(super::c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

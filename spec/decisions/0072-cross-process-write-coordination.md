@@ -180,8 +180,10 @@ stripe. A caller who can create objects could choose keys that land on one strip
 write that shares it. That is contention, not deadlock: the sorted, deduped acquisition order is
 unchanged.
 
-- `stripe_index` is HMAC-SHA256 of the storage key under a 32-byte seed, truncated to the stripe
-  count. The stripe count, the lock files and the acquisition order are unchanged.
+- `stripe_index` uses a keyed hash (HMAC-SHA256 of the storage key under a 32-byte key, truncated
+  to the stripe count) whose key is scoped to the data directory. The server creates the key and
+  every worker uses the server's; a worker never generates one. The stripe count, the lock files
+  and the acquisition order are unchanged.
 - Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/locks/stripe.key` (mode 0600).
   The server creates it at boot when absent and otherwise loads it. It also refuses to boot on
   an invalid file and never rewrites one. A worker only loads it and refuses to start on the

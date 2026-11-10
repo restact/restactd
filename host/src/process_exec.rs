@@ -351,6 +351,10 @@ impl ProcessExecutor {
         // handed explicitly below.
         #[cfg(test)]
         crate::test_support::scrub_inherited_env(&mut cmd);
+        // The WASI and table caps are handed over resolved, like the object cap below.
+        for (k, v) in self.inner.wasi_limits().as_env() {
+            cmd.env(k, v);
+        }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")

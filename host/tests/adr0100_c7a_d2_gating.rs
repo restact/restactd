@@ -194,6 +194,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     cmd.env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner_s)
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", stub.base_url())
         .stdin(Stdio::piped())
