@@ -249,6 +249,13 @@ mod per_principal {
     use super::{ck, PENDING_SUB_CAP};
     use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState};
 
+    /// The outcome the implementer adds as `IdemOutcome::PrincipalSaturated`: a principal at its
+    /// own share, distinct from `Saturated` (the whole table full). Matched by exclusion so the
+    /// tests compile, and fail on behaviour, before the variant exists.
+    fn principal_saturated(o: &IdemOutcome) -> bool {
+        !matches!(o, IdemOutcome::Claimed | IdemOutcome::Replay(_) | IdemOutcome::InProgress | IdemOutcome::Saturated)
+    }
+
     fn fill(s: &InProcessSharedState, principal: &str) {
         for i in 0..PENDING_SUB_CAP {
             assert!(matches!(s.idem_claim(&ck(principal, i)), IdemOutcome::Claimed), "{principal} claim {i}");
@@ -259,7 +266,7 @@ mod per_principal {
     fn a_principal_at_its_pending_sub_cap_is_refused_a_new_claim() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
-        assert!(matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Saturated), "alice's claim past her sub-cap must be refused");
+        assert!(principal_saturated(&s.idem_claim(&ck("alice", "one-more"))), "alice's claim past her sub-cap must be PrincipalSaturated");
         assert!(matches!(s.idem_claim(&ck("alice", 0)), IdemOutcome::InProgress), "a held claim was evicted");
         s.idem_release(&ck("alice", 0));
         assert!(matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Claimed), "a released claim frees alice's slot");
@@ -270,14 +277,27 @@ mod per_principal {
     fn another_principal_still_claims_while_one_is_at_its_sub_cap() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
-        assert!(matches!(s.idem_claim(&ck("alice", "x")), IdemOutcome::Saturated), "alice must be at her cap for this to mean anything");
+        assert!(principal_saturated(&s.idem_claim(&ck("alice", "x"))), "alice must be at her cap for this to mean anything");
         assert!(matches!(s.idem_claim(&ck("bob", 0)), IdemOutcome::Claimed), "bob was refused because of alice's claims");
         // Each further principal is capped on its own too.
         fill(&s, "carol");
         fill(&s, "dave");
         for p in ["alice", "carol", "dave"] {
-            assert!(matches!(s.idem_claim(&ck(p, "y")), IdemOutcome::Saturated), "{p}");
+            assert!(principal_saturated(&s.idem_claim(&ck(p, "y"))), "{p}");
         }
+    }
+
+    /// A table full of OTHER principals' claims is the server-wide condition, not alice's share.
+    #[test]
+    fn a_table_full_of_other_principals_claims_is_saturated_not_principal_saturated() {
+        let s = InProcessSharedState::new();
+        for i in 0..crate::shared_state::MAX_IDEMPOTENCY_ENTRIES {
+            // Spread over many principals so none is at its own share.
+            assert!(matches!(s.idem_claim(&ck(&format!("p{}", i % 64), i)), IdemOutcome::Claimed), "claim {i}");
+        }
+        let o = s.idem_claim(&ck("alice", 0));
+        assert!(matches!(o, IdemOutcome::Saturated), "a full table must answer Saturated (503), not the per-principal outcome");
+        assert!(!principal_saturated(&o));
     }
 
     /// Settled results are best-effort and evictable, so they do not count toward the held-claim cap.
@@ -295,7 +315,7 @@ mod per_principal {
     }
 }
 
-/// End to end: one principal's held claims get it 503, and another principal's keyed call runs.
+/// End to end: one principal's held claims get it 429 quota, and another principal's keyed call runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call() {
     use crate::shared_state::IdemOutcome;
@@ -305,8 +325,19 @@ async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_k
     for i in 0..PENDING_SUB_CAP {
         assert!(matches!(st.shared.idem_claim(&format!("alice\u{0}idem:subcap\u{0}held-{i}")), IdemOutcome::Claimed));
     }
-    let (status, body) = call(&st, "POST", "/v1/idem:subcap", Some("k-alice"), None, "sleep:10").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "alice is past her held-claim cap: {body}");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/idem:subcap")
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
+        .header("idempotency-key", "k-alice")
+        .body(Body::from("sleep:10"))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    let (status, retry_after) = (resp.status(), resp.headers().get(header::RETRY_AFTER).map(|v| v.as_bytes().to_vec()));
+    let body = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "alice is past her own held-claim share, not the whole table: {body}");
+    assert!(body.contains("quota"), "problem type quota: {body}");
+    assert_eq!(retry_after.as_deref(), Some(&b"1"[..]), "Retry-After: 1");
     assert!(matches!(st.shared.idem_claim("alice\u{0}idem:subcap\u{0}held-0"), IdemOutcome::InProgress), "a held claim was evicted");
 
     let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:subcap", Some("k-bob"), "sleep:10").await;
