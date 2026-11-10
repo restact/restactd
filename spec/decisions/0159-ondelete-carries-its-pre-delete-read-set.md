@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [50, 83, 110]
 summary: >-
   An onDelete carries the read policy that governed the object at deletion, resolved under the delete
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0159 — An `onDelete` carries its pre-delete read set on every transport (restactd#219)
 
-Proposed 2026-11-10. Driven by restactd#219, which Chris Byrd moved to pre-release on 2026-11-10.
+Proposed 2026-11-10; accepted 2026-11-10 by Chris Byrd. Driven by restactd#219, which Chris Byrd moved to pre-release on 2026-11-10.
 Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residual 3. Amends:
 
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
@@ -256,7 +256,7 @@ modes.
   `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` no longer counts a snapshot;
   `RESTACT_PG_EVENT_LOG_MAX_BYTES` counts the set; `RESTACT_PG_RETENTION_SECS` and
   `RESTACT_PG_PRUNE_INTERVAL_SECS` describe the clear), the schedules-events plugin cheat-sheet,
-  and "Amended by" notes on ADR-0050, 0083 and 0110 when this is accepted.
+  and "Amended by" notes on ADR-0050, 0083 and 0110.
 - **Conformance.** New checks for the topic's own and the subtree `onDelete` gates;
   `AUTHZ/SUBDELIVER-DELETE`'s comment about PostgreSQL goes.
 
@@ -280,22 +280,20 @@ bridge needs no edit.
 5. **The parity rule rests on `read_atoms` and `matches_ctx` staying in step.** The exhaustive match
    catches a new matcher kind; the table test catches a changed one only if it covers the case.
 
-## Open questions
+## Questions
 
-- **Q1 (spec, flag only).** The Events draft, and the per-event gate stackumi/restact#112 adds, should
-  say a topic's own `onDelete` on an exact-topic stream is decided on pre-delete authorization like
-  every other `onDelete` delivery. A maintainer decides whether #112 or a follow-up carries it.
-  Recommendation: add it to #112.
-- **Q2.** Hash the atoms (alternative 8)? Recommendation: no.
-- **Q3.** Over the cap, withhold (D1) rather than refuse the delete (alternative 12)? Recommendation:
-  withhold.
-- **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Recommendation: yes. It
-  is a separate task and can be dropped without touching the rest. Open: the hook keeps its current
-  mechanism, and the decision goes in a later amendment to this ADR.
+Chris Byrd decided Q1-Q3, Q5 and Q6 on 2026-11-10; Q4 stays open.
+
+- **Q1 (spec).** The Events draft says a topic's own `onDelete` on an exact-topic stream is decided on
+  pre-delete authorization like every other `onDelete` delivery. Decided: stackumi/restact#112 carries it.
+- **Q2.** Hash the atoms (alternative 8)? Decided: no.
+- **Q3.** Over the cap, withhold (D1) rather than refuse the delete (alternative 12)? Decided: withhold.
+- **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Open: the hook keeps its
+  current mechanism; restactd#1291 tracks the decision, which goes in a later amendment to this ADR.
 - **Q5.** Reuse `RESTACT_PG_RETENTION_SECS` for the clear rather than add a variable or skip the clear?
-  Recommendation: reuse.
-- **Q6.** Order against restactd#1278's late-delivery task and ADR-0156. Recommendation: land after
-  #1278's first two tasks; the later of this and the late-delivery task adds its gate term.
+  Decided: reuse.
+- **Q6.** Order against restactd#1278's late-delivery task and ADR-0156. Decided: land after #1278's
+  first two tasks; the later of this and the late-delivery task adds its gate term.
 
 ## References
 

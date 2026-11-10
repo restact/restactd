@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
+
 ## Context
 
 A client rendering a live view needs **block-scoped repaint**: when object X changes, repaint only
