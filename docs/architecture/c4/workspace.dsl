@@ -64,6 +64,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
+                    http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification." "Rust module" "Component"
                     install_layout = component "install_layout" "Install layout and script-runner lookup." "Rust module" "Component"
                     keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"
@@ -598,8 +599,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
-            include restactd.host.delegation
-            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -611,37 +610,42 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
-            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
+            include restactd.host.delegation
             include restactd.host.egress
+            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
+            include restactd.host.http_verb
             include restactd.host.install_layout
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
             include restactd.host.mcp_facet
+            include restactd.host.store
+            exclude r_egress_store
+            exclude r_events_store
+            autoLayout tb
+        }
+        component restactd.host "HostSupport3" {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
             include restactd.host.provenance
-            include restactd.host.store
-            exclude r_egress_store
-            exclude r_page_token_store
-            autoLayout tb
-        }
-        component restactd.host "HostSupport3" {
-            include restactd.host.lib
-            include restactd.host.pg
-            include restactd.host.process_exec
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
             include restactd.host.secrets
+            autoLayout tb
+        }
+        component restactd.host "HostSupport4" {
+            include restactd.host.lib
+            include restactd.host.pg
+            include restactd.host.process_exec
             include restactd.host.secrets_openbao
             include restactd.host.shared_state
             include restactd.host.strict_json
@@ -650,16 +654,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
-            exclude r_lib_quota
             exclude r_lib_shared_state
-            exclude r_pg_quota
             exclude r_pg_shared_state
             exclude r_pg_wasm_exec
-            exclude r_reown_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
-            exclude r_wasm_exec_quota
-            exclude r_wasm_exec_reown
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
             autoLayout tb
