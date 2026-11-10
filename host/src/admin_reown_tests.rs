@@ -1021,6 +1021,10 @@ impl FailStore {
 
 impl Store for FailStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
     fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
@@ -1274,6 +1278,10 @@ impl ProbeStore {
 
 impl Store for ProbeStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> {
         if self.fail_blob.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected blob read failure"));

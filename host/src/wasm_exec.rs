@@ -973,7 +973,7 @@ struct HostState {
     /// `delegation-bound` only against it.
     delegation_refusal: DelegationRefusal,
     /// Verb ids currently on the call stack (for cycle/depth checks).
-    call_stack: Arc<Mutex<Vec<String>>>,
+    call_stack: Arc<CallStack>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
     /// This verb's own id — the CONCRETE route this frame was invoked on
@@ -2666,7 +2666,7 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        self.call_stack.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         data::insert_blob_ref(&mut d.instance_attrs, &sha, &ct, data.len());
         d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         Ok(())
@@ -2745,7 +2745,7 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        ctx.store.put_blob(&sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        self.call_stack.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         data::insert_blob_ref(&mut buf.attrs, &sha, &ct, data.len());
         buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         Ok(())
@@ -4316,7 +4316,7 @@ fn invoke_core(
     llm_calls: &Arc<AtomicU32>,
     tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
-    call_stack: &Arc<Mutex<Vec<String>>>,
+    call_stack: &Arc<CallStack>,
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
@@ -4344,7 +4344,7 @@ fn invoke_core_resolved(
     tree_deadline: &Arc<TreeDeadline>,
     // restact#266: the tree-shared host refusal record (`HostState::delegation_refusal`).
     delegation_refusal: &DelegationRefusal,
-    call_stack: &Arc<Mutex<Vec<String>>>,
+    call_stack: &Arc<CallStack>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
     // `run_tree` and passed down UNCHANGED by every recursive call in this
@@ -4876,7 +4876,7 @@ fn invoke_native(
     llm_calls: &Arc<AtomicU32>,
     tree_deadline: &Arc<TreeDeadline>,
     delegation_refusal: &DelegationRefusal,
-    call_stack: &Arc<Mutex<Vec<String>>>,
+    call_stack: &Arc<CallStack>,
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
@@ -5440,7 +5440,9 @@ fn run_tree(
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
-    let call_stack = Arc::new(Mutex::new(Vec::new()));
+    let call_stack = Arc::new(CallStack::new());
+    // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
+    let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
     // (`invoke`/`invoke_metered`).
@@ -5462,6 +5464,62 @@ fn run_tree(
     let result = gate_guest_codes(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
+}
+
+/// What every frame of one invocation tree shares besides its fuel: the verb ids on the call stack
+/// (cycle and depth checks) and the tree's blob pin (#722). Composed children share their root's tree;
+/// a lifecycle hook is its own tree.
+pub(crate) struct CallStack {
+    frames: Mutex<Vec<String>>,
+    /// The pin every `set-bytes` of the tree takes.
+    pin: crate::store::BlobPin,
+    /// Set before the tree's first pin is taken, so a tree that never wrote bytes skips the release
+    /// (a store round trip on PostgreSQL).
+    pinned: std::sync::atomic::AtomicBool,
+}
+
+impl CallStack {
+    pub(crate) fn new() -> Self {
+        Self { frames: Mutex::new(Vec::new()), pin: crate::store::BlobPin::new_tree(), pinned: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The only way a tree takes a pin; marks the tree before the store call, since a failed call may
+    /// still have left the pin.
+    fn put_data_blob(&self, store: &Arc<dyn crate::store::Store>, sha256: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.pinned.store(true, Ordering::Release);
+        store.put_data_blob(sha256, bytes, &self.pin)
+    }
+}
+
+impl std::ops::Deref for CallStack {
+    type Target = Mutex<Vec<String>>;
+    fn deref(&self) -> &Self::Target {
+        &self.frames
+    }
+}
+
+/// Releases a tree's blob pins on drop (normal return, error or unwind). A fault is logged and never
+/// surfaced: the pin is then left to crash cleanup.
+struct PinRelease {
+    store: Arc<dyn crate::store::Store>,
+    stack: Arc<CallStack>,
+}
+
+impl Drop for PinRelease {
+    fn drop(&mut self) {
+        if !self.stack.pinned.load(Ordering::Acquire) {
+            return;
+        }
+        let pin = &self.stack.pin;
+        if let Err(e) = self.store.release_blob_pins(&pin.scope, Some(&pin.tree)) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "blob pin release failed for {}/{}: {e}",
+                pin.scope,
+                pin.tree
+            );
+        }
+    }
 }
 
 // The `Executor` trait impl for `WasmtimeExecutor` lives in `executor_impl`.
@@ -5787,7 +5845,7 @@ mod llm_call_site_tests {
             llm_calls: Arc::new(AtomicU32::new(0)),
             tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
             route_pattern: "ws/1/verbs/caller".to_string(),
@@ -5979,7 +6037,7 @@ mod script_blob_read_tests {
             llm_calls: Arc::new(AtomicU32::new(0)),
             tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),
             route_pattern: "ws/1/verbs/reader".to_string(),
