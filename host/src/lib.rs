@@ -262,6 +262,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#722: reclaiming data blobs that no object references any more (store level).
+#[cfg(test)]
+mod blob_gc_tests;
 /// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
 #[cfg(test)]
 mod verb_quota_tests;
@@ -517,7 +520,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
                 // the file may be absent or stale (a restored checkpoint). Rebuild them from the
                 // rows now, while the data-directory lock is held and before anything is served
                 // or bootstrapped. Workers and the offline commands never recount.
-                if let Err(e) = s.recount_owner_objects() {
+                //
+                // The blob reference counts and code flags are derived the same way and are rebuilt in
+                // the same pass over the rows. The unreferenced blobs are deleted later, once the
+                // bootstrap has registered the runners.
+                if let Err(e) = s.rebuild_derived_state() {
                     fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}"));
                 }
                 Arc::new(s)
@@ -1231,7 +1238,7 @@ fn configure_host() -> HostBuilder {
         // write performed in an isolation worker persists to the SHARED store (the
         // parent's GET reads it back).
         let bump: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
-            let n: u64 = ctx.get("count").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let n: u64 = ctx.get("count")?.and_then(|s| s.parse().ok()).unwrap_or(0);
             ctx.set("count", &(n + 1).to_string())?;
             Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
         });
@@ -2198,6 +2205,23 @@ async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state);
+
+    // The runners are code blobs again now, so every stored blob that no row, deployment or runner
+    // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).
+    // No other process exists yet, hence no pin.
+    match state.store.reclaim_unreferenced_blobs() {
+        Ok(r) if r.blobs > 0 => tracing::info!(
+            target: telemetry::facade::TARGET_BOOT,
+            "reclaimed {} unreferenced blobs ({} bytes)",
+            r.blobs,
+            r.bytes
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: cannot reclaim unreferenced blobs: {e}"
+        ),
+    }
 
     // Cross-node sync (ADR-0050): start this node's PostgreSQL LISTEN loops — event
     // fan-out, deployment-registry propagation, and registration (schedule/subscription)
@@ -3195,6 +3219,7 @@ fn cors_layer(
             LOCATION,
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
+            HeaderName::from_static("restact-warning"),
         ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
@@ -3586,6 +3611,9 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         };
         if let Some(ms) = req.deadline_unix_ms {
             wasm_exec::set_worker_deadline(ms);
+        }
+        if !req.blob_scope.is_empty() {
+            store::set_worker_blob_scope(&req.blob_scope);
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
@@ -5289,6 +5317,9 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
     resp
 }
 
+/// The accessor names a bare-object `GET` dispatches to, in preference order.
+pub(crate) const GET_ACCESSORS: &[&str] = &["get", "list"];
+
 /// The representation accessors a bare-object HTTP method may dispatch to, in
 /// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
 /// §Active Properties). The first candidate actually deployed handles the request:
@@ -5304,7 +5335,7 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
 /// the returned `VerbKind`, so the caller's response handling is uniform.
 fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
     match *method {
-        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::GET => Some((VerbKind::Function, GET_ACCESSORS)),
         Method::PUT => Some((VerbKind::Action, &["update"])),
         Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
         Method::POST => Some((VerbKind::Action, &["create"])),
@@ -5649,7 +5680,43 @@ mod cors_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("null")
         );
+    }
 
+    /// A browser client reads the accessor advisory off a deploy or policy write, so it
+    /// is listed in `Access-Control-Expose-Headers` beside the headers already exposed.
+    #[test]
+    fn expose_headers_list_the_accessor_advisory() {
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+            None,
+            auth::TrustedHeaders::default(),
+        )
+        .expect("CORS on");
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Control: the layer is exposing headers at all.
+        assert!(exposed.contains("etag") && exposed.contains("restact-read-set"), "{exposed}");
+        assert!(exposed.contains("restact-warning"), "restact-warning must be exposed: {exposed}");
     }
 }
 

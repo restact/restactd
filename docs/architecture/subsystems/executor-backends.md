@@ -12,6 +12,7 @@ sources:
   - path: host/src/pg/coordinator.rs
   - path: spec/decisions/0019-process-isolation-backend.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
+  - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
@@ -33,7 +34,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   so native verbs resolve the same everywhere.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
-(`RESTACT_DATA_DIR`: content-addressed blobs, `deployments.json`, per-object `state/`, the
+(`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
@@ -51,3 +52,24 @@ method that PostgreSQL overrides with an index-only range scan (restact#1177, #1
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
+
+## Blob reference counting and reclamation (ADR-0151)
+
+Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
+`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
+code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
+and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
+on Mem and PostgreSQL). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
+`WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree pinned
+anything, and the parent releases the worker's whole scope after it reaps the worker on every exit
+class, because a killed worker cannot report what it wrote.
+
+- **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
+  both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
+  `locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+- **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
+  `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
+  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+- **Mem:** a `blob_meta` map under its mutex.
+
+Every `Store` wrapper must forward the four methods; the trait has no defaults for them.

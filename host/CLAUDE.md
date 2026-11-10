@@ -112,8 +112,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shadows (`most_specific` ranks `(rank, is_uploaded)`, `rank` the per-segment literal flags compared from the left; un-deploying re-exposes the native).
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`).
-- **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
-  `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
+- **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
+  reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
   `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds

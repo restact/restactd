@@ -17,6 +17,7 @@ pub mod output;
 pub mod problem;
 pub mod route;
 pub mod sse;
+pub mod warning;
 
 /// The `restact` command line's config, credentials and target resolution.
 #[cfg(feature = "cli")]

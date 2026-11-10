@@ -944,6 +944,7 @@ const LLM_OUTCOME: &str = "restact.llm.outcome";
 const LLM_DIRECTION: &str = "restact.llm.direction";
 const LLM_PROVIDER: &str = "restact.llm.provider";
 const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
+const STORE_BLOB_PATH: &str = "restact.store.blob.path";
 
 // ── D5 instrument names ───────────────────────────────────────────────────
 pub(crate) const M_HTTP_DURATION: &str = "http.server.request.duration";
@@ -966,6 +967,8 @@ const M_LLM_TOKENS: &str = "restact.llm.tokens";
 const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
 const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
 const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
+const M_STORE_BLOB_RECLAIMED: &str = "restact.store.blob.reclaimed";
+const M_STORE_BLOB_RECLAIMED_BYTES: &str = "restact.store.blob.reclaimed_bytes";
 
 /// ADR-0100 D5: the route view's cardinality limit. Only referenced
 /// from `telemetry::meter_provider_builder`'s `with_view` closure (otel-only
@@ -1425,6 +1428,46 @@ pub(crate) fn record_guest_log_dropped(reason: &str, n: u64) {
     crate::telemetry::metrics::add_counter(M_GUEST_LOG_DROPPED, n, &a);
 }
 
+/// `restact.store.blob.path`: which reclaim found the blob unheld (closed set, ADR-0151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlobReclaimPath {
+    /// A row write dropped the last reference.
+    Overwrite,
+    /// An invocation's pins were released.
+    Release,
+    /// The boot pass over stored blobs.
+    Boot,
+    /// The pass a live checkpoint deferred to its end.
+    Checkpoint,
+    /// PostgreSQL's leader prune expired a stale pin.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    PinExpiry,
+}
+
+impl BlobReclaimPath {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BlobReclaimPath::Overwrite => "overwrite",
+            BlobReclaimPath::Release => "release",
+            BlobReclaimPath::Boot => "boot",
+            BlobReclaimPath::Checkpoint => "checkpoint",
+            BlobReclaimPath::PinExpiry => "pin-expiry",
+        }
+    }
+}
+
+/// `restact.store.blob.reclaimed` (blobs) and `.reclaimed_bytes`, labelled by backend and reclaim path.
+/// Nothing is recorded for an empty reclaim. PostgreSQL's trigger path (an overwrite or delete of a row)
+/// is not counted: a trigger cannot hand a size to Rust and a shared counter row would be a hot spot.
+pub(crate) fn record_blob_reclaimed(backend: &'static str, path: BlobReclaimPath, freed: &crate::store::Reclaimed) {
+    if freed.blobs == 0 {
+        return;
+    }
+    let a = [(STORE_BACKEND, backend.to_string()), (STORE_BLOB_PATH, path.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED, freed.blobs, &a);
+    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED_BYTES, freed.bytes, &a);
+}
+
 // ── pre-existing `restact.`-prefixed LOG-LINE prefixes ─────────────────────
 //
 // NOT attribute keys, and not part of the D4 facade this file otherwise
@@ -1545,6 +1588,10 @@ pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// verb-authored `requested_model` (D4 never-list: a guest-chosen
 /// model-name string).
 pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
+/// The snapshot-load store fault on the `@shared/{def_path}` key rides this target
+/// too: the key is deployer-chosen, so it is host text (any concrete-path fault
+/// rides [`TARGET_GUEST_WASM`] instead).
+///
 /// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s best-effort STORE-LAYER
 /// persist/reload diagnostics (the buffered-write merge closure's
 /// reload/`put_attrs` failures, and the atomic-invocation commit's final
@@ -1578,6 +1625,10 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// reaches this target, matching F-2/`secrets.rs::read_map`'s S-1 shape —
 /// `Category::Syntax`/`Category::Eof` never quoted input and are unchanged.
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
+/// `store_fault`'s records and the policy-anchor-walk and blob-integrity records
+/// (`wasm_exec/data.rs`) also ride this target, since they name a concrete
+/// object path; `restact.guest=off` silences them along with the rest.
+///
 /// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
 /// every `wasm_exec.rs` diagnostic whose message can carry a byte the
 /// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed

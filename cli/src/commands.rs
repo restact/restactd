@@ -470,13 +470,16 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 },
             )
         })?;
+    print_warnings(&reply);
     if cx.json {
-        print_json(&json!({
+        let mut doc = json!({
             "route": a.verb,
             "action": if a.update { "updated" } else { "deployed" },
             "status": reply.status,
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
-        }));
+        });
+        add_warnings(&mut doc, &reply);
+        print_json(&doc);
     } else {
         out(&format!(
             "{} {}\n",
@@ -896,10 +899,26 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
                 e
             }
         })?;
+    print_warnings(&reply);
     if cx.json {
-        print_json(&json!({ "path": a.path, "status": reply.status }));
+        let mut doc = json!({ "path": a.path, "status": reply.status });
+        add_warnings(&mut doc, &reply);
+        print_json(&doc);
     }
     Ok(())
+}
+
+/// One `warning:` line per known `Restact-Warning` member; stdout and the exit status are untouched.
+fn print_warnings(reply: &Reply) {
+    for w in &reply.warnings {
+        eprintln!("warning: {}", w.text());
+    }
+}
+
+fn add_warnings(doc: &mut Value, reply: &Reply) {
+    if !reply.warnings.is_empty() {
+        doc["warnings"] = Value::Array(reply.warnings.iter().map(|w| w.json()).collect());
+    }
 }
 
 /// Refuse early when a confirmation could not be asked: the prompt goes to stderr and the answer
