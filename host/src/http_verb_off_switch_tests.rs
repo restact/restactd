@@ -479,6 +479,142 @@ async fn a_record_planted_without_the_stamp_is_refused_and_hidden_the_same() {
     }
 }
 
+// ---- composition, accessor dispatch and the source-verb stamp -----------------------------------
+
+const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+const PY_RUNNER_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
+
+fn runner_path(rel: &str, require_var: &str) -> Option<String> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+    if p.exists() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    assert!(std::env::var(require_var).as_deref() != Ok("1"), "{require_var}=1 but the runner is unavailable at {}", p.display());
+    eprintln!("  (skip) runner unavailable: {}", p.display());
+    None
+}
+
+/// Like `open`, with the script runners loaded so a source verb deploys and runs.
+fn open_scripts(store: Arc<dyn Store>, switch: bool, js: &str, py: Option<&str>) -> Arc<AppState> {
+    let st = build(store, Cfg { mcp: true, ..Default::default() });
+    crate::bootstrap::bootstrap_js_runner(&st, js);
+    if let Some(py) = py {
+        crate::bootstrap::bootstrap_py_runner(&st, py);
+    }
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = switch.then(|| HttpVerbsConfig::for_test(&["x-a", "x-b"], &[], false));
+    let st = Arc::new(st);
+    crate::discovery::refresh_advertised_features(&st);
+    st
+}
+
+async fn deploy_src(st: &Arc<AppState>, tok: &str, query: &str, ct: &str, src: &str) -> R {
+    send(st, "POST", &format!("/v1/modules?{query}"), tok, ct, src.as_bytes().to_vec(), &[]).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off() {
+    let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
+    for be in backends() {
+        let on = open_scripts(be.store.clone(), true, &js, None);
+        let tok = token("alice");
+        let ns = uniq("t7a").replace('-', "");
+        let (inner, outer) = (format!("{ns}i:run"), format!("{ns}o:run"));
+        let r = deploy_src(&on, &tok, &format!("verb={inner}&kind=function&lang=text/javascript&http=true"), "text/javascript", r#"function invoke(i){ return "inner-ran"; }"#).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup inner: {}", be.name, r.text);
+        // The outer verb is plain: no HTTP shape and no stamp of its own.
+        let q = format!("verb={outer}&kind=action&lang=text/javascript&exec=public&calls={inner}");
+        let r = deploy_src(&on, &tok, &q, "text/javascript", &format!(r#"function invoke(i){{ return compose("{inner}", "{{}}"); }}"#)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup outer: {}", be.name, r.text);
+        assert!(requires_of(&on, &outer).is_empty(), "[{}] the composing verb is not itself stamped", be.name);
+
+        let ok = send(&on, "POST", &format!("/v1/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+        assert_eq!(ok.status, StatusCode::OK, "[{}] control: the composition runs with the switch on: {}", be.name, ok.text);
+        assert!(ok.text.contains("inner-ran"), "[{}] control: the inner verb ran: {}", be.name, ok.text);
+
+        let off = open_scripts(be.store.clone(), false, &js, None);
+        let r = send(&off, "POST", &format!("/v1/{outer}"), &tok, "application/json", b"{}".to_vec(), &[]).await;
+        assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] the outer verb propagates the refusal", be.name));
+        assert!(!r.text.contains("inner-ran"), "[{}] the composed verb must not run: {}", be.name, r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switch_is_off() {
+    let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
+    for be in backends() {
+        let on = open_scripts(be.store.clone(), true, &js, None);
+        let tok = token("alice");
+        let base = uniq("t7a").replace('-', "");
+        let r = deploy_src(
+            &on,
+            &tok,
+            &format!("verb={base}/%7Bid%7D:get&kind=function&lang=text/javascript&http=true&redirects=none"),
+            "text/javascript",
+            r#"function invoke(i){ return "accessor-ran"; }"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup: {}", be.name, r.text);
+        assert_eq!(requires_of(&on, &format!("{base}/{{id}}:get")), [HTTP_TOKEN], "[{}] setup: the accessor is stamped", be.name);
+
+        let ok = send(&on, "GET", &format!("/v1/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
+        assert_eq!(ok.status, StatusCode::OK, "[{}] control: the accessor dispatches with the switch on: {}", be.name, ok.text);
+        assert!(ok.text.contains("accessor-ran"), "[{}] control: the accessor ran: {}", be.name, ok.text);
+
+        let off = open_scripts(be.store.clone(), false, &js, None);
+        let r = send(&off, "GET", &format!("/v1/{base}/x1"), &tok, "application/json", Vec::new(), &[]).await;
+        assert_refused_naming(&r, HTTP_TOKEN, &format!("[{}] GET through the accessor", be.name));
+        assert!(!r.text.contains("accessor-ran"), "[{}] the accessor verb must not run: {}", be.name, r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_verb_deployed_as_http_is_stamped_in_the_stored_record() {
+    let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
+    let py = runner_path(PY_RUNNER_REL, "RESTACT_REQUIRE_PY");
+    for be in backends() {
+        let st = open_scripts(be.store.clone(), true, &js, py.as_deref());
+        let tok = token("alice");
+        let ns = uniq("t7a").replace('-', "");
+
+        let route = format!("{ns}:js");
+        let r = deploy_src(&st, &tok, &format!("verb={route}&kind=function&lang=text/javascript&http=true"), "text/javascript", "function invoke(i){ return 'A'; }").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] js: {}", be.name, r.text);
+        assert_stamped(&st, &route, be.name, "JavaScript source deploy");
+
+        if py.is_some() {
+            let route = format!("{ns}:py");
+            let r = deploy_src(&st, &tok, &format!("verb={route}&kind=function&lang=text/x-python&http=true"), "text/x-python", "def invoke(i):\n    return 'A'\n").await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{}] py: {}", be.name, r.text);
+            assert_stamped(&st, &route, be.name, "Python source deploy");
+        }
+
+        // The control: a source verb without the declaration carries no stamp.
+        let route = format!("{ns}:plain");
+        let r = deploy_src(&st, &tok, &format!("verb={route}&kind=function&lang=text/javascript"), "text/javascript", "function invoke(i){ return 'A'; }").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] plain: {}", be.name, r.text);
+        assert!(requires_of(&st, &route).is_empty(), "[{}] a plain source verb is not stamped", be.name);
+    }
+}
+
+/// The stored record is read straight from the store, so a stamp applied only when the registry
+/// loads it would not satisfy this.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record() {
+    for be in backends() {
+        let st = open(be.store.clone(), true);
+        let tok = token("alice");
+        let route = format!("{}:wasm", uniq("t7a"));
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function&http=true")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        assert_stamped(&st, &route, be.name, "Wasm deploy");
+        let plain = format!("{}:wasmplain", uniq("t7a"));
+        let r = deploy(&st, &tok, &format!("verb={plain}&kind=function")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        assert!(requires_of(&st, &plain).is_empty(), "[{}] a plain Wasm verb is not stamped", be.name);
+    }
+}
+
 // ---- boot lines ---------------------------------------------------------------------------------
 
 /// What `f` logged, as (level, message) pairs.
