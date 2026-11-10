@@ -704,13 +704,13 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, false)
+        self.publish_inner(topic, name, data, None, false).0
     }
 
     /// [`Self::publish`] for an event a verb published (`event.publish`): a worker records it as the
     /// verb's, which is what the parent holds to the per-invocation total and caps.
     pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, true)
+        self.publish_inner(topic, name, data, None, true).0
     }
 
     /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
@@ -727,13 +727,14 @@ impl EventBus {
         data: &str,
         pre_attrs: std::sync::Arc<crate::store::Attrs>,
     ) -> Event {
-        self.publish_inner(topic, name, data, Some(pre_attrs), false)
+        self.publish_inner(topic, name, data, Some(pre_attrs), false).0
     }
 
     /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
     /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
-    /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
-    /// capture mode (a worker) defers to the parent's republish, so neither is an error.
+    /// PostgreSQL transport returns after logging a failed append) or the Fs durable log could not
+    /// persist it (ADR-0156). A plain in-memory bus cannot fail, and capture mode (a worker) defers to
+    /// the parent's republish, so neither is an error.
     pub fn publish_delete_checked(
         &self,
         topic: &str,
@@ -742,11 +743,17 @@ impl EventBus {
         pre_attrs: std::sync::Arc<crate::store::Attrs>,
     ) -> Result<Event, ()> {
         let capturing = self.capture.lock_safe().is_some();
-        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), false);
-        if !capturing && ev.seq == 0 && self.transport.get().is_some() {
+        let (ev, persisted) = self.publish_inner(topic, name, data, Some(pre_attrs), false);
+        if !capturing && (!persisted || (ev.seq == 0 && self.transport.get().is_some())) {
             return Err(());
         }
         Ok(ev)
+    }
+
+    /// Whether this bus keeps history past the process (the durable log or a cross-node transport); the
+    /// deletion boundary is then recorded even with events disabled (ADR-0156).
+    pub fn persists_history(&self) -> bool {
+        self.durable.is_some() || self.transport.get().is_some()
     }
 
     fn publish_inner(
@@ -756,7 +763,7 @@ impl EventBus {
         data: &str,
         delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
         by_verb: bool,
-    ) -> Event {
+    ) -> (Event, bool) {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
         // (the parent persists on republish). NOTE: the delete snapshot does NOT
@@ -767,13 +774,13 @@ impl EventBus {
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
-            return Event {
+            return (Event {
                 seq: 0,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
                 delete_pre_attrs,
-            };
+            }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
         // bigserial), which also NOTIFYs. Fan-out then happens on EVERY node — incl.
@@ -781,13 +788,13 @@ impl EventBus {
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
             let seq = t.publish(topic, name, data);
-            return Event {
+            return (Event {
                 seq,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
                 delete_pre_attrs,
-            };
+            }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out.
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -798,8 +805,8 @@ impl EventBus {
             data: data.to_string(),
             delete_pre_attrs,
         };
-        self.fan_out(ev.clone());
-        ev
+        let persisted = self.fan_out(ev.clone());
+        (ev, persisted)
     }
 
     /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
@@ -808,14 +815,15 @@ impl EventBus {
     /// (the only caller is the LISTEN loop).
     #[cfg(feature = "postgres")]
     pub fn publish_local(&self, ev: Event) {
-        self.fan_out(ev);
+        let _ = self.fan_out(ev);
     }
 
     /// Append to the topic ring, fan out to live SSE subscribers + the global tap,
     /// (when durable) persist, and — ADR-0083 half 2 — walk `ev.topic`'s ancestors
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
-    fn fan_out(&self, ev: Event) {
+    /// Returns false when the durable log could not persist `ev` (ADR-0156).
+    fn fan_out(&self, ev: Event) -> bool {
         {
             let mut rings = self.topics.lock_safe();
             rings.push(&ev, self.limits());
@@ -835,9 +843,7 @@ impl EventBus {
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
         let _ = self.tap.send(ev.clone());
-        if let Some(d) = &self.durable {
-            d.append(&ev);
-        }
+        let persisted = self.durable.as_ref().is_none_or(|d| d.append(&ev));
         // ADR-0083 half 2, the ancestor-walk (the recommended mechanism over riding
         // the lossy tap: no silent-loss mode, bounded cost, zero cost while nothing
         // has opted in). `ev` keeps its OWN seq/topic — the descendant's — so a
@@ -857,6 +863,7 @@ impl EventBus {
                 }
             }
         }
+        persisted
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -1000,14 +1007,21 @@ impl DurableLog {
     }
 
     /// Append `ev` to the bounded global log and write it back. A persist failure
-    /// is logged (stderr; worker-stdout is sacred) and swallowed — durability is
-    /// best-effort, never blocking the live publish.
-    fn append(&self, ev: &Event) {
+    /// is logged (stderr; worker-stdout is sacred) and returned as `false`: an
+    /// ordinary publish ignores it (best-effort), a delete boundary fails closed
+    /// on it (ADR-0156).
+    fn append(&self, ev: &Event) -> bool {
         let mut guard = self.recent.lock_safe();
         Self::push_bounded(&mut guard, ev.clone(), self.cap, self.max_bytes);
         let json = match serde_json::to_string(&guard.0.iter().collect::<Vec<_>>()) {
             Ok(j) => j,
-            Err(_) => return,
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: durable event log encode failed: {e}"
+                );
+                return false;
+            }
         };
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
@@ -1016,7 +1030,9 @@ impl DurableLog {
                 target: crate::telemetry::facade::TARGET_EVENTS,
                 "warning: durable event log persist failed: {e}"
             );
+            return false;
         }
+        true
     }
 }
 

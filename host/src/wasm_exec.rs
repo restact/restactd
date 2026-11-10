@@ -856,9 +856,9 @@ pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
 /// Record the `onDelete` bus event BEFORE the store delete, inside the delete's critical section
 /// (restact#983): the topic then already ends at the deletion boundary when the path becomes free, so a
 /// re-creation's SSE replay can never include the earlier owner's history. Fail closed: when the
-/// transport cannot record it (PostgreSQL reports seq 0), the delete is refused as a store fault and
+/// transport (PostgreSQL reports seq 0) or the Fs durable log cannot record it, the delete is refused as a store fault and
 /// nothing is deleted. A boundary published for a delete that then fails only hides history from replay,
-/// which is the safe direction. A no-op when events are disabled.
+/// which is the safe direction. With events disabled it records only when history persists (ADR-0156).
 ///
 /// The boundary is published before the delete completes, so a delete that FAILS after it (the store
 /// delete, a cascade `delete_deployment`, a secrets purge) still leaves a live `onDelete`: connected
@@ -874,7 +874,9 @@ fn publish_delete_boundary(
     subject: Option<&str>,
     pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
 ) -> std::result::Result<(), InvokeError> {
-    if !ctx.events_enabled {
+    // Disabled events still record the boundary when history persists, so a re-creation never replays
+    // the earlier owner's events (ADR-0156); an in-memory bus has no history past the process.
+    if !ctx.events_enabled && !ctx.event_bus.persists_history() {
         return Ok(());
     }
     let payload = with_actor(
