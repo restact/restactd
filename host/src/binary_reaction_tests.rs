@@ -729,6 +729,7 @@ async fn br15_the_storage_debit_precedes_the_reaction() {
         let names: Vec<String> = fx.events(&o).split_off(m).into_iter().map(|e| e.0).collect();
         assert_eq!(names, ["onChange"], "[{n}] the hook's own 60 bytes do not fit beside the PUT's 60, so its write is refused");
         assert!(fx.exec.quota_storage_exceeded("alice", 41).is_some(), "[{n}] the PUT's 60 bytes are on the tally");
+        assert!(fx.exec.quota_storage_exceeded("alice", 40).is_none(), "[{n}] and charged once, not twice");
     }
 }
 

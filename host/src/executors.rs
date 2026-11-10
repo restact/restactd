@@ -412,7 +412,7 @@ pub(crate) trait Executor: Send + Sync {
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
-    /// write lock after the write authorization gate.
+    /// write lock after the write authorization gate. Does not charge the storage quota.
     fn object_put_blob(
         &self,
         object_path: &str,
@@ -422,7 +422,9 @@ pub(crate) trait Executor: Send + Sync {
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
-    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
+    /// entry: on the in-process executor it charges the bytes to `principal`'s storage quota
+    /// before the lifecycle reaction.
     fn object_put_blob_origin(
         &self,
         object_path: &str,
