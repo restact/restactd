@@ -293,17 +293,10 @@ committed write that changes such a property is an authorization change under D1
 
 - **In-process:** the write records the mark in the same `put_attrs`, like a `$policy` write.
 - **Isolation:** a worker cannot read the parent's counter, so its commit stores the mark as `pending`.
-  The floor treats `pending` as above every retained event (it parses as no mark), and the parent replaces it
-  with the real mark after the run. The parent does so once the run's events are republished, for every
-  object the run's `onCreate` and `onChange` events name, foreign `set-at` targets included, as a
-  compare-and-set under the object's lock: only a value that is still `pending` is replaced, so a newer
-  real mark is never overwritten. A `pending` that outlives its run (a crash, a kill, a run with events
-  disabled) withholds everything until the object's next `$policy` or matcher-property change records a
-  real mark.
-- **Scope:** the matcher is read from the object's own `$policy.read` and resolves against that object's
-  own members, so the mark sits on the object whose property changed and an anchor's mark cuts its
-  descendants through the walk. A matcher found only in `write` or `delete`, a restated value and a
-  same-named property of a descendant record nothing.
+  The floor treats `pending` as above every retained event (it parses as no mark). After the run, once its
+  events are republished, the parent replaces it for every object the run's `onCreate` and `onChange`
+  events name, by compare-and-set under the object's lock, so a newer real mark is never overwritten. A
+  `pending` left by a crash or kill withholds everything until the next real mark.
 - **Order:** this is built as its own task after D1-D6, and stackumi/restact#112 names it.
 
 ## Threat model
