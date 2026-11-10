@@ -295,7 +295,10 @@ object's events instead of its representation:
 curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 ```
 
-- **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
+- **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
+  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events.
+  The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
+  store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
   last deleted. A subscriber that falls behind receives a `gap` event
@@ -893,8 +896,8 @@ the caller can read but the subscription's subject-only registrant cannot (reada
 role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-checked against the
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
-An `onDelete` is checked against the pre-delete snapshot and skipped without one (on PostgreSQL
-every `onDelete` delivery is skipped). Advertised as `verb-subscriptions-read-gate`
+An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
+with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.
 
 ### Operator clean-reset (`POST /admin/reset`)

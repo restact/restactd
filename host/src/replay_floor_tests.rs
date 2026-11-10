@@ -706,7 +706,7 @@ async fn a_fault_in_the_floor_itself_answers_503() {
 async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write() {
     struct Broken;
     impl crate::events::EventTransport for Broken {
-        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+        fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
@@ -944,7 +944,7 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
 async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
     struct Broken;
     impl crate::events::EventTransport for Broken {
-        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+        fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {

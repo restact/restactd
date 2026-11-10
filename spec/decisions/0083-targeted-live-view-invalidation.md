@@ -10,6 +10,7 @@ summary: >-
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
 Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a late PostgreSQL delivery behind the authorization floor is suppressed.
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
 
 ## Context
 
