@@ -121,6 +121,20 @@ pub const STRIPPED_ENV: &[&str] = &[
     "RESTACT_WORKER",
 ];
 
+/// A worker only LOADS the lock-stripe seed the server creates at boot; stand in for that boot.
+pub fn seed_stripe_key(data: &std::path::Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = data.join("locks");
+    std::fs::create_dir_all(&dir).expect("locks dir");
+    let path = dir.join("stripe.key");
+    if path.exists() {
+        return;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).expect("stripe.key");
+    f.write_all(&[0x5a; 32]).expect("write stripe.key");
+}
+
 #[allow(dead_code)]
 /// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
 /// without them refuses to start.

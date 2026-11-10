@@ -188,6 +188,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         assert!(seed.wait_exit(Duration::from_secs(15)).is_some(), "seed host must stop");
     }
 
+    c7a_host::seed_stripe_key(data.path());
     let stub = OtlpStub::start();
     let mut cmd = base_command(data.path(), free_port());
     cmd.env("RESTACT_WORKER", "1")
