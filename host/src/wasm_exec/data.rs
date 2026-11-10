@@ -1043,6 +1043,7 @@ filled: delete and recreate the slot as the anchor owner"
             for k in ["$blob", "$blob-type", "$blob-size"] {
                 fresh.remove(k);
             }
+            let read_props = crate::replay_floor::ReadProps::of(&fresh);
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1072,6 +1073,9 @@ filled: delete and recreate the slot as the anchor owner"
             // (ADR-0158 D1).
             if stamp_policy {
                 self.ctx.stamp_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
+            } else if read_props.changed_in(&fresh) {
+                // So does a member its own `prop:` read matcher names, `version` included (ADR-0158 D11).
+                self.ctx.stamp_prop_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
             }
             if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
                 purge_new();
@@ -3705,7 +3709,8 @@ impl ExecCtx {
     /// which the floor treats as above every retained event, until the parent dates it after the run.
     pub(crate) fn stamp_prop_replay_floor(&self, object_path: &str, fresh: &mut crate::store::Attrs) -> std::result::Result<(), InvokeError> {
         if self.event_bus.is_capturing() {
-            fresh.insert(crate::replay_floor::ATTR.to_string(), crate::replay_floor::PENDING.into());
+            fresh.insert(crate::replay_floor::ATTR.to_string(), self.event_bus.pending_mark().into());
+            self.event_bus.note_pending(object_path);
             return Ok(());
         }
         self.stamp_replay_floor(object_path, fresh)
@@ -3720,7 +3725,7 @@ impl ExecCtx {
         }
         let r = self.coordinator.with_locks(&[object_path], &mut || {
             let mut attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-            if attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()) != Some(crate::replay_floor::PENDING) {
+            if !attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).is_some_and(crate::replay_floor::is_pending) {
                 return Ok(());
             }
             self.stamp_replay_floor(object_path, &mut attrs)?;
@@ -8973,13 +8978,15 @@ mod tests {
         let newer = format!("{epoch}:2");
         put("held", Some(&newer));
         put("pending", Some("pending"));
+        put("qualified", Some(&format!("pending:{epoch}")));
         put("none", None);
-        for p in ["held", "pending", "none"] {
+        for p in ["held", "pending", "qualified", "none"] {
             exec.replace_pending_replay_floor(p);
         }
         assert_eq!(mark_of("held").as_deref(), Some(newer.as_str()), "a real mark is not replaced");
         assert_eq!(mark_of("none"), None, "an object with no mark is not stamped");
         assert_eq!(mark_of("pending"), Some(format!("{epoch}:3")), "pending becomes the bus high-water of this epoch");
+        assert_eq!(mark_of("qualified"), Some(format!("{epoch}:3")), "so does an epoch-qualified pending");
     }
 
     /// The same for a secrets mount: a tombstone fault refuses the delete before the backend purge, so the

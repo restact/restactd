@@ -99,7 +99,7 @@ async fn a_data_plane_write_that_changes_the_named_property_records_a_mark() {
     }
 }
 
-/// The #78 shape through a property: bob reads while `team` is bob, is out while it is carol, and is back.
+/// A reader who is excluded and then re-admitted, through a property: bob reads while `team` is bob, is out while it is carol, and is back.
 /// Nothing published while he was out replays, and the resume is told with a gap that names no count.
 #[tokio::test]
 async fn a_resume_never_replays_what_was_published_while_the_property_excluded_the_reader() {
@@ -318,11 +318,6 @@ async fn an_in_process_verb_commit_that_changes_the_named_property_records_a_mar
     for b in backends() {
         for atomic in [false, true] {
             for op in ops() {
-                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment), so
-                // that cell has no commit to mark.
-                if atomic && op.verb == "setatif" {
-                    continue;
-                }
                 let n = format!("{} atomic={atomic} verb={}", b.name, op.verb);
                 let fx = Fx::on_cfg(b.store.clone(), false, atomic, false);
                 crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);
@@ -331,6 +326,16 @@ async fn an_in_process_verb_commit_that_changes_the_named_property_records_a_mar
                 fx.must_put(&fx.alice, &o, &team_obj("bob")).await;
                 fx.must_put(&fx.alice, &inv, r#"{"k":"v"}"#).await;
                 let (epoch, created) = fx.mark(&o).expect("the creation mark");
+
+                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment): no compare,
+                // no write, so no mark.
+                if atomic && op.verb == "setatif" {
+                    let st = run(&fx, &fx.alice, &op, &o, &inv, "team", "carol", "bob").await;
+                    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "[{n}] the unsupported-consistency refusal");
+                    assert_eq!(fx.mark(&o), Some((epoch, created)), "[{n}] the refused call records no mark");
+                    assert_eq!(fx.stored(&o).get("team"), Some(&json!("bob")), "[{n}] ...and changes nothing");
+                    continue;
+                }
 
                 let e0 = fx.publish(&o, "V0");
                 let e1 = fx.publish(&o, "V1-before");
@@ -399,11 +404,6 @@ async fn a_workers_commit_that_changes_the_named_property_stores_pending() {
     for b in backends() {
         for atomic in [false, true] {
             for op in ops() {
-                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment), so
-                // that cell has no commit to mark.
-                if atomic && op.verb == "setatif" {
-                    continue;
-                }
                 let n = format!("{} atomic={atomic} verb={}", b.name, op.verb);
                 let parent = Fx::on(b.store.clone(), false);
                 let worker = Fx::on_cfg(b.store.clone(), false, atomic, true);
@@ -414,6 +414,13 @@ async fn a_workers_commit_that_changes_the_named_property_stores_pending() {
                 parent.must_put(&parent.alice, &inv, r#"{"k":"v"}"#).await;
                 let before = raw_mark(&parent, &o);
                 assert!(before.as_deref().is_some_and(|m| m != "pending"), "[{n}] setup: the creation mark is real");
+
+                if atomic && op.verb == "setatif" {
+                    let st = run(&worker, &worker.alice, &op, &o, &inv, "team", "carol", "bob").await;
+                    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "[{n}] the unsupported-consistency refusal");
+                    assert_eq!(raw_mark(&parent, &o), before, "[{n}] the refused call stores no pending mark");
+                    continue;
+                }
 
                 assert_eq!(run(&worker, &worker.alice, &op, &o, &inv, "note", "n1", "n0").await, StatusCode::OK, "[{n}] unrelated run");
                 assert_eq!(raw_mark(&parent, &o), before, "[{n}] a worker write to an unnamed property stores no pending mark");
@@ -555,7 +562,7 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
         assert_ne!(m, "pending", "[{n}] ADR-0158 D11: the parent replaces `pending` after the run");
         let (epoch, seq) = parse_mark(&m);
         assert_eq!(epoch, epoch_of(&fx), "[{n}] the replacing mark is of the parent's epoch");
-        assert!(seq >= e1, "[{n}] ...and at or above the high-water before the run ({seq} < {e1})");
+        assert!(seq > e1, "[{n}] ...and above the high-water before the run, because it is taken after the run's own events are republished ({seq} <= {e1})");
 
         let after = raw_mark(&fx, &o);
         fx.publish(&o, "W2-after");

@@ -261,6 +261,21 @@ prop_cases() {
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap after writes that change no matcher input"
 }
 
+# With events off the worker publishes no lifecycle event, but a verb's prop: write must still leave a real
+# mark (ADR-0158 D11): the worker reports what it stamped pending and the parent replaces it.
+prop_events_off_cases() {
+  local p="$1" env="$2" t="$1/pe-off"
+  say "[$p] (9) with events off a verb's prop: write leaves a real mark, never pending"
+  start_host $env RESTACT_DISABLE_EVENTS=1 || return
+  code "[$p] (events off) deploy $p/{id}:setteam" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+  code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
+  on_disk '"$replay-floor":"' && ok "[$p] (events off) a mark is stored" || bad "[$p] (events off) no mark stored"
+  on_disk '"pending' && bad "[$p] (events off) a pending mark was left" || ok "[$p] (events off) no pending mark is left"
+}
+
 tombstone_cases() {
   local p="$1" a x e0 u ux out k
   say "[$p] (8) deleting a marked anchor leaves a tombstone"
@@ -517,6 +532,7 @@ start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 prop_cases isolation
 tombstone_cases isolation
+prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
 
 say "Results: $PASS passed, $FAIL failed"

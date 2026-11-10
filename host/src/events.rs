@@ -593,6 +593,8 @@ pub struct EventBus {
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
     /// process-isolation worker path); the parent drains + republishes them.
     capture: Mutex<Option<Vec<CapturedEvent>>>,
+    /// A worker's record of what it stamped `pending` and the parent epoch that qualifies it (ADR-0158 D11).
+    pending: Mutex<PendingMarks>,
     /// Durable global log (opt-in): the bounded recent events + the backing store.
     /// `None` when durability is off (the default).
     durable: Option<DurableLog>,
@@ -600,6 +602,16 @@ pub struct EventBus {
     /// the subscription-delivery loop observes all topics through one receiver.
     /// Worker-captured publishes reach it when the parent republishes them.
     tap: broadcast::Sender<Event>,
+}
+
+/// The most objects one worker run reports as stamped `pending`; a run past it leaves the rest for the
+/// epoch-qualified mark to bound.
+pub const MAX_PENDING_MARKS: usize = 1024;
+
+#[derive(Default)]
+struct PendingMarks {
+    epoch: Option<String>,
+    paths: Vec<String>,
 }
 
 /// A captured publish: `(topic, name, data, by_verb)`.
@@ -641,6 +653,7 @@ impl EventBus {
             total_max_bytes,
             chan_cap: 256,
             capture: Mutex::new(None),
+            pending: Mutex::new(PendingMarks::default()),
             durable: None,
             tap: broadcast::channel(256).0,
         }
@@ -707,6 +720,33 @@ impl EventBus {
     /// are recorded for the parent to republish, not fanned out.
     pub fn start_capture(&self) {
         *self.capture.lock_safe() = Some(Vec::new());
+    }
+
+    /// Name the parent's epoch, which a worker's `pending` marks carry (ADR-0158 D11).
+    pub fn set_parent_epoch(&self, epoch: Option<String>) {
+        self.pending.lock_safe().epoch = epoch;
+    }
+
+    /// The stored form of a worker's `pending` mark: qualified by the parent's epoch when it sent one, so a
+    /// mark no parent ever replaced is bounded to one boot.
+    pub fn pending_mark(&self) -> String {
+        match &self.pending.lock_safe().epoch {
+            Some(e) => format!("{}{e}", crate::replay_floor::PENDING_PREFIX),
+            None => crate::replay_floor::PENDING.to_string(),
+        }
+    }
+
+    /// Record that this worker stamped `pending` on `path`, for the response to report.
+    pub fn note_pending(&self, path: &str) {
+        let mut p = self.pending.lock_safe();
+        if p.paths.len() < MAX_PENDING_MARKS && !p.paths.iter().any(|x| x == path) {
+            p.paths.push(path.to_string());
+        }
+    }
+
+    /// The paths this worker stamped `pending`, for the parent to replace.
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut self.pending.lock_safe().paths)
     }
 
     /// Whether this bus records publishes for a parent instead of fanning them out (the isolation worker).
