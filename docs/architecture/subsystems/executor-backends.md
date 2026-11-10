@@ -29,7 +29,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
+  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere.
 

@@ -207,6 +207,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/DISC-03" Core "Discovery";
     "CORE/DISC-04" Core "Discovery";
     "CORE/ERR-01" Core "Errors";
+    "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
@@ -306,6 +307,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
@@ -347,6 +349,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";

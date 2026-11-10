@@ -39,6 +39,9 @@ pub struct DeployArgs {
     pub source: String,
     #[serde(default)]
     pub calls: Option<Vec<String>>,
+    /// Feature tokens the verb needs; `Some([])` clears the list, `None` keeps it.
+    #[serde(default)]
+    pub requires: Option<Vec<String>>,
     pub produces: Option<String>,
     /// D23 options. `runs_as`/`invoker`/`exec` are admin-gated (`check_deploy_args`).
     /// Values are closed at parse time (`parse_deploy_args`): a value the host would
@@ -85,6 +88,7 @@ impl Default for DeployArgs {
             language: None,
             source: String::new(),
             calls: None,
+            requires: None,
             produces: None,
             runs_as: None,
             invoker: None,
@@ -519,6 +523,7 @@ const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted t
 /// count — a declaration given for an existing route must never be silently ignored.
 fn has_option_arguments(args: &DeployArgs) -> bool {
     args.calls.is_some()
+        || args.requires.is_some()
         || args.produces.is_some()
         || args.runs_as.is_some()
         || args.invoker.is_some()
@@ -558,6 +563,13 @@ fn module_params(
     let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
     if let Some(d) = base {
         let caps = d.get("capabilities");
+        // The host clears the list on any POST that omits it, so re-send what it shows.
+        if let Some(r) = d.get("requiresFeatures").and_then(Value::as_array) {
+            let toks: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+            if !toks.is_empty() {
+                p.insert("requires", toks.join(","));
+            }
+        }
         if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
             let verbs: Vec<&str> = graph
                 .iter()
@@ -630,6 +642,9 @@ fn module_params(
             Some(csv) => p.insert("calls", csv),
             None => p.remove("calls"),
         };
+    }
+    if let Some(r) = &args.requires {
+        p.insert("requires", r.join(","));
     }
     for (key, value) in [
         ("produces", args.produces.clone()),
@@ -725,6 +740,7 @@ fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
 fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
     let named: Vec<&str> = [
         ("calls", args.calls.is_some()),
+        ("requires", args.requires.is_some()),
         ("produces", args.produces.is_some()),
         ("runs_as", args.runs_as.is_some()),
         ("invoker", args.invoker.is_some()),
@@ -3178,5 +3194,70 @@ mod m9_deploy_tests {
         let (_, _) = deploy(&host, json!({})).await;
         assert!(module_posts(&host).is_empty());
         assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")));
+    }
+    // --- `requires` (feature tokens the verb needs) ---------------------------------------
+
+    fn requires_args(json: Value) -> Option<JsonObject> {
+        json.as_object().cloned()
+    }
+
+    fn query_of(args: Value, base: Option<&Value>) -> Vec<(String, String)> {
+        let mut a = json!({"object": "demo", "verb": "v", "kind": "function", "source": "x"});
+        a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        let parsed = parse_deploy_args(requires_args(a)).unwrap();
+        module_params("demo:v", "function", "text/javascript", &parsed, base)
+    }
+
+    fn requires_values(q: &[(String, String)]) -> Vec<&str> {
+        q.iter().filter(|(k, _)| k == "requires").map(|(_, v)| v.as_str()).collect()
+    }
+
+    #[test]
+    fn requires_array_is_forwarded_as_a_comma_list() {
+        let q = query_of(json!({"requires": ["a-one", "b-two"]}), None);
+        assert_eq!(requires_values(&q), vec!["a-one,b-two"], "{q:?}");
+    }
+
+    #[test]
+    fn empty_requires_array_forwards_an_empty_parameter() {
+        let q = query_of(json!({"requires": []}), None);
+        assert_eq!(requires_values(&q), vec![""], "{q:?}");
+    }
+
+    #[test]
+    fn absent_requires_sends_no_parameter_on_a_create() {
+        let q = query_of(json!({}), None);
+        assert!(requires_values(&q).is_empty(), "{q:?}");
+    }
+
+    #[test]
+    fn an_options_redeploy_carries_the_verbs_requires_over_and_an_empty_array_clears_it() {
+        // A POST re-declare that omits `requires` clears it on the host, so the bridge
+        // re-sends what the descriptor shows, like every other declaration.
+        let base = json!({"requiresFeatures": ["object-data-access"], "kind": "function"});
+        let kept = query_of(json!({"wall_ms": 1500}), Some(&base));
+        assert_eq!(requires_values(&kept), vec!["object-data-access"], "{kept:?}");
+        let cleared = query_of(json!({"requires": []}), Some(&base));
+        assert_eq!(requires_values(&cleared), vec![""], "{cleared:?}");
+    }
+
+    #[test]
+    fn requires_alone_makes_a_redeploy_an_options_redeploy() {
+        let parsed = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": ["verb-schemas"]
+        })))
+        .unwrap();
+        assert!(has_option_arguments(&parsed), "a declaration must not be dropped by a bare PUT :code");
+    }
+
+    #[test]
+    fn requires_that_is_not_an_array_of_strings_is_invalid_params() {
+        let err = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": "verb-schemas"
+        })))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 }

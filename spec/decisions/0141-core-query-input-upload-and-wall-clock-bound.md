@@ -47,9 +47,9 @@ path checks (`400`), `deny_anonymous_mutation` (`401`) and `deny_change` (`403`)
 The mandatory core of ADR-0015 changes in four ways.
 
 1. **Query input is core (applied).** A server MUST accept a function's input in `?input=`, and
-   MUST advertise `query-input`. A server MAY also accept the input in the body; when both are
-   present the body wins. Body input becoming optional is its own change, so a ruling against it
-   reverts alone. `query-input` stays registered, in the registry's new Core tokens table, which
+   MUST advertise `query-input`. A server MAY also accept the input in the body; a request
+   carrying both is refused `400 invalid-input` before the verb runs. Body input becoming
+   optional is its own change, so a ruling against it reverts alone. `query-input` stays registered, in the registry's new Core tokens table, which
    lists the tokens every server advertises and restates requirements the draft makes elsewhere.
 2. **Upload stays optional (not adopted).** The draft proposed that every server accept verb
    creation and replacement through the reference profile and serve `PUT` on the `code` verb

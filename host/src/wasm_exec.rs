@@ -266,6 +266,10 @@ pub(crate) struct ExecCtx {
     /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
     /// inherits it and never revokes) agrees with its parent.
     delegation_enabled: bool,
+    /// The feature tokens the server advertises, set by the host once it is built (and again after
+    /// a reset). A verb that requires a token outside it is refused `501` before it runs, on every
+    /// path that invokes a deployed verb. Unset counts as advertising nothing, so it fails closed.
+    advertised: Arc<Mutex<Option<Arc<std::collections::BTreeSet<String>>>>>,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -349,6 +353,13 @@ pub(crate) struct ExecCtx {
 }
 
 impl ExecCtx {
+    /// The first of `required` the server does not advertise, as the refusal's fixed sentence.
+    fn unadvertised_required(&self, required: &[String]) -> Option<String> {
+        let adv = self.advertised.lock_safe().clone();
+        let missing = required.iter().find(|t| !adv.as_ref().is_some_and(|a| a.contains(t.as_str())))?;
+        Some(format!("this server does not advertise the feature '{missing}' that this verb requires"))
+    }
+
     /// Get-or-create the lock guarding a storage key. Delegates to the injected
     /// `Coordinator` (ADR-0050) — `InProcessCoordinator` by default, so this stays
     /// the same per-process lock map every call site has always seen.
@@ -4423,6 +4434,17 @@ fn invoke_core_resolved(
         } else {
             InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
         });
+    }
+
+    // Required features (draft, Deployment profile): after the execute check, so a caller who may
+    // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
+    // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
+    // code, so a verb cannot forge it.
+    if !dv.requires.is_empty() {
+        if let Some(detail) = ctx.unadvertised_required(&dv.requires) {
+            delegation_refusal.lock_safe().record("unsupported-feature", &detail);
+            return Err(InvokeError::Refused { code: "unsupported-feature".to_string(), detail });
+        }
     }
 
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes

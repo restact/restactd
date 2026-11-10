@@ -53,7 +53,7 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
-    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137) are
+    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137), and `requires` are
     // deliberately NOT fields here. Axum's
     // typed `Query<UploadParams>` extractor decodes every string field via
     // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
@@ -69,7 +69,7 @@ pub(crate) struct UploadParams {
 /// lacks (a newer protocol's) cannot be silently ignored.
 pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb",
-    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema",
+    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
 ];
 
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
@@ -197,9 +197,16 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
 /// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
+    Ok(strict_decode_all(raw_query, name)?.into_iter().next().filter(|v| !v.is_empty()))
+}
+
+/// Every value of `name` in the raw query, strictly decoded as [`strict_decode_param`] does, in
+/// order and empty ones included. `Err(())` is invalid UTF-8 in any of them.
+fn strict_decode_all(raw_query: Option<&str>, name: &str) -> Result<Vec<String>, ()> {
     let Some(raw_query) = raw_query else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
+    let mut out = Vec::new();
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("").replace('+', " ");
@@ -207,14 +214,56 @@ fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<Str
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
-        let plus_decoded: String =
-            raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
-        let decoded = percent_encoding::percent_decode_str(&plus_decoded)
-            .decode_utf8()
-            .map_err(|_| ())?;
-        return Ok(if decoded.is_empty() { None } else { Some(decoded.into_owned()) });
+        let plus_decoded: String = raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
+        out.push(percent_encoding::percent_decode_str(&plus_decoded).decode_utf8().map_err(|_| ())?.into_owned());
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// A feature-token name: lowercase kebab-case.
+fn is_feature_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The most feature tokens one deployment may require, as with `calls`.
+const MAX_REQUIRED_FEATURES: usize = 256;
+
+/// The `requires` deploy parameter (draft, Deployment profile): a comma-separated list of feature
+/// tokens the verb needs. An empty value declares none, and a repeated key adds its values. A
+/// malformed or oversized list is `400 invalid-input` and the first token the server does not
+/// advertise is `501 unsupported-feature`.
+fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
+    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let Ok(values) = strict_decode_all(raw_query, "requires") else {
+        return Err(bad("requires is not valid UTF-8".to_string()));
+    };
+    let mut toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen = 0usize;
+    for v in values.iter().filter(|v| !v.is_empty()) {
+        for t in v.split(',') {
+            seen += 1;
+            if seen > MAX_REQUIRED_FEATURES {
+                return Err(bad(format!("requires names more than {MAX_REQUIRED_FEATURES} features")));
+            }
+            if !is_feature_token(t) {
+                return Err(bad(
+                    "requires must be a comma-separated list of feature-token names (lowercase kebab-case)".to_string(),
+                ));
+            }
+            toks.insert(t.to_string());
+        }
+    }
+    let have = crate::discovery::advertised_features(state);
+    if let Some(missing) = toks.iter().find(|t| !have.contains(t.as_str())) {
+        return Err(Box::new(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            format!("this server does not advertise the required feature '{missing}'"),
+            verb,
+        )));
+    }
+    Ok(toks.into_iter().collect())
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -1063,6 +1112,12 @@ async fn upload_module_inner(
         }
     };
 
+    // `requires`: refused before any deploy side effect, malformed (400) before unadvertised (501).
+    let requires = match parse_requires(raw_query.as_deref(), &state, &p.verb) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
@@ -1109,6 +1164,7 @@ async fn upload_module_inner(
         grant_llm,
         produces: p.produces.clone(),
         description,
+        requires,
         schemas,
         runs_as_owner,
         invoker_grant,
@@ -2944,6 +3000,7 @@ mod store_error_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

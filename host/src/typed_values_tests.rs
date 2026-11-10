@@ -392,11 +392,7 @@ mod pg {
             eprintln!("SKIP {name}: RESTACT_DATABASE_URL unset");
             return;
         };
-        let pg = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            crate::pg::connect(&url).expect("connect postgres")
-        };
+        let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
         let pre = tag("tv");
         f(pg.store.as_ref(), &pre);
         for p in pg.store.list_objects().unwrap().into_iter().filter(|p| p.starts_with(&pre)) {
