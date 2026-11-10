@@ -178,8 +178,8 @@ code "delete the subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SUBID"
 
 # ---------------------------------------------------------------------------
 # Strict registration bodies, 405 on an item write, and the `dueAt` firing input
-# (tokens registration-outcomes). One function, run on both executor backends.
-RECORD='function invoke(i){ obj.set("last", String(i)); var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return "ok"; }'
+# (feature `registration-outcomes`). One function, run on both executor backends.
+RECORD='function invoke(i){ if (!obj.get("first")) obj.set("first", String(i)); obj.set("last", String(i)); var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return "ok"; }'
 jget() { python3 -c "import sys,json
 try: v=json.load(sys.stdin)
 except Exception: print(''); sys.exit(0)
@@ -188,7 +188,7 @@ for k in sys.argv[1].split('.'):
 print('' if v is None else v)" "$1"; }
 
 strict_cells() {
-  local p="$1" reg id c last due fired created
+  local p="$1" reg id c al first due fired created
   code "[$p] deploy rec:run (records its input)" 201 -X POST -H 'Content-Type: text/javascript' \
     --data-binary "$RECORD" "$B/v1/modules?verb=rec:run&kind=action&lang=text/javascript&$WALL"
   body "[$p] discovery advertises registration-outcomes" '"registration-outcomes"' "$B/.well-known/restact"
@@ -216,7 +216,9 @@ strict_cells() {
   for m in PUT PATCH POST; do
     code "[$p] $m on an item -> 405" 405 -X "$m" -H "$JA" -d '{"target":"rec:run","intervalSeconds":5}' "$B/v1/schedules/$id"
     c="$(curl -gs -i -X "$m" -H "$JA" -d '{}' "$B/v1/schedules/$id")"
-    case "$c" in *[Aa]llow:\ GET,*DELETE*) ok "[$p] $m: Allow names GET, DELETE";; *) bad "[$p] $m: no Allow naming GET and DELETE in: $c";; esac
+    al="$(printf '%s' "$c" | tr -d '\r' | grep -i '^allow:' | head -1)"
+    case "$al" in *GET*DELETE*|*DELETE*GET*) ok "[$p] $m: Allow names GET and DELETE";; *) bad "[$p] $m: no Allow naming GET and DELETE: '$al'";; esac
+    case "$al" in *PUT*|*PATCH*) bad "[$p] $m: Allow names PUT or PATCH: '$al'";; *) ok "[$p] $m: Allow omits PUT and PATCH";; esac
     case "$c" in *'"restact_code":"method-not-allowed"'*) ok "[$p] $m: method-not-allowed problem body";; *) bad "[$p] $m: no method-not-allowed body: $c";; esac
   done
   code "[$p] delete the interval schedule" 204 -X DELETE "$B/v1/schedules/$id"
@@ -228,10 +230,11 @@ strict_cells() {
   [ "$(printf '%s' "$reg" | jget nextFireAt)" = "$((created+1))" ] && ok "[$p] a new schedule's nextFireAt is creation plus the interval" || bad "[$p] nextFireAt: $reg"
   c=""; for _ in $(seq 1 100); do c="$(curl -gs "$B/v1/rec" | jget n)"; [ -n "$c" ] && [ "$c" -ge 1 ] && break; sleep 0.2; done
   [ -n "$c" ] && [ "$c" -ge 1 ] && ok "[$p] the schedule fired" || bad "[$p] the schedule did not fire (n=$c)"
-  last="$(curl -gs "$B/v1/rec" | jget last)"
-  due="$(printf '%s' "$last" | jget dueAt)"; fired="$(printf '%s' "$last" | jget firedAt)"
-  [ -n "$due" ] && [ -n "$fired" ] && [ "$due" -le "$fired" ] && [ "$((fired-due))" -le 3 ] \
-    && ok "[$p] the firing input carries dueAt ($due) not after firedAt ($fired)" || bad "[$p] firing input dueAt='$due' firedAt='$fired'; input: $last"
+  # The first firing's input is kept, so the check does not depend on which later firing wrote last.
+  first="$(curl -gs "$B/v1/rec" | jget first)"
+  due="$(printf '%s' "$first" | jget dueAt)"; fired="$(printf '%s' "$first" | jget firedAt)"
+  [ -n "$due" ] && [ -n "$fired" ] && [ "$due" = "$((created+1))" ] && [ "$due" -le "$fired" ] \
+    && ok "[$p] the first firing's dueAt ($due) is creation plus the interval and not after firedAt ($fired)" || bad "[$p] firing input dueAt='$due' firedAt='$fired' created=$created; input: $first"
   [ -n "$(curl -gs "$B/v1/schedules/$id" | jget lastFiredAt)" ] && ok "[$p] lastFiredAt appears once it has fired" || bad "[$p] no lastFiredAt after a firing"
   curl -gs -o /dev/null -X DELETE "$B/v1/schedules/$id"
 }
@@ -250,6 +253,11 @@ deploy_targets "killswitch"
 nbody "discovery omits the schedules token" '"schedules"' "$B/.well-known/restact"
 code "registration refused -> 501" 501 -X POST -H "$JA" \
   -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
+
+# ---------------------------------------------------------------------------
+say "Kill switches: schedules and events both off withdraw registration-outcomes (ADR-0146 D7)"
+start_host RESTACT_DISABLE_SCHEDULES=1 RESTACT_DISABLE_EVENTS=1 || exit 1
+nbody "both off: discovery omits registration-outcomes" '"registration-outcomes"' "$B/.well-known/restact"
 
 # ---------------------------------------------------------------------------
 say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR-0110 D6)"

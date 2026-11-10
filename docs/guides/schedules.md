@@ -56,7 +56,7 @@ curl http://localhost:8080/v1/heartbeat
 
 `lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
 
-Each firing's input carries `firedAt` and `dueAt`, the time it was due. A body with a member the host does not know is refused `400`.
+A body with a member the host does not know is refused `400`.
 
 A schedule record also says how its last run went and when the next is due:
 
@@ -104,10 +104,10 @@ The count goes up by one. The topic must exist and be readable by the person reg
 The action's input is a JSON document describing why it ran. A schedule sends:
 
 ```json
-{"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
+{"dueAt":1792341663,"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
 ```
 
-A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
+`firedAt` is when the host took the firing and `dueAt` is when it was due, never later than `firedAt`; a late firing shows both. A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
 
 ```json
 {"data":"{\"$publisher\":{\"kind\":\"host\"},\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","topic":"widget/7"}

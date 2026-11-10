@@ -758,7 +758,7 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
-### Schedule bodies and firing input
+### Registration bodies and the schedule firing input
 
 A registration body is strict. `POST /v1/schedules` takes `target` and `intervalSeconds`;
 `POST /v1/subscriptions` takes `target`, `topic` and `event`. An unknown member (host-owned ones such as
@@ -767,7 +767,7 @@ nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` wi
 per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`) answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
-`{"event":"schedule","schedule","target","firedAt","dueAt"}`: `dueAt` is when the firing was due, so a late firing shows
+members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows
 both. `registration-outcomes` is advertised alongside `schedules` or `verb-subscriptions` and promises the members below.
 
 ### Registration firing outcome

@@ -966,6 +966,13 @@ fn sorted(s: &HashSet<String>) -> Vec<String> {
 
 // ---- the checks -----------------------------------------------------------
 
+/// An `Allow` that names GET and DELETE and neither PUT nor PATCH (registrations are immutable).
+fn allow_names_get_delete_only(allow: Option<&str>) -> bool {
+    let Some(a) = allow else { return false };
+    let set: Vec<&str> = a.split(',').map(str::trim).collect();
+    set.contains(&"GET") && set.contains(&"DELETE") && !set.contains(&"PUT") && !set.contains(&"PATCH")
+}
+
 fn checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
 
@@ -3161,6 +3168,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
                 br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
                 br#"{"target":"confstrict:run","intervalSeconds":null}"#,
+                br#"{"target":"confstrict:run"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":3600.0}"#,
                 br#"[1]"#,
             ] {
                 let r = c.send("POST", "/v1/schedules", &hj, Some(bad))?;
@@ -3178,7 +3187,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let r = c.send(m, &format!("/v1/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
                 status(&r, 405)?;
                 contains(&r.body, "method-not-allowed")?;
-                if !r.allow.as_deref().is_some_and(|a| a.split(',').map(str::trim).eq(["GET", "HEAD", "DELETE", "OPTIONS"]) || (a.contains("GET") && a.contains("DELETE") && !a.contains("PUT") && !a.contains("PATCH"))) {
+                if !allow_names_get_delete_only(r.allow.as_deref()) {
                     return Err(format!("{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
                 }
             }
@@ -3194,7 +3203,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                         let r = c.send(m, &format!("/v1/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
                         status(&r, 405)?;
                         contains(&r.body, "method-not-allowed")?;
-                        if !r.allow.as_deref().is_some_and(|a| a.split(',').map(str::trim).eq(["GET", "HEAD", "DELETE", "OPTIONS"]) || (a.contains("GET") && a.contains("DELETE") && !a.contains("PUT") && !a.contains("PATCH"))) {
+                        if !allow_names_get_delete_only(r.allow.as_deref()) {
                             return Err(format!("{m} on a subscription item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
                         }
                     }

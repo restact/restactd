@@ -2,9 +2,8 @@
 //! strict create bodies, 405 on an item write, `429 quota`, and the `registration-outcomes` token.
 //!
 //! Everything is asserted over HTTP (`POST /v1/schedules`, `GET`, `DELETE`) and through the
-//! chosen-`now` sweep `fire_due_schedules(now)`; no new symbol is named. A native verb target
-//! records the JSON input of each firing, so `dueAt`/`firedAt` are read as the target sees them.
-//! The spec text (`#schedules`, `#registrations`) is the contract.
+//! chosen-`now` sweep `fire_due_schedules(now)`. A native verb target records the JSON input of
+//! each firing, so `dueAt`/`firedAt` are read as the target sees them.
 //! Registrations are owned by `anonymous` (no auth configured).
 
 use std::sync::{Arc, Mutex};
@@ -153,13 +152,19 @@ async fn a_schedule_create_with_an_unknown_or_ill_typed_member_is_400_and_create
         json!({"target": TARGET, "intervalSeconds": null}),
         json!({"target": 7, "intervalSeconds": 5}),
         json!({"target": null, "intervalSeconds": 5}),
+        json!({"target": TARGET}),
+        json!({"intervalSeconds": 60}),
+        json!({}),
+        // An integer carries no fraction or exponent, so a whole-valued double is refused too.
+        json!({"target": TARGET, "intervalSeconds": 60.0}),
+        json!({"target": TARGET, "intervalSeconds": 6e1}),
     ];
     for b in bad {
         let r = fx.post("schedules", b.clone()).await;
         assert_problem(&r, StatusCode::BAD_REQUEST, "invalid-input");
     }
-    let (s, _, _) = fx.http(Method::POST, "/v1/schedules", Some("[1]")).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "an array body is not an object");
+    let (s, _, v) = fx.http(Method::POST, "/v1/schedules", Some("[1]")).await;
+    assert_problem(&(s, v), StatusCode::BAD_REQUEST, "invalid-input");
     assert_eq!(fx.count("schedules").await, 0, "a refused create creates nothing");
 }
 
@@ -178,6 +183,8 @@ async fn a_subscription_create_with_an_unknown_or_ill_typed_member_is_400_and_cr
         json!({"target": TARGET, "topic": topic, "event": ["a"]}),
         json!({"target": TARGET, "topic": 5}),
         json!({"target": TARGET, "topic": null}),
+        json!({"target": TARGET}),
+        json!({"topic": topic}),
     ];
     for b in bad {
         let r = fx.post("subscriptions", b.clone()).await;
@@ -256,7 +263,7 @@ async fn a_subscription_never_carries_last_fired_at_and_its_delivery_has_no_due_
     assert!(fx.fired()[0].get("dueAt").is_none(), "{}", fx.fired()[0]);
 }
 
-// ---- review fixes ------------------------------------------------------------------------
+// ---- every other item method; the cap's headers ----------------------------------------
 
 #[tokio::test]
 async fn every_other_method_on_an_item_is_405_with_the_problem_body_and_allow() {

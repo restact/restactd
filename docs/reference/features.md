@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 50 tokens, and 51 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 51 tokens, and 52 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -55,6 +55,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `typed-values` | A property value is any JSON value, not only a string: the data plane stores and returns numbers, booleans, arrays and objects as sent, and a verb reads and writes them typed. A host without the token refuses non-string members, refuses typed writes with `invalid-input` and returns only text. | **default** | [Store and query object data](../guides/object-data.md) |
 | `put-null-removes` | A `null` member in a `PUT` body removes that property, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-binary-write` | A verb can store a binary value with `set-bytes` and `set-bytes-at`, authorized as a binary `PUT` by the caller. | **default** | [Store and query object data](../guides/object-data.md) |
 | `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binding` | A coupled binding mode is in effect: deploying a verb relates to its object's existence and `DELETE` cascades to every verb anchored at the object. `objectBinding` reports the mode and is always present. | **only under** `auto-create` or `strict`; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |
 | `object-provenance` | `GET /v1/<object>?meta=provenance` reports who created and last updated the object. | **default** | [HTTP API](../http-api.md) |

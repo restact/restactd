@@ -324,7 +324,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.regs.schedules_enabled {
         features.push("schedules");
     }
-    // Firing outcomes on a registration (restact#1002): with schedules, subscriptions, or both.
+    // Firing outcomes on a registration (ADR-0146 D7): with schedules, subscriptions, or both.
     if state.regs.schedules_enabled || state.events_enabled {
         features.push("registration-outcomes");
     }

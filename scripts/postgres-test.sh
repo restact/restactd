@@ -656,7 +656,7 @@ rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
 say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
-TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); obj.set("due", String(i)); return String(n); }'
+TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); if (!obj.get("first")) obj.set("first", String(i)); obj.set("due", String(i)); return String(n); }'
 hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
 setup_ok "Phase G setup: deploy sch:tick" || exit 2
@@ -678,12 +678,28 @@ n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
 { [ "$n" -ge 4 ] && [ "$n" -le 12 ]; } \
   && ok "schedule fired ~once/interval cluster-wide over 8s (count=$n; per-node doubling ~16 would fail)" \
   || bad "schedule fire count=$n (want 4..12 single-fire; per-node double-firing ~16 would exceed)"
-# The firing input's dueAt comes from the row the claim replaced, whichever node won it: it is never
-# after firedAt and within a few intervals of it (a node working from a stale copy would be far behind).
+# The first firing's dueAt comes from the row the claim replaced, whichever node won it: exactly creation
+# plus one interval, and not after firedAt (the first input is kept, so a slow later firing cannot skew it).
+screated=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('createdAt',''))" 2>/dev/null)
 dchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
-  | python3 -c "import sys,json;d=json.loads(json.load(sys.stdin).get('due','{}'));print('ok' if 0 <= d['firedAt']-d['dueAt'] <= 5 else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
-[ "$dchk" = "ok" ] && ok "the firing input carries dueAt within an interval of firedAt on either node" \
+  | CREATED="$screated" python3 -c "import os,sys,json;d=json.loads(json.load(sys.stdin).get('first','{}'));print('ok' if d['dueAt'] == int(os.environ['CREATED'])+1 and d['dueAt'] <= d['firedAt'] else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
+[ "$dchk" = "ok" ] && ok "the first firing's dueAt is creation plus the interval, not after firedAt" \
   || bad "firing input dueAt: $dchk"
+# lastFiredAt is read from the claim's column on a PostgreSQL host: present on node B once it has fired.
+lchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid" \
+  | python3 -c "import sys,json;print('ok' if json.load(sys.stdin).get('lastFiredAt') else 'missing')" 2>/dev/null || echo "bad: unreadable")
+[ "$lchk" = "ok" ] && ok "a fired schedule carries lastFiredAt on node B" || bad "lastFiredAt on B after firing: $lchk"
+# A schedule that cannot have fired yet (a long interval) has none, read on the other node.
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"sch:tick","intervalSeconds":3600}' "$A/v1/schedules"
+setup_ok "Phase G setup: register a 1 h schedule" || exit 2
+sid_long=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
+  || bad "the 1 h schedule did not reach node B (last HTTP '$POLL_GOT')"
+lnone=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
+  | python3 -c "import sys,json;print('ok' if 'lastFiredAt' not in json.load(sys.stdin) else 'present')" 2>/dev/null || echo "bad: unreadable")
+[ "$lnone" = "ok" ] && ok "a schedule that has not fired has no lastFiredAt on node B" || bad "lastFiredAt before any firing: $lnone"
+hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/schedules/$sid_long" >/dev/null 2>&1
 # Registration read plane (review E): the schedule is listable on A and fetchable by id on
 # B (list_schedules / schedule_item), and a DELETE on A removes it cluster-wide
 # (delete_registration + the registration NOTIFY reconcile).

@@ -359,9 +359,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/VND-07" Objects "Active Properties (Accessor Verbs)";
     "OPT/VND-08" Core "Errors";
     "REC/IDEM-01" Core "HTTP Method Semantics";
-    "REG/OUTCOMES" Events "Events, Triggers, and Scheduling";
+    "REG/OUTCOMES" Events "Firing outcomes";
     "REG/SCHEDULE-CRUD" Events "Events, Triggers, and Scheduling";
-    "REG/SCHEDULE-STRICT" Events "Events, Triggers, and Scheduling";
+    "REG/SCHEDULE-STRICT" Events "Registration resources";
     "REG/SUBSCRIPTION-FIRES" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER-HOST" Events "Verb subscriptions";
