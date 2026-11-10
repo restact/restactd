@@ -83,13 +83,14 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 say "Build host, conformance runner, and fixtures"
 cargo build -p restactd -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
-( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
+build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
 # The data-properties checks deploy a JavaScript counter fixture (source), which
 # needs the shared JS runtime registered on the host. Build the runner (the host
 # bootstraps it from the default path); if it can't be built, those checks SKIP.
 RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+guests_prebuilt && { require_guest "$RUNNER" || exit 2; }
 [ -f "$RUNNER" ] || ./scripts/build-js-runner.sh >/dev/null 2>&1 || true
 { [ -f "$RUNNER" ] && [ -f "$COUNTER" ]; } && FIX_COUNTER="$COUNTER" || FIX_COUNTER=""
 # RESTACT_REQUIRE_JS=1 (CI) refuses to "pass with skips" when the untrusted-JS TCB
@@ -101,6 +102,7 @@ fi
 # The Python (monty) runtime (ADR-0025): build it so the host registers the
 # text/x-python tier and the PY-* conformance checks run; absent → they SKIP.
 PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+guests_prebuilt && { require_guest "$PYRUNNER" || exit 2; }
 [ -f "$PYRUNNER" ] || ./scripts/build-py-runner.sh >/dev/null 2>&1 || true
 if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && [ ! -f "$PYRUNNER" ]; then
   echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable"; exit 2
