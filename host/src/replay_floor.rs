@@ -68,13 +68,20 @@ fn removable(attrs: &Attrs, path: &str, r: &Retained) -> bool {
 const SWEEP_PAGE: usize = 200;
 
 /// Remove the tombstones (`@replay-floor/<path>`) that can no longer withhold anything (see [`removable`]).
-/// `lock` serializes each removal with a delete of the same path. Returns how many it removed.
-pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retained, lock: &TombstoneLock<'_>) -> std::io::Result<usize> {
+/// `gather` reads the retained events and runs after each page is read, so every tombstone judged was written
+/// before the set it is judged against; a tombstone written while the sweep pages is never judged by an older
+/// set. `lock` serializes each removal with a delete of the same path. Returns how many it removed.
+pub(crate) fn sweep_tombstones_locked(
+    store: &dyn Store,
+    gather: &dyn Fn() -> std::io::Result<Retained>,
+    lock: &TombstoneLock<'_>,
+) -> std::io::Result<usize> {
     let mut removed = 0;
     let mut cursor = None;
     loop {
         let q = crate::store::Query { prefix: TOMBSTONE_PREFIX.to_string(), limit: SWEEP_PAGE, cursor: cursor.take(), ..Default::default() };
         let (rows, next) = store.query(&q)?;
+        let r = &gather()?;
         for row in rows {
             let Some(path) = row.path.strip_prefix(TOMBSTONE_PREFIX) else { continue };
             if !removable(&row.attrs, path, r) {
@@ -101,7 +108,7 @@ pub(crate) fn sweep_tombstones_locked(store: &dyn Store, r: &Retained, lock: &To
 /// Sweep once against `bus`. Nothing to do for a bus with no readable retention (a worker's, or a transport
 /// that cannot say). The durable log record is read too, since a later durable boot serves it whatever this
 /// boot keeps; a record that cannot be read keeps every tombstone. The retained events are gathered once per
-/// sweep, and only when a tombstone exists.
+/// page of tombstones, and only when one exists.
 pub(crate) fn sweep_once(store: &dyn Store, bus: &EventBus, coordinator: &dyn crate::coordinator::Coordinator) {
     let probe = crate::store::Query { prefix: TOMBSTONE_PREFIX.to_string(), limit: 1, ..Default::default() };
     match store.query(&probe) {
@@ -112,21 +119,22 @@ pub(crate) fn sweep_once(store: &dyn Store, bus: &EventBus, coordinator: &dyn cr
             return;
         }
     }
-    let Some(mut r) = bus.retained() else { return };
-    match crate::events::stored_log(store) {
-        Ok(Some(log)) => r.add_source(log),
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot read the durable event log, keeping replay-floor tombstones: {e}");
-            return;
-        }
+    if bus.retained().is_none() {
+        return;
     }
+    let gather = || {
+        let mut r = bus.retained().ok_or_else(|| std::io::Error::other("the bus keeps no readable retention"))?;
+        if let Some(log) = crate::events::stored_log(store)? {
+            r.add_source(log);
+        }
+        Ok(r)
+    };
     let lock = |path: &str, body: &mut dyn FnMut() -> std::io::Result<()>| {
         coordinator
             .with_locks(&[path], &mut || body().map_err(|e| crate::wasm_exec::InvokeError::Trap(e.to_string())))
             .map_err(|e| std::io::Error::other(e.to_string()))
     };
-    if let Err(e) = sweep_tombstones_locked(store, &r, &lock) {
+    if let Err(e) = sweep_tombstones_locked(store, &gather, &lock) {
         tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: cannot sweep replay-floor tombstones: {e}");
     }
 }

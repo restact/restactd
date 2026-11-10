@@ -1171,6 +1171,7 @@ pub(crate) fn stored_log(store: &dyn Store) -> std::io::Result<Option<RetainedSo
 }
 
 /// The retained events of one epoch, as the lowest seq held on each topic.
+#[derive(Clone)]
 pub(crate) struct RetainedSource {
     /// The epoch the seqs belong to; `None` when it is not recorded, so no tombstone's seq is comparable.
     epoch: Option<String>,
@@ -1203,6 +1204,7 @@ impl RetainedSource {
 
 /// Every retained event a replay-floor tombstone could withhold (ADR-0158 D4): the sources held in memory,
 /// and the transport's log when there is one.
+#[derive(Clone)]
 pub(crate) struct Retained {
     sources: Vec<RetainedSource>,
     transport: Option<(std::sync::Arc<dyn EventTransport>, String)>,
