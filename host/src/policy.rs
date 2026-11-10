@@ -656,7 +656,7 @@ impl ObjectPolicy {
 
 /// One normalized principal class for the accessor read-boundary comparison: what a matcher
 /// admits, independent of any concrete caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadAtom {
     Everyone,
     Anon,
@@ -697,10 +697,50 @@ pub(crate) fn read_atoms(
 
 /// The read policy an object had at the instant it was deleted, as principal-independent atoms
 /// (ADR-0159 D1). It rides an `onDelete` event so every delivery gate decides without a store read.
-// Test-first stub: every method answers as an unimplemented type would (admits no one, encodes
-// nothing), so the tests that need the real behaviour fail on the assertion, not on a missing symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreDeleteRead(Vec<ReadAtom>);
+
+/// The column form of one atom. A separate type keeps the stored shape independent of `ReadAtom`'s
+/// layout, and `deny_unknown_fields` makes the decoder strict.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+enum StoredAtom {
+    Everyone,
+    Anon,
+    Sub { v: String },
+    Role { v: String },
+    Group { v: String },
+    Scope { v: String },
+    Claim { k: String, v: String },
+}
+
+impl From<&ReadAtom> for StoredAtom {
+    fn from(a: &ReadAtom) -> Self {
+        match a {
+            ReadAtom::Everyone => Self::Everyone,
+            ReadAtom::Anon => Self::Anon,
+            ReadAtom::Sub(v) => Self::Sub { v: v.clone() },
+            ReadAtom::Role(v) => Self::Role { v: v.clone() },
+            ReadAtom::Group(v) => Self::Group { v: v.clone() },
+            ReadAtom::Scope(v) => Self::Scope { v: v.clone() },
+            ReadAtom::Claim(k, v) => Self::Claim { k: k.clone(), v: v.clone() },
+        }
+    }
+}
+
+impl From<StoredAtom> for ReadAtom {
+    fn from(a: StoredAtom) -> Self {
+        match a {
+            StoredAtom::Everyone => Self::Everyone,
+            StoredAtom::Anon => Self::Anon,
+            StoredAtom::Sub { v } => Self::Sub(v),
+            StoredAtom::Role { v } => Self::Role(v),
+            StoredAtom::Group { v } => Self::Group(v),
+            StoredAtom::Scope { v } => Self::Scope(v),
+            StoredAtom::Claim { k, v } => Self::Claim(k, v),
+        }
+    }
+}
 
 impl PreDeleteRead {
     /// The empty set: admits no one.
@@ -708,24 +748,42 @@ impl PreDeleteRead {
         Self(Vec::new())
     }
     /// A set over `atoms`, sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
-    pub(crate) fn from_atoms(atoms: Vec<ReadAtom>) -> Self {
+    pub(crate) fn from_atoms(mut atoms: Vec<ReadAtom>) -> Self {
+        if atoms.contains(&ReadAtom::Everyone) {
+            return Self(vec![ReadAtom::Everyone]);
+        }
+        atoms.sort();
+        atoms.dedup();
         Self(atoms)
     }
     /// The atoms, in their normalized order.
+    #[cfg(test)]
     pub(crate) fn atoms(&self) -> &[ReadAtom] {
         &self.0
     }
-    /// Whether some atom admits `p`.
-    pub(crate) fn admits(&self, _p: &Principal) -> bool {
-        false
+    /// Whether some atom admits `p`; the same rules `Subject::matches_ctx` applies to the matchers
+    /// the atoms came from.
+    pub(crate) fn admits(&self, p: &Principal) -> bool {
+        self.0.iter().any(|a| match a {
+            ReadAtom::Everyone => true,
+            ReadAtom::Anon => p.subject.is_none(),
+            ReadAtom::Sub(s) => p.subject.as_deref() == Some(s.as_str()),
+            ReadAtom::Role(r) => p.roles.iter().any(|x| x == r),
+            ReadAtom::Group(g) => p.groups.iter().any(|x| x == g),
+            ReadAtom::Scope(s) => p.scopes.iter().any(|x| x == s),
+            ReadAtom::Claim(k, v) => p.claims.get(k).is_some_and(|x| x == v),
+        })
     }
     /// The strict JSON encoding stored in the PostgreSQL `event_log.pre_delete_read` column.
     pub(crate) fn encode(&self) -> String {
-        String::new()
+        let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
+        serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
     }
     /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
-    pub(crate) fn decode(_s: &str) -> Option<Self> {
-        None
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) fn decode(s: &str) -> Option<Self> {
+        let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
+        Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))
     }
 }
 

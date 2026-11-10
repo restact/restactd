@@ -477,24 +477,6 @@ pub(crate) trait Executor: Send + Sync {
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
 
-    /// ADR-0083 half 2's `onDelete` read-gate pin: would
-    /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
-    /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
-    /// live store (which no longer holds the object by the time a subtree delivery
-    /// renders). Resolves the standard ADR-0062 ladder over the snapshot: the
-    /// object's OWN `$policy` if `attrs` carries one; else the nearest marked
-    /// governing anchor AS OF NOW (the anchor is a separate, non-deleted object, so
-    /// a live lookup here is the same benign point-in-time TOCTOU every other gate
-    /// already tolerates); else the global default. A policy check only — no verb
-    /// code runs — so `ProcessExecutor` answers in-process, exactly like
-    /// `object_directly_readable` above.
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool;
-
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
     /// instead of a blob read then an object read, each re-reading it. Required, with no default: the two methods a default

@@ -877,14 +877,15 @@ pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
 /// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
 /// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
-/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
-/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+/// `read_set` (ADR-0159) is the read policy the object had at this delete; it rides the event (in memory
+/// in process, in the `event_log` column on PostgreSQL) so every delivery gate decides without a store
+/// read. A set that would push the event past the per-event data cap is replaced by the empty set, which
+/// admits no one: the delete still succeeds and its notifications are withheld.
 fn publish_delete_boundary(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+    read_set: std::sync::Arc<crate::policy::PreDeleteRead>,
 ) -> std::result::Result<(), InvokeError> {
     if !ctx.events_enabled {
         return Ok(());
@@ -893,8 +894,20 @@ fn publish_delete_boundary(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
     let stamped = crate::events::with_host_publisher(payload);
+    let data = stamped.to_string();
+    let size = read_set.encode().len().saturating_add(data.len());
+    let read_set = if size > crate::events::max_event_data_bytes() {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[object {}] onDelete read set is {size} bytes with its event, over the event data cap; the event is withheld from every subscriber",
+            crate::egress::escape_field(object_path)
+        );
+        std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all())
+    } else {
+        read_set
+    };
     ctx.event_bus
-        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .publish_delete_checked(object_path, "onDelete", &data, read_set)
         .map(|_| ())
         .map_err(|()| {
             InvokeError::Unavailable(format!(

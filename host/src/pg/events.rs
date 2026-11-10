@@ -21,9 +21,9 @@ use crate::events::{Event, EventBus, EventTransport};
 
 use super::{to_io, EventLogBounds, PgBackend};
 
-/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data)`
-/// (all `None` when the log is empty).
-type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>);
+/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data,
+/// pre_delete_read)` (all `None` when the log is empty).
+type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
 
 pub struct PgEventTransport {
     backend: Arc<PgBackend>,
@@ -274,7 +274,7 @@ impl PgEventTransport {
 /// was empty when the node connected, with nobody waiting on what came before.
 async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64) {
     let rows: Result<Vec<CatchUpRow>, _> = sqlx::query_as(
-        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data FROM event_log_ledger l \
+        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data, e.pre_delete_read FROM event_log_ledger l \
          LEFT JOIN event_log e ON e.seq > $1 ORDER BY e.seq",
     )
     .bind(*last_seen)
@@ -287,9 +287,20 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                 bus.signal_gap((trimmed_to - *last_seen) as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
-            for (_, seq, topic, name, data) in rows {
+            for (_, seq, topic, name, data, read) in rows {
                 if let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) {
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
+                    // A missing, cleared or malformed column is no set, which the read gate withholds.
+                    let pre_delete_read = read.and_then(|raw| {
+                        let set = crate::policy::PreDeleteRead::decode(&raw);
+                        if set.is_none() {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "event log row seq={seq} holds an undecodable pre_delete_read; its onDelete is withheld"
+                            );
+                        }
+                        set.map(Arc::new)
+                    });
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read });
                     *last_seen = seq;
                 }
             }
@@ -302,18 +313,20 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
 }
 
 impl EventTransport for PgEventTransport {
-    fn publish(&self, topic: &str, name: &str, data: &str, _pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64 {
+    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64 {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
-        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let encoded = pre_delete_read.map(crate::policy::PreDeleteRead::encode);
+        // The set counts against the log's byte bound like the data it travels with.
+        let charge = (crate::events::event_charge(topic, name, data) + encoded.as_ref().map_or(0, String::len)) as i64;
         let key = crate::events::topic_key(topic).to_vec();
         let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
         let r: io::Result<u64> = self.backend.block(async move {
             // One statement: lock the ledger, trim the oldest rows until this event fits, INSERT it (the
             // bigserial allocates the cluster seq under the lock) and NOTIFY the seq pointer, so
             // arbitrary-size `data` is fine.
-            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8)")
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, $9)")
                 .bind(&t)
                 .bind(&n)
                 .bind(&d)
@@ -322,6 +335,7 @@ impl EventTransport for PgEventTransport {
                 .bind(&key[..])
                 .bind(max_bytes)
                 .bind(max_rows)
+                .bind(&encoded)
                 .fetch_one(&pool)
                 .await
                 .map_err(to_io)?;

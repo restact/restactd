@@ -4615,7 +4615,7 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered non-delete event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
     let gate_exec = state.exec.clone();
@@ -4625,10 +4625,7 @@ fn sse_subscribe(
         gate_host_topic
             // The gap the bus signals itself says nothing about any object, so no read gate applies.
             || (ev.name == "gap" && ev.seq == 0)
-            || matches!(
-                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
-                Ok(()) | Err("no-pre-delete-snapshot")
-            )
+            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
@@ -4659,11 +4656,9 @@ fn sse_subscribe(
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
-    // events. Host topics have no backing object and were decided at open. A topic-self
-    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
-    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
-    // today's behavior for its own object's deletion (orchestrator decision; recorded
-    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    // events. Host topics have no backing object and were decided at open. A topic's own
+    // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
+    // that carries none is withheld.
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
             if !sse_admits(&ev) {

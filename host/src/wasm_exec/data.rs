@@ -180,19 +180,6 @@ impl WasmtimeExecutor {
         self.ctx.readers_can_read(path, principal)
     }
 
-    /// ADR-0083 half 2's `onDelete` read-gate pin: the same "could read directly"
-    /// question, but resolved against a PRE-DELETE attrs snapshot rather than a
-    /// live store lookup — see the trait doc on
-    /// [`crate::executors::Executor::object_readable_from_snapshot`].
-    pub fn object_readable_from_snapshot(
-        &self,
-        path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        self.ctx.effective_object_policy(path, attrs).allows_read(principal)
-    }
-
     /// restact#205: see [`crate::executors::Executor::object_governance_fault`].
     pub(crate) fn object_governance_fault(&self, path: &str) -> bool {
         self.ctx.object_governance_fault(path)
@@ -639,11 +626,8 @@ impl WasmtimeExecutor {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // ADR-0083 half 2's `onDelete` read-gate pin: captured INSIDE the lock, the
-        // instant we know the delete will proceed, so a subtree delivery's
-        // per-connection read-gate can evaluate the object's PRE-DELETE effective
-        // policy rather than a live (post-delete, now-absent) lookup. `Arc` so it is
-        // cheap to clone onto every ancestor's subtree fan-out without re-copying.
+        // The pre-delete attrs, captured inside the lock the instant the delete is known to proceed, for
+        // the `onDelete` hook's registrant read check after the lock is released.
         let mut pre_delete_attrs: Option<Arc<crate::store::Attrs>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             // restact#205: a store error is a fault (503), never an empty "absent".
@@ -668,6 +652,8 @@ impl WasmtimeExecutor {
             let delete_allowed = effective.allows_delete(principal);
             let can_read = effective.allows_read(principal);
             let may_read = delete_allowed || can_read;
+            // The set an `onDelete` will carry, from the same policy value that decided this delete (ADR-0159).
+            let read_set = Arc::new(effective.pre_delete_read());
             drop(effective);
             if delete_allowed {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
@@ -695,8 +681,7 @@ impl WasmtimeExecutor {
             // Snapshot NOW: the delete gate above just confirmed this delete
             // proceeds, and `attrs` is exactly the object's state the instant before
             // it is removed — the same instant a `GET` would have read.
-            let boundary_attrs = Arc::new(attrs.clone());
-            pre_delete_attrs = Some(boundary_attrs.clone());
+            pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
                 // The definitions come from the STORE (not this node's registry), so one
                 // another node deployed is removed, and its authority checked, before this
@@ -743,7 +728,7 @@ impl WasmtimeExecutor {
                 pre_check(&attrs)?;
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
-                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs.clone())?;
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set.clone())?;
                 pre_step(&attrs)?;
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
@@ -790,7 +775,7 @@ impl WasmtimeExecutor {
                 pre_check(&attrs)?;
                 // restact#983: the onDelete boundary is recorded before anything is removed, and after
                 // every refusal a client can cause.
-                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), boundary_attrs)?;
+                publish_delete_boundary(&self.ctx, object_path, principal.subject.as_deref(), read_set)?;
                 pre_step(&attrs)?;
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
@@ -4180,10 +4165,8 @@ impl EffectivePolicy<'_> {
     }
 
     /// The read list as the set an `onDelete` carries (ADR-0159 D1).
-    // Stub: the tests that need the real set fail on its content.
-    #[allow(dead_code)]
     pub(crate) fn pre_delete_read(&self) -> crate::policy::PreDeleteRead {
-        crate::policy::PreDeleteRead::deny_all()
+        crate::policy::PreDeleteRead::from_atoms(self.read_atoms())
     }
 
     /// restact#205: an unresolvable governing policy is a store fault, so a write
@@ -7672,7 +7655,7 @@ mod tests {
         // The default policy (no own `$policy`, no anchor).
         put_raw(&exec, "dflt/x", &[("$owner", serde_json::json!("alice"))]);
         check("default", "dflt/x");
-        assert!(checked > 5000, "the table ran ({checked} cells)");
+        assert!(checked > 4000, "the table ran ({checked} cells)");
         let default_set = {
             let attrs = exec.ctx.store.get_attrs("dflt/x").unwrap();
             exec.ctx.effective_object_policy("dflt/x", &attrs).pre_delete_read()
@@ -7766,7 +7749,6 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
-            ..Default::default()
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");

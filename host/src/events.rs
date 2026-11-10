@@ -109,22 +109,8 @@ pub struct Event {
     pub name: String,
     /// Opaque payload (JSON by convention) — the SSE `data:` field.
     pub data: String,
-    /// ADR-0083 half 2 (the `onDelete` read-gate pin): for an
-    /// `onDelete` event ONLY, the object's raw attrs immediately before deletion,
-    /// captured under the same lock that performed the delete
-    /// (`wasm_exec/data.rs`'s `object_delete`). A subtree delivery's per-connection
-    /// read-gate (`lib.rs`'s `sse_subscribe`) evaluates the PRE-DELETE effective
-    /// policy against this snapshot rather than a live store lookup — the object is
-    /// already gone by delivery time, and a live lookup would fail-closed for every
-    /// subscriber regardless of what the object's own policy actually allowed
-    /// yesterday. Internal delivery-gate state only: `#[serde(skip)]` so it is
-    /// never persisted to the durable log / replay ring (subtree deliveries are
-    /// never replayed in any case — ADR-0083's `id:`-omission rule) and never
-    /// reaches the wire (the client-visible payload stays `{event, object,
-    /// subject}`, unchanged).
-    #[serde(skip, default)]
-    pub delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
-    /// ADR-0159: for an `onDelete` only, the read policy the object had at deletion. Never serialized.
+    /// ADR-0159: for an `onDelete` only, the read policy the object had at deletion, which every delivery
+    /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
 }
@@ -317,19 +303,14 @@ const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 48;
 /// A fixed charge per retained event, for the ring slot and its queue entry.
 const EVENT_OVERHEAD: usize = 64;
 
-/// What an event costs against a byte budget: its data, name, topic and delete snapshot plus a fixed
-/// charge, measured without serialising. All of it is immutable once stored, so running totals stay exact.
+/// What an event costs against a byte budget: its data, name and topic plus a fixed charge, measured
+/// without serialising. All of it is immutable once stored, so running totals stay exact.
 fn event_bytes(ev: &Event) -> usize {
-    let snapshot = ev
-        .delete_pre_attrs
-        .as_ref()
-        .map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v)).saturating_add(EVENT_OVERHEAD)).fold(0usize, usize::saturating_add))
-        .unwrap_or(0);
-    event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
+    event_charge(&ev.topic, &ev.name, &ev.data)
 }
 
-/// The charge of an event without a delete snapshot (the snapshot is never persisted): what the durable
-/// PostgreSQL log counts against its byte bound, so one figure bounds the ring and the log.
+/// The charge of an event's data, name and topic: the ring's per-event cost, and the part of the durable
+/// PostgreSQL log's charge that does not depend on a read set.
 pub(crate) fn event_charge(topic: &str, name: &str, data: &str) -> usize {
     EVENT_OVERHEAD + data.len() + name.len() + topic.len()
 }
@@ -521,7 +502,10 @@ impl Rings {
         self.next_arrival += 1;
         let t = self.topic(&ev.topic);
         let name = t.name.clone();
-        let (evicted_bytes, evicted) = t.push(ev.clone(), arrival, lim.ring_cap, lim.ring_max_bytes);
+        // The ring outlives the delete, so it never keeps the read set (ADR-0159 D2).
+        let mut stored = ev.clone();
+        stored.pre_delete_read = None;
+        let (evicted_bytes, evicted) = t.push(stored, arrival, lim.ring_cap, lim.ring_max_bytes);
         self.bytes = self.bytes + b - evicted_bytes;
         self.live = self.live + 1 - evicted;
         self.fifo.push_back((name, arrival, b));
@@ -707,21 +691,18 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, None, false)
+        self.publish_inner(topic, name, data, None, false)
     }
 
     /// [`Self::publish`] for an event a verb published (`event.publish`): a worker records it as the
     /// verb's, which is what the parent holds to the per-invocation total and caps.
     pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, None, true)
+        self.publish_inner(topic, name, data, None, true)
     }
 
-    /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
-    /// (ADR-0083's `onDelete` read-gate pin) — otherwise identical to [`Self::publish`].
-    /// The snapshot travels only in-memory on the returned/fanned-out [`Event`]
-    /// (`delete_pre_attrs` is `#[serde(skip)]`): it is consulted by a subtree
-    /// delivery's per-connection read-gate at render time (`lib.rs`), never
-    /// persisted, and never reaches the wire.
+    /// Publish an `onDelete` event carrying the object's pre-delete read set (ADR-0159), otherwise
+    /// identical to [`Self::publish`]. The set rides only live receivers and the transport; the ring and
+    /// the durable log never hold it.
     #[cfg(test)]
     pub fn publish_delete(
         &self,
@@ -730,10 +711,10 @@ impl EventBus {
         data: &str,
         pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Event {
-        self.publish_inner(topic, name, data, None, Some(pre_delete_read), false)
+        self.publish_inner(topic, name, data, Some(pre_delete_read), false)
     }
 
-    /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
+    /// A deletion-boundary publish carrying the pre-delete read set, for a boundary that must be recorded before the delete proceeds
     /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
     /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
     /// capture mode (a worker) defers to the parent's republish, so neither is an error.
@@ -742,10 +723,10 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Result<Event, ()> {
         let capturing = self.capture.lock_safe().is_some();
-        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), None, false);
+        let ev = self.publish_inner(topic, name, data, Some(pre_delete_read), false);
         if !capturing && ev.seq == 0 && self.transport.get().is_some() {
             return Err(());
         }
@@ -757,13 +738,12 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
         pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
         by_verb: bool,
     ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
-        // (the parent persists on republish). NOTE: the delete snapshot does NOT
+        // (the parent persists on republish). NOTE: the read set does NOT
         // survive a worker round-trip (the capture protocol forwards only
         // `(topic, name, data)` triples) — harmless today because `object_delete`
         // always runs in the parent process (never delegated to a worker; see
@@ -776,7 +756,6 @@ impl EventBus {
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
-                delete_pre_attrs,
                 pre_delete_read,
             };
         }
@@ -785,13 +764,12 @@ impl EventBus {
         // this one — via the LISTEN loop → `publish_local`, so we do NOT fan out here
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
-            let seq = t.publish(topic, name, data, None);
+            let seq = t.publish(topic, name, data, pre_delete_read.as_deref());
             return Event {
                 seq,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
-                delete_pre_attrs,
                 pre_delete_read,
             };
         }
@@ -802,7 +780,6 @@ impl EventBus {
             topic: topic.to_string(),
             name: name.to_string(),
             data: data.to_string(),
-            delete_pre_attrs,
             pre_delete_read,
         };
         self.fan_out(ev.clone());
