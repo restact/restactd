@@ -165,16 +165,22 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `get(name)` returns the property's value, or `None` if it is absent or the caller may not read
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
-  that the caller could read on that ancestor directly, else the declared default.
+  that the caller could read on that ancestor directly, else the declared default. This applies
+  only to an object that exists, meaning one holding stored data of its own: on an absent object
+  `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
+  own `set` on the object in the same invocation, the object counts as existing.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).
   A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
-  containing U+0000 with `invalid-input` before anything is buffered.
+  containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL.
+  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
+  `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
+  bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
   its caller could not. Each `set-at` commits when it is called.
@@ -195,6 +201,17 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
   a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
   or corrupt blob reference with `500`; neither reads as `None`.
+- `set-bytes(content-type, data)` and `set-bytes-at(path, content-type, data)` write an object's binary
+  value (feature `object-binary-write`; compiled verbs only, the script tiers can read but not write).
+  Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
+  As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
+  fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
+  `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
+  object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
+  `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
+  value. The SDK's `object` module does not wrap them; an SDK verb calls
+  `restact_sdk::bindings::rest_act::plugin::object::set_bytes` and `set_bytes_at` directly. The full rules are in the
+  [HTTP API](http-api.md#binary-object-values).
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
@@ -382,8 +399,8 @@ script that builds its tag by hand is answered `invalid-input`:
   detail. A composing verb sees a forged code as `invalid-input` at the callee's boundary, but can
   still receive a real refusal from a callee, so treat a reserved code from a composed call as a
   refusal like any other code.
-- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit`, `script-runtime` and
-  `script-frame`, which only the runner or the host raises.
+- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit` and
+  `internal`, which only the runner or the host raises.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
@@ -552,7 +569,10 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs.
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  read boundary: its `execute` policy governs only the method it serves, and every other read of the
+  object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
+  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)).
 - Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 

@@ -889,8 +889,8 @@ impl BridgeServer {
         }
 
         match host.with_bearer(bearer).read_object(&path_and_query).await {
-            Ok(Invocation::Ok { body, is_json, .. }) => {
-                Ok(resources::body_to_read_result(uri, &body, is_json))
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
@@ -1224,11 +1224,14 @@ impl BridgeServer {
             .await
         {
             // Identical success/problem shaping to a discovered verb's own tool
-            // (`call_tool`'s dynamic path) — same `json_success_result`, same
+            // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                let uri = resources::build_uri(host.base_url(), &args.route);
+                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
+            }
             Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
                 .unwrap_or_else(|| problem.into_tool_error())),
             Err(err) => tools::host_failure(err),
@@ -1333,12 +1336,15 @@ impl BridgeServer {
             .await
         {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
-            // success shape for a JSON host response (see `tools::json_success_result`),
+            // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
-            Ok(Invocation::Ok { body, is_json, .. }) if entry.declared_output_schema => {
-                Ok(tools::object_output_result(body, is_json, &entry.route))
+            Ok(Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
+                Ok(tools::object_output_result(&bytes, content_type.as_deref(), &entry.route))
             }
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                let uri = resources::build_uri(host.base_url(), &route);
+                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
+            }
             // A REST:ACT problem is the tool having run and failed — a tool-level
             // error the caller should see, not a protocol error (see the
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
@@ -3061,6 +3067,43 @@ mod tests {
         assert_eq!(sent, serde_json::json!({"name": "forge"}));
     }
 
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
+
+    fn assert_png_image(result: &CallToolResult) {
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        let img = result.content[0].as_image().expect("an image block");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, restact::cmdargs::base64_encode(PNG_BYTES));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: image/png\r\n".to_string(), PNG_BYTES),
+        ])
+        .await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        assert_png_image(&result);
+    }
+
+    #[tokio::test]
+    async fn dynamic_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", PNG_BYTES).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:shout".to_string(),
+            kind: VerbKind::Function,
+            wrapped_input: false,
+            declared_output_schema: false,
+        };
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_png_image(&result);
+    }
+
     #[tokio::test]
     async fn invoke_verb_action_route_uses_post() {
         let (url, handle) = mock_sequence(vec![
@@ -4652,6 +4695,8 @@ mod m9_verb_admin_tests {
         object_policy: Value,
         /// status of `GET :verb/policy` (403 models a caller without read)
         policy_get_status: u16,
+        /// `Restact-Warning` value the policy PUT answers with
+        policy_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4683,6 +4728,7 @@ mod m9_verb_admin_tests {
                 verbs,
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
+                policy_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4713,6 +4759,7 @@ mod m9_verb_admin_tests {
                 return problem_reply(500, "poisoned");
             };
             let policy_get_status = w.policy_get_status;
+            let policy_put_warning = w.policy_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4783,7 +4830,10 @@ mod m9_verb_admin_tests {
                                 rec.policy[key] = v.clone();
                             }
                         }
-                        (204, String::new(), Vec::new())
+                        let header = policy_put_warning
+                            .map(|v| format!("restact-warning: {v}\r\n"))
+                            .unwrap_or_default();
+                        (204, header, Vec::new())
                     }
                     ("PUT", "props") => {
                         let arr = body.get("dataProperties").cloned().unwrap_or(body);
@@ -5352,6 +5402,51 @@ mod m9_verb_admin_tests {
             after["write"], before["write"],
             "write unchanged, grants included"
         );
+    }
+
+    async fn set_policy_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.policy_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_carries_a_restact_warning_and_is_unchanged_without_one() {
+        let plain = set_policy_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned =
+            set_policy_with_warning(Some("accessor-read-boundary;verb=list;target=object")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert!(
+            sc(&warned)["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "{:?}",
+            sc(&warned)
+        );
+        assert!(
+            warned.content.len() > plain.content.len()
+                && text(&warned).contains("accessor")
+                && text(&warned).contains("read"),
+            "{}",
+            text(&warned)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_does_not_echo_an_unknown_warning() {
+        let result = set_policy_with_warning(Some("pwned-unknown;verb=get")).await;
+        assert!(!text(&result).contains("pwned"), "{}", text(&result));
+        assert!(sc(&result).get("warnings").is_none(), "{:?}", sc(&result));
     }
 
     #[tokio::test]

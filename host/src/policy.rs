@@ -654,6 +654,161 @@ impl ObjectPolicy {
     }
 }
 
+/// One normalized principal class for the accessor read-boundary comparison: what a matcher
+/// admits, independent of any concrete caller.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadAtom {
+    Everyone,
+    Anon,
+    Sub(String),
+    Role(String),
+    Group(String),
+    Scope(String),
+    Claim(String, String),
+}
+
+/// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
+/// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
+/// against `attrs` to a named subject, or nothing.
+pub(crate) fn read_atoms(
+    subjects: &[Subject],
+    owner: &str,
+    attrs: Option<&crate::store::Attrs>,
+) -> Vec<ReadAtom> {
+    subjects
+        .iter()
+        .filter_map(|s| match s {
+            Subject::Public => Some(ReadAtom::Everyone),
+            Subject::Owner if owner == "anonymous" => Some(ReadAtom::Anon),
+            Subject::Owner => Some(ReadAtom::Sub(owner.to_string())),
+            Subject::Sub(v) => Some(ReadAtom::Sub(v.clone())),
+            Subject::Role(v) => Some(ReadAtom::Role(v.clone())),
+            Subject::Group(v) => Some(ReadAtom::Group(v.clone())),
+            Subject::Scope(v) => Some(ReadAtom::Scope(v.clone())),
+            Subject::Claim(k, v) => Some(ReadAtom::Claim(k.clone(), v.clone())),
+            Subject::Prop(n) => match attrs.and_then(|a| a.get(n)).and_then(serde_json::Value::as_str) {
+                Some(v) if v != "anonymous" => Some(ReadAtom::Sub(v.to_string())),
+                _ => None,
+            },
+            Subject::Readers(_) | Subject::Never => None,
+        })
+        .collect()
+}
+
+/// The read policy an object had at the instant it was deleted, as principal-independent atoms
+/// (ADR-0159 D1). It rides an `onDelete` event so every delivery gate decides without a store read.
+#[derive(Debug, Clone)]
+pub(crate) struct PreDeleteRead(Vec<ReadAtom>, std::sync::OnceLock<String>);
+
+// The memoized encoding is derived from the atoms, so equality ignores it.
+impl PartialEq for PreDeleteRead {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for PreDeleteRead {}
+
+/// The column form of one atom. A separate type keeps the stored shape independent of `ReadAtom`'s
+/// layout, and `deny_unknown_fields` makes the decoder strict.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+enum StoredAtom {
+    Everyone,
+    Anon,
+    Sub { v: String },
+    Role { v: String },
+    Group { v: String },
+    Scope { v: String },
+    Claim { k: String, v: String },
+}
+
+impl From<&ReadAtom> for StoredAtom {
+    fn from(a: &ReadAtom) -> Self {
+        match a {
+            ReadAtom::Everyone => Self::Everyone,
+            ReadAtom::Anon => Self::Anon,
+            ReadAtom::Sub(v) => Self::Sub { v: v.clone() },
+            ReadAtom::Role(v) => Self::Role { v: v.clone() },
+            ReadAtom::Group(v) => Self::Group { v: v.clone() },
+            ReadAtom::Scope(v) => Self::Scope { v: v.clone() },
+            ReadAtom::Claim(k, v) => Self::Claim { k: k.clone(), v: v.clone() },
+        }
+    }
+}
+
+impl From<StoredAtom> for ReadAtom {
+    fn from(a: StoredAtom) -> Self {
+        match a {
+            StoredAtom::Everyone => Self::Everyone,
+            StoredAtom::Anon => Self::Anon,
+            StoredAtom::Sub { v } => Self::Sub(v),
+            StoredAtom::Role { v } => Self::Role(v),
+            StoredAtom::Group { v } => Self::Group(v),
+            StoredAtom::Scope { v } => Self::Scope(v),
+            StoredAtom::Claim { k, v } => Self::Claim(k, v),
+        }
+    }
+}
+
+impl PreDeleteRead {
+    /// The empty set: admits no one.
+    pub(crate) fn deny_all() -> Self {
+        Self(Vec::new(), Default::default())
+    }
+    /// A set over `atoms`, sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
+    pub(crate) fn from_atoms(mut atoms: Vec<ReadAtom>) -> Self {
+        if atoms.contains(&ReadAtom::Everyone) {
+            return Self(vec![ReadAtom::Everyone], Default::default());
+        }
+        atoms.sort();
+        atoms.dedup();
+        Self(atoms, Default::default())
+    }
+    /// The atoms, in their normalized order.
+    #[cfg(test)]
+    pub(crate) fn atoms(&self) -> &[ReadAtom] {
+        &self.0
+    }
+    /// Whether some atom admits `p`; the same rules `Subject::matches_ctx` applies to the matchers
+    /// the atoms came from.
+    pub(crate) fn admits(&self, p: &Principal) -> bool {
+        self.0.iter().any(|a| match a {
+            ReadAtom::Everyone => true,
+            ReadAtom::Anon => p.subject.is_none(),
+            ReadAtom::Sub(s) => p.subject.as_deref() == Some(s.as_str()),
+            ReadAtom::Role(r) => p.roles.iter().any(|x| x == r),
+            ReadAtom::Group(g) => p.groups.iter().any(|x| x == g),
+            ReadAtom::Scope(s) => p.scopes.iter().any(|x| x == s),
+            ReadAtom::Claim(k, v) => p.claims.get(k).is_some_and(|x| x == v),
+        })
+    }
+    /// The strict JSON encoding stored in the PostgreSQL `event_log.pre_delete_read` column.
+    /// Computed once per set: the event cap check and the PostgreSQL append both need it.
+    pub(crate) fn encode(&self) -> &str {
+        self.1.get_or_init(|| {
+            let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
+            serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
+        })
+    }
+    /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) fn decode(s: &str) -> Option<Self> {
+        let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
+        Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))
+    }
+}
+
+/// Whether the object-read side `r` admits a principal the execute side `e` does not. With
+/// `anonymous_only` (no authentication configured) the only principal is anonymous.
+pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> bool {
+    let e_all = e.contains(&ReadAtom::Everyone);
+    if anonymous_only {
+        let r_anon = r.iter().any(|a| matches!(a, ReadAtom::Everyone | ReadAtom::Anon));
+        return r_anon && !e_all && !e.contains(&ReadAtom::Anon);
+    }
+    !e_all && r.iter().any(|a| !e.contains(a))
+}
+
 #[cfg(test)]
 mod tests {
     /// The one predicate behind both the ordering gate and the row filter's scope clause.
@@ -1056,5 +1211,229 @@ mod tests {
         assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));
         assert_eq!(r(Some("bogus"), true), (Strict, UnrecognizedAuthenticated));
         assert_eq!(r(Some("IMPLICIT"), true), (Strict, UnrecognizedAuthenticated));
+    }
+}
+
+/// Truth table for the accessor read-boundary comparison (`read_atoms`, `read_gap`).
+#[cfg(test)]
+mod read_gap_tests {
+    use super::*;
+    use ReadAtom::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+    fn attrs(pairs: &[(&str, serde_json::Value)]) -> crate::store::Attrs {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+    fn atoms(subjects: &[Subject], owner: &str) -> Vec<ReadAtom> {
+        read_atoms(subjects, owner, None)
+    }
+
+    #[test]
+    fn normalization_maps_each_matcher_kind() {
+        let all = [
+            Subject::Public,
+            Subject::Sub(s("a")),
+            Subject::Role(s("r")),
+            Subject::Group(s("g")),
+            Subject::Scope(s("sc")),
+            Subject::Claim(s("k"), s("v")),
+        ];
+        assert_eq!(
+            atoms(&all, "alice"),
+            vec![Everyone, Sub(s("a")), Role(s("r")), Group(s("g")), Scope(s("sc")), Claim(s("k"), s("v"))]
+        );
+    }
+
+    #[test]
+    fn owner_is_anon_for_the_anonymous_owner_else_the_named_subject() {
+        assert_eq!(atoms(&[Subject::Owner], "anonymous"), vec![Anon]);
+        assert_eq!(atoms(&[Subject::Owner], "alice"), vec![Sub(s("alice"))]);
+    }
+
+    #[test]
+    fn never_and_readers_are_dropped() {
+        assert!(atoms(&[Subject::Never, Subject::Readers(s("docs/1"))], "alice").is_empty());
+    }
+
+    #[test]
+    fn prop_resolves_a_string_attribute_and_drops_the_rest() {
+        let p = [Subject::Prop(s("author"))];
+        let a = attrs(&[("author", serde_json::json!("bob"))]);
+        assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob"))]);
+        let n = attrs(&[("author", serde_json::json!(7))]);
+        assert!(read_atoms(&p, "alice", Some(&n)).is_empty(), "a non-string attribute matches no one");
+        let an = attrs(&[("author", serde_json::json!("anonymous"))]);
+        assert!(read_atoms(&p, "alice", Some(&an)).is_empty(), "the reserved subject is never matched by prop:");
+        assert!(read_atoms(&p, "alice", None).is_empty(), "no attribute map: matches no one");
+        assert!(read_atoms(&p, "alice", Some(&attrs(&[]))).is_empty(), "an absent attribute matches no one");
+    }
+
+    #[test]
+    fn authenticated_universe_each_uncovered_atom_is_a_gap() {
+        let cases: Vec<(ReadAtom, ReadAtom)> = vec![
+            (Everyone, Sub(s("alice"))),
+            (Sub(s("bob")), Sub(s("alice"))),
+            (Role(s("staff")), Sub(s("alice"))),
+            (Group(s("g")), Role(s("g"))),
+            (Scope(s("x")), Sub(s("x"))),
+            (Claim(s("k"), s("v")), Claim(s("k"), s("w"))),
+            (Anon, Sub(s("alice"))),
+        ];
+        for (r, e) in cases {
+            assert!(read_gap(std::slice::from_ref(&r), std::slice::from_ref(&e), false), "{r:?} over {e:?} must warn");
+        }
+    }
+
+    #[test]
+    fn authenticated_universe_covered_atoms_are_quiet() {
+        for a in [
+            Everyone,
+            Anon,
+            Sub(s("alice")),
+            Role(s("staff")),
+            Group(s("g")),
+            Scope(s("x")),
+            Claim(s("k"), s("v")),
+        ] {
+            assert!(!read_gap(std::slice::from_ref(&a), std::slice::from_ref(&a), false), "{a:?} covers itself");
+        }
+    }
+
+    #[test]
+    fn everyone_in_execute_covers_all_reads() {
+        let r = [Everyone, Sub(s("bob")), Role(s("staff")), Anon];
+        assert!(!read_gap(&r, &[Everyone], false));
+        assert!(!read_gap(&r, &[Sub(s("alice")), Everyone], false));
+    }
+
+    #[test]
+    fn one_uncovered_atom_among_covered_ones_warns() {
+        let r = [Sub(s("alice")), Role(s("staff"))];
+        assert!(read_gap(&r, &[Sub(s("alice"))], false));
+        assert!(!read_gap(&r, &[Sub(s("alice")), Role(s("staff"))], false));
+    }
+
+    #[test]
+    fn empty_sides() {
+        assert!(!read_gap(&[], &[Sub(s("alice"))], false), "an unreadable object has nothing to leak");
+        assert!(!read_gap(&[], &[], false));
+        assert!(read_gap(&[Everyone], &[], false), "a never-executable accessor over a public read warns");
+    }
+
+    #[test]
+    fn open_host_only_anonymous_exists() {
+        // The owner of every verb is "anonymous" here, so E=[owner] holds Anon and admits all.
+        assert!(!read_gap(&[Everyone], &[Anon], true));
+        assert!(!read_gap(&[Anon], &[Anon], true));
+        assert!(!read_gap(&[Everyone], &[Everyone], true));
+        // A matcher no anonymous caller can satisfy does narrow, and is a real gap.
+        assert!(read_gap(&[Everyone], &[Role(s("x"))], true));
+        assert!(read_gap(&[Anon], &[Role(s("x"))], true));
+        // An object read no anonymous caller can satisfy leaks nothing to the anonymous universe.
+        assert!(!read_gap(&[Sub(s("bob"))], &[Role(s("x"))], true));
+        assert!(!read_gap(&[Role(s("staff"))], &[Anon], true));
+    }
+
+    #[test]
+    fn claim_aliasing_over_warns_by_design() {
+        // E names claim:sub=alice while R names sub:alice: the same principal on a real IdP,
+        // but the comparison is attribute-independent, so it warns. Pinned so a change is seen.
+        assert!(read_gap(&[Sub(s("alice"))], &[Claim(s("sub"), s("alice"))], false));
+        assert!(read_gap(&[Scope(s("x"))], &[Claim(s("scope"), s("x"))], false));
+    }
+}
+
+/// ADR-0159 D1: the set an `onDelete` carries.
+#[cfg(test)]
+mod pre_delete_read_tests {
+    use super::*;
+    use ReadAtom::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+    fn who(subject: Option<&str>) -> Principal {
+        Principal { subject: subject.map(String::from), ..Default::default() }
+    }
+    fn every_kind() -> Vec<ReadAtom> {
+        vec![
+            Everyone,
+            Anon,
+            Sub(s("alice")),
+            Sub(s("we\"ird\\ sub\u{e9}\u{1f600}")),
+            Role(s("r")),
+            Group(s("g")),
+            Scope(s("sc")),
+            Claim(s("k"), s("v=with=equals")),
+        ]
+    }
+
+    #[test]
+    fn a_set_collapses_dedups_and_orders_its_atoms() {
+        let a = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
+        let b = PreDeleteRead::from_atoms(vec![Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
+        assert_eq!(a, b, "order and duplicates do not matter");
+        assert_eq!(a.atoms().len(), 3, "duplicates are dropped: {:?}", a.atoms());
+        let all = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Everyone, Role(s("r"))]);
+        assert_eq!(all.atoms(), [Everyone], "any Everyone collapses the set");
+        assert!(PreDeleteRead::deny_all().atoms().is_empty());
+    }
+
+    #[test]
+    fn admits_follows_each_atom_kind() {
+        let alice = who(Some("alice"));
+        let with = Principal {
+            subject: Some("dana".into()),
+            roles: vec![s("r")],
+            groups: vec![s("g")],
+            scopes: vec![s("sc")],
+            claims: [(s("k"), s("v"))].into_iter().collect(),
+            ..Default::default()
+        };
+        let anon = who(None);
+        let set = |a: ReadAtom| PreDeleteRead::from_atoms(vec![a]);
+        assert!(set(Everyone).admits(&anon) && set(Everyone).admits(&alice), "Everyone admits all");
+        assert!(set(Anon).admits(&anon) && !set(Anon).admits(&alice), "Anon admits only a principal with no subject");
+        assert!(set(Sub(s("alice"))).admits(&alice) && !set(Sub(s("alice"))).admits(&with));
+        assert!(set(Role(s("r"))).admits(&with) && !set(Role(s("r"))).admits(&alice));
+        assert!(set(Group(s("g"))).admits(&with) && !set(Group(s("g"))).admits(&alice));
+        assert!(set(Scope(s("sc"))).admits(&with) && !set(Scope(s("sc"))).admits(&alice));
+        assert!(set(Claim(s("k"), s("v"))).admits(&with) && !set(Claim(s("k"), s("w"))).admits(&with));
+        assert!(!PreDeleteRead::deny_all().admits(&anon) && !PreDeleteRead::deny_all().admits(&alice), "the empty set admits no one");
+        assert!(
+            PreDeleteRead::from_atoms(vec![Sub(s("zed")), Role(s("r"))]).admits(&with),
+            "some atom admitting is enough"
+        );
+    }
+
+    /// Every atom kind survives the column encoding.
+    #[test]
+    fn encode_decode_round_trips_every_atom_kind() {
+        for atom in every_kind() {
+            let set = PreDeleteRead::from_atoms(vec![atom.clone()]);
+            assert_eq!(PreDeleteRead::decode(set.encode()), Some(set), "{atom:?} must survive the column");
+        }
+        let mixed = PreDeleteRead::from_atoms(every_kind().into_iter().filter(|a| *a != Everyone).collect());
+        assert_eq!(PreDeleteRead::decode(mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
+        assert_eq!(mixed.encode(), PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(), "the encoding is canonical");
+    }
+
+    /// The decoder is strict: anything it cannot place is `None`, which the gate withholds.
+    #[test]
+    fn decode_is_strict() {
+        let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode().to_string();
+        assert!(PreDeleteRead::decode(&valid).is_some(), "control: a valid encoding decodes");
+        assert_eq!(
+            PreDeleteRead::decode("[]"),
+            Some(PreDeleteRead::deny_all()),
+            "the empty list is the deny-all set, not an absent one"
+        );
+        assert!(PreDeleteRead::decode(&valid[..valid.len() - 1]).is_none(), "truncated JSON");
+        assert!(PreDeleteRead::decode(&format!("{valid}x")).is_none(), "trailing garbage");
+        for bad in ["", "not json", "{}", "null", "42", "\"x\"", "[1]", "[null]", "[{}]", r#"[{"t":"bogus"}]"#, r#"[{"t":"bogus","v":"x"}]"#] {
+            assert!(PreDeleteRead::decode(bad).is_none(), "{bad:?} must not decode");
+        }
     }
 }

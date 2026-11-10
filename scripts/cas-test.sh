@@ -39,7 +39,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-cas.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
@@ -108,6 +108,32 @@ matrix() {
   code "[$p] conditional DELETE stale → 412" 412 -X DELETE -H 'If-Match: "deadbeef"' "$B/v1/box/1"
   local et2; et2="$(etag_of box/1)"
   code "[$p] conditional DELETE match → 204" 204 -X DELETE -H "If-Match: $et2" "$B/v1/box/1"
+
+  # ── ADR-0148 (restact#252): the object ETag covers the object's own $policy ──
+  say "[$p] ADR-0148: a \$policy write changes the ETag; a stale tag is refused and writes nothing"
+  local PA='{"read":["public"],"write":["owner"],"delete":["owner"]}' PB='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  local t0 t1 t2 b0 b1 hd g
+  code "[$p] seed pe/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"a":"1"}' "$B/v1/pe/1"
+  t0="$(etag_of pe/1)"; b0="$(curl -gs "$B/v1/pe/1")"
+  code "[$p] \$policy-only PUT" 204 -X PUT -H 'Content-Type: application/json' --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
+  t1="$(etag_of pe/1)"; b1="$(curl -gs "$B/v1/pe/1")"
+  [ "$b0" = "$b1" ] && ok "[$p] the body is byte-identical after a \$policy write" || bad "[$p] body changed ($b0 vs $b1)"
+  [ -n "$t0" ] && [ -n "$t1" ] && [ "$t0" != "$t1" ] && ok "[$p] ADR-0148: a \$policy write changed the ETag" || bad "[$p] ADR-0148: ETag unchanged by a \$policy write ($t0 -> $t1)"
+  code "[$p] ADR-0148: member PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"a":"2"}' "$B/v1/pe/1"
+  body "[$p] the refused member write left a" '"a":"1"' "$B/v1/pe/1"
+  code "[$p] ADR-0148: \$policy PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t0" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
+  g="$(curl -gs "$B/v1/pe/1?meta=policy&raw=1")"
+  case "$g" in *sub:bob*) bad "[$p] ADR-0148: the refused \$policy write was applied ($g)";; *'"write"'*) ok "[$p] the refused \$policy write left the policy";; *) bad "[$p] could not read the raw policy ($g)";; esac
+  code "[$p] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $t0" "$B/v1/pe/1"
+  code "[$p] the refused DELETE left the object" 200 "$B/v1/pe/1"
+  code "[$p] member PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t1" --data '{"a":"2"}' "$B/v1/pe/1"
+  # D7: GET the object (keep its tag), GET ?meta=policy&raw=1, then PUT $policy with If-Match.
+  t2="$(etag_of pe/1)"
+  hd="$(curl -gs -o /dev/null -D - "$B/v1/pe/1?meta=policy&raw=1" | tr -d '\r')"
+  case "$hd" in *HTTP*' 200'*) ok "[$p] ?meta=policy&raw=1 answers 200";; *) bad "[$p] ?meta=policy&raw=1 did not answer 200 ($hd)";; esac
+  case "$(printf '%s' "$hd" | tr 'A-Z' 'a-z')" in *$'\netag:'*) bad "[$p] ADR-0148: ?meta=policy carries an ETag";; *) ok "[$p] ?meta=policy carries no ETag";; esac
+  code "[$p] ADR-0148: the safe sequence's \$policy PUT with If-Match -> 204" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PB"'}' "$B/v1/pe/1"
+  code "[$p] ADR-0148: the same tag is stale after that \$policy write -> 412" 412 -X PUT -H 'Content-Type: application/json' -H "If-Match: $t2" --data '{"$policy":'"$PA"'}' "$B/v1/pe/1"
 
   say "[$p] two writers racing one ETag resolve to exactly one 204 + one 412"
   code "[$p] seed race/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"

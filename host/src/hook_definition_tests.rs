@@ -108,6 +108,7 @@ fn opts_for(owner: &str) -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,

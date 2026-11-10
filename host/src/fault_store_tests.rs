@@ -41,18 +41,25 @@ impl Park {
     }
 }
 
+type QueryHook = (usize, Box<dyn FnOnce() + Send>);
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     park: Mutex<Option<Arc<Park>>>,
     park_get: Mutex<Option<(String, Arc<Park>)>>,
     fail: Mutex<HashSet<String>>,
+    /// `(path, n, seen)`: the `n`th (1-based) `get_attrs(path)` errors, every other read succeeds.
+    fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    fail_list: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     snapshots_hooked: AtomicUsize,
     after_blob: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// `(skip, hook)`: the hook runs before the query after `skip` more queries have passed.
+    before_query: Mutex<Option<QueryHook>>,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
@@ -68,7 +75,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()) })
     }
     /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
     /// (after the read), proving a code path ran.
@@ -102,6 +109,11 @@ impl FaultStore {
     pub(crate) fn fail_get_attrs(&self, path: &str) {
         self.fail.lock().unwrap().insert(path.to_string());
     }
+    /// Arm a ONE-SHOT fault: the `n`th (1-based, counted from now) `get_attrs(path)` returns `Err`;
+    /// the reads before and after it succeed (a flapping connection, not a dead one).
+    pub(crate) fn fail_get_attrs_nth(&self, path: &str, n: usize) {
+        *self.fail_nth.lock().unwrap() = Some((path.to_string(), n, 0));
+    }
     /// Arm (restact#999): `get_blob(sha)` now returns `Err` (a transient read error on the bytes).
     pub(crate) fn fail_get_blob(&self, sha: &str) {
         self.fail_blob.lock().unwrap().insert(sha.to_string());
@@ -110,6 +122,10 @@ impl FaultStore {
     /// (a dangling reference: damaged data, or a blob collected early).
     pub(crate) fn hide_blob(&self, sha: &str) {
         self.hide_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `Store::list_objects` now returns `Err` (a failed key listing; counted by `injected()`).
+    pub(crate) fn fail_list_objects(&self) {
+        self.fail_list.store(true, Ordering::SeqCst);
     }
     /// Arm: `Store::query` now returns `Err`.
     pub(crate) fn fail_query(&self) {
@@ -146,7 +162,9 @@ impl FaultStore {
     /// Disarm every path, `query` and `put_deployment`.
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
+        *self.fail_nth.lock().unwrap() = None;
         self.fail_query.store(false, Ordering::SeqCst);
+        self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployment_reads.lock().unwrap().clear();
@@ -171,6 +189,8 @@ impl FaultStore {
     }
     /// Arm a one-shot hook that runs at the start of the next `wipe_all`.
     pub(crate) fn before_next_wipe(&self, f: Box<dyn FnOnce() + Send>) { *self.before_wipe.lock().unwrap() = Some(f); }
+    /// Arm a one-shot hook that runs inside the query that follows `skip` others, before it reads.
+    pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) { *self.before_query.lock().unwrap() = Some((skip, f)); }
     pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) { *self.after_blob.lock().unwrap() = Some(f); }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
@@ -194,9 +214,26 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected transient get_attrs failure"));
         }
+        {
+            let mut g = self.fail_nth.lock().unwrap();
+            if let Some((path, n, seen)) = g.as_mut() {
+                if path == p {
+                    *seen += 1;
+                    if *seen == *n {
+                        drop(g.take());
+                        self.injected.fetch_add(1, Ordering::SeqCst);
+                        return Err(io::Error::other("injected one-shot get_attrs failure"));
+                    }
+                }
+            }
+        }
         self.inner.get_attrs(p)
     }
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
         self.blob_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_blob.lock().unwrap().contains(a) {
@@ -294,7 +331,13 @@ impl Store for FaultStore {
         self.inner.put_attrs_owner_move(p, a)
     }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        if self.fail_list.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected list_objects failure"));
+        }
+        self.inner.list_objects()
+    }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> {
         if self.force_probe_bound.load(Ordering::SeqCst) {
             return Ok(crate::store::Probe::BoundReached);
@@ -303,6 +346,18 @@ impl Store for FaultStore {
     }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        let hook = {
+            let mut g = self.before_query.lock().unwrap();
+            match g.take() {
+                Some((0, f)) => Some(f),
+                Some((n, f)) => {
+                    *g = Some((n - 1, f));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(f) = hook { f(); }
         if self.fail_query.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected query failure"));

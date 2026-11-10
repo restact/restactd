@@ -482,6 +482,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
@@ -549,6 +550,7 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -599,6 +601,7 @@ impl WasmtimeExecutor {
                 source_sha256: None,
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -633,7 +636,7 @@ impl WasmtimeExecutor {
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             wall: WallGuard::default(),
-            wasi: super::clocks::verb_wasi_ctx(),
+            wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
             tally: LimitTally::default(),
@@ -645,7 +648,7 @@ impl WasmtimeExecutor {
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             tree_deadline: Arc::new(super::TreeDeadline::new(std::time::Duration::from_millis(limits.wall_clock_ms))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),
@@ -784,6 +787,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
@@ -860,6 +864,7 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -901,6 +906,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -979,7 +985,7 @@ impl WasmtimeExecutor {
 
 /// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
 /// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
-/// `script-runtime`, an unknown one) or a host-side fault is the server's (500). A trap or limit
+/// an unknown one) or a host-side fault is the server's (500). A trap or limit
 /// hit while *parsing* still rejects the source, with the engine's detail.
 fn validation_failure(e: InvokeError) -> DeployError {
     match e {
@@ -989,6 +995,9 @@ fn validation_failure(e: InvokeError) -> DeployError {
         e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
     }
 }
+
+#[cfg(test)]
+mod runner_frame_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1008,6 +1017,7 @@ mod tests {
             grant_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1479,7 +1489,7 @@ mod tests {
     fn validation_failure_blames_the_source_only_for_syntax_errors() {
         let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
         assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
-        for c in ["internal", "script-runtime", "never-heard-of-it"] {
+        for c in ["internal", "never-heard-of-it"] {
             assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
         }
         assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));

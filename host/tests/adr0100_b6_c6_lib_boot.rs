@@ -72,8 +72,9 @@
 //! | `lib.rs:319` `"fatal: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; use the \`restactd-full\` download or the \`-full\` image, or build with \`--features postgres\`, or unset RESTACT_DATABASE_URL"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` (restact#477): an operator who set `RESTACT_DATABASE_URL` asked for the shared store, so a binary that cannot open it refuses rather than falling back. Fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT build compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
 //! | `lib.rs:281-286` (SUPERSEDED by ADR-0100's F-2 amendment, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100's F-2 amendment's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
 //! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
-//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
+//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open_server`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
 //! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent the review's m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
+//! | `lib.rs` `"fatal: cross-process object-write locks need their stripe seed: {e}"` + a static second line | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` for a missing or invalid `locks/stripe.key` (ADR-0072); `{e}` is the coordinator's own seed error, host/library text. The second line gives the seed's remedy; driven by `b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero`. |
 //! | `lib.rs:951-956` `"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) -- without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static (no interpolation at all -- the format string has no `{}`). Reachable ONLY from `serve` (parent-only, post-init, per its own doc comment: "never on the `RESTACT_WORKER` re-exec path"). This is the ERROR-level line this pin file drives for the filter-pair test (pin item 4): cheap, deterministic, needs no postgres feature. |
 //! | `lib.rs:1054-1057` `"fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static. Pinned black-box in `boot_refusals_568_555.rs`. |
 //! | `lib.rs:1110-1114` `"auth: WARNING -- RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."` | WARN | `TARGET_BOOT` | `auth: WARNING` per the Levels ruling; fully static; an auth/OIDC CONFIGURATION warning evaluated once at boot (the "auth/OIDC configuration warnings" bucket the Targets ruling names for `restact.boot`), distinct from the PER-REQUEST `:2322` site below. Pin brief item 2's named "trusted-header-plus-OIDC" process-level byte pin -- driven below (a syntactically valid but never-fetched OIDC config, so no live JWKS network call is needed). |
@@ -970,8 +971,8 @@ fn lock_establishment_fatal_second_line() -> &'static str {
 /// B-2 fix item 1: drives `select_fs_coordinator`'s lock-ESTABLISHMENT
 /// failure (`:346`/`:350`) with NO concurrent holder and NO permissions
 /// trick -- a plain regular FILE (not a directory) already sitting at the
-/// `locks` subdirectory's own path makes `FileLockCoordinator::open`'s own
-/// `fs::create_dir_all` fail with `File exists`. Asserts exit 1, BOTH lines
+/// `locks` subdirectory's own path makes the data-directory lock's own
+/// `locks` creation fail with `File exists`, which boot routes to this same fatal pair. Asserts exit 1, BOTH lines
 /// present, and the first BEFORE the second (event-then-exit order) --
 /// proves M5 (the review's mutation moving `exit(1)` ahead of both
 /// `tracing::error!` calls, so the refusal exits with NO reason on stderr)
@@ -1011,6 +1012,30 @@ fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
         "the two fatal lines must appear in EMISSION order (event-then-exit, not merely \
          somewhere in stderr); masked stderr:\n{masked:#?}"
     );
+}
+
+/// A short `locks/stripe.key` under process isolation is a fatal pair whose second line gives
+/// the seed's own remedy, not the isolation or PostgreSQL one.
+#[test]
+fn b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero() {
+    let data = private_tempdir::private_tempdir();
+    std::fs::create_dir(data.path().join("locks")).expect("locks dir");
+    std::fs::write(data.path().join("locks/stripe.key"), b"short").expect("seed a short stripe.key");
+    let data_dir = data.path().display().to_string();
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data_dir.as_str())],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let first = format!(
+        "fatal: cross-process object-write locks need their stripe seed: cannot load the lock-stripe seed {data_dir}/locks/stripe.key:"
+    );
+    let second = "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one.";
+    let lines: Vec<&str> = stderr.lines().collect();
+    let a = lines.iter().position(|l| l.starts_with(&first)).unwrap_or_else(|| panic!("no first line; stderr:\n{stderr}"));
+    let b = lines.iter().position(|l| *l == second).unwrap_or_else(|| panic!("no second line; stderr:\n{stderr}"));
+    assert!(a < b, "emission order; stderr:\n{stderr}");
+    assert!(!stderr.contains("unset RESTACT_ISOLATION"), "wrong remedy; stderr:\n{stderr}");
 }
 
 /// B-2 fix item 1's JSON twin: both lines, `ERROR`/`restact.boot`.
@@ -1314,7 +1339,7 @@ impl PipedHostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -1652,6 +1677,20 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
+        fragment: "fatal: cross-process object-write locks need their stripe seed: {e}",
+        level: "error",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/lib.rs",
+        fragment: "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one.",
+        level: "error",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/lib.rs",
         fragment: "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 — without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION",
         level: "error",
         target: "TARGET_BOOT",
@@ -1730,8 +1769,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        17,
-        "(restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
+        19,
+        "(The stripe-seed fatal pair added two, 17 to 19.) (restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
          {{e}}` refusal, so 19 became 17.) The \
          pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \

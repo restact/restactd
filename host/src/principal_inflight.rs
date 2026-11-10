@@ -14,6 +14,9 @@ use axum::response::Response;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// The detail of the per-principal refusal, shared with the embedder seam.
+pub(crate) const QUOTA_DETAIL: &str = "too many of this caller's verbs are executing; retry when one finishes";
+
 /// Live per-principal counts plus the two caps. `None` = that bucket is not capped.
 pub(crate) struct PrincipalInflight {
     cap: Option<u32>,
@@ -56,6 +59,17 @@ impl PrincipalInflight {
         principal: &Principal,
         route: &str,
     ) -> Result<Option<Slot>, Response> {
+        self.try_slot(state, principal).map_err(|()| {
+            crate::http_util::problem(StatusCode::TOO_MANY_REQUESTS, "quota", QUOTA_DETAIL.to_string(), route)
+        })
+    }
+
+    /// The slot decision without the HTTP response: `Err(())` = the principal is at its cap.
+    pub(crate) fn try_slot(
+        self: &Arc<Self>,
+        state: &AppState,
+        principal: &Principal,
+    ) -> Result<Option<Slot>, ()> {
         let cap = if principal.is_anonymous() {
             if !state.is_anonymous_under_auth(principal) {
                 return Ok(None);
@@ -74,12 +88,7 @@ impl PrincipalInflight {
                     m.remove(&key);
                 }
                 drop(m);
-                return Err(crate::http_util::problem(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "quota",
-                    "too many of this caller's verbs are executing; retry when one finishes".to_string(),
-                    route,
-                ));
+                return Err(());
             }
             *n += 1;
         }

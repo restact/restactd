@@ -74,8 +74,26 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
 pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
 pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
 
-/// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// The longest object path the host stores or addresses, in bytes. An object's path is also its
+/// event topic, so this is the topic cap (`events::MAX_TOPIC_BYTES`); the store's index keys
+/// stay well inside their limits at this length.
+pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
+
+/// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
+pub(crate) fn path_cap_detail() -> String {
+    format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
+}
+
+/// `BadRequest` for a path over the cap, so every write path refuses it alike.
+pub(crate) fn refuse_over_cap(path: &str) -> std::result::Result<(), InvokeError> {
+    if path.len() > MAX_OBJECT_PATH_BYTES {
+        return Err(InvokeError::BadRequest(path_cap_detail()));
+    }
+    Ok(())
+}
+
+/// Is `path` a client-addressable object path? Rejects a path over [`MAX_OBJECT_PATH_BYTES`], the
+/// empty path, any path with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
 /// storage keys), and any path with an empty segment. This is the confinement
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
@@ -83,6 +101,12 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// path like `foo/@bar` is rejected too; a path containing U+0000 is refused (#863) — matching the draft's "a segment beginning
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
+    path.len() <= MAX_OBJECT_PATH_BYTES && has_addressable_shape(path)
+}
+
+/// [`is_addressable_object_path`] without the length cap: a listing prefix longer than any
+/// path simply matches nothing, so it is judged on shape alone.
+pub(crate) fn has_addressable_shape(path: &str) -> bool {
     !path.is_empty()
         && !path.contains('\0')
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
@@ -359,6 +383,9 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Feature tokens the verb needs, declared at deploy (`?requires=`); already validated
+    /// against the advertised features at the management plane.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
     /// validated at the management plane.
     pub schemas: crate::registry::VerbSchemas,
@@ -610,8 +637,9 @@ pub enum InvokeError {
     /// action") → 403 `forbidden-side-effect` (C2).
     FunctionSideEffect(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
-    /// status + restact_code + detail the worker already computed).
-    Remote { status: u16, code: String, detail: String },
+    /// status + restact_code + detail the worker already computed). `over_limit` is set only by
+    /// the parent, when it refused a worker reply for its size; nothing a worker sends reaches it.
+    Remote { status: u16, code: String, detail: String, over_limit: bool },
     /// The guest trapped, or instantiation failed.
     Trap(String),
     /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
@@ -652,7 +680,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
-            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),

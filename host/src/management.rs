@@ -53,7 +53,7 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
-    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137) are
+    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137), and `requires` are
     // deliberately NOT fields here. Axum's
     // typed `Query<UploadParams>` extractor decodes every string field via
     // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
@@ -62,6 +62,27 @@ pub(crate) struct UploadParams {
     // when it isn't valid UTF-8. `upload_module` reads them from the raw query string
     // instead (`RawQuery` + `strict_decode_param`), so it gets this
     // host's own non-lossy decode.
+}
+
+/// Every query parameter `POST /v1/modules` understands: `UploadParams`' fields plus the three
+/// read from the raw query. Any other name is refused, so a typo or a parameter this server
+/// lacks (a newer protocol's) cannot be silently ignored.
+pub(crate) const DEPLOY_PARAMS: &[&str] = &[
+    "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb",
+    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
+];
+
+/// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
+/// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
+pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
+    let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
+    let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
+    let detail = if known.is_empty() {
+        format!("unknown parameter '{esc}'; this upload takes no parameters")
+    } else {
+        format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
+    };
+    problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
 }
 
 /// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
@@ -89,6 +110,13 @@ fn route_len(route: &str) -> usize {
 }
 
 fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
+    // The object part is capped whatever the operator's route bound: a longer one could be
+    // deployed but never addressed again.
+    // Counted as the route bound is: the longer of the request spelling and the stored `{id}` form.
+    let stored = crate::registry::canonical_route(route);
+    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+        return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), ""));
+    }
     let max = state.max_route_bytes;
     let n = route_len(route);
     (n > max).then(|| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("route exceeds {max} bytes (got {n})"), route))
@@ -173,32 +201,76 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
 /// for every OTHER param would need a second field on `UploadParams`, so
 /// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
-/// The KEY, `name`, is matched LITERALLY against each `pair`'s text
-/// before the `=` — never percent-decoded itself. A percent-encoded key
-/// spelling (e.g. `%64escription=…`, `d` percent-encoded) does not match, so
-/// it is silently treated as an unrelated, ignored query param — exactly as
-/// `Query<UploadParams>`'s own `serde_urlencoded` path already treats every
-/// OTHER param name (no host code anywhere in this file percent-decodes a
-/// query KEY, only values).
+/// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
+/// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
+    Ok(strict_decode_all(raw_query, name)?.into_iter().next().filter(|v| !v.is_empty()))
+}
+
+/// Every value of `name` in the raw query, strictly decoded as [`strict_decode_param`] does, in
+/// order and empty ones included. `Err(())` is invalid UTF-8 in any of them.
+fn strict_decode_all(raw_query: Option<&str>, name: &str) -> Result<Vec<String>, ()> {
     let Some(raw_query) = raw_query else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
+    let mut out = Vec::new();
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
-        let key = parts.next().unwrap_or("");
-        if key != name {
+        let key = parts.next().unwrap_or("").replace('+', " ");
+        if percent_encoding::percent_decode_str(&key).decode_utf8_lossy() != name {
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
-        let plus_decoded: String =
-            raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
-        let decoded = percent_encoding::percent_decode_str(&plus_decoded)
-            .decode_utf8()
-            .map_err(|_| ())?;
-        return Ok(if decoded.is_empty() { None } else { Some(decoded.into_owned()) });
+        let plus_decoded: String = raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
+        out.push(percent_encoding::percent_decode_str(&plus_decoded).decode_utf8().map_err(|_| ())?.into_owned());
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// A feature-token name: lowercase kebab-case.
+fn is_feature_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The most feature tokens one deployment may require, as with `calls`.
+const MAX_REQUIRED_FEATURES: usize = 256;
+
+/// The `requires` deploy parameter (draft, Deployment profile): a comma-separated list of feature
+/// tokens the verb needs. An empty value declares none, and a repeated key adds its values. A
+/// malformed or oversized list is `400 invalid-input` and the first token the server does not
+/// advertise is `501 unsupported-feature`.
+fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
+    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let Ok(values) = strict_decode_all(raw_query, "requires") else {
+        return Err(bad("requires is not valid UTF-8".to_string()));
+    };
+    let mut toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen = 0usize;
+    for v in values.iter().filter(|v| !v.is_empty()) {
+        for t in v.split(',') {
+            seen += 1;
+            if seen > MAX_REQUIRED_FEATURES {
+                return Err(bad(format!("requires names more than {MAX_REQUIRED_FEATURES} features")));
+            }
+            if !is_feature_token(t) {
+                return Err(bad(
+                    "requires must be a comma-separated list of feature-token names (lowercase kebab-case)".to_string(),
+                ));
+            }
+            toks.insert(t.to_string());
+        }
+    }
+    let have = crate::discovery::advertised_features(state);
+    if let Some(missing) = toks.iter().find(|t| !have.contains(t.as_str())) {
+        return Err(Box::new(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            format!("this server does not advertise the required feature '{missing}'"),
+            verb,
+        )));
+    }
+    Ok(toks.into_iter().collect())
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -496,6 +568,16 @@ fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) ->
     }
 }
 
+/// The gate's answer to a store fault: 503, with a fixed message (the store error is in the log).
+fn binding_gate_unavailable() -> GateDecision {
+    GateDecision::Reject {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "unavailable",
+        detail: "the object store could not be read, so the object's ownership cannot be checked; retry"
+            .to_string(),
+    }
+}
+
 fn object_binding_gate_decide(
     binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
@@ -520,22 +602,32 @@ fn object_binding_gate_decide(
     // `object_owner` is `Some` iff the object exists (every object carries `$owner`),
     // so one read answers both existence and ownership. The 403 does NOT name the
     // owner (avoid an owner/existence oracle under auth — SEC-4).
-    match exec.object_owner(&obj) {
+    //
+    // A store fault reading the record is neither: it refuses 503 in every coupled mode, for the
+    // owner and the rollback exemption alike, and never reaches the create (restact#1082).
+    let owner = match exec.object_owner(&obj) {
+        Ok(o) => o,
+        Err(_) => return binding_gate_unavailable(),
+    };
+    match owner {
         Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // A non-owner who may not read the object is answered as for an absent one.
-        Some(_) if !exec.object_directly_readable(&obj, principal) => {
-            GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
-        }
-        Some(_) => GateDecision::Reject {
-            status: StatusCode::FORBIDDEN,
-            code: "forbidden",
-            detail: format!(
-                "'{}' may not define or modify a verb on object '{obj}'",
-                principal.label()
-            ),
+        // One read decides it: a fault in that read is not "cannot read". Answering it as absent
+        // would let auto-create attempt a create over an object that exists.
+        Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
+            Err(_) => binding_gate_unavailable(),
+            Ok(false) => GateDecision::Hidden(Box::new(absent_object_decision(binding, obj))),
+            Ok(true) => GateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                detail: format!(
+                    "'{}' may not define or modify a verb on object '{obj}'",
+                    principal.label()
+                ),
+            },
         },
         None => absent_object_decision(binding, obj),
     }
@@ -682,6 +774,15 @@ fn bad_if_match(route: &str) -> Response {
         "If-Match is not a visible-ASCII entity-tag list".into(),
         route,
     )
+}
+
+/// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
+/// object read it fronts. The value is one of four fixed strings; the header is advisory only.
+fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
+    if let Some(a) = advisory {
+        resp.headers_mut()
+            .insert("restact-warning", HeaderValue::from_static(a.header_member()));
+    }
 }
 
 /// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
@@ -832,6 +933,21 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // Keys are decoded as the typed extractor decodes them, so `%6Bind` is `kind`.
+    let keys: Vec<String> = raw_query
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
+        })
+        .collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if keys.iter().any(|k| !DEPLOY_PARAMS.contains(k)) {
+        return unknown_param_problem(&keys, DEPLOY_PARAMS, &p.verb);
+    }
     // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
     // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
     if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
@@ -850,7 +966,7 @@ async fn upload_module_inner(
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "module-too-large",
+            "payload-too-large",
             format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
             &p.verb,
         );
@@ -1003,6 +1119,12 @@ async fn upload_module_inner(
         }
     };
 
+    // `requires`: refused before any deploy side effect, malformed (400) before unadvertised (501).
+    let requires = match parse_requires(raw_query.as_deref(), &state, &p.verb) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
@@ -1049,6 +1171,7 @@ async fn upload_module_inner(
         grant_llm,
         produces: p.produces.clone(),
         description,
+        requires,
         schemas,
         runs_as_owner,
         invoker_grant,
@@ -1108,7 +1231,8 @@ async fn upload_module_inner(
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     // The ancestor-creation guard's origin: a direct operator request may be exempt.
     let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
-    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
+    let advisory_on = state.accessor_dispatch;
+    let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
@@ -1387,13 +1511,15 @@ async fn upload_module_inner(
         if let Some(obj) = created {
             crate::delegation::with_request_actor(req_actor, || exec.object_fire_created(&obj, &who));
         }
-        Ok(info)
+        // Advisory only, after the write committed and every lock is released.
+        let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
+        Ok((info, advisory))
         })
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
-        Ok(info) => {
+        Ok((info, advisory)) => {
             // A source-language verb shares the runner, whose imports are the world
             // superset: report only the gated interfaces THIS deploy effectively granted.
             let imports: Vec<String> = match info.script_grants {
@@ -1422,6 +1548,7 @@ async fn upload_module_inner(
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
                 resp.headers_mut().insert(axum::http::header::LOCATION, loc);
             }
+            insert_accessor_advisory(&mut resp, advisory);
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
@@ -1519,7 +1646,12 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    // After the verb-key and anchor locks are released: the advisory reads several objects.
+    if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch {
+        let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
+        insert_accessor_advisory(&mut resp, adv);
+    }
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,
@@ -2372,7 +2504,7 @@ fn property_op_locked(
 }
 
 /// M-1: every `DeployError::Io` (a durable-store write
-/// refusal) becomes an HTTP 500 `store-error`, but the network body must
+/// refusal) becomes an HTTP 503 `unavailable`, but the network body must
 /// never repeat the refusal's own text — `read_manifest_or_refuse`'s message
 /// (`store.rs`) can carry an absolute data-dir path and an operator
 /// remediation ("restore … from a backup"), both written for the operator
@@ -2397,8 +2529,8 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
         "the durable store refused to {context} for '{route_esc}': {detail_esc}"
     );
     problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "store-error",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
         "the durable store refused the write (see server log)".into(),
         route,
     )
@@ -2875,6 +3007,7 @@ mod store_error_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -2919,7 +3052,7 @@ mod store_error_tests {
             &HeaderMap::new(),
             Bytes::new(),
         );
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let detail = json["detail"].as_str().unwrap_or_default();
@@ -2935,7 +3068,7 @@ mod store_error_tests {
             !detail.to_lowercase().contains("backup"),
             "the HTTP body must never contain the operator remediation text"
         );
-        assert_eq!(json["restact_code"].as_str(), Some("store-error"));
+        assert_eq!(json["restact_code"].as_str(), Some("unavailable"));
 
         let events = layer.events();
         let logged = events
@@ -3027,5 +3160,27 @@ mod skipped_prepare_tests {
     #[test]
     fn a_skipped_preparation_that_passes_the_gate_is_a_retryable_conflict() {
         assert!(matches!(skipped_prepare_error(), DeployError::Conflict(_)));
+    }
+}
+
+#[cfg(test)]
+mod deploy_params_tests {
+    /// A field added to `UploadParams` must also join `DEPLOY_PARAMS`, or it would be refused.
+    #[test]
+    fn deploy_params_cover_every_upload_params_field() {
+        let src = include_str!("management.rs");
+        let start = src.find("pub(crate) struct UploadParams {").expect("struct");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("end")];
+        let fields: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("    "))
+            .filter(|l| !l.starts_with(' ') && !l.starts_with("//"))
+            .filter_map(|l| l.split_once(':').map(|(n, _)| n.trim()))
+            .collect();
+        assert!(fields.len() >= 15, "parsed the struct: {fields:?}");
+        for f in fields {
+            assert!(super::DEPLOY_PARAMS.contains(&f), "`{f}` is missing from DEPLOY_PARAMS");
+        }
     }
 }

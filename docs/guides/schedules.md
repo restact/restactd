@@ -41,7 +41,7 @@ curl -i -X POST -H 'Content-Type: application/json' \
 HTTP/1.1 201 Created
 location: /v1/schedules/sch-0-AdKFRNknAN1IU5xghK6QBA
 
-{"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","lastFiredAt":1792341560,"owner":"anonymous","target":"heartbeat:tick"}
+{"createdAt":1792341560,"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","intervalSeconds":10,"kind":"schedule","nextFireAt":1792341570,"owner":"anonymous","target":"heartbeat:tick"}
 ```
 
 Wait half a minute and read the counter:
@@ -54,7 +54,17 @@ curl http://localhost:8080/v1/heartbeat
 {"count":"3"}
 ```
 
-`lastFiredAt` on the schedule record advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+`lastFiredAt` appears on the schedule record after its first run and advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
+
+A body with a member the host does not know is refused `400`.
+
+A schedule record also says how its last run went and when the next is due:
+
+```json
+{"id":"sch-0-AdKFRNknAN1IU5xghK6QBA","kind":"schedule","intervalSeconds":10,"lastFiredAt":1792341663,"nextFireAt":1792341673,"lastOutcome":"error","lastError":{"code":"trap","at":1792341663},"consecutiveFailures":3,"owner":"anonymous","target":"heartbeat:tick"}
+```
+
+`lastOutcome` is `ok`, `error` or `skipped`. `consecutiveFailures` counts failed runs in a row and an `ok` resets it. `lastError.code` is a standard error code such as `trap` or `timeout`; if the action fails with a code of its own you see `application-error`, if the host failed you see `internal`, and the message is never kept. `lastError` stays after a later `ok`; only `lastOutcome` and `consecutiveFailures` change. `skipped` means the host did not run the action, because you were over quota (`quota`) or the delegation behind the registration ended (`delegation-bound`); it leaves the failure count alone. Subscriptions carry the same members, without `nextFireAt`. You cannot set any of them.
 
 Registration is validated up front:
 
@@ -77,7 +87,7 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","lastFiredAt":1792341641,"owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
+{"createdAt":1792341641,"id":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","kind":"subscription","owner":"anonymous","target":"heartbeat:tick","topic":"widget/7"}
 ```
 
 Change the widget and read the counter again:
@@ -94,10 +104,10 @@ The count goes up by one. The topic must exist and be readable by the person reg
 The action's input is a JSON document describing why it ran. A schedule sends:
 
 ```json
-{"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
+{"dueAt":1792341663,"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
 ```
 
-A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
+`firedAt` is when the host took the firing and `dueAt` is when it was due, never later than `firedAt`; a late firing shows both. A subscription sends the event that fired it. `data` is the event body as a JSON string. The host adds a `$publisher` member to events it publishes itself, such as this lifecycle event:
 
 ```json
 {"data":"{\"$publisher\":{\"kind\":\"host\"},\"event\":\"onChange\",\"object\":\"widget/7\",\"subject\":null}","event":"onChange","seq":17,"subscription":"sub-1-W-KbLeSraeTVuCvFrcuXLQ","topic":"widget/7"}
@@ -105,7 +115,7 @@ A subscription sends the event that fired it. `data` is the event body as a JSON
 
 ## What just happened
 
-The host keeps a timer for each schedule and runs its target through the normal invoke path, including limits and quotas. A subscription is delivered from the same stream that feeds server-sent events: every data-plane write publishes an event on the object's path, and the host runs each subscription registered for that topic.
+The host keeps a timer for each schedule and runs its target through the normal invoke path, including limits and quotas. A subscription is delivered from the same stream that feeds server-sent events: every data-plane write, binary ones included, publishes an event on the object's path, and the host runs each subscription registered for that topic.
 
 Up to four owners' firings run at once (fewer when `RESTACT_MAX_WASM_INFLIGHT` is below 8: half its permits, at least one), and one at a time per owner, in order (so one subscription sees its events in order). All of one owner's schedules and subscriptions share that one lane, so a slow target delays that owner's later firings; other owners wait only while four slow targets hold every slot. On a host with no authentication every registration belongs to `anonymous`, so they all share one lane and run one at a time. A schedule whose target is still running is not fired again; it fires once when the target finishes, never in a burst. Each owner can have 64 firings waiting, and the host 1024; past that a firing is skipped and logged, a skipped schedule stays due, and a skipped event is not delivered on this host.
 
@@ -113,7 +123,7 @@ Both kinds of firing run as the person who registered them. They carry that pers
 
 ## Restarts
 
-Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its recorded `lastFiredAt`. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
+Registrations are stored with your data, so they survive a restart. A restarted host resumes each schedule from its last recorded firing. If one or more intervals were missed while the host was down, it fires once to catch up and then returns to the normal rhythm; it does not replay every missed interval.
 
 To check it, register the 10-second schedule above, stop the host for about 35 seconds, and start it again over the same data directory. The counter goes up by one after the restart, not by three.
 
@@ -138,8 +148,8 @@ Delete any anonymous registrations, such as the ones made earlier in this guide,
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Smallest accepted `intervalSeconds`. |
-| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. |
-| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. |
+| `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`. |
+| `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. |

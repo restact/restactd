@@ -33,8 +33,8 @@ struct Node {
     store: Arc<dyn Store>,
 }
 
-fn node(url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
-    let pg = crate::pg::tests::connect_serialized(url).expect("connect the PostgreSQL test backend");
+fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
+    let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
     let st = crate::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
     Node { st, store: pg.store }
 }
@@ -45,6 +45,12 @@ fn two_nodes(native: Option<(&str, &str)>) -> Option<(std::sync::RwLockReadGuard
 }
 
 fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
+    two_nodes_spare(native, binding, 0).map(|(g, a, b, _)| (g, a, b))
+}
+
+/// Like [`two_nodes_bound`], plus the budget for `spare` more nodes, reserved up front with the pair so a
+/// test never waits for connection units while it already holds two nodes.
+fn two_nodes_spare(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding, spare: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node, crate::pg::test_support::Budget)> {
     let url = match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => u,
         _ => {
@@ -54,7 +60,11 @@ fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectB
         }
     };
     let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-    Some((g, node(&url, native, binding), node(&url, native, binding)))
+    use crate::pg::test_support as ts;
+    let mut budget = ts::reserve((2 + spare) * ts::POOLS_WEIGHT);
+    let a = node(budget.split(ts::POOLS_WEIGHT), &url, native, binding);
+    let b = node(budget.split(ts::POOLS_WEIGHT), &url, native, binding);
+    Some((g, a, b, budget))
 }
 
 /// A unique object part (alphanumeric) for this run.
@@ -258,7 +268,7 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     let (b_store, b_co, path) = (b.store.clone(), b.st.coordinator.clone(), anchor.clone());
     let mover_thread = std::thread::spawn(move || {
         let mover = Mover(b_store.as_ref());
-        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true };
+        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true, mark: crate::replay_floor::MarkSource::None };
         let req = ReownRequest::new("bob", "alice", &path, true, false).expect("request");
         crate::reown::run(&env, &req, &mut Progress::default(), &mut |_| Ok(())).expect("reown");
     });
@@ -402,7 +412,7 @@ async fn pg_vcr_stale_peer_former_owner_cannot_undo_a_reown() {
 /// committed row's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
-    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let Some((_g, a, b, mut spare)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (route, alice) = (route(), token("alice"));
     assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
     b.st.exec.reload_route(&route);
@@ -411,7 +421,7 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     let (s, h, body) = send(&b, "PUT", &format!("/v1/{route}/policy"), &alice, Some("application/json"), &[], br#"{"execute":"owner"}"#.to_vec()).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
     let put_tag = h.get(header::ETAG).expect("PUT ETag").to_str().unwrap().to_string();
-    let c = node(&db_url(), None, crate::policy::ObjectBinding::Implicit);
+    let c = node(spare.split(crate::pg::test_support::POOLS_WEIGHT), &db_url(), None, crate::policy::ObjectBinding::Implicit);
     let (s, h, body) = send(&c, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("sub:bob"), "A's change survived B's write: {body}");

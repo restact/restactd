@@ -33,7 +33,7 @@ def invoke(input):
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000 is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it. `setAtIf`/`set_at_if` `expected`
@@ -44,7 +44,8 @@ def invoke(input):
   this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
-  transforms, author the verb in Rust/wasm.
+  transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request

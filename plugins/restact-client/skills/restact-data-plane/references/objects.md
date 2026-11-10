@@ -41,17 +41,18 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
-(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
 ## Conditional requests
 
-`GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
+`GET` responses carry an `ETag`, opaque and covering the object's own `$owner` and `$policy`, so a policy or owner change changes it. `?meta=policy` has no `ETag`; to edit a policy: `GET` the object and keep its `ETag`, `GET ?meta=policy&raw=1`, `PUT` `$policy` with `If-Match: <ETag>`, and on `412` start again.
+ Use `If-None-Match` for caching (`304`) and
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
 `PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
 does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
-Both headers work the same on JSON values, binary values (the `ETag` is the content hash),
+Both headers work the same on JSON values, binary values (the `ETag` is opaque, not the content hash),
 `GET` and `DELETE`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`.
 A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. A caller
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
@@ -68,7 +69,7 @@ carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does 
 a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
 with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
 
-## Binary values (features `binary-values` / `object-binary`)
+## Binary values (features `binary-values` / `object-binary` / `object-binary-write`)
 
 A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes (on a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` `invalid-input`, like a missing one, nothing written, and more than one `Content-Type` line is refused whatever the body; an accessor receives the body unparsed); the object's
 representation *is* those bytes:
@@ -80,7 +81,9 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
-- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes` fails with the same status.
+- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by its caller; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read but not write.
+- A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
+- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
@@ -96,7 +99,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   use `put_object` for properties. The object `path`
   must be plain ASCII with no `?`, `#`, `:`, `%`, whitespace or dot segment.
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
-  `Vary: Authorization` (per-bearer browser caching; the content-hash ETag
+  `Vary: Authorization` (per-bearer browser caching; the ETag
   revalidates via `304`, which refreshes both headers).
 - Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML
@@ -117,6 +120,8 @@ When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
 On a secrets-mount path no method dispatches to an accessor.
+
+An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /v1` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).

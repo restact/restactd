@@ -45,7 +45,20 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
     if let Some(obj) = crate::registry::concrete_ancestor(route) {
         // `object_owner` is `Some` iff the object exists — an O(1) state read, not
         // an O(N) index scan (PERF-2).
-        if state.exec.object_owner(&obj).is_none() {
+        // A store fault is not "absent": skip the create (it could not tell whether the object
+        // exists), leaving the verb to deploy without its backing object, as any other boot miss.
+        let absent = match state.exec.object_owner(&obj) {
+            Ok(o) => o.is_none(),
+            Err(e) => {
+                let obj = crate::egress::escape_field(&obj);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: bootstrap could not check the backing object '{obj}': {e}"
+                );
+                false
+            }
+        };
+        if absent {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
@@ -101,6 +114,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -152,6 +166,7 @@ impl BootVerb {
             granted_llm,
             produces,
             description,
+            requires,
             input_schema,
             output_schema,
             source_sha256,
@@ -187,6 +202,7 @@ impl BootVerb {
             && (*granted_llm == llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
+            && *requires == o.requires
             && input_schema.as_ref() == o.schemas.input.as_deref()
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
@@ -643,6 +659,14 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
+    // Taken first so a hook the seeding writes fire sees the set, and again once the runners
+    // have registered, since they change `source-languages`.
+    crate::discovery::refresh_advertised_features(state);
+    bootstrap_content(state);
+    crate::discovery::refresh_advertised_features(state);
+}
+
+fn bootstrap_content(state: &AppState) {
     let paths = BootPaths::from_env();
     let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
     // The scripting-tier runners are not example content: they register whenever built.

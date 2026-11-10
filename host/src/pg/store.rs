@@ -284,23 +284,49 @@ impl PgStore {
                 .bind(owner)
                 .execute(&pool)
                 .await
-                .map_err(to_io)?;
+                .map_err(map_blob_write_err)?;
                 if updated.rows_affected() == 1 {
                     return Ok(());
                 }
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
             let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
-            let stored: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) FROM object_attrs WHERE object_path = ANY($1) \
-                 ORDER BY object_path FOR UPDATE",
+            // A path with no row yet has nothing to lock, so a racing creator could slip in between the
+            // read below and the upsert and hand the trigger an old blob that was not locked here. These
+            // transaction locks, in hash order and before anything else, keep creators of a path in turn.
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock($2, h) FROM \
+                 (SELECT DISTINCT hashtext(k) AS h FROM unnest($1::text[]) k ORDER BY 1) s",
+            )
+            .bind(&keys)
+            .bind(PATH_LOCK_CLASS)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            // One read of each old row, locked: its owner, its blob and the owner's charge for it
+            // (`$blob-size` when `$owner` is a string, else 0).
+            let stored: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+                "SELECT object_path, \
+                   (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END), \
+                   (CASE WHEN jsonb_typeof(attrs->'$blob') = 'string' THEN attrs->>'$blob' END), \
+                   (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
+                         THEN (attrs->>'$blob-size')::bigint ELSE 0 END) \
+                 FROM object_attrs WHERE object_path = ANY($1) ORDER BY object_path FOR UPDATE",
             )
             .bind(&keys)
             .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?;
+            let mut blobs: std::collections::BTreeSet<String> =
+                stored.iter().filter_map(|(_, _, b, _)| b.clone()).collect();
+            let gained: Vec<String> = rows
+                .iter()
+                .filter_map(|(_, _, v)| v.get("$blob").and_then(|b| b.as_str()).map(String::from))
+                .collect();
+            blobs.extend(gained.iter().cloned());
             // The owner each path holds as the set is applied in order (a path may repeat).
-            let mut held: std::collections::HashMap<String, Option<String>> = stored.into_iter().collect();
+            let mut held: std::collections::HashMap<String, Option<String>> =
+                stored.into_iter().map(|(k, o, _, _)| (k, o)).collect();
             let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
             for (key, new, _) in &rows {
                 let old = held.get(key).cloned().flatten();
@@ -354,6 +380,22 @@ impl PgStore {
                     }
                 }
             }
+            // The blob rows go last (rows, then owner counts, then blobs) and in sha order, in one
+            // statement, so the trigger's own locks are already held and two sets that swap blobs
+            // cannot wait on each other. An old blob's row is locked only if it exists.
+            if !blobs.is_empty() {
+                let all: Vec<String> = blobs.into_iter().collect();
+                sqlx::query(
+                    "INSERT INTO blob_refs (sha256) SELECT s FROM unnest($1::text[]) s \
+                     WHERE s = ANY($2) OR EXISTS (SELECT 1 FROM blob_refs WHERE sha256 = s) ORDER BY s \
+                     ON CONFLICT (sha256) DO UPDATE SET refs = blob_refs.refs",
+                )
+                .bind(&all)
+                .bind(&gained)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            }
             for (key, _, value) in &rows {
                 sqlx::query(
                     "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
@@ -363,12 +405,65 @@ impl PgStore {
                 .bind(value)
                 .execute(&mut *tx)
                 .await
-                .map_err(to_io)?;
+                .map_err(map_blob_write_err)?;
             }
             tx.commit().await.map_err(to_io)?;
             Ok(())
         })
     }
+}
+
+/// A write error, with the trigger's refusal of a row that names an absent blob (SQLSTATE `RB722`)
+/// mapped to the typed blob-gone fault.
+fn map_blob_write_err(e: sqlx::Error) -> io::Error {
+    if e.as_database_error().and_then(|d| d.code()).is_some_and(|c| c == BLOB_GONE_SQLSTATE) {
+        let sha = e
+            .as_database_error()
+            .and_then(|d| d.message().strip_prefix("blob ")?.strip_suffix(" is not stored"))
+            .unwrap_or("(unknown)")
+            .to_string();
+        return crate::store::blob_gone_error(&sha);
+    }
+    to_io(e)
+}
+
+/// The first key of the two-int advisory locks that serialize the writers of one object path. The coordinator's
+/// per-object locks use the one-bigint form, a different key space.
+const PATH_LOCK_CLASS: i32 = 0x0722;
+
+/// The SQLSTATE the blob triggers raise for a row or deployment that names bytes that are not stored.
+const BLOB_GONE_SQLSTATE: &str = "RB722";
+
+/// Delete each of `shas` that nothing holds: no reference, no code mark and no pin. The rows are locked
+/// in sha order, and the check is a separate, later statement so it sees a pin that committed while the
+/// lock was awaited. Returns what was freed.
+pub(crate) async fn reclaim_unheld_blobs(
+    conn: &mut sqlx::PgConnection,
+    mut shas: Vec<String>,
+) -> Result<crate::store::Reclaimed, sqlx::Error> {
+    shas.sort();
+    shas.dedup();
+    if shas.is_empty() {
+        return Ok(crate::store::Reclaimed::default());
+    }
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SELECT sha256 FROM blob_refs WHERE sha256 = ANY($1) ORDER BY sha256 FOR UPDATE")
+        .bind(&shas)
+        .fetch_all(&mut *tx)
+        .await?;
+    let (blobs, bytes): (i64, i64) = sqlx::query_as(
+        "WITH unheld AS ( \
+           SELECT r.sha256 FROM blob_refs r WHERE r.sha256 = ANY($1) AND r.refs = 0 AND NOT r.code \
+             AND NOT EXISTS (SELECT 1 FROM blob_pins p WHERE p.sha256 = r.sha256)), \
+         gone AS (DELETE FROM blobs b USING unheld u WHERE b.sha256 = u.sha256 RETURNING length(b.bytes) AS n), \
+         rows_gone AS (DELETE FROM blob_refs r USING unheld u WHERE r.sha256 = u.sha256) \
+         SELECT count(*), COALESCE(sum(n), 0)::bigint FROM gone",
+    )
+    .bind(&shas)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(crate::store::Reclaimed { blobs: blobs.max(0) as u64, bytes: bytes.max(0) as u64 })
 }
 
 /// The tally was about to go below zero and was clamped: it had already drifted from the rows.
@@ -385,17 +480,142 @@ impl Store for PgStore {
         let sha = sha256.to_string();
         let bytes = bytes.to_vec();
         self.backend.block(async move {
+            // Code is never reclaimed: the mark is taken under the blob's row lock, before the bytes,
+            // so a reclaim either sees it or has already deleted the bytes, which are written again.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO blob_refs (sha256, code) VALUES ($1, true) \
+                 ON CONFLICT (sha256) DO UPDATE SET code = true",
+            )
+            .bind(&sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
             // Content-addressed: write-once. Identical bytes already present → no-op.
             sqlx::query(
                 "INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING",
             )
             .bind(&sha)
             .bind(&bytes)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             Ok(())
         })
+    }
+
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let sha = sha256.to_string();
+        let bytes = bytes.to_vec();
+        let (scope, tree) = (pin.scope.clone(), pin.tree.clone());
+        self.backend.block(async move {
+            // Under the blob's row lock: pin it, then write the bytes if absent, so a reclaim that
+            // takes the lock first leaves nothing to find and one that takes it later sees the pin.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO blob_refs (sha256) VALUES ($1) \
+                 ON CONFLICT (sha256) DO UPDATE SET refs = blob_refs.refs",
+            )
+            .bind(&sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO blob_pins (sha256, scope, tree, pinned_at) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (sha256, scope, tree) DO UPDATE SET pinned_at = EXCLUDED.pinned_at",
+            )
+            .bind(&sha)
+            .bind(&scope)
+            .bind(&tree)
+            .bind(crate::store::now_unix() as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            sqlx::query("INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING")
+                .bind(&sha)
+                .bind(&bytes)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        let pool = self.backend.pool();
+        let (scope, tree) = (scope.to_string(), tree.map(String::from));
+        self.backend.block(async move {
+            // The pins go first, with no blob lock: dropping one can only make a blob reclaimable. The
+            // reclaim re-checks under the lock.
+            let shas: Vec<String> = sqlx::query_scalar(
+                "DELETE FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) RETURNING sha256",
+            )
+            .bind(&scope)
+            .bind(&tree)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            let mut conn = pool.acquire().await.map_err(to_io)?;
+            let freed = reclaim_unheld_blobs(&mut conn, shas).await.map_err(to_io)?;
+            crate::telemetry::facade::record_blob_reclaimed("pg", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
+            Ok(freed)
+        })
+    }
+
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // Writers wait, so the recount sees one state. Counts are rebuilt from the rows; the code
+            // marks are only ever added to (a code blob stored by an older node has no deployment to
+            // derive its mark from). Writers of `object_attrs` wait at the table lock, but a full-path writer already holding `blob_refs` rows, and every pin write and release, can still deadlock with these statements; PostgreSQL aborts one. Run it on a quiet database.
+            // Nothing in production calls this; it is the repair path an operator or a test runs.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("LOCK TABLE object_attrs, deployments IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO blob_refs (sha256, refs) \
+                 SELECT attrs->>'$blob', count(*) FROM object_attrs \
+                 WHERE jsonb_typeof(attrs->'$blob') = 'string' GROUP BY 1 ORDER BY 1 \
+                 ON CONFLICT (sha256) DO UPDATE SET refs = EXCLUDED.refs",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            sqlx::query(
+                "WITH t AS (SELECT sha256 FROM blob_refs WHERE refs <> 0 AND sha256 NOT IN \
+                 (SELECT attrs->>'$blob' FROM object_attrs WHERE jsonb_typeof(attrs->'$blob') = 'string') \
+                 ORDER BY sha256 FOR UPDATE) \
+                 UPDATE blob_refs b SET refs = 0 FROM t WHERE b.sha256 = t.sha256",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO blob_refs (sha256, code) \
+                 SELECT DISTINCT h, true FROM deployments d, LATERAL ( \
+                   SELECT d.record->>'sha256' AS h UNION ALL SELECT d.record->>'source_sha256' \
+                   UNION ALL SELECT e->>'sha256' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.record->'history') = 'array' THEN d.record->'history' ELSE '[]'::jsonb END) e \
+                   UNION ALL SELECT e->>'source_sha256' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.record->'history') = 'array' THEN d.record->'history' ELSE '[]'::jsonb END) e \
+                 ) names WHERE h IS NOT NULL ORDER BY 1 \
+                 ON CONFLICT (sha256) DO UPDATE SET code = true",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> {
+        // The triggers reclaim as the last reference goes, so no boot pass is needed. A scan could not be
+        // made safe either: a code blob stored by an older node has no mark to tell it from an orphan.
+        Ok(crate::store::Reclaimed::default())
     }
 
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
@@ -439,7 +659,7 @@ impl Store for PgStore {
             .bind(&record)
             .execute(&pool)
             .await
-            .map_err(to_io)?;
+            .map_err(map_blob_write_err)?;
             Ok(())
         })
     }
@@ -839,7 +1059,13 @@ impl Store for PgStore {
         // seconds / intervals are small positive values).
         let interval = rec.interval_seconds.map(|i| i as i64);
         let last_fired = rec.last_fired_unix as i64;
-        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let mut record = serde_json::to_value(rec).map_err(to_io)?;
+        // The outcome lives in its own columns (migration 0012), written only by
+        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
+        // neither stale nor reset it.
+        if let Some(m) = record.as_object_mut() {
+            m.remove("outcome");
+        }
         self.backend.block(async move {
             // A subscription's cursor starts at the log head in the same transaction as the registration, so
             // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
@@ -878,19 +1104,85 @@ impl Store for PgStore {
         })
     }
 
+    fn decides_outcomes(&self) -> bool {
+        true
+    }
+
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        started_at: u64,
+        outcome: &str,
+        code: Option<&str>,
+    ) -> io::Result<Option<crate::store::RegOutcome>> {
+        let pool = self.backend.pool();
+        let (id, outcome, code) = (rec.id.clone(), outcome.to_string(), code.map(str::to_string));
+        let at = started_at as i64;
+        type Row = (Option<String>, Option<String>, i64, i64, i64);
+        self.backend.block(async move {
+            // One atomic statement from the node that won the claim. The node's own copy of the
+            // record may be stale, so EVERY outcome comes here and the row decides: the streak is
+            // counted from the row, an outcome older than the newest applied is refused, an `ok`
+            // over an `ok` and a repeated identical skip change nothing (write on change), and a
+            // row deleted meanwhile matches nothing (no insert). An `ok` keeps the last error.
+            let won: Option<Row> = sqlx::query_as(
+                "UPDATE registrations SET \
+                   consecutive_failures = CASE $2::text WHEN 'ok' THEN 0 \
+                     WHEN 'error' THEN consecutive_failures + 1 ELSE consecutive_failures END, \
+                   last_error_code = CASE WHEN $2::text = 'ok' THEN last_error_code ELSE $3::text END, \
+                   last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
+                   last_outcome = $2::text, last_outcome_at = $4::bigint \
+                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint) \
+                   AND NOT ($2::text = 'ok' AND last_outcome IS NOT DISTINCT FROM 'ok') \
+                   AND NOT ($2::text = 'skipped' AND last_outcome IS NOT DISTINCT FROM 'skipped' \
+                            AND last_error_code IS NOT DISTINCT FROM $3::text) \
+                 RETURNING last_outcome, last_error_code, last_error_at, consecutive_failures, last_outcome_at",
+            )
+            .bind(&id)
+            .bind(&outcome)
+            .bind(&code)
+            .bind(at)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            let row = match won {
+                Some(r) => Some(r),
+                // Nothing changed (or the row is gone): read the row so the node's copy catches up.
+                None => sqlx::query_as(
+                    "SELECT last_outcome, last_error_code, last_error_at, consecutive_failures, \
+                     last_outcome_at FROM registrations WHERE id = $1",
+                )
+                .bind(&id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?,
+            };
+            Ok(row.map(|(last, code, err_at, fails, at)| crate::store::RegOutcome {
+                last,
+                error_code: code,
+                error_at: err_at.max(0) as u64,
+                consecutive_failures: fails.max(0) as u64,
+                at: at.max(0) as u64,
+            }))
+        })
+    }
+
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // Read the denormalized `last_fired_unix` column alongside the jsonb and let
             // it OVERRIDE the value embedded in the record: `claim_schedule` advances only
             // the column (review P-M6), so the column is authoritative on reload.
-            let rows: Vec<(serde_json::Value, i64)> =
-                sqlx::query_as("SELECT record, last_fired_unix FROM registrations ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
+            type Row = (serde_json::Value, i64, Option<String>, Option<String>, i64, i64, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT record, last_fired_unix, last_outcome, last_error_code, last_error_at, \
+                 consecutive_failures, last_outcome_at FROM registrations ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
-            for (v, last_fired) in rows {
+            for (v, last_fired, last, code, err_at, fails, at) in rows {
                 // B-3/m-5, 2026-09-24: a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
@@ -899,6 +1191,13 @@ impl Store for PgStore {
                 let mut rec: RegistrationRecord =
                     serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "registration"))?;
                 rec.last_fired_unix = last_fired as u64;
+                rec.outcome = crate::store::RegOutcome {
+                    last,
+                    error_code: code,
+                    error_at: err_at.max(0) as u64,
+                    consecutive_failures: fails.max(0) as u64,
+                    at: at.max(0) as u64,
+                };
                 out.push(rec);
             }
             Ok(out)
@@ -1346,7 +1645,7 @@ impl Store for PgStore {
                 .map_err(to_io)?;
             let reset_at = top.max(trimmed_to).max(floor);
             sqlx::query(
-                "TRUNCATE blobs, deployments, object_attrs, object_counts, registrations, grants, \
+                "TRUNCATE blobs, blob_refs, blob_pins, deployments, object_attrs, object_counts, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors",
             )
             .execute(&mut *tx)
@@ -1862,12 +2161,18 @@ mod tests {
         assert_eq!(none.binds.len(), highest_placeholder(&none.sql), "{}", none.sql);
     }
 
-    /// Connect with the plaintext opt-out set under the same lock `pg::tests` holds, so the
-    /// process-global env var never races its `connect_options` tests.
     fn lp_connect(url: &str) -> crate::pg::PgBackends {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::connect(url).expect("connect postgres")
+        crate::pg::test_support::connect(url).expect("connect postgres")
+    }
+
+    /// Reserve two backends up front for a two-node test.
+    fn two_nodes() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(2, 0)
+    }
+
+    /// Reserve a backend plus the locker allowance for a test that also opens raw connections.
+    fn with_lockers() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     /// Every node of a `FORMAT JSON` plan tree, depth first.
@@ -1941,7 +2246,6 @@ mod tests {
     /// key with a `Filter`.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_prefix_range_keeps_the_index_under_a_generic_plan() {
-        use sqlx::Connection;
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
         else {
             assert!(
@@ -1955,6 +2259,7 @@ mod tests {
             return;
         };
         // Run the migrations once (creates the table and its indexes).
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = format!(
             "lp{}x{}",
@@ -1984,7 +2289,7 @@ mod tests {
                 "({label}) LIMIT must be bound as $n, never inlined"
             );
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let result = lp_plans(&mut conn, &tag, &[qa, qb, qc]).await;
         // Always roll back: the shared CI database must not keep these rows.
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
@@ -2331,14 +2636,15 @@ mod tests {
     /// `Index Cond`, both as a literal execution and under a generic plan.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_ancestry_plan_is_the_pattern_index_range() {
-        use sqlx::{Connection, Row};
+        use sqlx::Row;
         let Some(url) = ancestry_url("pg_a_ancestry_plan_is_the_pattern_index_range") else {
             return;
         };
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = ancestry_tag("anp");
         let x = format!("{tag}/ws");
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
             // 2,000 rows inside the prefix and ~20k outside, with `$4 = 100`: the walk that stops
@@ -2416,11 +2722,7 @@ mod tests {
     }
 
     fn oc_store(url: &str, cap: Option<u64>) -> Arc<dyn crate::store::Store> {
-        let backend = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            super::PgBackend::connect(url).expect("connect postgres")
-        };
+        let backend = crate::pg::test_support::backend(url).expect("connect postgres");
         Arc::new(super::PgStore::from_backend_with_object_cap(backend, cap))
     }
 
@@ -2459,6 +2761,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_last_slot_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_last_slot_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 5, 4, &ancestry_tag("oc6a"));
     }
 
@@ -2466,12 +2769,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s10_delete_race_two_nodes() {
         let Some(url) = oc_url("pg_oc_s10_delete_race_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s10_delete_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), &ancestry_tag("oc10"));
     }
 
@@ -2484,8 +2789,9 @@ mod tests {
     /// A recount rebuilds the tally from the rows: drift in either direction is repaired.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_recount_repairs_drift() {
-        use sqlx::{Connection, Executor};
+        use sqlx::Executor;
         let Some(url) = oc_url("pg_oc_recount_repairs_drift") else { return };
+        let _lockers = with_lockers();
         let tag = ancestry_tag("oc13");
         let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
         let s = oc_store(&url, None);
@@ -2494,7 +2800,7 @@ mod tests {
         for p in &paths {
             s.put_attrs(p, &row(&alice)).unwrap();
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::query("UPDATE object_counts SET n = 99 WHERE owner = $1").bind(&alice)).await.unwrap();
         conn.execute(sqlx::query("INSERT INTO object_counts (owner, n) VALUES ($1, 7)").bind(&ghost)).await.unwrap();
         s.recount_owner_objects().unwrap();
@@ -2510,7 +2816,7 @@ mod tests {
     /// it creates, not by its number, and run in a scratch schema over seeded rows.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s9_migration_seeds_counts_from_existing_rows() {
-        use sqlx::{Connection, Executor, Row};
+        use sqlx::{Executor, Row};
         let Some(url) = oc_url("pg_oc_s9_migration_seeds_counts_from_existing_rows") else { return };
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
         let migration = std::fs::read_dir(&dir)
@@ -2520,8 +2826,9 @@ mod tests {
             .map(|p| std::fs::read_to_string(p).unwrap())
             .find(|sql| sql.contains("object_counts"))
             .expect("a migration under src/pg/migrations creates and seeds object_counts");
+        let _lockers = with_lockers();
         let schema = format!("oc9_{}", ancestry_tag("s"));
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
             .await
             .unwrap();
@@ -2558,5 +2865,93 @@ mod tests {
             "the seed counts owned rows per owner and nothing else"
         );
         assert!(negative_refused, "object_counts refuses a negative count");
+    }
+
+    // ---- restact#1082 / #1011: a store READ error fails closed on PostgreSQL ----
+    //
+    // The deploy gate and the verb-side reads must answer 503 for a faulting PgStore, not read the
+    // error as "absent". The fault is injected by wrapping the real PgStore in a `FaultStore` (the
+    // read path under test is the same code the in-memory cells in `wasm_exec::store_read_fault_tests`
+    // cover; this leg proves it over the PostgreSQL implementation of the same trait). Paths are
+    // namespaced by a unique tag because the CI database is shared by parallel tests.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_deploy_gate_store_fault_is_503_not_absent() {
+        use crate::management::{object_binding_gate, GateDecision};
+        use crate::policy::ObjectBinding;
+        use crate::store::Store as _;
+        use crate::wasm_exec::store_read_fault_tests::{principal, setup_on};
+        let Some(url) = oc_url("pg_sf_deploy_gate_store_fault_is_503_not_absent") else { return };
+        let tag = ancestry_tag("sfg");
+        let obj = format!("{tag}/one");
+        let route = format!("{obj}:v");
+        let (store, exec) = setup_on(oc_store(&url, None));
+        exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
+            .expect("seed on postgres");
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            // Control: healthy, a non-owner is refused 403 and the owner proceeds.
+            match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
+                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
+                other => panic!("{binding:?} control: {other:?}"),
+            }
+            assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
+            store.fail_get_attrs(&obj);
+            let before = store.injected();
+            for who in ["bob", "alice"] {
+                match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
+                    GateDecision::Reject { status, detail, .. } => {
+                        assert_eq!(status.as_u16(), 503, "{binding:?} {who}: {detail}");
+                        assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
+                    }
+                    other => panic!("{binding:?} {who}: a store read error must refuse 503, got {other:?}"),
+                }
+            }
+            assert!(store.injected() > before, "{binding:?}: the injected get_attrs fault never fired");
+            store.heal();
+        }
+        let a = store.get_attrs(&obj).expect("healed read");
+        assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
+    }
+
+    /// restact#1117: a fault on a nearer ancestor of the inherited-value walk fails the read over the
+    /// PostgreSQL store too, never answering the farther holder's value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503() {
+        use crate::wasm_exec::store_read_fault_tests::{inherit_exec_on, invoke_status, run};
+        let Some(url) = oc_url("pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503") else { return };
+        let family = ancestry_tag("sfi");
+        let (store, exec) = inherit_exec_on(oc_store(&url, None), &family, false);
+        let obj = format!("{family}/g1/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "red");
+        store.fail_get_attrs(&format!("{family}/g1"));
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error on a nearer ancestor must fail the invocation, got {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected ancestor fault never fired");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "red");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_bound_snapshot_store_fault_fails_the_invocation_503() {
+        use crate::wasm_exec::store_read_fault_tests::{invoke_status, run, snapshot_exec_on};
+        let Some(url) = oc_url("pg_sf_bound_snapshot_store_fault_fails_the_invocation_503") else { return };
+        let family = ancestry_tag("sfs");
+        let (store, exec, ran) = snapshot_exec_on(oc_store(&url, None), &family);
+        let obj = format!("{family}/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "hello|5");
+        let runs = ran.load(std::sync::atomic::Ordering::SeqCst);
+        store.fail_get_attrs(&obj);
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error loading the bound object must fail the invocation, the verb saw {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected get_attrs fault never fired");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), runs, "the verb must not run on a snapshot it could not load");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "hello|5");
     }
 }

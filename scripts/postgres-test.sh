@@ -17,8 +17,10 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
-LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
+# One directory per run: concurrent suites on one machine must not share log or scratch files.
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg.XXXXXX") || exit 2
+LOGA="$RUN_DIR/A.log"
+LOGB="$RUN_DIR/B.log"
 PASS=0
 FAIL=0
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
@@ -26,7 +28,7 @@ PORT_A="$RESTACT_TEST_PORT"; PORT_B="${RESTACT_TEST_PORT_B:-$((RESTACT_TEST_PORT
 test_host_preflight "$PORT_A"; test_host_preflight "$PORT_B"
 A=127.0.0.1:$PORT_A
 B=127.0.0.1:$PORT_B
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 SECRET="restact-pg-test-secret-padding-to-32-bytes"
 PG_CONTAINER=""
 PHASE_C_DATA=""
@@ -138,6 +140,7 @@ cleanup() {
   stop_hosts
   [ -n "$PHASE_C_DATA" ] && rm -rf "$PHASE_C_DATA"
   [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
+  if [ "${FAIL:-0}" -gt 0 ]; then echo "logs kept in $RUN_DIR"; else rm -rf "$RUN_DIR"; fi
 }
 trap cleanup EXIT
 
@@ -156,9 +159,12 @@ say "Database: $RESTACT_DATABASE_URL"
 # Per-process psql (only used to TRUNCATE between phases when we own the container).
 truncate_all() {
   [ -n "$PG_CONTAINER" ] || return 0
+  # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
+  # foreign key between them and `blobs` cannot refuse the truncate.
   docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
-     TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors; \
+     DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
+     BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
      UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
 }
 
@@ -205,7 +211,7 @@ start_two() { # $1... extra env for both hosts
     curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && { nodes_ready "$A" "$B"; return; }
     sleep 0.1
   done
-  echo "hosts did not start; logs:"; tail -20 "$LOGA" "$LOGB"; return 1
+  echo "hosts did not start; logs:"; tail -n 20 "$LOGA" "$LOGB"; return 1
 }
 
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
@@ -304,7 +310,7 @@ curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: applic
 # The topic is visible on B (the bare-object SSE GET streams only an existing object).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9" \
   || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
-SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"; : > "$SSEF"
+SSEF="$RUN_DIR/sse.txt"; : > "$SSEF"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "$SSEF" ) &
 sse=$!
 # B's stream is established once the shared-log REPLAY (onCreate) arrives; only then publish, so
@@ -473,7 +479,7 @@ if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"coun
 else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 / stored 2)"; fi
 
 # Worker-published events are captured and republished to the parent's SSE bus.
-SSEC="${TMPDIR:-/tmp}/restact-pg-iso-sse.txt"
+SSEC="$RUN_DIR/iso-sse.txt"
 : > "$SSEC"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
 ssec=$!
@@ -656,7 +662,7 @@ rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
 say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
-TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); if (!obj.get("first")) obj.set("first", String(i)); obj.set("due", String(i)); return String(n); }'
 hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
 setup_ok "Phase G setup: deploy sch:tick" || exit 2
@@ -678,6 +684,29 @@ n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
 { [ "$n" -ge 4 ] && [ "$n" -le 12 ]; } \
   && ok "schedule fired ~once/interval cluster-wide over 8s (count=$n; per-node doubling ~16 would fail)" \
   || bad "schedule fire count=$n (want 4..12 single-fire; per-node double-firing ~16 would exceed)"
+# The first firing's dueAt comes from the row the claim replaced, whichever node won it: exactly creation
+# plus one interval, and not after firedAt (the first input is kept, so a slow later firing cannot skew it).
+screated=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('createdAt',''))" 2>/dev/null)
+dchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
+  | CREATED="$screated" python3 -c "import os,sys,json;d=json.loads(json.load(sys.stdin).get('first','{}'));print('ok' if d['dueAt'] == int(os.environ['CREATED'])+1 and d['dueAt'] <= d['firedAt'] else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
+[ "$dchk" = "ok" ] && ok "the first firing's dueAt is creation plus the interval, not after firedAt" \
+  || bad "firing input dueAt: $dchk"
+# lastFiredAt on node B comes from the store's `last_fired` column. B's copy changes only on a reload,
+# and a registration NOTIFY triggers one, so register a 1 h schedule on A: once it shows on B, B has
+# reloaded every row, the fired one (carrying its column value) and the new one (never fired).
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"sch:tick","intervalSeconds":3600}' "$A/v1/schedules"
+setup_ok "Phase G setup: register a 1 h schedule" || exit 2
+sid_long=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
+  || bad "the 1 h schedule did not reach node B (last HTTP '$POLL_GOT')"
+lchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid" \
+  | python3 -c "import sys,json;print('ok' if json.load(sys.stdin).get('lastFiredAt') else 'missing')" 2>/dev/null || echo "bad: unreadable")
+[ "$lchk" = "ok" ] && ok "a fired schedule carries lastFiredAt on node B" || bad "lastFiredAt on B after firing: $lchk"
+lnone=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
+  | python3 -c "import sys,json;print('ok' if 'lastFiredAt' not in json.load(sys.stdin) else 'present')" 2>/dev/null || echo "bad: unreadable")
+[ "$lnone" = "ok" ] && ok "a schedule that has not fired has no lastFiredAt on node B" || bad "lastFiredAt before any firing: $lnone"
+hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/schedules/$sid_long" >/dev/null 2>&1
 # Registration read plane (review E): the schedule is listable on A and fetchable by id on
 # B (list_schedules / schedule_item), and a DELETE on A removes it cluster-wide
 # (delete_registration + the registration NOTIFY reconcile).
@@ -814,9 +843,8 @@ if [ -n "$h2rev" ]; then
     || bad "skip log lines across both nodes: $skiplines (want exactly 1)"
 fi
 
-# ADR-0110 residual 1 (known behaviour, pinned on purpose): the pre-delete snapshot does not
-# cross the PostgreSQL event transport, so EVERY node fails closed on an onDelete delivery.
-# A future snapshot-transport fix flips this assertion deliberately.
+# ADR-0159: the pre-delete read set crosses the PostgreSQL event transport, so the onDelete is decided
+# by the gate on every node against the set the deleting node captured, and delivered exactly once.
 DELBUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
   --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript&$WALL"
@@ -834,15 +862,40 @@ done
 [ -n "$ready" ] || bad "H2 setup: the onDelete subscription did not propagate to B"
 hreq -X DELETE -H "$AH" "$A/v1/bell/3"
 hdel=1; setup_ok "H2 setup: bell/3 DELETE" || hdel=""
-sleep 3
-dn=$(curl -sf -m 10 -H "$AH" "$A/v1/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
-if [ -n "$hdel" ]; then   # a lost DELETE would make the count=0 and the log checks meaningless
-  [ "$dn" = "0" ] && ok "onDelete is skipped on every node over PostgreSQL (count=$dn)" || bad "onDelete delivered over PostgreSQL (count=$dn; want 0 until the snapshot crosses the transport)"
+dcount() { curl -sf -m 10 -H "$AH" "$A/v1/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+if [ -n "$hdel" ]; then   # a lost DELETE would make the count checks meaningless
+  poll_ge 1 dcount >/dev/null; sleep 2; dn=$(dcount)
+  [ "$dn" = "1" ] && ok "onDelete is delivered exactly once cluster-wide over PostgreSQL (count=$dn)" || bad "onDelete count=$dn over PostgreSQL (want 1; 0 = the set did not cross the transport)"
   if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
-    ok "the skip is logged with reason=no-pre-delete-snapshot"
+    bad "a node still withheld the onDelete as no-pre-delete-snapshot"
   else
-    bad "no 'reason=no-pre-delete-snapshot' line in either node's log"
+    ok "no node logged reason=no-pre-delete-snapshot for the onDelete"
   fi
+fi
+
+# ADR-0159 negative: bob's subscription on alice's object is revoked BEFORE the delete; the set captured at
+# the delete excludes him, so no node delivers the onDelete to bob, and the skip is logged once.
+nlog4=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "registrant 'bob', reason=not-readable")
+hreq -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+  --data-binary "$DELBUMP" "$A/v1/modules?verb=subdelbob:bump&kind=action&lang=text/javascript&$WALL"
+setup_ok "H2 setup: subdelbob:bump deploy"
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"k":"v","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4"
+setup_ok "H2 setup: bell/4 PUT (bob may read)"
+bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+  -d '{"target":"subdelbob:bump","topic":"bell/4","event":"onDelete"}' "$A/v1/subscriptions")
+[ "$bsub" = "201" ] && ok "bob registers an onDelete subscription while he may read bell/4 (201)" || bad "bob's onDelete registration: $bsub (want 201)"
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"k":"v","$policy":{"read":["owner"]}}' "$A/v1/bell/4"
+rev4=1; setup_ok "H2 setup: bell/4 revoke PUT" || rev4=""
+hreq -X DELETE -H "$AH" "$A/v1/bell/4"
+del4=1; setup_ok "H2 setup: bell/4 DELETE" || del4=""
+sleep 3
+if [ -n "$rev4" ] && [ -n "$del4" ]; then
+  bn=$(curl -sf -m 10 -H "$BH" "$A/v1/subdelbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+  [ "$bn" = "0" ] && ok "revoked before the delete: no node delivered the onDelete to bob (count=$bn)" || bad "bob received an onDelete after his read was revoked (count=$bn; want 0)"
+  n4=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "registrant 'bob', reason=not-readable")
+  [ "$n4" -eq $((nlog4 + 1)) ] && ok "the withheld delivery is logged once with reason=not-readable" || bad "not-readable lines for bob grew by $((n4 - nlog4)) over the delete (want 1; 0 = the gate did not decide it, e.g. no-pre-delete-snapshot)"
 fi
 
 # ADR-0110 (added after review): a delivery SKIPPED by the read gate takes the same claim a
@@ -1011,11 +1064,12 @@ if [ -n "$h5" ]; then
     curl -s -m 10 -o /dev/null -X PUT -H "$AH" -H 'content-type: application/json' -d '{"v":"x"}' "$A/v1/grow/1"
   done
   sleep 3
-  if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
-    ok "H5: the cycles produced read-gate skips (so the claim path ran)"
-  else
-    bad "H5: no 'reason=no-pre-delete-snapshot' line in either node's log (the loop proved nothing)"
-  fi
+  # Each delete's onDelete is delivered to the four subscriptions (the registrant reads the object), so the
+  # counter moving proves the claim path ran; a withheld event would leave it at 0.
+  poll_ge 4 h_count subgrow >/dev/null
+  g5=$(h_count subgrow)
+  [ "$g5" -ge 4 ] && ok "H5: the cycles produced onDelete deliveries (count=$g5), so the claim path ran" \
+    || bad "H5: the cycles delivered nothing (count=$g5; the loop proved nothing)"
   mine=$(pg_sql "SELECT count(*) FROM subscription_cursors WHERE sub_id IN (${h5ids%,})")
   [ "$mine" = "4" ] && ok "H5: the four subscriptions hold four cursors after 100 cycles (count=$mine)" \
     || bad "H5: cursors for the four subscriptions: '$mine' (want 4)"
@@ -1107,7 +1161,7 @@ for i in 1 2 3 4 5 6; do
     -d "{\"n\":\"$i\"}" "$A/v1/kpr$$/1" -o /dev/null
 done
 # B replays exactly the newest 3 at once: no waiting for a tick (the default interval is 300 s).
-PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"
+PF="$RUN_DIR/prune-sse.txt"
 sse_events() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
 sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
@@ -1371,6 +1425,77 @@ else
 fi
 
 # ============================================================================
+# Phase 159 (ADR-0159): an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
+# gated by the read set the deleting node captured, on both executor backends. Streams open on B before A
+# deletes, so the event can only arrive live through the transport. A principal who could read the object when
+# its stream opened but lost the read before the delete gets nothing; one who kept it gets the event.
+say "Phase 159: onDelete read set across nodes (SSE exact topic + subtree, storage, prune)"
+q_put() { # NODE TOKEN PATH JSON
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $2" -H 'content-type: application/json' -d "$4" "$1/v1/$3" -o /dev/null
+}
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
+  q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
+  truncate_all
+  start_two $mode || exit 2
+  BOBT=$(mint bob)
+  RB='"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}'
+  RO='"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  q_put "$A" "$ALICE" "$D/1" "{\"k\":\"v\",\"m\":\"MK159${q_pass}a\",$RB}" || bad "[$lbl] 159 setup: PUT $D/1"
+  q_put "$A" "$ALICE" "$D/2" "{\"k\":\"v\",\"m\":\"MK159${q_pass}b\",$RB}" || bad "[$lbl] 159 setup: PUT $D/2"
+  q_put "$A" "$ALICE" "$TR" "{\"k\":\"anchor\",$RB}" || bad "[$lbl] 159 setup: PUT $TR anchor"
+  for p in $D/1 $D/2 $TR; do
+    poll_eq 200 code_of -H "Authorization: Bearer $BOBT" "$B/v1/$p" || bad "[$lbl] 159 setup: bob cannot read $p on B (HTTP '$POLL_GOT')"
+  done
+  QA=$(mktemp "${TMPDIR:-/tmp}/pg159a.XXXXXX"); Q1=$(mktemp "${TMPDIR:-/tmp}/pg159b1.XXXXXX"); Q2=$(mktemp "${TMPDIR:-/tmp}/pg159b2.XXXXXX"); QT=$(mktemp "${TMPDIR:-/tmp}/pg159t.XXXXXX")
+  QPIDS=()
+  sse() { curl -gsN -m 40 -H "Authorization: Bearer $1" -H 'Accept: text/event-stream' "$B/v1/$2" >"$3" 2>/dev/null & QPIDS+=($!); }
+  sse "$ALICE" "$D/1" "$QA"; sse "$BOBT" "$D/1" "$Q1"; sse "$BOBT" "$D/2" "$Q2"; sse "$BOBT" "$TR?scope=subtree" "$QT"
+  # An exact-topic stream is open once B has replayed the object's onCreate to it; the subtree stream has no replay, so it gets a settle.
+  for f in "$QA" "$Q1" "$Q2"; do poll_file_has "$f" '^event: onCreate' || bad "[$lbl] 159: a stream on B never opened (got: $(tr '\n' ' ' <"$f" | cut -c1-200))"; done
+  sleep 1.5
+  # Exact topic: belld/2 is narrowed to owner-only before the delete; belld/1 stays readable to bob.
+  q_put "$A" "$ALICE" "$D/2" "{\"k\":\"v2\",\"m\":\"MK159${q_pass}b\",$RO}" || bad "[$lbl] 159: narrowing $D/2 failed"
+  for p in $D/2 $D/1; do
+    c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$p"); [ "$c" = 204 ] || bad "[$lbl] 159: delete $p returned HTTP $c"
+  done
+  # Subtree: bellt/r stays readable to bob, bellt/p is owner-only. p is deleted first, so r's delivery means B drained p.
+  q_put "$A" "$ALICE" "$TR/r" "{\"k\":\"v\",\"m\":\"MK159${q_pass}r\",$RB}" || bad "[$lbl] 159 setup: PUT $TR/r"
+  q_put "$A" "$ALICE" "$TR/p" "{\"k\":\"v\",\"m\":\"MK159${q_pass}p\",$RO}" || bad "[$lbl] 159 setup: PUT $TR/p"
+  sleep 1
+  for p in $TR/p $TR/r; do
+    c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$p"); [ "$c" = 204 ] || bad "[$lbl] 159: delete $p returned HTTP $c"
+  done
+  poll_file_has "$QA" '^event: onDelete' && ok "[$lbl] 159: alice's exact-topic stream on node B receives the onDelete" || bad "[$lbl] 159: no onDelete on alice's stream on B (got: $(tr '\n' ' ' <"$QA" | cut -c1-300))"
+  poll_file_has "$Q1" '^event: onDelete' && ok "[$lbl] 159: bob's stream on a still-readable object on B receives the onDelete" || bad "[$lbl] 159: no onDelete on bob's stream of $D/1 on B (got: $(tr '\n' ' ' <"$Q1" | cut -c1-300))"
+  # $D/1 was deleted after $D/2, so its arrival on bob's stream is the sentinel that B drained past $D/2.
+  sleep 1
+  grep -aq '^event: onDelete' "$Q2" && bad "[$lbl] 159: an onDelete reached bob's stream of $D/2 after his read was revoked" || ok "[$lbl] 159: bob's stream of $D/2 (read revoked before the delete) gets no onDelete"
+  # The stream also gets r's onCreate live, so only an onDelete data line naming r proves the delete arrived.
+  poll_ge 1 sh -c "grep -a '^data:' '$QT' | grep -F '\"onDelete\"' | grep -cF '\"$TR/r\"'" && ok "[$lbl] 159: bob's subtree stream on B sees the delete of the readable $TR/r" || bad "[$lbl] 159: no onDelete of $TR/r on bob's subtree stream (got: $(tr '\n' ' ' <"$QT" | cut -c1-300))"
+  grep -aq "$TR/p" "$QT" && bad "[$lbl] 159: bob's subtree stream saw the owner-only $TR/p" || ok "[$lbl] 159: bob's subtree stream does not see the owner-only $TR/p"
+  kill "${QPIDS[@]}" 2>/dev/null; wait "${QPIDS[@]}" 2>/dev/null; rm -f "$QA" "$Q1" "$Q2" "$QT"
+  # Storage: the set is held only on onDelete rows, as atoms, never as object content and never in the event data.
+  nset=$(pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read IS NOT NULL")
+  [ "${nset:-0}" -gt 0 ] 2>/dev/null && ok "[$lbl] 159: onDelete rows hold a read set in event_log ($nset)" || bad "[$lbl] 159: no event_log row holds a read set ('$nset')"
+  nother=$(pg_sql "SELECT count(*) FROM event_log WHERE name <> 'onDelete' AND pre_delete_read IS NOT NULL")
+  [ "$nother" = "0" ] && ok "[$lbl] 159: no other event row holds a read set" || bad "[$lbl] 159: non-onDelete rows with a set: '$nother' (want 0)"
+  natom=$(pg_sql "SELECT count(*) FROM event_log WHERE name = 'onDelete' AND topic LIKE '$D/%' AND pre_delete_read LIKE '%{\"t\":\"sub\",\"v\":\"alice\"}%'")
+  [ "$natom" = "2" ] && ok "[$lbl] 159: each exact-topic onDelete stores its owner atom" || bad "[$lbl] 159: owner atoms stored on $D/*: '$natom' (want 2)"
+  nleak=$(pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read LIKE '%MK159%'")
+  [ "$nleak" = "0" ] && ok "[$lbl] 159: no stored read set holds a property value of a deleted object" || bad "[$lbl] 159: read sets holding object content: '$nleak' (want 0)"
+  ndata=$(pg_sql "SELECT count(*) FROM event_log WHERE data LIKE '%\"t\":\"sub\"%' OR data LIKE '%MK159%'")
+  [ "$ndata" = "0" ] && ok "[$lbl] 159: no event's data carries the set or object content" || bad "[$lbl] 159: event data leaking the set: '$ndata' (want 0)"
+  # Prune: with a one-second retention the leader clears the stored sets; the rows stay.
+  start_two $mode RESTACT_PG_RETENTION_SECS=1 RESTACT_PG_PRUNE_INTERVAL_SECS=1 || exit 2
+  POLL_CAP=30 poll_eq 0 pg_sql "SELECT count(*) FROM event_log WHERE pre_delete_read IS NOT NULL" \
+    && ok "[$lbl] 159: the prune tick clears the stored read sets" || bad "[$lbl] 159: read sets still stored after the retention ('$POLL_GOT')"
+  nrows=$(pg_sql "SELECT count(*) FROM event_log WHERE name = 'onDelete' AND topic LIKE '$D/%'")
+  [ "$nrows" = "2" ] && ok "[$lbl] 159: the cleared onDelete rows stay in the log" || bad "[$lbl] 159: onDelete rows left on $D/*: '$nrows' (want 2)"
+done
+
+# ============================================================================
 # Phase P: every node converges on the stored verb registry, whatever happens to its LISTEN
 # connection or to one notification (restact#580). A change that reaches the store without a
 # notification the node receives (a NOTIFY sent while its listener was reconnecting, a failed
@@ -1405,6 +1530,19 @@ else
     # The revoke: reaches the store, sends no notification.
     n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record, '{execute}', '[\"owner\"]') WHERE route = 'resync:echo'")
     [ "$n" = "UPDATE 1" ] && ok "P/$sub: execute grant revoked in the store ($n)" || { bad "P/$sub: store edit did not hit one row: '$n'"; continue; }
+    if [ "${RESTACT_ISOLATION:-}" = process ]; then
+      # Each request's worker reads the deployment from the store, so B enforces the stored revoke at
+      # once and never lags it: assert that, and skip only the parent-convergence half, which has
+      # no lag to heal.
+      c=$(resync_code "$B")
+      [ "$c" = 403 ] && ok "P/$sub: B's worker applied the stored revoke at once (HTTP $c)" \
+        || bad "P/$sub: B's worker served bob HTTP $c after the store edit (want 403)"
+      c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1/resync:echo")
+      [ "$c" = 200 ] && ok "P/$sub: the owner still invokes the verb on B (HTTP $c)" \
+        || bad "P/$sub: the owner got HTTP $c on B (want 200)"
+      echo "  (skip) P/$sub: parent-registry convergence; process isolation reads the store per request"
+      continue
+    fi
     # The edit sent no notification, so B has not applied it (this fails loudly if a later
     # change makes the edit notify, which would turn the case into a vacuous pass).
     sleep 1
@@ -1662,71 +1800,339 @@ rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
-# Phase T: a verb management write is decided against the STORED registration, not the node's cached
+# Phase T: schedules and subscriptions record their last firing outcome across nodes (restact#1002).
+# A failing schedule and a failing subscription show lastOutcome=error with a code from the fixed
+# vocabulary on BOTH nodes, the streak counts once per firing (the claim winner writes, so two nodes do
+# not double it), the guest's own message is in no column of the row, a row written before outcomes
+# existed (no outcome members) still loads and renders, and an ok streak does not rewrite the row
+# (xmin, which every UPDATE changes, stays put) while a failing one does.
+say "Phase T: last firing outcome of schedules and subscriptions (restact#1002)"
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase T needs docker or psql on PATH to inspect the store directly"
+else
+  truncate_all
+  start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=0 RESTACT_PG_RESYNC_INTERVAL_SECS=3 || exit 2
+  TH="Authorization: Bearer $ALICE"
+  TJ='Content-Type: application/json'
+  deploy_t() { hreq -X POST -H "$TH" -H 'Content-Type: text/javascript' --data-binary "$2" "$A/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; setup_ok "Phase T setup: deploy $1"; }
+  deploy_t outt:boom 'function invoke(i){ throw new Error("SECRET-BOOM-TEXT-9c1e"); }' || exit 2
+  deploy_t outt:fine 'function invoke(i){ return "ok"; }' || exit 2
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:boom/code" || bad "T setup: outt:boom did not propagate to B"
+  poll_eq 200 code_of -H "$TH" "$B/v1/outt:fine/code" || bad "T setup: outt:fine did not propagate to B"
+  tjson() { curl -s -m 10 -H "$TH" "$1" | python3 -c "import sys,json
+v=json.load(sys.stdin)
+print($2)" 2>/dev/null; }
+  # A row written before outcomes existed: only the original members, inserted straight into the table.
+  pg_sql "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('sch-0-legacy', '{\"id\":\"sch-0-legacy\",\"kind\":\"schedule\",\"owner\":\"alice\",\"target\":\"outt:fine\",\"interval_seconds\":86400,\"created_at_unix\":1,\"last_fired_unix\":4000000000}', 'schedule', 86400, 4000000000)" >/dev/null
+  poll_eq "schedule" tjson "$B/v1/schedules/sch-0-legacy" "v['kind']" \
+    && ok "T: a row from before outcomes loads and renders on node B" || bad "T: the legacy row is not served by node B (got '$POLL_GOT')"
+  [ "$(tjson "$B/v1/schedules/sch-0-legacy" "v.get('lastOutcome')")" = None ] \
+    && ok "T: ... with no outcome yet" || bad "T: the legacy row shows an outcome it never had"
+
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","intervalSeconds":1}' "$A/v1/schedules"
+  setup_ok "Phase T setup: failing schedule" || exit 2
+  tsch=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/1"; setup_ok "Phase T setup: bellt/1" || exit 2
+  hreq -X PUT -H "$TH" -H "$TJ" -d '{"k":"0"}' "$A/v1/bellt/2"; setup_ok "Phase T setup: bellt/2" || exit 2
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:boom","topic":"bellt/1","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: failing subscription" || exit 2
+  tbad=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  hreq -X POST -H "$TH" -H "$TJ" -d '{"target":"outt:fine","topic":"bellt/2","event":"onChange"}' "$A/v1/subscriptions"
+  setup_ok "Phase T setup: ok subscription" || exit 2
+  tok=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+
+  # The failing schedule: error on both nodes, a code from the vocabulary, a streak that counts once per firing.
+  for n in "$A" "$B"; do
+    poll_eq error tjson "$n/v1/schedules/$tsch" "v.get('lastOutcome')" \
+      && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
+  done
+  code=$(tjson "$A/v1/schedules/$tsch" "v['lastError']['code']")
+  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  f1=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/v1/schedules/$tsch" "v['consecutiveFailures']")
+  d=$((f2 - f1))
+  [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \
+    || bad "T: the streak went $f1 -> $f2 over 4s at a 1s interval (single-fire is ~4; ~8 means both nodes counted)"
+  # Nothing of the guest's text is in any column of any row.
+  n=$(pg_sql "SELECT count(*) FROM registrations r WHERE r::text LIKE '%SECRET-BOOM%'")
+  [ "$n" = 0 ] && ok "T: the guest's message is in no column of the registrations table" || bad "T: the guest's message reached the registrations table (rows=$n)"
+
+  # The failing subscription records on a delivery; the ok subscription records once and then stops writing.
+  xmin() { pg_sql "SELECT xmin FROM registrations WHERE id = '$1'"; }
+  put_t() { curl -s -m 10 -o /dev/null -X PUT -H "$TH" -H "$TJ" -d "{\"k\":\"$2\"}" "$A/v1/$1"; }
+  put_t bellt/1 1; put_t bellt/2 1
+  # Sample the baselines only once both first deliveries are recorded (never on a timer), so the later
+  # comparison cannot race the delivery, the 3 s resync, or a slow runner: from here the ok row must
+  # not change at all, and the failing row must change on every failure.
+  poll_eq 1 tjson "$A/v1/subscriptions/$tbad" "v.get('consecutiveFailures')" || bad "T: the first failed delivery was not recorded"
+  poll_eq ok tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')" || bad "T: the first ok delivery was not recorded"
+  xb1=$(xmin "$tbad"); xo1=$(xmin "$tok")
+  for i in 2 3 4; do put_t bellt/1 $i; put_t bellt/2 $i; sleep 1.5; done
+  poll_eq 4 tjson "$A/v1/subscriptions/$tbad" "v['consecutiveFailures']" \
+    && ok "T: the failing subscription counted its four failed deliveries" || bad "T: the failing subscription's streak is '$POLL_GOT' (want 4)"
+  # Sampled after the fourth failure is confirmed, and after the later ok deliveries have had time to land.
+  sleep 2
+  xb2=$(xmin "$tbad"); xo2=$(xmin "$tok")
+  [ "$xb1" != "$xb2" ] && ok "T: a failing subscription rewrites its row on every failure (xmin $xb1 -> $xb2)" || bad "T: the failing subscription's row never changed (xmin $xb1)"
+  [ "$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")" = ok ] && ok "T: the ok subscription shows lastOutcome=ok" || bad "T: the ok subscription shows '$(tjson "$A/v1/subscriptions/$tok" "v.get('lastOutcome')")'"
+  [ -n "$xo1" ] && [ "$xo1" = "$xo2" ] && ok "T: an ok streak did not rewrite the row (xmin stayed $xo1)" || bad "T: the ok subscription's row was rewritten during an ok streak (xmin $xo1 -> $xo2)"
+  stop_hosts
+fi
+
+# ============================================================================
+# Phase U: ADR-0148 cell 19 (restact#252) -- the object ETag is keyed by the shared host key, so
+# both nodes serve ONE tag for one object and caller; a `$policy` write on A changes the tag B
+# serves, and the tag taken before it is refused (412) on B.
+say "Phase U: the object ETag is one value across nodes and covers \$policy (ADR-0148)"
+truncate_all
+start_two || exit 2
+tetag() { curl -gs -o /dev/null -D - -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/etag/pg" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"a":"1"}' "$A/v1/etag/pg")
+[ "$c" = 201 ] && ok "U: alice creates etag/pg on A ($c)" || bad "U: create: HTTP $c (want 201)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "U: nodes A and B serve one tag ($TA)" || bad "U: tags differ across nodes (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TA" --data '{"a":"2"}' "$B/v1/etag/pg")
+[ "$c" = 204 ] && ok "U: B commits a PUT with A's tag ($c)" || bad "U: B refused A's tag (HTTP $c, want 204)"
+TA=$(tetag "$A"); TB=$(tetag "$B")
+[ -n "$TA" ] && [ "$TA" = "$TB" ] && ok "U: the nodes still agree after the write" || bad "U: tags differ after the write (A='$TA' B='$TB')"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$A/v1/etag/pg")
+[ "$c" = 204 ] && ok "U: a \$policy write on A ($c)" || bad "U: \$policy write: HTTP $c (want 204)"
+TB2=$(tetag "$B")
+[ -n "$TB2" ] && [ "$TB2" != "$TB" ] && ok "U: ADR-0148: B's tag changed after the \$policy write on A" || bad "U: ADR-0148: B's tag is unchanged by the \$policy write ($TB -> $TB2)"
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TB" --data '{"a":"3"}' "$B/v1/etag/pg")
+[ "$c" = 412 ] && ok "U: ADR-0148: A's pre-policy tag is 412 on B ($c)" || bad "U: ADR-0148: pre-policy tag on B: HTTP $c (want 412)"
+stop_hosts
+
+# ============================================================================
+# Phase V (restactd#722): a blob nothing references is deleted, on every path that drops the last
+# reference, observed in the shared `blobs` table. Cross-node: written on A, dropped on B.
+say "Phase V: orphaned blobs are reclaimed on PostgreSQL (restactd#722)"
+truncate_all
+TOP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+[ -f "$TOP" ] || TOP=
+VTAG="t$$x$(date +%s)"
+V_START=$(date +%s)
+t_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+t_count() { pg_sql "SELECT count(*) FROM blobs WHERE sha256='$1'"; }
+t_blob() { # <desc> <present|absent> <sha>
+  local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
+  [ "$n" = "$want" ] && ok "V: $1" || bad "V: $1 (blobs rows for $3: '$n', want $want)"
+}
+# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
+# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+t_closed() { # I1: no object this phase wrote names a blob that has no row
+  local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
+  [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
+}
+t_put() { # <node> <path> <bytes> -> status
+  printf '%s' "$3" | curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @- "$1/v1/$2"
+}
+start_two || exit 2
+# V1: written on A, overwritten through B.
+ta="t1-a-$VTAG"; tb="t1-b-$VTAG"
+c=$(t_put "$A" "gct/t1" "$ta"); [ "$c" = 201 ] && ok "V1: PUT A on node A" || bad "V1: PUT A: HTTP $c"
+t_blob "V1: A is stored" present "$(t_sha "$ta")"
+c=$(t_put "$B" "gct/t1" "$tb"); case "$c" in 2??) ok "V1: PUT B on node B";; *) bad "V1: PUT B: HTTP $c";; esac
+t_blob "V1: A is reclaimed by the overwrite through the other node" absent "$(t_sha "$ta")"
+t_blob "V1: B is present" present "$(t_sha "$tb")"
+got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1")
+[ "$got" = "$tb" ] && ok "V1: node A serves B" || bad "V1: node A serves '$got'"
+t_closed "after V1"
+# V2: a delete through the other node.
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t1"); [ "$c" = 204 ] && ok "V2: DELETE on node A" || bad "V2: DELETE: HTTP $c"
+t_blob "V2: B is reclaimed by the delete" absent "$(t_sha "$tb")"
+# V3: dedup across two paths, one written on each node.
+tc="t3-$VTAG"
+t_put "$A" "gct/t3a" "$tc" >/dev/null; t_put "$B" "gct/t3b" "$tc" >/dev/null
+code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/gct/t3a" >/dev/null
+t_blob "V3: the shared blob stays while one path holds it" present "$(t_sha "$tc")"
+got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b"); [ "$got" = "$tc" ] && ok "V3: the other path still serves it" || bad "V3: other path serves '$got'"
+code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/gct/t3b" >/dev/null
+t_blob "V3: the blob goes with the last reference" absent "$(t_sha "$tc")"
+t_closed "after V3"
+tprobe() { # <node> <verb> <body> -> response body
+  curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary "$3" "$1/v1/$2"
+}
+if [ -n "$TOP" ]; then
+  for o in t4 t5 t6; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/$o" >/dev/null
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/$o:probe&kind=action&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "V: deploy gct/$o:probe" || bad "V: deploy gct/$o:probe: HTTP $c"
+  done
+  # V4: two set-bytes in one invocation keep the last.
+  one="t4-one-$VTAG"; two="t4-two-$VTAG"
+  r=$(tprobe "$A" "gct/t4:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")
+  [ "$r" = $'ok\nok' ] && ok "V4: the invocation succeeds" || bad "V4: invocation answered '$r'"
+  t_blob "V4: the first write is reclaimed" absent "$(t_sha "$one")"
+  t_blob "V4: the last write is present" present "$(t_sha "$two")"
+  # V5: a trapped write is never committed, so it is reclaimed.
+  trapped="t5-$VTAG"
+  r=$(tprobe "$B" "gct/t5:probe" "setbytes-trap text/plain $trapped")
+  case "$r" in *probe-trap*) ok "V5: the invocation ends in the probe's trap";; *) bad "V5: answered '$r'";; esac
+  t_blob "V5: the trapped write is reclaimed" absent "$(t_sha "$trapped")"
+  # V6: a data value byte-identical to a deployed component shares its blob; deleting the value keeps it.
+  csha=$(sha256sum "$TOP" | cut -d' ' -f1)
+  t_blob "V6: control: the component's blob is stored" present "$csha"
+  c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/octet-stream' --data-binary @"$TOP" "$A/v1/gct/t6v")
+  [ "$c" = 201 ] && ok "V6: PUT the component's bytes as a value" || bad "V6: PUT: HTTP $c"
+  code_of -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/gct/t6v" >/dev/null
+  t_blob "V6: the component's blob remains" present "$csha"
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
+  [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
+  t_closed "after V4-V6"
+else
+  echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
+fi
+stop_hosts
+
+# V7: the isolation leg. Workers write through their own PostgreSQL store; a worker killed at the
+# deadline reports nothing, and the parent still reclaims what it wrote.
+[ -n "$PHASE_C_DATA" ] || PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-t.XXXXXX")"
+if [ -n "$TOP" ]; then
+  start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" RESTACT_WORKER_TIMEOUT_MS=6000 || exit 2
+  for o in t7 t7s; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/$o" >/dev/null
+  done
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/t7:probe&kind=action&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "V7: deploy gct/t7:probe" || bad "V7: deploy: HTTP $c"
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary @"$TOP" "$A/v1/modules?verb=gct/t7s:probe&kind=action&exec=public&wall_ms=120000&fuel=100000000000000")
+  [ "$c" = 201 ] && ok "V7: deploy gct/t7s:probe" || bad "V7: deploy: HTTP $c"
+  one="t7-one-$VTAG"; two="t7-two-$VTAG"
+  r=$(tprobe "$A" "gct/t7:probe" $'multi\nsetbytes text/plain '"$one"$'\nsetbytes text/plain '"$two")
+  [ "$r" = $'ok\nok' ] && ok "V7: the isolated invocation succeeds" || bad "V7: answered '$r'"
+  t_blob "V7: the worker's superseded write is reclaimed" absent "$(t_sha "$one")"
+  t_blob "V7: the committed write is present" present "$(t_sha "$two")"
+  spin="t7-spin-$VTAG"; ssha=$(t_sha "$spin"); seen="${TMPDIR:-/tmp}/restact-pg-t7.seen.$$"; rm -f "$seen"
+  ( for _ in $(seq 1 600); do [ "$(t_count "$ssha")" = 1 ] && { : > "$seen"; break; }; sleep 0.05; done ) &
+  tw=$!
+  c=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary "setbytes-spin text/plain $spin" "$A/v1/gct/t7s:probe")
+  [ "$c" = 504 ] && ok "V7: the spinning worker is killed at the deadline (504)" || bad "V7: spin answered HTTP $c (want 504)"
+  kill "$tw" 2>/dev/null; wait "$tw" 2>/dev/null
+  [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
+  rm -f "$seen"
+  t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
+  t_closed "after V7"
+  stop_hosts
+fi
+# The end of the section: nothing dangles and no pin outlives its invocation.
+t_closed "at the end of the section"
+n=$(pg_sql "SELECT count(*) FROM blob_pins WHERE pinned_at >= $V_START")
+[ "$n" = 0 ] && ok "V: no pin made in this phase outlives its invocation" || bad "V: blob_pins holds '$n' pin(s) from this phase (want 0)"
+
+# ============================================================================
+# Phase W: the object path cap (1024 bytes) holds against PostgreSQL's index limits. A path at the cap
+# is created, evented and deleted, for a plain object and for an anchor (an object with its own
+# $policy, whose delete derives a longer replay-floor key); a path one byte over is a 400, never a 503.
+say "Phase W: an object path of exactly 1024 bytes lives a full life on PostgreSQL; 1025 is a 400"
+truncate_all
+start_two || exit 2
+wpath() { # wpath PREFIX LEN: an ASCII path of exactly LEN bytes (64-byte segments after a remainder-sized first one)
+  local pre="$1" len="$2" rest full pad p i
+  rest=$((len - ${#pre})); full=$((rest / 64)); pad=$((rest % 64))
+  p="$pre"; for ((i = 0; i < pad; i++)); do p="${p}x"; done
+  for ((i = 0; i < full; i++)); do p="$p/$(printf 'y%.0s' $(seq 1 63))"; done
+  printf '%s' "$p"
+}
+WH=(-H "Authorization: Bearer $ALICE"); WJ='Content-Type: application/json'
+WPOL='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
+for kind in plain anchor; do
+  wp=$(wpath "wcap$$-$kind" 1024); body='{"k":"1"}'; [ "$kind" = anchor ] && body="{\"k\":\"1\",$WPOL}"
+  c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d "$body" "$A/v1/$wp")
+  [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
+  # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
+  PF="$RUN_DIR/wcap.txt"; : > "$PF"
+  ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
+  sleep 0.5
+  c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
+  [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
+  c=$(code_of -X DELETE "${WH[@]}" "$A/v1/$wp")
+  [ "$c" = 204 ] && ok "W: ... and deleted (HTTP $c)" || bad "W: $kind delete at 1024 bytes: HTTP $c (want 204)"
+  c=$(code_of "${WH[@]}" "$B/v1/$wp")
+  [ "$c" = 404 ] && ok "W: ... and gone on node B" || bad "W: $kind read after delete on B: HTTP $c (want 404)"
+  wait "$wr" 2>/dev/null
+  for ev in onCreate onChange onDelete; do
+    grep -aq "^event: $ev" "$PF" && ok "W: $kind: the $ev event is in the shared event_log" || bad "W: $kind: no $ev event for a 1024-byte topic (stream: $(head -c 200 "$PF" | tr '\n' ' '))"
+  done
+done
+wl=$(wpath "wcap$$-over" 1025)
+for node in "$A" "$B"; do
+  r=$(curl -gs -m 10 -w '\n%{http_code}' -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$node/v1/$wl")
+  case "$r" in *$'\n'400) ok "W: a 1025-byte path is 400 on $node";; *) bad "W: 1025-byte PUT on $node: $(printf '%s' "$r" | tail -1) (want 400)";; esac
+  case "$r" in *invalid-input*1024*|*1024*invalid-input*) ok "W: ... invalid-input naming the cap";; *) bad "W: refusal does not name invalid-input and 1024: ${r:0:200}";; esac
+done
+# A path that PostgreSQL's own index refused (3000 bytes) is the cap's 400 too, not a store fault.
+wh="wcap$$-huge/$(head -c 20000 /dev/urandom | base64 -w0 | tr -dc 'a-z0-9' | head -c 3000 | fold -w 60 | paste -sd/)"   # incompressible: the index limit is on the compressed key
+c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$A/v1/$wh")
+[ "$c" = 400 ] && ok "W: a 3000-byte path is 400, not a 503 (HTTP $c)" || bad "W: 3000-byte PUT: HTTP $c (want 400)"
+n=$(pg_sql "SELECT count(*) FROM object_attrs WHERE object_path IN ('$wl','$wh')")
+[ "$n" = 0 ] && ok "W: no row was stored for an over-cap path" || bad "W: object_attrs holds '$n' row(s) for an over-cap path"
+stop_hosts
+
+# ============================================================================
+# Phase X: a verb management write is decided against the STORED registration, not the node's cached
 # one (restact#204; the create-only race is Phase D). The resync backstop is parked at an hour, so only the
 # code under test can bring a node up to date. A change that reaches the store without a
 # notification (as in the restact#580 Phase P) leaves B stale; the write that follows must still see the store.
-say "Phase T: verb management writes on a stale node read the store (restact#204)"
+say "Phase X: verb management writes on a stale node read the store (restact#204)"
 if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
-  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase T: JS runner not built but RESTACT_REQUIRE_JS=1"
-  else echo "  (skip) JS runner not built: Phase T"; fi
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase X: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase X"; fi
 else
   truncate_all
   start_two RESTACT_PG_RESYNC_INTERVAL_SECS=3600 || exit 2
-  t_deploy() { # NODE TOKEN ROUTE BODY [curl args...] -> HTTP status
+  x_deploy() { # NODE TOKEN ROUTE BODY [curl args...] -> HTTP status
     local node="$1" tok="$2" route="$3" body="$4"; shift 4
     code_of -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: text/javascript' --data-binary "$body" "$@" \
       "$node/v1/modules?verb=$route&kind=function&lang=text/javascript&$WALL"
   }
-  t_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
-  t_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
-  t_policy_lists_bob() { t_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
+  x_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_lists_bob() { x_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
 
-  # T/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
+  # X/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
   hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){return "own:"+i;}' "$A/v1/modules?verb=t204own:echo&kind=function&lang=text/javascript&$WALL"
-  setup_ok "T/hijack setup: deploy t204own:echo on A" || true
+  setup_ok "X/hijack setup: deploy t204own:echo on A" || true
   hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
     --data-binary '{"write":["owner","sub:bob"]}' "$A/v1/t204own:echo/policy"
-  setup_ok "T/hijack setup: grant bob write on A" || true
-  if poll_eq yes t_policy_lists_bob "$B" t204own:echo; then
-    ok "T/hijack: B serves the write grant for bob"
+  setup_ok "X/hijack setup: grant bob write on A" || true
+  if poll_eq yes x_policy_lists_bob "$B" t204own:echo; then
+    ok "X/hijack: B serves the write grant for bob"
     before=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
     n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record,'{write}','[\"owner\"]') WHERE route = 't204own:echo'")
-    [ "$n" = "UPDATE 1" ] && ok "T/hijack: bob's grant revoked in the store ($n)" || bad "T/hijack: store edit did not hit one row: '$n'"
+    [ "$n" = "UPDATE 1" ] && ok "X/hijack: bob's grant revoked in the store ($n)" || bad "X/hijack: store edit did not hit one row: '$n'"
     # No notification was sent, so B has not applied it (this fails loudly if the edit starts to
     # notify, which would turn the case into a vacuous pass).
     sleep 1
-    [ "$(t_policy_lists_bob "$B" t204own:echo)" = yes ] && ok "T/hijack: B still lists bob's grant" \
-      || bad "T/hijack: B applied the unnotified revoke; the case proves nothing"
-    c=$(t_deploy "$B" "$BOB" t204own:echo 'function invoke(i){return "bob";}')
-    [ "$c" = 403 ] && ok "T/hijack: bob's deploy on stale B is refused ($c)" || bad "T/hijack: bob's deploy on B: HTTP $c (want 403)"
+    [ "$(x_policy_lists_bob "$B" t204own:echo)" = yes ] && ok "X/hijack: B still lists bob's grant" \
+      || bad "X/hijack: B applied the unnotified revoke; the case proves nothing"
+    c=$(x_deploy "$B" "$BOB" t204own:echo 'function invoke(i){return "bob";}')
+    [ "$c" = 403 ] && ok "X/hijack: bob's deploy on stale B is refused ($c)" || bad "X/hijack: bob's deploy on B: HTTP $c (want 403)"
     after=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
-    [ "$after" = "$before" ] && ok "T/hijack: the stored owner, code and source are unchanged ($after)" \
-      || bad "T/hijack: the stored row changed: '$before' -> '$after'"
+    [ "$after" = "$before" ] && ok "X/hijack: the stored owner, code and source are unchanged ($after)" \
+      || bad "X/hijack: the stored row changed: '$before' -> '$after'"
   else
-    bad "T/hijack setup: B never served bob's grant (got '$POLL_GOT')"
+    bad "X/hijack setup: B never served bob's grant (got '$POLL_GOT')"
   fi
 
-  # T/resurrect: the row is deleted in the store with no notification; B still serves the verb.
+  # X/resurrect: the row is deleted in the store with no notification; B still serves the verb.
   hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){return "gone:"+i;}' "$A/v1/modules?verb=t204gone:echo&kind=function&lang=text/javascript&$WALL"
-  setup_ok "T/resurrect setup: deploy t204gone:echo on A" || true
-  if poll_eq 200 t_policy_code "$B" t204gone:echo; then
-    ok "T/resurrect: B serves t204gone:echo"
+  setup_ok "X/resurrect setup: deploy t204gone:echo on A" || true
+  if poll_eq 200 x_policy_code "$B" t204gone:echo; then
+    ok "X/resurrect: B serves t204gone:echo"
     n=$(pg_sql "DELETE FROM deployments WHERE route = 't204gone:echo'")
-    [ "$n" = "DELETE 1" ] && ok "T/resurrect: the row deleted in the store ($n)" || bad "T/resurrect: store delete did not hit one row: '$n'"
+    [ "$n" = "DELETE 1" ] && ok "X/resurrect: the row deleted in the store ($n)" || bad "X/resurrect: store delete did not hit one row: '$n'"
     sleep 1
-    c=$(t_policy_code "$B" t204gone:echo)
-    [ "$c" = 200 ] && ok "T/resurrect: B still serves the deleted verb ($c)" \
-      || bad "T/resurrect: B applied the unnotified delete ($c); the case proves nothing"
+    c=$(x_policy_code "$B" t204gone:echo)
+    [ "$c" = 200 ] && ok "X/resurrect: B still serves the deleted verb ($c)" \
+      || bad "X/resurrect: B applied the unnotified delete ($c); the case proves nothing"
     c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
       --data-binary '{"execute":"public"}' "$B/v1/t204gone:echo/policy")
-    [ "$c" = 404 ] && ok "T/resurrect: PUT policy on stale B is 404" || bad "T/resurrect: PUT policy on B: HTTP $c (want 404)"
+    [ "$c" = 404 ] && ok "X/resurrect: PUT policy on stale B is 404" || bad "X/resurrect: PUT policy on B: HTTP $c (want 404)"
     cnt=$(pg_sql "SELECT count(*) FROM deployments WHERE route = 't204gone:echo'")
-    [ "$cnt" = 0 ] && ok "T/resurrect: the deleted verb stays deleted" || bad "T/resurrect: $cnt rows for t204gone:echo (want 0)"
+    [ "$cnt" = 0 ] && ok "X/resurrect: the deleted verb stays deleted" || bad "X/resurrect: $cnt rows for t204gone:echo (want 0)"
   else
-    bad "T/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
+    bad "X/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
   fi
   stop_hosts
 fi

@@ -9,6 +9,8 @@ summary: >-
 Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
 
 
 ## Context

@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0100 — Observability for the reference host: `tracing` in, OTLP out
 
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob reclaim counters and the `restact.store.blob.path` label.
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -247,6 +249,7 @@ root linked to its kickoff (D8).
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed`: the worker never started or the parent lost its handle. A stdin-write failure is classified from what the child then did. |
 | `restact.events.topic_class` | `object`, `anchor` (`gap` on `.dropped`) | metric | `anchor` for an `@host/...` virtual topic, else `object`. |
 | `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
+| `restact.store.blob.path` | `overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry` | metric | Which reclaim freed a blob (ADR-0151). A closed set of five, always paired with `restact.store.backend`. |
 | `restact.store.outcome`, `restact.schedule.outcome`, `restact.egress.status_class`, `restact.egress.direction`, `restact.llm.outcome`, `restact.llm.direction`, `restact.guest.log.reason` | closed enums (`ok`/`error`; `ok`/`verb-error`/`task-failed`; `1xx`…`5xx`/`other`; `in`/`out`; taxonomy; `in`/`out`; `rate`/`size`) | metric | An out-of-set value drops the point rather than record an unbounded string. |
 
 **Never an attribute, on any signal:** request or response bodies, verb inputs and results, `$secret`
@@ -298,6 +301,7 @@ is bounded.
 | `restact.auth.decisions` | counter | mechanism (never `anonymous`), outcome |
 | `restact.policy.decisions` | counter | decision, reason class |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) and nothing else |
+| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | counters | backend, blob reclaim path (ADR-0151; PostgreSQL's trigger path is not counted) |
 
 `model` is verb-supplied and so unbounded; it rides on the span if at all.
 
@@ -569,7 +573,7 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 
 **F-2.** A present but unparseable `deployments.json`/`registrations.json` makes `FsStore::open` refuse;
 under `RESTACT_DATA_DIR` that is a fatal boot (durability was asked for, so no silent fall-back to
-`MemStore`), and mid-life writes are refused with a generic 500 `store-error`, never the raw parse
+`MemStore`), and mid-life writes are refused with a generic 503 `unavailable` ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)), never the raw parse
 failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
@@ -733,3 +737,7 @@ the source of truth for the per-decision pins.
   [ADR-0109](0109-delegated-tokens.md): `caller.kind=delegated` and the actor/grant attributes.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

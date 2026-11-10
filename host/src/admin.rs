@@ -22,7 +22,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 
 use crate::app_state::AppState;
-use crate::http_util::{json_response, options_response, problem};
+use crate::http_util::{json_response, problem};
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reset";
@@ -45,19 +45,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    problem(
-        StatusCode::NOT_FOUND,
-        "not-found",
-        "no such endpoint".into(),
-        ROUTE,
-    )
-}
-
-pub(crate) async fn options_admin_reset(State(state): State<Arc<AppState>>) -> Response {
-    if state.reset_policy.is_none() {
-        return not_configured();
-    }
-    options_response(&["POST", "OPTIONS"])
+    crate::site::not_found_response(ROUTE)
 }
 
 pub(crate) async fn admin_reset(
@@ -145,7 +133,7 @@ pub(crate) async fn admin_reset(
             Ok(Err(e)) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset failed: {e:?}"),
                     ROUTE,
                 ))
@@ -153,7 +141,7 @@ pub(crate) async fn admin_reset(
             Err(join) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset task failed: {join}"),
                     ROUTE,
                 ))
@@ -169,7 +157,7 @@ pub(crate) async fn admin_reset(
         tokio::task::spawn_blocking(move || crate::bootstrap::bootstrap_all(&st3)).await.map_err(|join| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("post-reset bootstrap task failed: {join}"),
                 ROUTE,
             )
@@ -181,7 +169,7 @@ pub(crate) async fn admin_reset(
         Err(join) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("reset task failed: {join}"),
                 ROUTE,
             )

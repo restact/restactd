@@ -29,7 +29,7 @@ use crate::app_state::AppState;
 use crate::executors::{Executor, ReownVerbOutcome};
 use crate::reown::{self, Env, MoveVerb, Progress, ReownRequest};
 use crate::wasm_exec::DeployError;
-use crate::http_util::{json_response, options_response, problem, problem_value};
+use crate::http_util::{json_response, problem, problem_value};
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reown";
@@ -51,18 +51,11 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    problem(StatusCode::NOT_FOUND, "not-found", "no such endpoint".into(), ROUTE)
+    crate::site::not_found_response(ROUTE)
 }
 
 fn invalid(detail: impl Into<String>) -> Response {
     problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ROUTE)
-}
-
-pub(crate) async fn options_admin_reown(State(state): State<Arc<AppState>>) -> Response {
-    if state.reown_policy.is_none() {
-        return not_configured();
-    }
-    options_response(&["POST", "OPTIONS"])
 }
 
 /// A string member of the body, with the HTTP-only presence and type checks; the value rules
@@ -131,6 +124,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
         lock_anchors: state.object_binding.is_coupled(),
+        mark: crate::replay_floor::MarkSource::Bus(&state.event_bus),
     };
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }
@@ -211,7 +205,7 @@ pub(crate) async fn admin_reown(
         Err(join) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("reown task failed: {join}"),
                 ROUTE,
             )
@@ -224,8 +218,8 @@ pub(crate) async fn admin_reown(
             // A store error part-way: the counts already done ride in the problem body; a retry
             // completes the move.
             let mut body = problem_value(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 format!("reown stopped part-way (retry to finish): {detail}"),
                 ROUTE,
             );

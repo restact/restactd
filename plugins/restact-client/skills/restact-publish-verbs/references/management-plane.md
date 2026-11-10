@@ -51,6 +51,13 @@ current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
 matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
 semantics.
 
+For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
+`PUT …/policy` can carry `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`
+when `execute` is narrower than the object read it fronts. An accessor's policy
+does not guard the object's other read paths; set the object's `$policy`.
+`restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
+unknown members.
+
 ## `…/meta` — read-only descriptor
 
 `GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits

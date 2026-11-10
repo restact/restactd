@@ -16,6 +16,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::auth::Principal;
+use crate::executors::Executor;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{MemStore, Store as VerbStore};
 use crate::wasm_exec::WasmtimeExecutor;
@@ -260,4 +261,56 @@ fn a_rotation_whose_reference_write_fails_keeps_the_existing_slot() {
     assert!(backend.has(PATH), "a failed rotation must not purge the slot's backend value");
     fs.heal();
     assert!(exec.object_get(PATH, &who("alice")).is_some(), "and the reference survives");
+}
+
+/// A value write that sets a slot's `$policy` records the replay mark with it (ADR-0158 D1): the first
+/// value write on a legacy policy-less slot, and a creation, so nothing published before the slot became
+/// owner-only replays to its owner.
+#[test]
+fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
+    let (exec, _backend) = fixture();
+    let bus = exec.event_bus();
+    // A legacy slot: an owner and no `$policy`.
+    let mut legacy = crate::store::Attrs::new();
+    legacy.insert("$owner".to_string(), "alice".into());
+    exec.store().put_attrs(PATH, &legacy).expect("seed");
+    let before = bus.publish(PATH, "note", "{}").seq;
+    assert!(before > 0);
+    put_value(&exec, &who("alice"), b"v1").expect("the owner fills the legacy slot");
+    let stored = exec.store().get_attrs(PATH).expect("attrs");
+    assert!(stored.contains_key("$replay-floor"), "the restamp wrote no mark: {stored:?}");
+    assert!(exec.replay_floor(PATH).expect("floor") >= before, "a resume must not replay what predates the restamp");
+    // A creation is marked too.
+    let fresh_path = "ws/w1/secrets/other";
+    exec.secret_mount_put(fresh_path, &who("alice"), Zeroizing::new(b"v".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
+        .expect("create");
+    assert!(exec.store().get_attrs(fresh_path).expect("attrs").contains_key("$replay-floor"));
+    // A rotation of a slot with its own `$policy` changes no policy and adds no mark.
+    let marked = exec.store().get_attrs(PATH).expect("attrs");
+    bus.publish(PATH, "note", "{}");
+    put_value(&exec, &who("alice"), b"v2").expect("rotate");
+    assert_eq!(exec.store().get_attrs(PATH).expect("attrs").get("$replay-floor"), marked.get("$replay-floor"));
+}
+
+/// A mount write whose mark cannot be taken refuses and leaves no backend value on a creation.
+#[test]
+fn a_mount_creation_whose_mark_cannot_be_read_leaves_no_backend_value() {
+    struct Broken;
+    impl crate::events::EventTransport for Broken {
+        fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            None
+        }
+    }
+    let (exec, backend) = fixture();
+    exec.event_bus().set_transport(Arc::new(Broken));
+    let r = put_value(&exec, &who("alice"), b"v1");
+    assert!(matches!(r, Err(crate::wasm_exec::InvokeError::Unavailable(_))), "got {r:?}");
+    assert!(!backend.has(PATH), "a refused creation must not leave a backend value");
+    assert!(exec.object_get(PATH, &who("alice")).is_none());
 }

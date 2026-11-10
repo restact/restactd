@@ -10,6 +10,7 @@ use super::*;
 
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
+use crate::wasi_limits::WasiLimits;
 
 /// Who is building the executor. Only the `Server` process, once at boot before it serves,
 /// checks the stored deployment key layout and refuses to boot on a non-canonical row; a
@@ -62,7 +63,16 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default())
+    }
+
+    /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
+    #[cfg(test)]
+    pub fn new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits)
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -74,7 +84,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -90,7 +100,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -102,8 +112,9 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -116,7 +127,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -126,7 +137,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +148,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
@@ -179,8 +191,8 @@ impl WasmtimeExecutor {
         pool.total_memories(256);
         pool.total_tables(256);
         // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-        // caps dynamic growth at MAX_TABLE_ELEMENTS.
-        pool.table_elements(MAX_TABLE_ELEMENTS);
+        // caps dynamic growth at the same table-element cap.
+        pool.table_elements(wasi_limits.table_elements);
         #[cfg(test)]
         if single_slot {
             pool.total_component_instances(1);
@@ -217,9 +229,12 @@ impl WasmtimeExecutor {
 
         let tick_ms = 10;
         {
-            let engine = engine.clone();
+            // Weak, so dropping the executor frees the engine and its pool reservation, and the
+            // ticker ends (restact#828).
+            let engine = engine.weak();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                let Some(engine) = engine.upgrade() else { break };
                 engine.increment_epoch();
             });
         }
@@ -230,6 +245,7 @@ impl WasmtimeExecutor {
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         let ctx = ExecCtx {
             engine,
+            wasi_limits,
             compile_cache,
             page_token_key: Arc::new(page_token_key),
             linker,
@@ -238,6 +254,7 @@ impl WasmtimeExecutor {
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
+            advertised: Arc::new(Mutex::new(None)),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             // ADR-0050: the injected coordinator (single-node by default; the
@@ -261,9 +278,11 @@ impl WasmtimeExecutor {
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.
             event_bus: Arc::new(
-                if std::env::var("RESTACT_DURABLE_EVENTS")
-                    .map(|v| v == "1" || v == "true")
-                    .unwrap_or(false)
+                // A worker or a command never opens the durable log: only the serving parent writes its record.
+                if role == StoreRole::Server
+                    && std::env::var("RESTACT_DURABLE_EVENTS")
+                        .map(|v| v == "1" || v == "true")
+                        .unwrap_or(false)
                 {
                     crate::events::EventBus::with_store(store.clone())
                 } else {
@@ -795,6 +814,7 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 description: rec.description.clone(),
+                requires: rec.requires.clone(),
                 schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone().map(Into::into), output: rec.output_schema.clone().map(Into::into) },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
@@ -909,5 +929,24 @@ impl BlobMemo {
         };
         self.0.insert(sha.to_string(), fresh.clone());
         fresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
+    /// reservation (restact#828).
+    #[test]
+    fn a_dropped_executor_frees_its_engine() {
+        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        let weak = exec.ctx.engine.weak();
+        drop(exec);
+        let start = std::time::Instant::now();
+        while weak.upgrade().is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "the engine outlived its executor");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

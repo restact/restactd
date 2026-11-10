@@ -76,13 +76,13 @@ otherwise:
 | Tool | What it does | Needs |
 |---|---|---|
 | `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
-| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`. | |
+| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
-| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
+| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
-| `get_policy` | An object's policy. Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
+| `get_policy` | An object's policy; its response has no ETag. To edit a policy without a race: `get_object` and keep `_meta.etag`, `get_policy`, then `put_object` the new `$policy` with `if_match` set to that tag, and on a `412` start again (ADR-0148). Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
 | `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |

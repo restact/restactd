@@ -14,7 +14,7 @@ curl -gsS "$BASE/operations/$ID"
 | Op | Request | Notes |
 |---|---|---|
 | Poll | `GET /operations/{id}` | until `done: true` — `scripts/watch-operation.sh` loops this with a timeout |
-| List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, retry |
+| List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, or while the retention prune holds an at-cap owner's old rows (until it commits; after a failed prune, until the next accepted create or prune tick); retry |
 | Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
@@ -36,7 +36,12 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - A replay with the same key returns the **original** result — safe against
   network flakes and duplicated agents.
 - A repeat while the first request is still running → `409`; once it has
-  finished, a repeat replays its result whatever the body.
+  finished, a repeat replays its result whatever the body. A request whose
+  client timed out or disconnected keeps its key until its verb ends: `409`
+  meanwhile, then a replay.
+- `503` `unavailable` while the whole server's table of in-flight keys is full;
+  `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
+  Retry with backoff.
 - Keys are honored **only for authenticated callers** (all anonymous callers
   share one identity, so their keys are ignored).
 - Combine with async: the replay of a 202-producing action returns the same

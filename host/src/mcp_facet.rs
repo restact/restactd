@@ -617,6 +617,8 @@ impl RestactMcpServer {
         let kind = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
             let detail = format!("route '{route}' has a '.' or '..' segment");
             return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, &route)));
+        } else if object_path.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+            return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", crate::wasm_exec::path_cap_detail(), "")));
         } else {
             match self.state.exec.resolve_kind(&route) {
                 Some(kind) => kind,
@@ -1048,6 +1050,7 @@ mod tests {
             grant_llm: false,
             produces: None,
             description: Some("Rolls a die.".to_string()),
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

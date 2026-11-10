@@ -105,7 +105,7 @@ only reach capabilities its WIT world *imports*.
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
   data viewed as the object's representation.
-- **Resource limits (the triad).** Epoch interruption (wall-clock → `408`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
+- **Resource limits (the triad).** Epoch interruption (wall-clock → `504`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
   CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
   executor backend runs the verb.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
@@ -151,7 +151,8 @@ platform exposes.
 The `Store` trait abstracts persistence. `RESTACT_DATA_DIR` selects the durable `FsStore`;
 without it the host uses the ephemeral `MemStore`.
 
-- **`blobs/`** — content-addressed component/module bytes and original source (dedup by hash).
+- **`blobs/`** — content-addressed component/module bytes, original source and binary object values (dedup by hash); a data blob is deleted when nothing references it.
+- **`blob-refs/`, `blob-pins/`** — derived reference counts and pending-write pins for `blobs/`; rebuilt at boot, not in snapshots.
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
 - **`registrations.json`** — schedules and topic subscriptions.
@@ -160,6 +161,11 @@ without it the host uses the ephemeral `MemStore`.
 - **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
   cursors. The server creates it at first boot; checkpoints do not copy it. On
   PostgreSQL it is the `host_keys` row `page-token`.
+- **`locks/stripe.key`** — under `RESTACT_ISOLATION=process`, the 32-byte seed (mode 0600) that
+  keys the hash mapping a storage key to its write-lock stripe. The server creates it at first
+  boot and isolation workers load it, so every process on the directory maps a key to the same
+  stripe. Without process isolation, and on PostgreSQL, the host draws a random seed per process
+  and writes no file.
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
   `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.json` path index backs
   the ordered listing.
@@ -173,7 +179,7 @@ Two data-plane enablers sit on this store:
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
-  back with the stored `Content-Type` + a content-hash `ETag`; read by verbs via `get-bytes`.
+  back with the stored `Content-Type` + an opaque `ETag`; read by verbs via `get-bytes`.
 
 The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the

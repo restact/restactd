@@ -26,7 +26,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-remove.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -89,7 +89,7 @@ verb_cells() {
   body "[$p] discovery advertises object-remove" '"object-remove"' "$B/.well-known/restact"
   if [ ! -f "$PROBE" ]; then
     if [ -f examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm ]; then
-      bad "[$p] $PROBE is not built although the other example verbs are: it needs object.remove in wit/object.wit (scripts/build-examples.sh)"
+      bad "[$p] $PROBE is not built although the other example verbs are (run scripts/build-examples.sh)"
     else echo "  (skip) verb-tier cells: example verbs not built"; fi
     return
   fi
@@ -257,6 +257,22 @@ matrix() {
   code "[$p] bob (a reader) may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o2"
   code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
   code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
+
+  # ADR-0148 cell 3 (restact#252): a `$policy` removal changes the object's ETag, and the
+  # same removal guarded by the pre-removal tag is refused with nothing written.
+  local o3="$p/pol-etag" t0 t1 t2
+  P1='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  P2='{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  code "[$p] seed $o3 with a policy" 201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":'"$P1"'}' "$B/v1/$o3"
+  t0="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  [ -n "$t0" ] && ok "[$p] $o3 carries an ETag" || bad "[$p] $o3 carries no ETag"
+  code "[$p] rewrite the policy (stales the tag)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":'"$P2"'}' "$B/v1/$o3"
+  code "[$p] ADR-0148: \$policy null with the pre-rewrite tag -> 412" 412 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t0" -d '{"$policy":null}' "$B/v1/$o3"
+  body "[$p] ADR-0148: the refused removal left the policy" 'sub:bob' "${A[@]}" "$B/v1/$o3?meta=policy&raw=1"
+  t1="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  code "[$p] \$policy null with the current tag -> 204" 204 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $t1" -d '{"$policy":null}' "$B/v1/$o3"
+  t2="$(etag_of "${A[@]}" "$B/v1/$o3")"
+  [ -n "$t2" ] && [ "$t2" != "$t1" ] && ok "[$p] ADR-0148: removing the policy changed the ETag" || bad "[$p] ADR-0148: ETag unchanged by a \$policy removal ($t1 -> $t2)"
 
   verb_cells "$p"
   runner_cells "$p" js

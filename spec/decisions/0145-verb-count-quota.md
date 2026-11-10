@@ -48,6 +48,6 @@ object caps do not see it.
 6. **Soft cap.** The count is `Store::deployments_where` filtered by owner, read at the write and
    not reserved, so it costs O(deployments) per creating write and one owner's concurrent creates
    can overshoot by about their own number. This matches the fuel and storage caps. A count that
-   cannot be read refuses the creation with the store-error response (500), not `quota`.
+   cannot be read refuses the creation with the store-fault response (503 `unavailable`, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)), not `quota`.
 7. **Errors.** The problem `detail` names the verbs dimension. `restact mcp` already renders the
    problem as a tool error; no bridge change.

@@ -135,7 +135,7 @@ fn invocation_after_a_blocked_one_still_runs() {
 }
 
 #[test]
-fn http_blocked_call_answers_408_and_releases_its_inflight_permit() {
+fn http_blocked_call_answers_504_and_releases_its_inflight_permit() {
     let Some(wasm) = probe_wasm() else { return };
     // One permit: if the blocked call keeps it, the follow-up queues forever.
     let (first, second, took) = bounded("http blocked call + follow-up", move |rt| {
@@ -150,7 +150,7 @@ fn http_blocked_call_answers_408_and_releases_its_inflight_permit() {
         })
     });
     let (s, body) = first.unwrap_or_else(|_| panic!("blocked call never answered within {MARGIN:?}"));
-    assert_eq!(s, StatusCode::REQUEST_TIMEOUT, "{body}");
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert!(took < MARGIN, "answered after {took:?}");
     let (s, body) = second.unwrap_or_else(|_| panic!("follow-up never ran: the blocked call kept the only inflight permit"));
     assert_eq!((s, body.as_str()), (StatusCode::OK, "slept:10"));
@@ -245,6 +245,7 @@ pub(crate) fn wait_opts() -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,

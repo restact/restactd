@@ -230,7 +230,7 @@ run_options_round() {
 run_timeout_round() {
   say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
-  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
+  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 504,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
   # fire inside the 1 s window is then the bridge's.
@@ -380,6 +380,37 @@ run_deploy_round() {
     ok "calls:[] on an options redeploy clears the call edges"
   else
     bad "calls:[] should clear the edges: $BODY / $(meta_of demo:pol | jq -c .callGraph)"
+  fi
+
+  # --- `requires`: feature tokens the verb needs, forwarded to the host's `requires` parameter ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:6}; }","requires":["object-data-access"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "requires:[object-data-access] on an options redeploy: the host's meta shows requiresFeatures"
+  else
+    bad "requires should reach the host and show as requiresFeatures: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:7}; }","wall_ms":1700}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "another option's redeploy carries requiresFeatures over (a POST that omits it would clear it)"
+  else
+    bad "requiresFeatures should survive an unrelated options redeploy: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:8}; }","requires":[]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1; then
+    ok "requires:[] on a redeploy clears requiresFeatures"
+  else
+    bad "requires:[] should clear the list: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:9}; }","requires":["no-such-feature"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 501) and (tostring | contains("no-such-feature"))' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1 \
+     && [ "$(code_of demo:pol)" = 'function invoke(i){ return {ok:true,v:8}; }' ]; then
+    ok "an unadvertised token: 501 naming it, and the verb is untouched"
+  else
+    bad "an unadvertised token should be 501 naming it with nothing deployed: $BODY / $(code_of demo:pol)"
   fi
 
   # --- an ALIAS spelling of the existing route ("demo/") is the existing route (review R1) ---

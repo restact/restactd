@@ -32,13 +32,16 @@ impl Coordinator for SpanningCoord {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.0.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.0.stripe_of(key)
+    }
     fn spans_nodes(&self) -> bool {
         true
     }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.0.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.0.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {

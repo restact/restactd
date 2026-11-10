@@ -1,6 +1,6 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on.
+restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/stackumi/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
 
 ## Response shape
 
@@ -26,9 +26,9 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
+Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
 
-A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document.
+A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
 
 ## Status codes
 
@@ -39,23 +39,24 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
 | `405` | The method does not fit the verb: `POST` to a function, `GET` to an action, or any other method on a verb route. | `method-not-allowed` |
-| `408` | The call ran past its wall-clock limit, or the request timed out. | `timeout` |
+| `408` | The request body did not arrive before the body deadline. | `timeout` |
 | `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, a write that would create an object above one another principal owns, or a clash with the verb already deployed. | `conflict`, `property-final`, `object-binding`, `ancestor-claim` |
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale, or `If-None-Match: *` found the resource already exists. | `precondition-failed` |
-| `413` | The input is over a size limit: a module over 10 MiB, an object or value over the per-object cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `module-too-large`, `object-too-large`, `payload-too-large` |
+| `413` | The input is over a size limit: a request body or module over its size cap (a module is over 10 MiB), an object or value over the per-object cap, the set of objects one invocation writes over its cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `payload-too-large`, `object-too-large` |
 | `415` | The upload names a source language the host has no runtime for, or, on a path no `:update` accessor serves, a non-empty data-plane `PUT` body carries no usable `Content-Type` (none, blank, or not a single `type/subtype`, or has a comma anywhere in it); more than one `Content-Type` line is refused whatever the body. | `unsupported-language`, `invalid-input` |
 | `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
-| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or the concurrency cap of a mediated outbound call. | `cpu-budget`, `quota`, `quota-exceeded`, `egress-busy` |
-| `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, a store write error, a binary value whose stored bytes are missing or corrupt, a host-side failure while serving the request, a script runner that fails while validating an upload for a reason other than a syntax error or the parse exhausting its limits, or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `script-runtime`, `script-frame`, `store-error`, `host-error`, `internal`, `verb-unlinkable` |
-| `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
+| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or a registration cap. | `cpu-budget`, `quota` |
+| `500` | The host or the verb failed in a way the caller did not cause: a trap, a binary value whose stored bytes are missing or corrupt, a host-side failure that is not the store while serving the request (a failed task, no source of randomness), a script runner that fails (including while validating an upload, for a reason other than a syntax error or the parse exhausting its limits), or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `internal`, `verb-unlinkable` |
+| `501` | The host does not support something the request needs, such as a feature that is switched off, or a token issuer that is not configured. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
-| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), a feature needs configuration that is missing, such as a token issuer, or a stored object's governing policy cannot be resolved (a non-string `$owner`, an unparseable own `$policy`); a verb's bound write gets code `unavailable`. A verb write on PostgreSQL also answers it when the stored verb cannot be loaded on this node, in which case the detail says an operator must repair it and no retry will help. | `unavailable` |
+| `503` | The host cannot serve the request now: the store is unreachable (including on an ancestor read for an inherited value or a governing policy) or refuses a write, too many asynchronous operations or event subscriptions are open, a server-wide capacity such as the outbound-call concurrency cap is full, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), or a stored object's governing policy cannot be resolved (a non-string `$owner`, an unparseable own `$policy`); a verb's bound write gets code `unavailable`. A verb write on PostgreSQL also answers it when the stored verb cannot be loaded on this node, in which case the detail says an operator must repair it and no retry will help. | `unavailable` |
+| `504` | The call ran past its wall-clock limit, or the request ran past the request deadline. | `timeout` |
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
 Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (an action `POST` with `Prefer: respond-async`; poll the `Location: /operations/{id}`), `204`, and `304` for a matching `If-None-Match`.
 
-An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded.
+An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded. `cancelled` is never the code of a response.
 
 ## An invalid component
 
@@ -85,7 +86,7 @@ A verb runs under three limits. Each has its own status so a client can tell whi
 
 | Limit | Status | `restact_code` |
 |---|---|---|
-| Wall-clock time | `408` | `timeout` |
+| Wall-clock time | `504` | `timeout` |
 | Fuel (compute) | `429` | `cpu-budget` |
 | Memory | `507` | `memory-limit` |
 
@@ -96,15 +97,26 @@ Composed calls share one budget, so a callee can exhaust the caller's fuel. The 
 The mediated outbound call and the `llm` interface add their own codes. They fall into four groups.
 
 - A `403` means the call was refused by policy: the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
-- A `422` means the connector or request is invalid (`egress-connector-invalid`, `egress-method-refused`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`).
-- A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `egress-busy`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`).
-- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`).
+- A `422` means the connector or request is invalid (`egress-connector-invalid`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`, `secret-not-utf8`, and `invalid-input` for a method or header the call does not admit).
+- A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`, `egress-redirect-refused`).
+- A `503` means the secret backend could not be read, or the call is refused for capacity: every mediated-call slot is in use, or the budget ledger is contended (`secret-unresolvable`, `unavailable`). Retry later.
+- A `501` means the call needs something this host does not provide: the mediated call is switched off (`unsupported-feature`), or a typed connector is called from a verb under process isolation (`typed-call-unavailable-under-isolation`).
 
 See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
 A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+
+## Codes outside the registry
+
+One code belongs to restactd alone. A client should act on its status and not rely on the spelling.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `route-error` | the status the embedder's route chose | A route an embedding application mounted failed. See [Building applications](../building-applications.md). |
+
+`script-error` is not a host code. It is the code a script runner gives an uncaught exception in a verb, so it is the verb's own and answers `422`.
 
 ## Related
 

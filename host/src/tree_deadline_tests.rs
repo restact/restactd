@@ -93,7 +93,7 @@ fn opts(wall_ms: u64, child: Option<&str>) -> DeployOptions {
 }
 
 /// True for a timeout however the backend reports it: the root's own `Timeout`, or a child's
-/// `timeout` passed up through the compose boundary (HTTP 408 either way).
+/// `timeout` passed up through the compose boundary (HTTP 504 either way).
 fn is_timeout(r: &Result<Vec<u8>, InvokeError>) -> bool {
     match r {
         Err(InvokeError::Timeout) => true,

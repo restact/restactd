@@ -44,16 +44,20 @@ struct Record {
     /// `<document> §<section>`, from the check-to-document table.
     label: String,
     outcome: Outcome,
+    /// Wall time of the check closure, in milliseconds (0 for a check that did not run).
+    ms: u128,
 }
 
 impl Record {
     fn new(id: &str, outcome: Outcome) -> Record {
-        Record { id: id.to_string(), label: check_label(id), outcome }
+        Record { id: id.to_string(), label: check_label(id), outcome, ms: 0 }
     }
 }
 
 struct Runner {
     c: Client,
+    /// No `RESTACT_CONFORMANCE_TOKEN` was supplied: the checks run as the anonymous principal.
+    anonymous: bool,
     features: HashSet<String>,
     profile: Profile,
     records: Vec<Record>,
@@ -90,18 +94,22 @@ impl Runner {
         if !self.selected(id) {
             return;
         }
+        let started = std::time::Instant::now();
         let outcome = match f(&self.c) {
             Ok(None) => Outcome::Pass,
             Ok(Some(why)) => Outcome::Skip(why),
             Err(e) => Self::failed(e),
         };
-        self.records.push(Record::new(id, outcome));
+        let mut rec = Record::new(id, outcome);
+        rec.ms = started.elapsed().as_millis();
+        self.records.push(rec);
     }
 
     fn run(&mut self, id: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
         if !self.selected(id) {
             return;
         }
+        let started = std::time::Instant::now();
         let outcome = match level {
             Level::Optional(tok) if skips_for_token(self.profile, tok, &self.features) => {
                 // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
@@ -122,7 +130,9 @@ impl Runner {
                 Err(e) => Self::failed(e),
             },
         };
-        self.records.push(Record::new(id, outcome));
+        let mut rec = Record::new(id, outcome);
+        rec.ms = started.elapsed().as_millis();
+        self.records.push(rec);
     }
 
     /// Record `id` as not run because feature `tok` is not advertised: a SKIP, or a FAIL when the
@@ -269,7 +279,7 @@ fn fixture_opt(var: &str) -> Option<Vec<u8>> {
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
-/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
+/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 504s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
@@ -627,6 +637,45 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
+    // A binary write is an object write (ADR-0157): its lifecycle event reaches a subscriber with the JSON write's payload.
+    if gate(r, "OPT/EVENT-BINARY", "event-subscriptions") && gate(r, "OPT/EVENT-BINARY", "binary-values") {
+        r.run("OPT/EVENT-BINARY", Level::Optional("event-subscriptions"), |c| {
+            let topic = format!("conf-evtbin/t{}", run_uid());
+            let put = |bytes: &'static [u8]| -> Result<(), String> {
+                let r = c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "image/png")], Some(bytes))?;
+                if matches!(r.status, 200 | 201 | 204) {
+                    Ok(())
+                } else {
+                    Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                }
+            };
+            // A stream needs an object to subscribe to, so the creating write comes first and the
+            // stream replays from the start of the object's life, then sees the live overwrite.
+            put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+            let frames = evt_stream(
+                c,
+                &topic,
+                &[("last-event-id", "0")],
+                |fs| evt_has(fs, "onCreate") && evt_has(fs, "onChange"),
+                || put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff]),
+            )?;
+            let names: Vec<&str> = frames.iter().map(|f| f.event.as_str()).filter(|n| matches!(*n, "onCreate" | "onChange")).collect();
+            if names != ["onCreate", "onChange"] {
+                return Err(format!("two binary PUTs must publish onCreate then onChange, the stream carried {names:?}"));
+            }
+            for f in &frames {
+                let p = evt_publisher(f)?;
+                if pub_kind(&p) != "host" {
+                    return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
+                }
+                if f.data.contains("$blob") {
+                    return Err(format!("the event of a binary write must not describe the value: {}", truncate(&f.data)));
+                }
+            }
+            Ok(())
+        });
+    }
+
     // The verb half: a verb's event carries kind verb and the route of the verb DEFINITION (its
     // `{id}` pattern), never the concrete path it was invoked on.
     if js_gate(r, has_js, "OPT/EVENT-PUBLISHER-VERB-SSE", "event-subscriptions") {
@@ -643,6 +692,44 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
             let p = evt_publisher(f)?;
             if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
                 return Err(format!("a verb's event must carry kind verb and the pattern {:?} (not the concrete route), got {p}", e.pattern));
+            }
+            Ok(())
+        });
+    }
+
+    // ADR-0158: a resume never replays events published before the latest change to the object's `$policy`;
+    // it gets one `gap` without `missed`. Needs the server's automatic `onChange`, so `targeted-invalidation` gates it too.
+    if gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "object-policy")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "targeted-invalidation")
+    {
+        r.run("OPT/EVENT-REPLAY-AUTHZ-FLOOR", Level::Optional("event-subscriptions"), |c| {
+            let topic = evt_topic(c, "confevtf")?;
+            let json = [("content-type", "application/json")];
+            let put = |body: &[u8]| status(&c.send("PUT", &format!("/v1/{topic}"), &json, Some(body))?, 204);
+            // Two onChange events before the change; the first frame's id is the resume cursor.
+            let before = evt_stream(c, &topic, &[], |fs| fs.iter().filter(|f| f.event == "onChange").count() >= 2, || {
+                put(br#"{"k":"a"}"#)?;
+                put(br#"{"k":"b"}"#)
+            })?;
+            let first = before.first().and_then(|f| f.id.clone()).ok_or("the first frame carries no id, so a resume cursor cannot be formed")?;
+            let old_ids: Vec<String> = before.iter().filter(|f| f.event == "onChange").filter_map(|f| f.id.clone()).collect();
+            if old_ids.len() < 2 {
+                return Err(format!("{UNAVAILABLE}the server delivered fewer than two onChange events"));
+            }
+            put(br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#)?;
+            put(br#"{"k":"c"}"#)?;
+            let frames = c.sse_frames(&format!("/v1/{topic}"), &[("last-event-id", first.as_str())], Duration::from_secs(10), || {}, |fs| fs.iter().any(|f| f.event == "onChange" && f.data.contains("\"c\"")) || fs.iter().filter(|f| f.event == "onChange").count() >= 3)?;
+            if let Some(f) = frames.iter().find(|f| f.id.as_ref().is_some_and(|i| old_ids.contains(i))) {
+                return Err(format!("an event published before the policy change was replayed ('{}', id {:?})", f.event, f.id));
+            }
+            let gap = frames.iter().find(|f| f.event == "gap").ok_or("a resume that lost events to the policy change got no gap frame")?;
+            let v: serde_json::Value = serde_json::from_str(&gap.data).map_err(|e| e.to_string())?;
+            if v.get("missed").is_some() {
+                return Err(format!("the gap must carry no 'missed' (withheld events are not counted): {}", gap.data));
+            }
+            if !frames.iter().any(|f| f.event == "onChange") {
+                return Err("the events after the change did not arrive".into());
             }
             Ok(())
         });
@@ -820,7 +907,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     };
     // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
-    // limit ends in 408 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
+    // limit ends in 504 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
     deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
@@ -880,7 +967,7 @@ fn setup(c: &Client) -> Option<String> {
             std::process::exit(2);
         }
     }
-    // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
+    // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
     // before the compute budget (429).
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
@@ -907,6 +994,7 @@ fn main() {
     };
     let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
+    let have_token = token.is_some();
     let c = Client::new(base.clone(), token);
 
     // Discovery first — it drives feature gating.
@@ -930,13 +1018,14 @@ fn main() {
         c
     };
 
-    let mut r = Runner { c, features, profile, records: Vec::new() };
+    let mut r = Runner { c, anonymous: !have_token, features, profile, records: Vec::new() };
     // A core server advertises every core token; the profile reports each one it lacks as a failure.
     for tok in missing_core_tokens(profile, &r.features) {
         r.records.push(Record {
             id: format!("CORE-TOKEN/{tok}"),
             label: "core §Conformance and Feature Discovery".to_string(),
             outcome: Outcome::Fail(format!("the core requires the feature token '{tok}' and discovery does not advertise it")),
+            ms: 0,
         });
     }
     checks(&mut r, &disc);
@@ -965,6 +1054,13 @@ fn sorted(s: &HashSet<String>) -> Vec<String> {
 }
 
 // ---- the checks -----------------------------------------------------------
+
+/// An `Allow` that names GET and DELETE and neither PUT nor PATCH (registrations are immutable).
+fn allow_names_get_delete_only(allow: Option<&str>) -> bool {
+    let Some(a) = allow else { return false };
+    let set: Vec<&str> = a.split(',').map(str::trim).collect();
+    set.contains(&"GET") && set.contains(&"DELETE") && !set.contains(&"PUT") && !set.contains(&"PATCH")
+}
 
 fn checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
@@ -1609,13 +1705,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
     });
     // A runaway callee ends the whole tree: `429 cpu-budget` where the server enforces a compute
-    // limit, else `408 timeout` at the tree's wall-clock deadline (draft §Composition).
+    // limit, else `504 timeout` at the tree's wall-clock deadline (draft §Composition).
     r.run("OPT/COMP-04", Optional("composition"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other loop"))?;
         match r.status {
             429 => contains(&r.body, "cpu-budget"),
-            408 => contains(&r.body, "timeout"),
-            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 408 timeout, got {s}: {}", truncate(&r.body))),
+            504 => contains(&r.body, "timeout"),
+            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 504 timeout, got {s}: {}", truncate(&r.body))),
         }
     });
 
@@ -1651,9 +1747,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/QINPUT-02", Must, |c| {
-        // A present body wins over `?input=` (the query is a fallback, not an override).
+        // Both `?input=` and content is ambiguous under a URL-keyed cache: refused, verb not run.
         let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
-        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
     // the `restact-delegated` aud value. A server that does not advertise the feature owning
@@ -1732,7 +1828,40 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
         let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
-        status(&b, 200).and_then(|_| contains(&b.body, "4")).map_err(|e| format!("accessor GET: a body beats ?input=: {e}"))
+        status(&b, 400)
+            .and_then(|_| contains(&b.body, "invalid-input"))
+            .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
+    });
+
+    // Preconditions on a function's output are a plain requirement (RFC 9110 13, draft Verb
+    // invocation), whether or not `conditional-requests` is advertised, so these are `Must`.
+    fn fn_preconditions(c: &Client, path: &str) -> Result<(), String> {
+        let g = c.send("GET", path, &[], None).and_then(|r| status(&r, 200).map(|_| r))?;
+        if let Some(tag) = g.etag.clone() {
+            let r = c.send("GET", path, &[("if-none-match", &tag)], None)?;
+            status(&r, 304).map_err(|e| format!("If-None-Match with the returned tag {tag}: {e}"))?;
+        }
+        let r = c.send("GET", path, &[("if-none-match", "*")], None)?;
+        status(&r, 304).map_err(|e| format!("If-None-Match: *: {e}"))?;
+        let r = c.send("GET", path, &[("if-match", "\"stale-tag\"")], None)?;
+        status(&r, 412).map_err(|e| format!("If-Match with a stale tag: {e}"))?;
+        // The failed precondition changed nothing observable: the same output is served again.
+        let again = c.send("GET", path, &[], None)?;
+        status(&again, 200)?;
+        if again.body != g.body || again.etag != g.etag {
+            return Err("a 412 function GET changed the function's observable output".into());
+        }
+        Ok(())
+    }
+    r.run("CORE/FNCOND-01", Must, |c| fn_preconditions(c, "/v1/conf:wc?input=alpha%20beta%20gamma"));
+    r.run("OPT/FNCOND-ACCESSOR-01", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/v1/confqc", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send("POST", "/v1/modules?verb=confqc:get&kind=function", &[("content-type", "application/wasm")], Some(&wc))?;
+        if dep.status != 201 {
+            return Err(format!("{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}", dep.status, truncate(&dep.body)));
+        }
+        fn_preconditions(c, "/v1/confqc?input=alpha%20beta%20gamma")
     });
 
     // Hook names (#1092 item 3): `on` + an ASCII uppercase letter names a hook, and a server
@@ -1792,6 +1921,134 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+
+    // The object ETag covers the object's own `$policy` (ADR-0148, restactd#252): a policy write
+    // must change the tag, so an `If-Match` taken before it is refused and nothing is written.
+    // Each check uses its own path and deletes it.
+    fn etag_path(tag: &str) -> String {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("/v1/conf-etag/{tag}-{}-{uniq}", std::process::id())
+    }
+    const ETAG_POLICY_A: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#;
+    const ETAG_POLICY_B: &[u8] = br#"{"$policy":{"read":["public"],"write":["public","role:conf-etag"],"delete":["public"]}}"#;
+    fn etag_get(c: &Client, path: &str) -> Result<(String, Resp), String> {
+        let got = c.send("GET", path, &[], None)?;
+        status(&got, 200)?;
+        let tag = got.etag.clone().ok_or("the GET carries no ETag")?;
+        Ok((tag, got))
+    }
+    if gate(r, "OPT/ETAG-POLICY-01", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-01", "object-policy") {
+        r.run("OPT/ETAG-POLICY-01", Optional("conditional-requests"), |c| {
+            let path = etag_path("m");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                let (t0, g0) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let (t1, g1) = etag_get(c, &path)?;
+                if g1.body != g0.body {
+                    return Err(format!("control: the policy write changed the body: {}", truncate(&g1.body)));
+                }
+                if t1 == t0 {
+                    return Err("a `$policy` write did not change the ETag".into());
+                }
+                // A member write conditional on the pre-policy tag is refused and writes nothing.
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(br#"{"a":"2"}"#))?, 412)?;
+                let after = c.send("GET", &path, &[], None)?;
+                status(&after, 200)?;
+                contains(&after.body, "\"a\":\"1\"")?;
+                // The current tag still writes.
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(br#"{"a":"2"}"#))?)
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-02", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-02", "object-policy") && gate(r, "OPT/ETAG-POLICY-02", "object-policy-read") {
+        r.run("OPT/ETAG-POLICY-02", Optional("conditional-requests"), |c| {
+            let path = etag_path("p");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                let (t0, _) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let raw_uri = format!("{path}?meta=policy&raw=1");
+                let before = c.send("GET", &raw_uri, &[], None)?;
+                status(&before, 200)?;
+                // A concurrent editor held the pre-policy tag: its `$policy` write is refused.
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(ETAG_POLICY_B))?, 412)?;
+                let after = c.send("GET", &raw_uri, &[], None)?;
+                status(&after, 200)?;
+                if after.body != before.body {
+                    return Err(format!("a refused `$policy` write changed the policy: {} -> {}", truncate(&before.body), truncate(&after.body)));
+                }
+                // The current tag writes it.
+                let (t1, _) = etag_get(c, &path)?;
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(ETAG_POLICY_B))?)?;
+                let changed = c.send("GET", &raw_uri, &[], None)?;
+                status(&changed, 200)?;
+                contains(&changed.body, "role:conf-etag")
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-03", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-03", "object-policy") && gate(r, "OPT/ETAG-POLICY-03", "put-null-removes") {
+        r.run("OPT/ETAG-POLICY-03", Optional("conditional-requests"), |c| {
+            let path = etag_path("n");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let (t0, _) = etag_get(c, &path)?;
+                // Another editor changes the policy; a removal conditional on the earlier tag is refused.
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_B))?)?;
+                let (t1, _) = etag_get(c, &path)?;
+                if t1 == t0 {
+                    return Err("a `$policy` rewrite did not change the ETag".into());
+                }
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(br#"{"$policy":null}"#))?, 412)?;
+                // The removal with the current tag lands and changes the tag again.
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(br#"{"$policy":null}"#))?)?;
+                let (t2, _) = etag_get(c, &path)?;
+                if t2 == t1 {
+                    return Err("a `$policy` removal did not change the ETag".into());
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-BIN", "binary-values") && gate(r, "OPT/ETAG-POLICY-BIN", "object-policy") {
+        r.run("OPT/ETAG-POLICY-BIN", Optional("conditional-requests"), |c| {
+            let path = etag_path("b");
+            let checked = (|| {
+                bin_put(c, &path, "image/png", BIN_A)?;
+                let (t0, _) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, &[("content-type", "application/json")], Some(ETAG_POLICY_A))?)?;
+                let (t1, got) = etag_get(c, &path)?;
+                if got.body_bytes != BIN_A {
+                    return Err("the policy write on a binary object changed its bytes".into());
+                }
+                if t1 == t0 {
+                    return Err("a `$policy` write on a binary object did not change the tag its GET serves".into());
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
 
     // Binary object values (feature `binary-values`, registry feature-tokens.md): a non-JSON `PUT
     // /v1/<obj>` stores the body, and a `GET` serves the bytes with the stored content type and an
@@ -2048,36 +2305,54 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
-    r.run("OPT/ASYNC-01", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
-        status(&r, 202).and_then(|_| {
+    // The draft lets a server decline async handling for the anonymous principal, so with no
+    // token a non-202 answer (or a 202 without a Location) is the server declining, not a failure.
+    let anon = r.anonymous;
+    const ASYNC_DECLINED: &str = "no RESTACT_CONFORMANCE_TOKEN: the server declined Prefer: respond-async for the anonymous principal";
+    if gate(r, "OPT/ASYNC-01", "async-operations") {
+        r.run_cond("OPT/ASYNC-01", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
+            if anon && r.status != 202 {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
+            status(&r, 202)?;
             if r.location.is_some() {
-                Ok(())
+                Ok(None)
             } else {
                 Err("202 without a Location header".into())
             }
-        })
-    });
-    r.run("OPT/ASYNC-02", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
-        let loc = r.location.ok_or("no Location to poll")?;
-        // Generous window: a process-isolation worker loads the store's verbs
-        // per request (ADR-0019), so completion can take a few seconds.
-        for _ in 0..150 {
-            let op = c.send("GET", &loc, &[], None)?;
-            if op.body.contains("\"done\":true") {
-                return contains(&op.body, "polled");
+        });
+    }
+    if gate(r, "OPT/ASYNC-02", "async-operations") {
+        r.run_cond("OPT/ASYNC-02", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err("operation did not complete within 15s".into())
-    });
-    r.run("OPT/ASYNC-03", Optional("async-operations"), |c| {
-        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
-        let loc = r.location.ok_or("no Location to cancel")?;
-        let del = c.send("DELETE", &loc, &[], None)?;
-        status(&del, 200)
-    });
+            let loc = r.location.ok_or("no Location to poll")?;
+            // Generous window: a process-isolation worker loads the store's verbs
+            // per request (ADR-0019), so completion can take a few seconds.
+            for _ in 0..150 {
+                let op = c.send("GET", &loc, &[], None)?;
+                if op.body.contains("\"done\":true") {
+                    return contains(&op.body, "polled").map(|_| None);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err("operation did not complete within 15s".into())
+        });
+    }
+    if gate(r, "OPT/ASYNC-03", "async-operations") {
+        r.run_cond("OPT/ASYNC-03", |c| {
+            let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
+            if anon && r.location.is_none() {
+                return Ok(Some(ASYNC_DECLINED.into()));
+            }
+            let loc = r.location.ok_or("no Location to cancel")?;
+            let del = c.send("DELETE", &loc, &[], None)?;
+            status(&del, 200).map(|_| None)
+        });
+    }
 
     // Declared data properties (ADR-0020), gated on the feature token AND a
     // JavaScript counter fixture (source) that increments a `count` attribute.
@@ -2186,6 +2461,42 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    // An object that holds none of its own data yields no inherited value and no declared
+    // default: the data plane answers 404 and a verb's bound `get` reads absent; the verb's own
+    // buffered write makes it exist, so the bound `get` then inherits (read-your-writes).
+    if r.features.contains("source-languages") && r.features.contains("object-data-access") {
+        r.run("OPT/PROPDEF-03", Optional("property-inheritance"), |c| {
+            let props = r#"[{"name":"hue","default":"amber","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+            dp_deploy(c, "dp-absent:carry", br#"function invoke(i){ return "carrier"; }"#)?;
+            dp_props(c, "dp-absent:carry", props)?;
+            dp_deploy(c, "dp-absent/%7Bid%7D:read", br#"function invoke(i){ var v = obj.get("hue"); return v === null || v === undefined ? "none" : "got:" + v; }"#)?;
+            dp_props(c, "dp-absent/%7Bid%7D:read", props)?;
+            dp_deploy(c, "dp-absent/%7Bid%7D:write", br#"function invoke(i){ obj.set("wnote", "1"); return "got:" + obj.get("hue"); }"#)?;
+            dp_props(c, "dp-absent/%7Bid%7D:write", r#"[{"name":"wnote"}]"#)?;
+            let h = [("content-type", "application/json")];
+            // Control: an object with its own data inherits the default, so the verb below is
+            // capable of reading it.
+            stored(&c.send("PUT", "/v1/dp-absent/1", &h, Some(br#"{"x":"1"}"#))?)?;
+            let held = c.send("POST", "/v1/dp-absent/1:read", &[], None)?;
+            status(&held, 200).and_then(|_| contains(&held.body, "got:amber"))
+                .map_err(|e| format!("control (existing object): {e}"))?;
+            // Absent object: the data plane 404s and the bound get reads nothing.
+            status(&c.send("GET", "/v1/dp-absent/2", &[], None)?, 404)?;
+            let absent = c.send("POST", "/v1/dp-absent/2:read", &[], None)?;
+            status(&absent, 200)?;
+            contains(&absent.body, "none").map_err(|_| format!("an absent object's bound get must read absent: {}", truncate(&absent.body)))?;
+            status(&c.send("GET", "/v1/dp-absent/2", &[], None)?, 404)
+                .map_err(|e| format!("the read must not create the object: {e}"))?;
+            // Read-your-writes: the verb's own set makes the object exist for its bound get.
+            let wrote = c.send("POST", "/v1/dp-absent/3:write", &[], None)?;
+            status(&wrote, 200)?;
+            contains(&wrote.body, "got:amber").map_err(|_| format!("after its own set the bound get must inherit: {}", truncate(&wrote.body)))?;
+            Ok(())
+        });
+    } else {
+        r.skip("OPT/PROPDEF-03", "needs a JS source tier and object-data-access to author the probe");
+    }
+
     // JavaScript scripting tier (ADR-0024): a source verb gets the runner's full
     // surface but is contained by the SAME per-verb gates as a wasm verb. Gated on
     // the `source-languages` feature (advertised only when a runtime is registered)
@@ -2201,15 +2512,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
     });
-    r.run("OPT/JS-OBJECT-DENY", Optional("source-languages"), |c| {
-        // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
-        let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
-        let h = [("content-type", "text/javascript")];
-        let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
-        status(&dep, 201)?;
-        let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
-        status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
-    });
+    if gate(r, "OPT/JS-OBJECT-DENY", "object-data-access") {
+        r.run("OPT/JS-OBJECT-DENY", Optional("source-languages"), |c| {
+            // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
+            let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+        });
+    }
 
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
@@ -2297,6 +2610,49 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
+        // A binary write fires the hooks as a JSON write does (restactd#1099, ADR-0157): onCreate for
+        // the first write, onChange for the next. The hooks record on a log object outside their own
+        // pattern, so the firing is observable on a GET.
+        if gate(r, "OPT/HOOK-BINARY", "lifecycle-hooks") && gate(r, "OPT/HOOK-BINARY", "binary-values") {
+            r.run("OPT/HOOK-BINARY", Optional("lifecycle-hooks"), |c| {
+                let uid = run_uid();
+                let log = format!("confhookbinlog/{uid}");
+                for (hook, prop) in [("onCreate", "created"), ("onChange", "changed")] {
+                    let src = format!(r#"function invoke(i){{ obj.setAt("{log}","{prop}",i); return "ok"; }}"#);
+                    dp_deploy(c, &format!("confhookbin{uid}/%7Bid%7D:{hook}"), src.as_bytes())?;
+                }
+                let put = |bytes: &[u8]| -> Result<(), String> {
+                    let r = c.send("PUT", &format!("/v1/confhookbin{uid}/1"), &[("content-type", "image/png")], Some(bytes))?;
+                    if matches!(r.status, 200 | 201 | 204) {
+                        Ok(())
+                    } else {
+                        Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                    }
+                };
+                let saw = |prop: &str, event: &str| -> Result<bool, String> {
+                    for _ in 0..50 {
+                        let got = c.send("GET", &format!("/v1/{log}"), &[], None)?;
+                        if got.status == 200 {
+                            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+                            if v[prop].as_str().is_some_and(|s| s.contains(event)) {
+                                return Ok(true);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(false)
+                };
+                put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+                if !saw("created", "onCreate")? {
+                    return Err("a binary create did not fire the onCreate hook".into());
+                }
+                put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff])?;
+                if !saw("changed", "onChange")? {
+                    return Err("a binary overwrite did not fire the onChange hook".into());
+                }
+                Ok(())
+            });
+        }
         // Guest event.publish (ADR-0039) via a source runner: a granted verb may
         // publish (200); the same source with ?event=deny is forbidden at publish
         // (403), proving the gated capability + the deny knob end to end. Requires
@@ -2314,7 +2670,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // MOD-T10: the hook/publish fixtures are JS source. On a host without a
         // source runtime, RECORD a SKIP for each so they appear in the report rather
         // than silently vanishing (consistent with every other gated check).
-        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER"] {
+        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER", "OPT/HOOK-BINARY"] {
             r.skip(id, "no source runtime for the JS hook fixture");
         }
         r.skip("OPT/EVENT-PUBLISH", "no source runtime for the JS publish fixture");
@@ -2345,14 +2701,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
         });
-        r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
-            let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
-            let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
-            status(&dep, 201)?;
-            let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
-            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
-        });
+        if gate(r, "OPT/PY-OBJECT-DENY", "object-data-access") {
+            r.run("OPT/PY-OBJECT-DENY", Optional("source-languages"), |c| {
+                let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
+                let h = [("content-type", "text/x-python")];
+                let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
+                status(&dep, 201)?;
+                let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
+                status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+            });
+        }
     } else {
         r.skip("OPT/PY-COMPOSE-DENY", "text/x-python not advertised");
         r.skip("OPT/PY-OBJECT-DENY", "text/x-python not advertised");
@@ -2634,6 +2992,67 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
+    // Required features (draft, Deployment profile): `requires` names the feature tokens a verb
+    // needs, reflected as `requiresFeatures` and omitted when none. An unadvertised token is 501
+    // naming it, a malformed list is 400, and either deploys nothing. The advertised token used is
+    // `verb-reference-deployment`, which this check's own gate guarantees.
+    r.run("OPT/REQUIRES-01", Optional("verb-reference-deployment"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let tok = "verb-reference-deployment";
+        let declared = |c: &Client, route: &str| -> Result<Option<Vec<String>>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+                .ok_or_else(|| format!("{route} is missing from discovery"))?;
+            Ok(entry.get("verb").and_then(|d| d.get("requiresFeatures")).and_then(|a| a.as_array()).map(|a| {
+                a.iter().filter_map(|t| t.as_str().map(String::from)).collect()
+            }))
+        };
+        status(&c.send("POST", &format!("/v1/modules?verb=confreq:v&kind=function&requires={tok}"), &ct, Some(&wc))?, 201)
+            .map_err(|e| format!("`requires` with an advertised token: {e}"))?;
+        // A verb whose required features are all advertised must run, not be refused for them.
+        let ran = c.send("GET", "/v1/confreq:v", &[], None)?;
+        if ran.status == 501 && ran.body.contains("unsupported-feature") {
+            return Err(format!("a verb requiring only advertised features must run, got {}", ran.body));
+        }
+        if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
+            return Err(format!("discovery must reflect requiresFeatures [{tok}], got {:?}", declared(c, "confreq:v")?));
+        }
+        // `:meta` carries the same descriptor member where the server serves it.
+        let meta = c.send("GET", "/v1/confreq:v/meta", &[], None)?;
+        if meta.status == 200 {
+            let v: serde_json::Value = serde_json::from_str(&meta.body).map_err(|e| e.to_string())?;
+            if v["verb"]["requiresFeatures"] != serde_json::json!([tok]) {
+                return Err(format!(":meta must reflect requiresFeatures [{tok}], got {}", meta.body));
+            }
+        }
+        let put = c.send("PUT", "/v1/confreq:v/code", &ct, Some(&wc))?;
+        if !(200..300).contains(&put.status) {
+            return Err(format!("PUT :code returned {}", put.status));
+        }
+        if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
+            return Err("a code-only replacement must preserve requiresFeatures".into());
+        }
+        status(&c.send("POST", "/v1/modules?verb=confreq:v&kind=function&requires=", &ct, Some(&wc))?, 201)
+            .map_err(|e| format!("an empty `requires` declares none: {e}"))?;
+        if let Some(got) = declared(c, "confreq:v")? {
+            return Err(format!("requiresFeatures must be omitted when none is declared, got {got:?}"));
+        }
+        let nope = "x-conformance-no-such-feature";
+        let r501 = c.send("POST", &format!("/v1/modules?verb=confreq:no&kind=function&requires={tok},{nope}"), &ct, Some(&wc))?;
+        status(&r501, 501).and_then(|_| contains(&r501.body, nope)).map_err(|e| format!("an unadvertised token: {e}"))?;
+        status(&c.send("GET", "/v1/confreq:no/meta", &[], None)?, 404).map_err(|e| format!("a refused deploy must deploy nothing: {e}"))?;
+        for bad in [format!("{tok},,{tok}"), format!(",{tok}"), "not%20a%20token".to_string()] {
+            let r = c.send("POST", &format!("/v1/modules?verb=confreq:bad&kind=function&requires={bad}"), &ct, Some(&wc))?;
+            status(&r, 400).and_then(|_| contains(&r.body, "invalid-input")).map_err(|e| format!("requires={bad}: {e}"))?;
+        }
+        Ok(())
+    });
+
     // Verb schemas (ADR-0137): declared `input_schema`/`output_schema` are reflected unchanged in
     // discovery, cleared (absent) by a deployment declaring none, and refused declarations change
     // nothing. `:meta`, `PUT :code` and rollback legs run only where those features are advertised.
@@ -2879,11 +3298,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
-    // Wall-clock timeout → 408 (completing the limit triad with 429/507).
+    // Wall-clock timeout → 504 (completing the limit triad with 429/507).
     // Draft §Limits.
     r.run("CORE/LIM-04", Must, |c| {
         let r = c.send("POST", "/v1/conf:slow", &[], Some(b"loop"))?;
-        status(&r, 408).and_then(|_| contains(&r.body, "timeout"))
+        status(&r, 504).and_then(|_| contains(&r.body, "timeout"))
     });
 
     // Composition depth bound → 508 (distinct from the cycle path). Draft
@@ -3014,6 +3433,128 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let why = "needs a JS source tier to author the target";
         r.skip("REG/SCHEDULE-CRUD", why);
         r.skip("REG/SUBSCRIPTION-FIRES", why);
+    }
+
+    // Strict registration bodies, immutable registrations and firing outcomes
+    // (draft §Registration resources, §Firing outcomes). Each check is gated
+    // on the token whose contract it exercises, so it skips on a server without it. All of them
+    // author their target inline, so a server with no source tier skips (as above).
+    let has_sub_reg = r.features.contains("verb-subscriptions");
+    let has_schedules = r.features.contains("schedules");
+    if has_js_for_regs {
+        r.run("REG/SCHEDULE-STRICT", Level::Optional("schedules"), |c| {
+            let js = br#"function invoke(i){ return "tick"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            for bad in [
+                &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
+                br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":null}"#,
+                br#"{"target":"confstrict:run"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":3600.0}"#,
+                br#"[1]"#,
+            ] {
+                let r = c.send("POST", "/v1/schedules", &hj, Some(bad))?;
+                status(&r, 400)?;
+                contains(&r.body, "invalid-input")?;
+            }
+            let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
+            status(&reg, 201)?;
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            if v.get("lastFiredAt").is_some() {
+                return Err("a schedule that has not fired must not carry lastFiredAt".into());
+            }
+            for m in ["PUT", "PATCH"] {
+                let r = c.send(m, &format!("/v1/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
+                status(&r, 405)?;
+                contains(&r.body, "method-not-allowed")?;
+                if !allow_names_get_delete_only(r.allow.as_deref()) {
+                    return Err(format!("{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
+                }
+            }
+            status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
+            // The same item rule holds for a subscription (a host topic, which needs no backing object;
+            // a host that refuses the registration to this caller has nothing to check here).
+            if has_sub_reg {
+                let sub = c.send("POST", "/v1/subscriptions", &hj, Some(br#"{"target":"confstrict:run","topic":"@host/confstrict"}"#))?;
+                if sub.status == 201 {
+                    let v: serde_json::Value = serde_json::from_str(&sub.body).map_err(|e| format!("JSON: {e}"))?;
+                    let sid = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                    for m in ["PUT", "PATCH"] {
+                        let r = c.send(m, &format!("/v1/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
+                        status(&r, 405)?;
+                        contains(&r.body, "method-not-allowed")?;
+                        if !allow_names_get_delete_only(r.allow.as_deref()) {
+                            return Err(format!("{m} on a subscription item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
+                        }
+                    }
+                    status(&c.send("DELETE", &format!("/v1/subscriptions/{sid}"), &[], None)?, 204)?;
+                }
+            }
+            Ok(())
+        });
+        r.run("REG/OUTCOMES", Level::Optional("registration-outcomes"), move |c| {
+            // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
+            if !has_schedules {
+                return Err(format!("{UNAVAILABLE}observing a firing here needs schedules"));
+            }
+            // A target that fails: the registration records `lastOutcome: error` with a closed code.
+            let js = br#"function invoke(i){ throw new Error("conf-secret-text"); }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confoutc:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            // The shortest interval the server accepts: a firing is observed within a check, or the
+            // check is unavailable (a server whose floor is longer than a check can wait).
+            let mut reg = None;
+            for secs in [1u32, 10] {
+                let body = format!(r#"{{"target":"confoutc:run","intervalSeconds":{secs}}}"#);
+                let r = c.send("POST", "/v1/schedules", &hj, Some(body.as_bytes()))?;
+                if r.status == 201 {
+                    reg = Some(r);
+                    break;
+                }
+                if r.status == 501 {
+                    return Err(format!("{UNAVAILABLE}schedules are not available on this server"));
+                }
+                status(&r, 400)?;
+            }
+            let Some(reg) = reg else {
+                return Err(format!("{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"));
+            };
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
+                return Err("nothing is recorded before the first firing".into());
+            }
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            let mut got = None;
+            for _ in 0..600 {
+                let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
+                if item.status == 200 {
+                    let v: serde_json::Value = serde_json::from_str(&item.body).map_err(|e| format!("JSON: {e}"))?;
+                    if v.get("lastOutcome").is_some() {
+                        got = Some((v, item.body));
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let (v, raw) = got.ok_or("no lastOutcome within 60s of a firing")?;
+            if v["lastOutcome"] != "error" || !v["lastError"]["code"].is_string() || !v["lastError"]["at"].is_u64() {
+                return Err(format!("a failed firing records lastOutcome error and lastError {{code, at}}: {raw}"));
+            }
+            if raw.contains("conf-secret-text") {
+                return Err("the target's error text must never be returned".into());
+            }
+            let _ = c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?;
+            Ok(())
+        });
+    } else {
+        let why = "needs a JS source tier to author the target";
+        r.skip("REG/SCHEDULE-STRICT", why);
+        r.skip("REG/OUTCOMES", why);
     }
 
     // ADR-0110 / draft §Verb subscriptions: a server that advertises
@@ -4945,6 +5486,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     }
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
+    ondelete_stream_gate_checks(r, &ah, &bh);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
@@ -5145,11 +5687,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         Ok(())
     });
 
-    // Deletion is gated on the authorization the object had BEFORE removal. On a
-    // multi-node PostgreSQL host this case fails closed (ADR-0110 residual 1:
-    // the pre-delete snapshot does not cross the event transport); the
-    // conformance runner targets one node, so it asserts the single-node
-    // behaviour.
+    // Deletion is gated on the authorization the object had BEFORE removal.
     r.run("AUTHZ/SUBDELIVER-DELETE", opt, |c| {
         for t in ["confrg/d1", "confrg/d2"] {
             put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{GRANT}}}"#))?;
@@ -5177,6 +5715,118 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         }
         Ok(())
     });
+}
+
+/// ADR-0159: an `onDelete` on a client's event stream is gated on who could read the object BEFORE it was
+/// deleted. The stream opens first, so the event can only arrive live: the owner and a non-owner who can
+/// still read are delivered; a principal whose read was revoked before the delete is not. A negative arm
+/// ends on a sentinel the server publishes after the delete, so it proves the stream was live and drained
+/// past the delete instead of timing out on silence.
+fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
+    let opt = Level::Optional("event-subscriptions");
+    const READ_BOB: &str = r#""$policy":{"read":["owner","sub:bob"]}"#;
+    const OWNER_ONLY: &str = r#""$policy":{"read":["owner"]}"#;
+    // Open `stream_path` as `who`, run `act` once it is open (its failure fails the check), and read
+    // until `stop` holds or the deadline passes.
+    fn stream_run(
+        c: &Client,
+        who: &str,
+        stream_path: &str,
+        act: impl FnOnce() -> Result<(), String>,
+        stop: impl Fn(&[client::SseFrame]) -> bool,
+    ) -> Result<Vec<client::SseFrame>, String> {
+        let failed = std::cell::RefCell::new(None);
+        let frames = c.sse_frames(
+            stream_path,
+            &[("authorization", who)],
+            Duration::from_secs(8),
+            || {
+                if let Err(e) = act() {
+                    *failed.borrow_mut() = Some(e);
+                }
+            },
+            stop,
+        )?;
+        match failed.into_inner() {
+            Some(e) => Err(format!("the step run while the stream was open failed: {e}")),
+            None => Ok(frames),
+        }
+    }
+    let del = |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
+    // Delete `p` and require the owner's stream to carry its onDelete.
+    let delivered = |c: &Client, who: &str, stream: &str, p: &str, who_label: &str| -> Result<(), String> {
+        let frames = stream_run(c, who, stream, || del(c, p), |fs| evt_has(fs, "onDelete"))?;
+        if evt_has(&frames, "onDelete") {
+            Ok(())
+        } else {
+            Err(format!("{who_label}'s stream on {stream} did not receive the onDelete of {p}, a deletion she may read"))
+        }
+    };
+    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions") && gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", "object-policy") {
+        r.run("OPT/EVENT-ONDELETE-TOPIC-GATE", opt, |c| {
+            put_obj_as(c, ah, "confod/t1", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            delivered(c, ah, "/v1/confod/t1", "confod/t1", "the owner")?;
+            // A non-owner who may read the object when it is deleted receives the event too.
+            put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, "/v1/confod/t2", "confod/t2", "a non-owner reader")?;
+            // Negative: bob may read t3 when his stream opens, then loses the read BEFORE the delete (the set
+            // is captured at the delete, not at his subscription). Bob then creates the freed path himself:
+            // his onCreate (the only one whose subject is bob) follows the delete on the bus, so seeing it
+            // proves the stream was live and drained past the delete.
+            put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let revoke_delete_recreate = || {
+                put_obj_as(c, ah, "confod/t3", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/t3")?;
+                put_obj_as(c, bh, "confod/t3", r#"{"v":"2"}"#)
+            };
+            let recreated = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", r#""subject":"bob""#);
+            let frames = stream_run(c, bh, "/v1/confod/t3", revoke_delete_recreate, recreated)?;
+            if !recreated(&frames) {
+                return Err("bob's own onCreate of the freed path never reached the stream, so the delete was not shown to have drained".into());
+            }
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached a stream whose principal lost read before the delete".into());
+            }
+            // Leave the path free for a rerun against the same server.
+            let _ = c.send("DELETE", "/v1/confod/t3", &[("authorization", bh)], None);
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "event-subscriptions")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "targeted-invalidation")
+        && gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", "object-policy")
+    {
+        r.run("OPT/EVENT-ONDELETE-SUBTREE-GATE", opt, |c| {
+            // The subtree anchor is an object both may read; the streams open on it.
+            put_obj_as(c, ah, "confod/s", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let sub = "/v1/confod/s?scope=subtree";
+            // The owner's subtree stream receives the delete of an owner-only object under it.
+            put_obj_as(c, ah, "confod/s/2", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            delivered(c, ah, sub, "confod/s/2", "the owner")?;
+            // A non-owner who may read the object under the anchor receives its delete too.
+            put_obj_as(c, ah, "confod/s/3", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            delivered(c, bh, sub, "confod/s/3", "a non-owner reader")?;
+            // Negative: bob reads s/1 when his stream opens, loses it, and s/1 is deleted. A fresh object he
+            // can read, created after the delete, is the sentinel; its onCreate can only arrive live.
+            put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let sentinel = format!("confod/s/z{nonce}");
+            let revoke_delete_sentinel = || {
+                put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#))?;
+                del(c, "confod/s/1")?;
+                put_obj_as(c, ah, &sentinel, &format!(r#"{{"v":"0",{READ_BOB}}}"#))
+            };
+            let seen = |fs: &[client::SseFrame]| evt_has_marked(fs, "onCreate", &sentinel);
+            let frames = stream_run(c, bh, sub, revoke_delete_sentinel, seen)?;
+            if !seen(&frames) {
+                return Err("the sentinel object's onCreate never reached bob's subtree stream, so the delete was not shown to have drained".into());
+            }
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached bob's subtree stream after his read of the object was revoked".into());
+            }
+            Ok(())
+        });
+    }
 }
 
 // ---- ADR-0109 D1/D2: delegation grants API -------------------------------
@@ -6316,9 +6966,50 @@ fn wait_claim_after(c: &Client, owner_auth: &str, target: &str, since: u64, secs
 /// baseline too early and counted that finishing firing as a new one (the intermittent
 /// `AUTHZ/DELEG-REGISTRATION` and `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE` failures).
 const QUIESCE_SECS: u64 = 8;
-/// The quiet window in which an illegal firing would have to show: one 10 s schedule interval
-/// plus the longest invocation.
-const QUIET_WINDOW_SECS: u64 = 16;
+/// The longest single invocation a firing can still be running for (measured under process
+/// isolation: max 4.9 s, so 6 s with margin).
+const MAX_INVOCATION_SECS: u64 = 6;
+/// The schedule interval used when the server does not state its floor (its default, 10 s).
+const DEFAULT_SCHEDULE_INTERVAL_SECS: u64 = 10;
+/// The lowest interval the delegated-schedule checks register at, whatever floor the host allows.
+/// It also keeps the gap between alice's 28th and 29th grant write above the 60 s fixed grant-write
+/// window (see [`own_owner_auth`] and the assertion below).
+const MIN_SCHEDULE_INTERVAL_SECS: u64 = 2;
+const _: () = assert!(5 * (MIN_SCHEDULE_INTERVAL_SECS + MAX_INVOCATION_SECS) + 3 * QUIESCE_SECS > 60);
+
+/// The quiet window in which an illegal firing would have to show: one full schedule interval
+/// plus the longest invocation (16 s at the default 10 s interval).
+fn quiet_window_secs(interval: u64) -> u64 {
+    interval + MAX_INVOCATION_SECS
+}
+
+/// Read the floor out of the problem detail a below-floor registration gets
+/// ("intervalSeconds=1 is below the server floor N").
+fn floor_from_detail(body: &str) -> Option<u64> {
+    let detail = serde_json::from_str::<serde_json::Value>(body).ok()?["detail"].as_str()?.to_string();
+    let tail = detail.split("server floor").nth(1)?;
+    tail.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The interval the delegated-schedule checks register at: the server's own minimum (read from
+/// the `400` that a 1 s registration of `target` gets with `hdrs`), never below
+/// [`MIN_SCHEDULE_INTERVAL_SECS`], else 10 s when the server does not state a floor. A host with
+/// the default floor therefore sees the 10 s schedules and 16 s quiet windows it always did.
+/// If the probe is accepted (a floor of 1 s or less) its schedule is deleted again, and that
+/// delete must return 204.
+fn schedule_interval_secs(c: &Client, hdrs: &[(&str, &str)], target: &str) -> Result<u64, String> {
+    let body = format!(r#"{{"target":"{target}","intervalSeconds":1}}"#);
+    let Ok(r) = c.anonymous().send("POST", "/v1/schedules", hdrs, Some(body.as_bytes())) else {
+        return Ok(DEFAULT_SCHEDULE_INTERVAL_SECS);
+    };
+    if r.status == 201 {
+        let id = json_of(&r)["id"].as_str().ok_or("the 1 s probe schedule had no id")?.to_string();
+        let d = c.anonymous().send("DELETE", &format!("/v1/schedules/{id}"), hdrs, None)?;
+        status(&d, 204)?;
+        return Ok(MIN_SCHEDULE_INTERVAL_SECS);
+    }
+    Ok(floor_from_detail(&r.body).map_or(DEFAULT_SCHEDULE_INTERVAL_SECS, |f| f.max(MIN_SCHEDULE_INTERVAL_SECS)))
+}
 
 /// Wait until every counter in `paths` has held still for [`QUIESCE_SECS`] (at most 60 s) and
 /// return the settled values. A firing claimed after the revoke is skipped by the host, so
@@ -6349,8 +7040,8 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 ///
 /// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
 /// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
-/// under 30 per window only because the QUIET/settle waits in those cases (at least 104 s
-/// between her 28th and 29th write, per review) span a window boundary. Recount over those
+/// under 30 per window only because the QUIET/settle waits in those cases (at least 64 s at the
+/// 2 s schedule interval, 104 s at 10 s, between her 28th and 29th write, per review; the fixed window is 60 s) span a window boundary. Recount over those
 /// functions before shortening any wait.
 fn own_owner_auth(env: &str, shared: &str) -> String {
     match std::env::var(env).ok().filter(|s| !s.is_empty()) {
@@ -6612,7 +7303,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
     // REGISTRATION: a subscription and a schedule registered under the grant fire while it is
     // live and are skipped once the grant is read-only (target is an action) and after DELETE.
-    // Timing: the schedule floor is 10 s, so this case takes about a minute.
+    // Timing: the schedule runs at the server's minimum interval (10 s by default, so about 75 s;
+    // 2 s under the harness) and each quiet window is that interval plus the longest invocation.
     if has_js && has_sched && has_subs {
         r.run("AUTHZ/DELEG-REGISTRATION", opt, |c| {
             let own = own_owner_auth("RESTACT_TOKEN_DELEG_REG", ah);
@@ -6624,7 +7316,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, ah, "dgrgb:onev", "action", "&exec=public", COUNT_SRC)?, 201)?;
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(br#"{"target":"dgrgs:tick","intervalSeconds":10}"#))?;
+                let interval = schedule_interval_secs(c, &hj, "dgrgs:tick")?;
+                let quiet = quiet_window_secs(interval);
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"dgrgs:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
                 let sub = any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgrg/topic","target":"dgrgb:onev"}"#))?;
                 status(&sub, 201)?;
@@ -6648,7 +7342,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     _ => unreachable!(),
                 };
                 bump(c, "2")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
                 if s2 != sn || b2 != bn {
                     return Err(format!(
@@ -6666,7 +7360,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     _ => unreachable!(),
                 };
                 bump(c, "3")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
                 if s2 != sn || b2 != bn {
                     return Err(format!("a registration fired after its grant was deleted: dgrgs {sn} -> {s2}, dgrgb {bn} -> {b2}"));
@@ -6691,7 +7385,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                 status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
-                status(&any(c).send("POST", "/v1/schedules", &hb, Some(br#"{"target":"dgds:act","intervalSeconds":10}"#))?, 201)?;
+                let interval = schedule_interval_secs(c, &hb, "dgds:act")?;
+                let quiet = quiet_window_secs(interval);
+                status(&any(c).send("POST", "/v1/schedules", &hb, Some(format!(r#"{{"target":"dgds:act","intervalSeconds":{interval}}}"#).as_bytes()))?, 201)?;
                 // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
                 if !wait_n(c, ah, "dgds", 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
@@ -6702,7 +7398,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 wait();
                 wait_claim_after(c, bh, "dgds:act", patched, 60)?;
                 let n1 = settled_counts(c, ah, &["dgds"])?[0];
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n1 {
                     return Err(format!("bob's schedule fired against a stamped action under a read-only grant: dgds {n1} -> {now}"));
@@ -6710,7 +7406,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Deleted: still skipped.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n1 {
                     return Err(format!("bob's schedule fired after the grant was deleted: dgds {n1} -> {now}"));
@@ -6722,7 +7418,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, "dgds")?;
-                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                std::thread::sleep(std::time::Duration::from_secs(quiet));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n2 {
                     return Err(format!("bob's schedule resumed after the owner's re-save (it recorded the grant): dgds {n2} -> {now}"));
@@ -7005,14 +7701,15 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
             }
-            // A firing of a schedule registered under delegation (the schedule floor is 10 s).
+            // A firing of a schedule registered under delegation (at the server's own minimum interval).
             if has_sched {
                 let tick = format!("dgac{u}t");
                 put_obj_as(c, ah, &tick, r#"{"v":"1"}"#)?;
                 let src = r#"function invoke(i){ obj.set("seen", JSON.stringify({s: caller.subject() || null, a: caller.actor() || null})); return "ok"; }"#;
                 status(&deploy_kind(c, ah, &format!("{tick}:tick"), "action", "&exec=public", src.as_bytes())?, 201)?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":10}}"#).as_bytes()))?;
+                let interval = schedule_interval_secs(c, &hj, &format!("{tick}:tick"))?;
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":{interval}}}"#).as_bytes()))?;
                 status(&sched, 201)?;
                 if !poll_body(c, ah, &tick, "seen", 30)? {
                     return Err("the schedule made under delegation never fired".into());
@@ -7095,6 +7792,7 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 fn report_and_exit(records: &[Record]) {
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
+    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
     println!();
     for rec in records {
         let (tag, detail) = match &rec.outcome {
@@ -7115,9 +7813,18 @@ fn report_and_exit(records: &[Record]) {
                 ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
             }
         };
-        println!("  {tag} {:<13} {:<22}{detail}", rec.id, rec.label);
+        let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
+        println!("  {tag} {:<13} {:<22}{detail}{took}", rec.id, rec.label);
     }
     println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if timing {
+        let mut slow: Vec<&Record> = records.iter().collect();
+        slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
+        println!("\nslowest 10 checks:");
+        for rec in slow.iter().filter(|r| r.ms > 0).take(10) {
+            println!("{:>6} ms  {}", rec.ms, rec.id);
+        }
+    }
     // A runner bug, not a server verdict: reported after the table so the results are not lost.
     let mut seen = std::collections::BTreeSet::new();
     for rec in records {
@@ -7151,7 +7858,23 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::openapi_path_key;
+    use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
+
+    /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.
+    #[test]
+    fn default_interval_keeps_the_sixteen_second_window() {
+        assert_eq!(quiet_window_secs(10), 16);
+        assert_eq!(quiet_window_secs(2), 8);
+    }
+
+    #[test]
+    fn floor_is_read_from_the_problem_detail() {
+        let body = r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#;
+        assert_eq!(floor_from_detail(body), Some(10));
+        assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 2."}"#), Some(2));
+        assert_eq!(floor_from_detail(r#"{"detail":"target 'a:b' does not resolve to a deployed verb"}"#), None);
+        assert_eq!(floor_from_detail("not json"), None);
+    }
 
     /// The literal ids at the `call` sites in `src`. A first argument that is not a string
     /// literal panics: the guard could not see its id, so the call must be written with one.
@@ -7223,7 +7946,7 @@ mod tests {
         assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
         let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
         let comp = &comp[..comp.find("});").expect("the check ends")];
-        assert!(comp.contains("408 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 408 timeout and 429 cpu-budget");
+        assert!(comp.contains("504 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget");
     }
 
     /// restact#582: no two checks share an id.
