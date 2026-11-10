@@ -31025,7 +31025,7 @@ mod route_executor_quota {
         }
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0].as_deref(), Some("alice"));
-        assert!(seen[1].is_none() || seen[1].as_deref() == Some("anonymous"), "no credential: {:?}", seen[1]);
+        assert!(seen[1].is_none(), "no credential is the anonymous principal (no subject): {:?}", seen[1]);
     }
 
     macro_rules! on_both_backends {
