@@ -40,8 +40,11 @@ resolved values by its parent.
 Why these values: 64 KiB matches wasmtime-wasi's own read and permit size, and no verb needs more
 entropy or a larger single write per call (a larger payload is written in chunks). 4096 is the
 specification's number. 10,000 handles is far above what a verb uses and bounds the table to a few
-hundred KiB. The poll list reuses the handle cap: borrowed pollables are not charged against the
-store's handle count, and a list longer than the handles a store can hold could only repeat entries.
+hundred KiB. The poll list has its own setting, defaulting to the handle default: borrowed pollables are not
+charged against the store's handle count, so a list can legitimately exceed a lowered handle cap. The
+table-element cap defaults to 100,000 and also sizes the pooling allocator's table slots; a component
+whose largest table exceeds it is refused at instantiation (a `500` trap), so a value below what the
+JavaScript and Python runners declare (about 709 and 980 elements) fails every call in that tier.
 
 The stream and poll shadows replace the stock functions on the `wasmtime-wasi` interface version
 the linker pins, so a wasmtime upgrade that moves the WASI version must move the literal; the tests
@@ -60,15 +63,19 @@ fail if it does not.
 
 - A verb that asks `wasi:random` for more than 64 KiB, or writes or polls past the caps, now traps.
   Standard toolchains stay under every cap.
-- Both executor backends enforce the caps; under process isolation the worker runs the same linker.
+- Both executor backends enforce the caps; under process isolation the parent hands the worker all six
+  resolved values and a worker missing one refuses to start.
+- `check-write` is shadowed so the advertised permit equals the stream-write setting; `write-zeroes`,
+  `splice` and their blocking forms are held to the same settings as their byte-list siblings.
 - The tests are in `host/src/wasi_alloc_tests.rs`: the random cap at and above the limit (secure and
   insecure), the handle cap below and above it and for component-defined resources, the poll cap
   (including a list of one borrow and nested lists), the output-stream write permit, and both caps
-  under process isolation. The poll cell fails with the `poll` shadow removed.
+  under process isolation (all six values, and a worker missing one refusing to start). The poll cell fails with the `poll` shadow removed.
 
 ## Channel reach
 
-Host-internal. Discovery, the HTTP surface and the plugin cheat-sheets are unchanged.
+Host-internal apart from the six settings, which are documented in the configuration reference and the
+config cheat-sheet. Discovery and the HTTP surface are unchanged.
 
 ## Residual risk
 

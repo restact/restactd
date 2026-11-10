@@ -65,7 +65,7 @@ tokens `401`).
 | `RESTACT_WASI_MAX_POLL_LIST` | `10000` | Max pollables in one `poll` call (independent of the handle cap). Integer >= 1; bad value = fatal boot. |
 | `RESTACT_WASI_MAX_STREAM_WRITE_BYTES` | `65536` | Max bytes one `output-stream.write` carries. 1..=65536; bad value = fatal boot. |
 | `RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES` | `4096` | Max bytes one `blocking-write-and-flush` carries. 1..=4096; bad value = fatal boot. |
-| `RESTACT_WASM_MAX_TABLE_ELEMENTS` | `100000` | Table elements one verb store's tables hold in total (also sizes the pool's table slots). Integer >= 1; bad value = fatal boot. |
+| `RESTACT_WASM_MAX_TABLE_ELEMENTS` | `100000` | Table elements one verb store's tables hold in total (also sizes the pool's table slots). Below ~709 (JS runner) or ~980 (Python runner) every call in that tier fails. Integer >= 1; bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` | `64` | Per-principal share of that cap (a quarter, min 1); over it `429` `quota`. `0`/`off` disables. |

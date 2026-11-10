@@ -1,6 +1,6 @@
 //! The guest-driven allocation caps (WASI random, live handles, poll lists, stream writes) and the
 //! table-element cap, as operator settings. Parsed once at boot, handed to every executor, and to an
-//! isolation worker explicitly by its parent. The defaults are the values the host always enforced.
+//! isolation worker explicitly by its parent. The defaults are generous for legitimate verbs.
 use std::ffi::OsString;
 
 pub(crate) const RANDOM_VAR: &str = "RESTACT_WASI_MAX_RANDOM_BYTES";
@@ -88,6 +88,21 @@ impl WasiLimits {
 
     pub(crate) fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var_os(k))
+    }
+
+    /// The worker's view: the parent always hands over all six, so one missing is a broken spawn, not a
+    /// reason to fall back to a default the operator may have lowered.
+    pub(crate) fn for_worker_lookup(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        for (var, _) in Self::default().as_env() {
+            if get(var).is_none() {
+                return Err(format!("{var} is not set; a worker takes it from its parent and refuses to start without it"));
+            }
+        }
+        Self::from_lookup(get)
+    }
+
+    pub(crate) fn for_worker() -> Result<Self, String> {
+        Self::for_worker_lookup(|k| std::env::var_os(k))
     }
 
     /// The `(variable, value)` pairs a parent hands an isolation worker, which parses them with

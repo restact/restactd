@@ -4072,7 +4072,7 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `output-stream.write`, `.check-write` and `.blocking-write-and-flush`: the stock functions copy the guest's
+/// Shadow `output-stream.write`, `.check-write`, `.blocking-write-and-flush` and the zero-fill and splice forms: the stock functions copy the guest's
 /// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
 /// length is checked first and an over-permit write traps. Same literal-version caveat as
 /// [`clamp_monotonic_clock`].
@@ -4080,7 +4080,8 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::{Resource, WasmList};
     use wasmtime::AsContext as _;
     use wasmtime::StoreContextMut;
-    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, OutputStream};
+    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, InputStream, OutputStream};
+    type SpliceResult = wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
     type WriteResult = wasmtime::Result<(std::result::Result<(), wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
     linker.allow_shadowing(true);
     let mut inst = linker.instance("wasi:io/streams@0.2.12")?;
@@ -4107,6 +4108,60 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
             let t = &mut c.data_mut().table;
             match t.check_write(s) {
                 Ok(n) => Ok((Ok(n.min(max)),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    // The zero-fill and splice forms reach the stock permit (64 KiB, 4096 blocking), not the configured
+    // bounds, so each is held to the same setting as its byte-list sibling.
+    inst.func_wrap(
+        "[method]output-stream.write-zeroes",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!("output-stream.write-zeroes of {len} bytes exceeds limit {max}"));
+            }
+            let t = &mut c.data_mut().table;
+            match t.write_zeroes(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-zeroes-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-zeroes-and-flush of {len} bytes exceeds limit {max}"
+                ));
+            }
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_zeroes_and_flush(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.stream_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.blocking_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.blocking_splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
                 Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
             }
         },

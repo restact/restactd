@@ -3534,7 +3534,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // The WASI and table caps come from the parent only, like the object cap: it always hands over all
     // six, so a worker without a usable value is a broken spawn.
-    let wasi_limits = wasi_limits::WasiLimits::from_env().map_err(|m| {
+    let wasi_limits = wasi_limits::WasiLimits::for_worker().map_err(|m| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
         anyhow::anyhow!(m)
     })?;

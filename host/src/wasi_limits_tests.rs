@@ -1,26 +1,8 @@
 //! restact#1235: the WASI allocation caps and the table-element cap are settings, parsed once at boot.
 //!
-//! API the implementer provides (module `crate::wasi_limits`, declared in `lib.rs`):
-//!
-//! ```ignore
-//! pub(crate) struct WasiLimits {
-//!     pub random_bytes: u64,          // RESTACT_WASI_MAX_RANDOM_BYTES, >= 1, default 65_536
-//!     pub handles: usize,             // RESTACT_WASI_MAX_HANDLES, >= 2, default 10_000
-//!     pub poll_list: usize,           // RESTACT_WASI_MAX_POLL_LIST, >= 1, default 10_000
-//!     pub stream_write_bytes: usize,  // RESTACT_WASI_MAX_STREAM_WRITE_BYTES, 1..=65_536, default 65_536
-//!     pub blocking_write_bytes: usize,// RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES, 1..=4096, default 4096
-//!     pub table_elements: usize,      // RESTACT_WASM_MAX_TABLE_ELEMENTS, >= 1, default 100_000
-//! }
-//! impl Default for WasiLimits { /* the defaults above */ }
-//! impl WasiLimits {
-//!     /// `get` stands in for `std::env::var_os`, so tests never touch the process environment.
-//!     pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self, String>;
-//!     pub(crate) fn from_env() -> Result<Self, String>; // from_lookup over std::env::var_os
-//! }
-//! // `WasmtimeExecutor::new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self>`
-//! // (construction-time: the table cap sizes the pooling allocator).
-//! ```
-//!
+//! `WasiLimits` parsing: the defaults, each setting's accepted range and the refusal text, with a
+//! lookup closure standing in for the environment so no test touches the process environment. The
+//! worker's stricter parse (every variable required) is covered here too.
 //! A refusal message names the variable; a ranged one also states the upper bound.
 use crate::wasi_limits::WasiLimits;
 use std::collections::HashMap;
@@ -149,4 +131,19 @@ fn a_non_utf8_value_is_refused_naming_the_variable() {
 fn one_bad_setting_refuses_even_when_the_others_are_valid() {
     let e = parse(&[(RANDOM, "100"), (POLL, "7"), (HANDLES, "1")]).expect_err("handles=1 is below the floor");
     assert!(e.contains(HANDLES), "{e}");
+}
+
+#[test]
+fn a_worker_refuses_when_any_variable_is_missing() {
+    let all: Vec<(&str, String)> = WasiLimits::default().as_env().into_iter().collect();
+    let ok = |skip: Option<&str>| {
+        let m: HashMap<String, OsString> =
+            all.iter().filter(|(k, _)| Some(*k) != skip).map(|(k, v)| ((*k).to_string(), OsString::from(v))).collect();
+        WasiLimits::for_worker_lookup(|k| m.get(k).cloned())
+    };
+    assert_eq!(ok(None).unwrap(), WasiLimits::default());
+    for var in [RANDOM, HANDLES, POLL, STREAM, BLOCKING, TABLE] {
+        let e = ok(Some(var)).expect_err(var);
+        assert!(e.contains(var), "{var}: {e}");
+    }
 }

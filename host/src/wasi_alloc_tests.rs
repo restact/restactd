@@ -493,7 +493,14 @@ fn lowered_table_cap_is_served_below_and_refused_above() {
 
 #[test]
 fn lowered_caps_hold_under_process_isolation() {
-    let l = WasiLimits { random_bytes: 1000, handles: 50, poll_list: 100, ..WasiLimits::default() };
+    let l = WasiLimits {
+        random_bytes: 1000,
+        handles: 50,
+        poll_list: 100,
+        stream_write_bytes: 1000,
+        blocking_write_bytes: 100,
+        table_elements: 1000,
+    };
     let Some((exec, _dir)) = worker_executor_with(l) else { return };
     // The worker's environment is scrubbed, so it holds these values only if the parent handed them over.
     assert_eq!(served_len(invoke(&exec, &random_wasm(1000, false)), "worker random(1000)"), 1000);
@@ -502,4 +509,44 @@ fn lowered_caps_hold_under_process_isolation() {
     assert_refused(invoke(&exec, &own_resources_wasm(51)), "worker: 51 handles at a cap of 50");
     assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(100)), "worker nested poll over 100"), 100);
     assert_refused(invoke(&exec, &nested_poll_wasm(101)), "worker nested poll over 101 at a cap of 100");
+    assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "worker write of 1000"), 0);
+    assert_refused(invoke(&exec, &write_wasm(1001)), "worker write of 1001 at a cap of 1000");
+    let method = "blocking-write-and-flush";
+    assert_eq!(served_len(invoke(&exec, &write_method_wasm(method, 100)), "worker blocking write of 100"), 0);
+    assert_refused(invoke(&exec, &write_method_wasm(method, 101)), "worker blocking write of 101 at a cap of 100");
+    use crate::invocation_memory_tests::table_verb;
+    invoke(&exec, &table_verb(1, 998)).expect("worker: a 999-element table fits a cap of 1000");
+    assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "worker: a 1101-element table must be refused at a cap of 1000");
+}
+
+/// A worker spawned without one of the six variables is a broken spawn: it exits non-zero naming the
+/// variable and writes nothing to stdout.
+#[test]
+fn a_worker_without_a_cap_variable_refuses_to_start() {
+    let Some(bin) = crate::delegation_stamp_tests::host_binary() else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (missing, _) in WasiLimits::default().as_env() {
+        let mut cmd = std::process::Command::new(&bin);
+        crate::test_support::scrub_inherited_env(&mut cmd);
+        cmd.env("RESTACT_WORKER", "1")
+            .env("RESTACT_DATA_DIR", dir.path())
+            .env("RESTACT_ANCESTRY_GUARD", "off")
+            .env("RESTACT_QUOTA_OBJECTS", "off");
+        for (k, v) in WasiLimits::default().as_env() {
+            if k != missing {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{missing} missing: the worker must refuse to start");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(missing), "{missing} missing: stderr must name it: {err}");
+        assert!(out.stdout.is_empty(), "{missing} missing: worker stdout must stay empty: {:?}", out.stdout);
+    }
 }
