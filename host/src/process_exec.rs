@@ -345,6 +345,10 @@ impl ProcessExecutor {
         // handed explicitly below.
         #[cfg(test)]
         crate::test_support::scrub_inherited_env(&mut cmd);
+        // The WASI and table caps are handed over resolved, like the object cap below.
+        for (k, v) in self.inner.wasi_limits().as_env() {
+            cmd.env(k, v);
+        }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
@@ -1176,6 +1180,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
@@ -1192,7 +1199,7 @@ impl Executor for ProcessExecutor {
         // to answer in-process, exactly like `object_directly_readable` above.
         self.inner.object_readable_from_snapshot(object_path, attrs, principal)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
     fn object_policy(

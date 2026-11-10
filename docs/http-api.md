@@ -198,6 +198,8 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
+  A verb's `get`, `get-at`, `shape` and `shape-at`, and the load of its bound object before it runs, do the same
+  for a store fault: the invocation fails `503`, and absent or unreadable still reads as no value.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
