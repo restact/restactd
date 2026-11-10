@@ -95,7 +95,7 @@ detail names the rule and the field, never the value the verb supplied.
   then on the stored values. Every path that emits a header (the engine, the edge, the isolation
   parent) emits the stored value: for `Content-Disposition`, the host's own build; for `Cache-Control`
   and `Content-Language`, the validated text (`Cache-Control` trimmed); for `Location`, the checked
-  serialization. The stored value is the one sent.
+  serialization.
 - **Assembled checks.** `check_response` runs every field rule and the cross-field ones: a `204`
   has no body, `Location` comes only with `201`, `302` or `303`, and a `302` or `303` needs both a
   `Location` and a grant.
