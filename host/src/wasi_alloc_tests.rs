@@ -493,10 +493,7 @@ fn lowered_table_cap_is_served_below_and_refused_above() {
 
 #[test]
 fn lowered_caps_hold_under_process_isolation() {
-    let mut l = WasiLimits::default();
-    l.random_bytes = 1000;
-    l.handles = 50;
-    l.poll_list = 100;
+    let l = WasiLimits { random_bytes: 1000, handles: 50, poll_list: 100, ..WasiLimits::default() };
     let Some((exec, _dir)) = worker_executor_with(l) else { return };
     // The worker's environment is scrubbed, so it holds these values only if the parent handed them over.
     assert_eq!(served_len(invoke(&exec, &random_wasm(1000, false)), "worker random(1000)"), 1000);
