@@ -28,7 +28,7 @@ a separate pull request to stackumi/restact).
 The host sent `restact_code` values that no registry names, beside the registered ones. Two names covered one
 condition (`host-error` and `internal`; `store-error` and the data plane's `unavailable`), a host fault answered
 `422` through the unregistered-code default, two body-size refusals were bare text with no code, and a client
-that did not know a name had no rule to fall back on. The spec now registers `internal`, `unavailable`,
+that did not know a name had no rule to fall back on. The spec registers `internal`, `unavailable`,
 `unsupported-language`, `payload-too-large` and `cancelled` in the core, and the mediated-call and secret
 refusals in the connectors draft, and requires a server not to answer with an unregistered code where a
 registered one names the condition.
@@ -39,7 +39,7 @@ registered one names the condition.
 
 | Was | Answers | Why |
 |---|---|---|
-| `store-error`, and `host-error` at a store fault | `503 unavailable` | The data plane already answers a store fault this way; deploy, registration, reown, cascade-delete and grant planes now agree with it. |
+| `store-error`, and `host-error` at a store fault | `503 unavailable` | The data plane already answers a store fault this way; deploy, registration, reown, cascade-delete and grant planes agree with it. |
 | `host-error` elsewhere, `script-runtime`, `script-frame`, `budget-internal-error` (non-store) | `500 internal` | A fault in the server's own code, which no retry fixes. A runner fault is the server's own trusted code failing. |
 | `egress-busy`, and ledger contention | `503 unavailable` | Same caller fallback as every capacity refusal: retry later (one code per fallback, [ADR-0094](0094-mediated-outbound-call.md) D9). `detail` says which capacity. |
 | `module-too-large`, and the plain-text `413`s (a custom route's body, axum's body limit) | `413 payload-too-large`, as a problem document | A module is request content, not object data; the client's fix differs from `object-too-large`. |
