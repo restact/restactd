@@ -157,15 +157,17 @@ matrix() {
   assert_cut "ordinary POST action with a trickled body"     "$(probe POST /v1/bd-obj:act '*/*' trickle 14)" 408
 
   say "[$label] a verb that outlives the outer request deadline answers 504, not 408"
-  # The verb's own wall (30 s) and fuel are far beyond the 2 s request deadline, so only the outer
+  # The verb's own wall (8 s) and fuel are far beyond the 2 s request deadline, so only the outer
   # deadline can end the call; the deploy asserts the intercept is real rather than a vacuous 504.
-  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=30000")"
+  dc="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bd:spin&kind=action&fuel=100000000000000&wall_ms=8000")"
   [ "$dc" = 201 ] && ok "deploy the long-running verb (HTTP $dc)" || bad "deploy the long-running verb — wanted 201, got $dc"
-  hdrs="$(curl -gsi -m 20 -X POST --data-binary 'loop' "$B/v1/bd:spin")"
+  hdrs="$(curl -gsi -m 7 -X POST --data-binary 'loop' "$B/v1/bd:spin")"
   case "$(printf '%s' "$hdrs" | head -1)" in
     *" 504"*) ok "outer deadline -> 504" ;;
     *) bad "outer deadline — wanted 504, got: $(printf '%s' "$hdrs" | head -1)" ;;
   esac
+  printf '%s' "$hdrs" | grep -q 'request exceeded the deadline' && ok "the 504 names the request deadline, not the verb wall" || bad "the 504 detail is not the request deadline: $(printf '%s' "$hdrs" | tail -1 | cut -c1-200)"
+  printf '%s' "$hdrs" | grep -qi '^retry-after:' && bad "the 504 carries Retry-After" || ok "the 504 carries no Retry-After"
   printf '%s' "$hdrs" | grep -q '"restact_code": *"timeout"' && ok "the 504 carries restact_code timeout" || bad "the 504 lacks restact_code timeout: $(printf '%s' "$hdrs" | tail -1 | cut -c1-200)"
 
   say "[$label] a bodyless SSE subscribe is still exempt from the deadline"

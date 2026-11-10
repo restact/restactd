@@ -676,6 +676,14 @@ mod tests {
         let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "timeout".into(), message: "x".into() });
         assert_eq!(code, "timeout");
         assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+        // No Retry-After on a 504 (a deadline the server enforced recurs on retry); the body-cut 408 keeps it.
+        let r = problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "x".into(), "/v1");
+        assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        let r = invoke_error_to_problem("v", InvokeError::Timeout);
+        assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(r.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        let r = problem(StatusCode::REQUEST_TIMEOUT, "timeout", "x".into(), "/v1");
+        assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
     }
 
     #[test]

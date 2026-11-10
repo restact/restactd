@@ -819,13 +819,13 @@ fn is_root() -> bool {
 /// `datadir_lock/tests.rs` pins the host's text to this literal.
 const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
 
-/// Deploy a JS verb, retrying a 504 (a loaded machine can trip the short request timeout the
-/// test sets for the later invoke). Any other status is returned at once.
+/// Deploy a JS verb, retrying a 408 or 504 (a loaded machine can trip the short request timeout the
+/// test sets for the later invoke, as the body cut or the outer deadline). Any other status is returned at once.
 fn deploy_js_retry(h: &Host, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
     let mut code = 0;
     for _ in 0..6 {
         code = h.deploy_js_with_fuel(verb, wall_ms, fuel, src);
-        if code != 504 {
+        if code != 408 && code != 504 {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));

@@ -2368,20 +2368,27 @@ async fn serve(
                 // should get the real result; the body deadline above still applies.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
                     && req.uri().path() == "/admin/checkpoint";
+                let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
                         Ok(resp) => resp,
-                        Err(_) => problem(
+                        Err(_) => {
+                            outer_elapsed = true;
+                            problem(
                             StatusCode::GATEWAY_TIMEOUT,
                             "timeout",
                             "request exceeded the deadline".into(),
                             "/v1",
-                        ),
+                            )
+                        }
                     }
                 };
-                if body_cut.load(std::sync::atomic::Ordering::Relaxed) && resp.status().is_client_error() {
+                // A body still arriving when the outer deadline also elapsed is still a body cut.
+                if body_cut.load(std::sync::atomic::Ordering::Relaxed)
+                    && (outer_elapsed || resp.status().is_client_error())
+                {
                     // Keep the CORS headers the inner layer put on the replaced response, so a
                     // browser client can read the 408.
                     let mut cut = problem(

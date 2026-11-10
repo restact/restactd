@@ -1394,7 +1394,7 @@ impl Executor for ProcessExecutor {
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
         let result = match result {
-            Err(InvokeError::Remote { status: 504, .. })
+            Err(InvokeError::Remote { .. })
                 if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
             {
                 Err(InvokeError::Timeout)

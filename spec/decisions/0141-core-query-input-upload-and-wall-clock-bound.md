@@ -98,4 +98,8 @@ own ruling.
 - A client that checks for `query-input` keeps working, because every server advertises it. A
   client that deploys checks for `code-management` and `verb-reference-deployment` first.
 
-> Amendment: the core draft now answers a request the server ends at its own deadline with `504` `timeout`; `408` is only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.
+## Amendment (2026-11-10, restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for the wall-clock bound as `504`.
+
+Retry-After on `504` (Chris Byrd, 2026-11-10): none. A deadline the server enforced recurs on retry. The body-cut `408` and the `429` keep their advisory `Retry-After: 1`.
