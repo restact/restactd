@@ -151,7 +151,7 @@ platform exposes.
 The `Store` trait abstracts persistence. `RESTACT_DATA_DIR` selects the durable `FsStore`;
 without it the host uses the ephemeral `MemStore`.
 
-- **`blobs/`** — content-addressed component/module bytes, original source and binary object values (dedup by hash); a data blob is deleted when nothing references it (ADR-0151).
+- **`blobs/`** — content-addressed component/module bytes, original source and binary object values (dedup by hash); a data blob is deleted when nothing references it.
 - **`blob-refs/`, `blob-pins/`** — derived reference counts and pending-write pins for `blobs/`; rebuilt at boot, not in snapshots.
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
