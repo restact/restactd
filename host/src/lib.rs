@@ -80,6 +80,7 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod http_verb;
 mod install_layout;
 mod invoke;
 mod runner_pin;
@@ -293,6 +294,10 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+mod http_verb_deploy_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -2262,6 +2267,7 @@ async fn serve(
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
         egress,
+        http_verbs: None,
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before

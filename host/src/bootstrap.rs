@@ -164,6 +164,7 @@ impl BootVerb {
             granted_data,
             granted_event,
             granted_llm,
+            http: _,
             produces,
             description,
             requires,

@@ -173,6 +173,7 @@ pub(crate) fn mk_state_bound(
         // tests that need it override via `with_egress` before building any
         // router (the `with_mcp_enabled` idiom).
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
@@ -616,6 +617,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
@@ -12765,6 +12767,7 @@ fn oidc_state() -> Arc<AppState> {
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })

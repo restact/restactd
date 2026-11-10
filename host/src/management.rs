@@ -72,6 +72,13 @@ pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
 ];
 
+/// The deploy parameters this server accepts: the core list plus those its advertised tokens add
+/// (ADR-0161 D5).
+#[allow(dead_code)]
+pub(crate) fn deploy_params(_state: &AppState) -> Vec<&'static str> {
+    DEPLOY_PARAMS.to_vec()
+}
+
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
 /// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
 pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
