@@ -1173,18 +1173,6 @@ impl Executor for ProcessExecutor {
         self.inner
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        // Data plane runs in the parent (shared store), so delegate to the in-process
-        // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
