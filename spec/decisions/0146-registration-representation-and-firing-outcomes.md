@@ -66,7 +66,7 @@ advertises it, and only alongside `schedules` or `verb-subscriptions`.
 **D8. Strict registration bodies.** `POST /v1/schedules` accepts `target` and `intervalSeconds`;
 `POST /v1/subscriptions` accepts `target`, `topic` and `event`. An unknown member (including every host-owned one:
 `id`, `createdAt`, `lastFiredAt`, `lastOutcome`, ...) or a member of the wrong type is `400 invalid-input`, and nothing
-is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with `Allow: GET, DELETE`. The per-owner count cap
+is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and `DELETE`, names neither `PUT` nor `PATCH`, and may name others (the host sends `GET, HEAD, DELETE, OPTIONS`, the item's one method list). The per-owner count cap
 is `429` with the registered code `quota`.
 
 **D9. `dueAt` and `lastFiredAt`.** A schedule firing's input carries `dueAt`: the instant it was due (the previous
