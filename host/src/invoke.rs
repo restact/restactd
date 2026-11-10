@@ -245,15 +245,20 @@ pub(crate) async fn invoke_op(
 }
 
 /// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
-/// key for single-flight; this guard guarantees the claim is RELEASED if the request
-/// future is dropped before completion (request timeout or client disconnect) — the
-/// success/error arms of `invoke_action` run only if the await returns, so without
-/// the guard a dropped request would wedge every retry of that key at `409` forever.
-/// On success the caller marks it `committed` so the `Done` entry is left in place.
+/// key for single-flight; this guard releases it unless the run committed a result.
+/// It lives in the blocking closure, not the request future: a dropped request
+/// (timeout, disconnect) does not stop the verb, so releasing then would let a retry
+/// run the side effect a second time. The closure's end settles the key either way.
 struct IdemClaim {
     state: Arc<AppState>,
     ck: String,
     committed: bool,
+}
+
+impl IdemClaim {
+    fn disarm(&mut self) {
+        self.committed = true;
+    }
 }
 
 impl Drop for IdemClaim {
@@ -320,17 +325,32 @@ pub(crate) async fn invoke_action(
                 route,
             )
         }
+        IdemOutcome::Saturated => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many in-flight idempotent requests; retry later".to_string(),
+                route,
+            )
+        }
+        IdemOutcome::PrincipalSaturated => {
+            return problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota",
+                "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+                route,
+            )
+        }
         IdemOutcome::Claimed => {}
     }
-    // Hold the claim across the await so a dropped request future (timeout /
-    // disconnect) releases it on Drop, not just the explicit error arms below (M4).
+    // The claim moves into the blocking closure, so it outlives a dropped request for as
+    // long as the verb runs.
     let mut claim = IdemClaim {
         state: state.clone(),
-        ck: ck.clone(),
+        ck,
         committed: false,
     };
     let input = body.to_vec();
-    let st = state.clone();
     let route2 = route.to_string();
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
     let reqctx2 = reqctx.clone();
@@ -343,14 +363,21 @@ pub(crate) async fn invoke_action(
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
-        crate::request::with_request(reqctx2, || {
+        let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec
+                    claim.state.exec
                         .invoke(&route2, Some(VerbKind::Action), &principal, input)
                 })
             })
-        })
+        });
+        // A failed run leaves `committed` false, so the drop releases the key and a
+        // retry can run (no result was recorded).
+        if let Ok(bytes) = &res {
+            claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
+            claim.disarm();
+        }
+        res
     })
     .await;
     #[cfg(test)]
@@ -358,8 +385,6 @@ pub(crate) async fn invoke_action(
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
-            state.shared.idem_commit(&ck, encode_replay(chosen.as_deref(), &bytes));
-            claim.committed = true;
             produced_response_with_read_set(
                 state,
                 bytes,
@@ -367,8 +392,6 @@ pub(crate) async fn invoke_action(
                 Some((&reqctx, &requesting_principal)),
             )
         }
-        // The side effect did not complete; the guard's Drop releases the claim so a
-        // retry can run (the action is replayable since nothing was committed).
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
