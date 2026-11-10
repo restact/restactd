@@ -551,12 +551,15 @@ async fn create_registration(
         state.regs.max_subscriptions
     };
     if count_owned(&state, kind, &owner) >= cap {
-        return problem(
+        // Only a delete frees a slot, so unlike a compute-budget 429 there is no retry hint.
+        let mut resp = problem(
             StatusCode::TOO_MANY_REQUESTS,
-            "quota-exceeded",
+            "quota",
             format!("'{owner}' already holds {cap} {noun}; delete one first"),
             noun,
         );
+        resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
+        return resp;
     }
 
     // ADR-0109 D6 b: a registration follows its grant -- the grant of a

@@ -2712,7 +2712,7 @@ pub(crate) fn build_router_rooted(
     router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
-    // before the body-limit layer + before state is baked in, so each sees the same
+    // before DefaultBodyLimit + before state is baked in, so each sees the same
     // limits and the shared `AppState`. The stock host registers none (empty vec → no
     // change). A path that collides with a built-in route panics at build time (an
     // embedder error, surfaced loudly).
@@ -2721,7 +2721,7 @@ pub(crate) fn build_router_rooted(
     }
     // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
     // is false (the default) — added at the same point as the custom routes
-    // above, for the same reason (before the body-limit layer + before state is
+    // above, for the same reason (before DefaultBodyLimit + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router

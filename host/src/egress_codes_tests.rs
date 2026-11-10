@@ -1,4 +1,4 @@
-//! restact_code consolidation, R3 (#1088): statuses of the egress/llm refusals that the table moves.
+//! restact_code consolidation: statuses of the egress/llm refusals that the table moves.
 
 /// `llm` `complete` refused in a process-isolation worker is a fixed property of how the server is
 /// configured, not a transient condition: 501, under the same code.

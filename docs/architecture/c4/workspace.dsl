@@ -301,7 +301,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
         r_process_exec_wasm_exec = restactd.host.process_exec -> restactd.host.wasm_exec "uses"
         r_quota_sync = restactd.host.quota -> restactd.host.sync "uses" "" "Minor"
-        r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses" "" "Minor"
+        r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses"
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
         r_registrations_http_util = restactd.host.registrations -> restactd.host.http_util "uses" "" "Minor"
         r_registrations_invoke = restactd.host.registrations -> restactd.host.invoke "uses" "" "Minor"
@@ -447,6 +447,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostComponents" {
             include restactd.host.ancestry_guard
+            include restactd.host.app_state
             include restactd.host.budget
             include restactd.host.cli
             include restactd.host.datadir_lock

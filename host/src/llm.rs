@@ -1993,7 +1993,7 @@ mod tests {
     // ---- the host's own faults and the feature-off answer ---------------
 
     /// A stored llm verb that runs after egress was switched off gets the core's answer for a
-    /// feature the server does not have: 501 `unsupported-feature`. The 404 and its own code are gone.
+    /// feature the server does not have: 501 `unsupported-feature`. It carries no 404 and no llm-specific code.
     #[test]
     fn complete_without_egress_is_501_unsupported_feature() {
         let store = Arc::new(MemStore::new());

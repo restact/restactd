@@ -117,7 +117,7 @@ async fn a_policy_update_whose_store_faults_is_503_unavailable() {
 
 // ---- the grant store ---------------------------------------------------------------------------
 
-/// A grant store that cannot answer is a store fault: 503 `unavailable`, no longer 500
+/// A grant store that cannot answer is a store fault: 503 `unavailable`, never 500
 /// `host-error`. The text of the fault stays out of the body.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_store_fault_is_503_unavailable() {

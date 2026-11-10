@@ -160,7 +160,7 @@ const REGISTERED_CODES: &[&str] = &[
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
-const HOST_SIDE_CODES: &[&str] = &["quota-exceeded", "route-error"];
+const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
 /// after [`invoke_error_parts`]: a registered code stays as it is; a known host-side failure
@@ -187,7 +187,8 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
 }
 
 /// The one table of host-reserved codes: `(code, status, guest-raisable)`; a row with no dedicated
-/// status is 422. A verb may return only the raisable rows (ADR-0147).
+/// status is 422 (the status of a handler-only code is a placeholder). A verb may return only the
+/// raisable rows (ADR-0147).
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("timeout", 408, false),
     ("cpu-budget", 429, false),
@@ -252,7 +253,6 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("object-binding", 422, false),
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
-    ("quota-exceeded", 422, false),
     ("route-error", 422, false),
     ("method-not-allowed", 405, false),
 ];
@@ -782,7 +782,7 @@ mod tests {
             );
         }
         assert_eq!(registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }), "internal");
-        // The retired names are no host's code any more, so a verb's use of one is its own.
+        // These names are no host's code, so a verb's use of one is its own.
         for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
         }

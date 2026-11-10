@@ -1460,7 +1460,7 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
-/// diagnostics (a quota-exceeded skip, a firing-task/claim-persist failure,
+/// diagnostics (a quota skip, a firing-task/claim-persist failure,
 /// a min-gap drop, a lagged subscription-delivery skip, and the `postgres`-
 /// feature reload failure) — a `tracing` event target rather than a raw
 /// `eprintln!`, so each is subject to the SAME export-filter admission rule

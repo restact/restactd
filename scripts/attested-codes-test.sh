@@ -86,7 +86,7 @@ wasm_cells() {
       *) bad "[$p] $c: wanted restact_code invalid-input with the attempted code in the detail, got $BODY" ;;
     esac
   done
-  # Guest-raisable codes and an application code (a name the host no longer reserves, host-error, is one) keep the verb's own code and status.
+  # Guest-raisable codes and an application code (a name the host does not reserve, such as host-error, is one) keep the verb's own code and status.
   for pair in forbidden:403 not-found:404 conflict:409 invalid-input:422 probe-failed:422 host-error:422; do
     c="${pair%%:*}"; st="${pair##*:}"
     BODY="$(curl -gs -D "$HDR" -X POST -H "$AH" -H 'Content-Type: text/plain' --data-binary "raise $c own" "$B/v1/$p/o:wrun")"
