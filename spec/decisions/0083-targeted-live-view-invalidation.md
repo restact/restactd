@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
-Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md) (proposed): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (proposed): a late PostgreSQL delivery behind the authorization floor is suppressed.
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a late PostgreSQL delivery behind the authorization floor is suppressed.
 
 ## Context
 

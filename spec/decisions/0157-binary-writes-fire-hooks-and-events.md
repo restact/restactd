@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [39, 53, 83]
 summary: >-
   A binary write is an object write. A data-plane binary PUT and a verb's set-bytes or set-bytes-at
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0157 — Binary writes fire hooks and events (restactd#1099)
 
-Proposed 2026-11-10, from the design for restactd#1099. Chris Byrd chose the behaviour on 2026-11-10
+Accepted 2026-11-10 by Chris Byrd, from the design for restactd#1099. He chose the behaviour on 2026-11-10
 (stackumi/restact#55, option (a): no exception for binary values). Amends ADR-0039 (which writes fire
 hooks and events), ADR-0053 (what a binary write does besides storing bytes) and ADR-0083 (subtree
 deliveries include binary writes). The draft text is stackumi/restact#109 and #110, which need a
