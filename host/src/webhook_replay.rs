@@ -291,7 +291,7 @@ impl ReplayTable {
 pub(crate) fn audit_near_full(n: &NearFull) {
     let tag: String = n.owner[..4].iter().map(|b| format!("{b:02x}")).collect();
     tracing::warn!(
-        target: "restact.webhook.audit",
+        target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT,
         "webhook-audit: reason=guard-near-full owner={tag} count={} cap={}",
         n.count,
         n.cap
@@ -300,5 +300,5 @@ pub(crate) fn audit_near_full(n: &NearFull) {
 
 /// A holder's accept or release found the claim gone.
 pub(crate) fn audit_claim_lost(op: &str) {
-    tracing::warn!(target: "restact.webhook.audit", "webhook-audit: reason=claim-lost op={op}");
+    tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: reason=claim-lost op={op}");
 }

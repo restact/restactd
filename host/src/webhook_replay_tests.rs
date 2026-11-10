@@ -334,7 +334,7 @@ pub(crate) fn audit_lines(layer: &crate::telemetry::test_capture::CaptureLayer, 
     layer
         .events()
         .iter()
-        .filter(|e| e.target == "restact.webhook.audit")
+        .filter(|e| e.target == crate::telemetry::facade::TARGET_WEBHOOK_AUDIT)
         .filter_map(|e| e.fields.get("message").cloned())
         .filter(|m| m.starts_with("webhook-audit:") && m.contains(reason))
         .collect()
