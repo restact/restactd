@@ -600,7 +600,14 @@ jobs:
         with:
           tool: shellcheck@0.11.0
       - name: Install PyYAML
-        run: sudo apt-get update -q && sudo apt-get install -y -q python3-yaml
+        # A mirror mid-sync fails the index refresh for a minute or two; retry rather than fail the job.
+        run: |
+          for i in 1 2 3 4; do
+            sudo apt-get -o Acquire::Retries=3 update -q && break
+            [ "$i" = 4 ] && exit 1
+            sleep 30
+          done
+          sudo apt-get install -y -q python3-yaml
       - name: plugins-check
         run: make plugins-check
 
