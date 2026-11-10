@@ -1928,7 +1928,7 @@ mod tests {
     /// an `onChange` or a set-less `onDelete` published beside it carries none.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ondelete_carries_its_read_set_to_every_node() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             let topic = "pgev/rs/obj";
             let set = sample_set();
@@ -2077,22 +2077,19 @@ mod tests {
                 .execute(&mut c)
                 .await
                 .expect("age the rows");
-            let held = |seq: u64| {
-                let url = url.clone();
-                async move {
-                    let mut c = conn(&url).await;
-                    sqlx::query_scalar::<_, Option<String>>("SELECT pre_delete_read FROM event_log WHERE seq = $1")
-                        .bind(seq as i64)
-                        .fetch_one(&mut c)
-                        .await
-                        .expect("row")
-                }
-            };
-            assert!(held(old1).await.is_some() && held(fresh).await.is_some(), "fixture: the sets are stored");
+            // One connection serves every read: a test's raw connections are budgeted up front.
+            async fn held(c: &mut sqlx::PgConnection, seq: u64) -> Option<String> {
+                sqlx::query_scalar::<_, Option<String>>("SELECT pre_delete_read FROM event_log WHERE seq = $1")
+                    .bind(seq as i64)
+                    .fetch_one(c)
+                    .await
+                    .expect("row")
+            }
+            assert!(held(&mut c, old1).await.is_some() && held(&mut c, fresh).await.is_some(), "fixture: the sets are stored");
             let ledger_before = ledger(&mut c).await;
             crate::pg::prune_tick(&mut c, now - 3600).await;
-            assert!(held(old1).await.is_none() && held(old2).await.is_none(), "an old row's set is cleared");
-            assert!(held(fresh).await.is_some(), "a row inside the window keeps its set");
+            assert!(held(&mut c, old1).await.is_none() && held(&mut c, old2).await.is_none(), "an old row's set is cleared");
+            assert!(held(&mut c, fresh).await.is_some(), "a row inside the window keeps its set");
             assert_eq!(retained_seqs(&mut c).await, vec![old1, old2, old_change, fresh], "every row stays");
             assert_eq!(ledger(&mut c).await, ledger_before, "n_rows and bytes are unchanged (the ledger stays an upper bound)");
             // A node draining after the clear sees no set, so the gate withholds.
@@ -2130,7 +2127,6 @@ mod tests {
                 prune.await.expect("prune task");
             }
             assert!(waited.is_ok(), "prune_tick waited more than 2s on rows another transaction holds");
-            let mut c = conn(&url).await;
             let cleared: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log WHERE pre_delete_read IS NULL AND seq = ANY($1) ORDER BY seq")
                 .bind(&free)
                 .fetch_all(&mut c)
