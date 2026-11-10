@@ -17,9 +17,9 @@ use crate::coordinator::Coordinator;
 use crate::executors::Executor;
 use crate::shared_state::SharedState;
 
-/// A size-bounded map with FIFO eviction: inserting a new key past `cap` evicts
-/// the oldest. Keeps the idempotency cache and operations table from growing
-/// without limit. Updating an existing key does not change its eviction order.
+/// A size-bounded map: inserting a new key past `cap` evicts the oldest entry the
+/// caller allows (`insert_evicting`). Keeps the idempotency cache and operations table
+/// from growing without limit. Updating an existing key does not change its eviction order.
 pub(crate) struct BoundedMap<V> {
     cap: usize,
     map: HashMap<String, V>,
@@ -40,32 +40,22 @@ impl<V> BoundedMap<V> {
     pub(crate) fn get_mut(&mut self, k: &str) -> Option<&mut V> {
         self.map.get_mut(k)
     }
-    #[cfg(test)]
-    pub(crate) fn insert(&mut self, k: String, v: V) {
-        if !self.map.contains_key(&k) {
-            self.order.push_back(k.clone());
-            while self.order.len() > self.cap {
-                if let Some(old) = self.order.pop_front() {
-                    self.map.remove(&old);
-                }
-            }
-        }
-        self.map.insert(k, v);
-    }
-    /// Like `insert`, but when over `cap` evicts the oldest entry for which
+    /// Insert `k`; when over `cap` evicts the oldest entry for which
     /// `can_evict` is true rather than the oldest outright (MOD-C5: never evict a
     /// still-RUNNING async operation, whose result would then be lost when the
-    /// worker later finds its entry gone). If nothing is evictable the map briefly
-    /// exceeds `cap`; callers that can produce unboundedly many non-evictable
-    /// entries (e.g. `start_async`) MUST gate on `count_non_evictable` first so the
-    /// over-cap window stays bounded.
+    /// worker later finds its entry gone). If nothing is evictable the insert is dropped, so
+    /// the map never exceeds `cap`; callers gate on `count_non_evictable` first to refuse
+    /// new work instead (e.g. `start_async`).
     pub(crate) fn insert_evicting(&mut self, k: String, v: V, can_evict: impl Fn(&V) -> bool) {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
             while self.order.len() > self.cap {
+                // The key just pushed is not in `map` yet and must never be its own victim.
+                let last = self.order.len() - 1;
                 let victim = self
                     .order
                     .iter()
+                    .take(last)
                     .position(|kk| self.map.get(kk).map(&can_evict).unwrap_or(true));
                 match victim {
                     Some(pos) => {
@@ -73,11 +63,19 @@ impl<V> BoundedMap<V> {
                             self.map.remove(&old);
                         }
                     }
-                    None => break, // all in-flight — keep over cap rather than drop a running op
+                    None => {
+                        // Everything held is non-evictable: drop this insert rather than
+                        // exceed `cap` (a held in-flight entry is never traded for it).
+                        self.order.pop_back();
+                        return;
+                    }
                 }
             }
         }
         self.map.insert(k, v);
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.map.iter()
     }
     /// Count the entries `insert_evicting` may NOT drop (i.e. `can_evict` is false).
     /// `start_async` consults this to refuse new work once the table is already
@@ -328,9 +326,9 @@ mod tests {
         // SEC-M1/PERF-H1: the cache is bounded; past `cap` the oldest entry is
         // evicted so an attacker can't grow it without limit.
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("c".into(), 3); // evicts "a" (first inserted)
+        m.insert_evicting("a".into(), 1, |_| true);
+        m.insert_evicting("b".into(), 2, |_| true);
+        m.insert_evicting("c".into(), 3, |_| true); // evicts "a" (first inserted)
         assert!(m.get("a").is_none());
         assert_eq!(m.get("b"), Some(&2));
         assert_eq!(m.get("c"), Some(&3));
@@ -339,9 +337,9 @@ mod tests {
     #[test]
     fn bounded_map_updates_in_place_without_growing() {
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("a".into(), 10); // update existing key: no new slot consumed
+        m.insert_evicting("a".into(), 1, |_| true);
+        m.insert_evicting("b".into(), 2, |_| true);
+        m.insert_evicting("a".into(), 10, |_| true); // update existing key: no new slot consumed
         assert_eq!(m.get("a"), Some(&10));
         assert_eq!(m.get("b"), Some(&2));
         // get_mut mutates in place (the operations table path)
@@ -391,10 +389,10 @@ mod tests {
     #[test]
     fn bounded_map_eviction_is_by_first_insertion_order() {
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("a".into(), 10); // update does not refresh insertion order
-        m.insert("c".into(), 3); // evicts "a" (oldest by first insertion)
+        m.insert_evicting("a".into(), 1, |_| true);
+        m.insert_evicting("b".into(), 2, |_| true);
+        m.insert_evicting("a".into(), 10, |_| true); // update does not refresh insertion order
+        m.insert_evicting("c".into(), 3, |_| true); // evicts "a" (oldest by first insertion)
         assert!(m.get("a").is_none());
         assert_eq!(m.get("c"), Some(&3));
     }

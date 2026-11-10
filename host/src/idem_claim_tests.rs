@@ -188,7 +188,7 @@ mod bounded {
     use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState, MAX_IDEMPOTENCY_ENTRIES};
 
     fn refused(o: &IdemOutcome) -> bool {
-        !matches!(o, IdemOutcome::Claimed | IdemOutcome::Replay(_) | IdemOutcome::InProgress)
+        matches!(o, IdemOutcome::Saturated)
     }
 
     /// A flood of settled entries from other keys must not push out a victim's in-flight claim:
@@ -237,8 +237,8 @@ mod bounded {
 // ---- one principal cannot fill the shared table with held claims ----
 
 /// The per-principal ceiling on held claims: a quarter of the table, like the per-principal
-/// wasm cap. The implementer adds `MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL` with this value.
-const PENDING_SUB_CAP: usize = crate::shared_state::MAX_IDEMPOTENCY_ENTRIES / 4;
+/// wasm cap.
+const PENDING_SUB_CAP: usize = crate::shared_state::MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL;
 
 /// The cache key the invoke path builds: principal, route, key.
 fn ck(principal: &str, i: impl std::fmt::Display) -> String {

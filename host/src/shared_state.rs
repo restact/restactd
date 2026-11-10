@@ -30,6 +30,9 @@ use crate::sync::LockExt;
 /// job drops idempotency keys and settled operations by age, and `op_create` also
 /// bounds each owner's operations as [`MAX_OPERATIONS`] says — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+
+/// The most in-flight (`Pending`) claims one principal may hold in the in-process cache.
+pub(crate) const MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL: usize = MAX_IDEMPOTENCY_ENTRIES / 4;
 /// The operations bound. In-process [`InProcessSharedState`] applies it to the WHOLE
 /// operations table (evicting the oldest settled entry, refusing once full of in-flight
 /// ones). The PostgreSQL [`PgSharedState`] applies it per owner: `op_create` refuses at
@@ -179,9 +182,20 @@ impl SharedState for InProcessSharedState {
             Some(IdemEntry::Done(bytes)) => IdemOutcome::Replay(bytes.clone()),
             Some(IdemEntry::Pending) => IdemOutcome::InProgress,
             None => {
-                // Like the operations table (MOD-C5): evict only settled entries, never
+                // Like the operations table: evict only settled entries, never
                 // an in-flight claim, whose eviction would let a second run start.
-                if cache.count_non_evictable(|e| matches!(e, IdemEntry::Done(_))) >= MAX_IDEMPOTENCY_ENTRIES {
+                let is_done = |e: &IdemEntry| matches!(e, IdemEntry::Done(_));
+                if cache.count_non_evictable(is_done) >= MAX_IDEMPOTENCY_ENTRIES {
+                    return IdemOutcome::Saturated;
+                }
+                // One principal may hold only a share of the in-flight claims, so it
+                // cannot fill the table and refuse everyone else's keyed requests.
+                let principal = ck.split('\0').next().unwrap_or(ck);
+                let held = cache
+                    .iter()
+                    .filter(|(k, e)| !is_done(e) && k.split('\0').next() == Some(principal))
+                    .count();
+                if held >= MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
                     return IdemOutcome::Saturated;
                 }
                 cache.insert_evicting(ck.to_string(), IdemEntry::Pending, |e| matches!(e, IdemEntry::Done(_)));

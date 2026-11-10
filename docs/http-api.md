@@ -774,8 +774,10 @@ For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same a
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
-A request that dropped (timeout, disconnect) keeps its key claimed until its verb ends. If the in-process
-table is full of in-flight keyed requests, a new key answers `503` `unavailable`; retry later.
+A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
+meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds, so a
+new key answers `503` `unavailable` while the host's in-flight keys are full, or while one caller holds
+its share of them; retry with backoff.
 
 ### Async operations
 
