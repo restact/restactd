@@ -318,6 +318,11 @@ async fn an_in_process_verb_commit_that_changes_the_named_property_records_a_mar
     for b in backends() {
         for atomic in [false, true] {
             for op in ops() {
+                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment), so
+                // that cell has no commit to mark.
+                if atomic && op.verb == "setatif" {
+                    continue;
+                }
                 let n = format!("{} atomic={atomic} verb={}", b.name, op.verb);
                 let fx = Fx::on_cfg(b.store.clone(), false, atomic, false);
                 crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);
@@ -394,6 +399,11 @@ async fn a_workers_commit_that_changes_the_named_property_stores_pending() {
     for b in backends() {
         for atomic in [false, true] {
             for op in ops() {
+                // `set-at-if` is refused outright at the atomic-invocation level (ADR-0046 amendment), so
+                // that cell has no commit to mark.
+                if atomic && op.verb == "setatif" {
+                    continue;
+                }
                 let n = format!("{} atomic={atomic} verb={}", b.name, op.verb);
                 let parent = Fx::on(b.store.clone(), false);
                 let worker = Fx::on_cfg(b.store.clone(), false, atomic, true);

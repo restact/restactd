@@ -802,6 +802,20 @@ impl ProcessExecutor {
             }
             bus.publish(topic, name, data);
         }
+        // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
+        // it cannot read this bus's counter. Date every object the run's lifecycle events name, after its
+        // events are republished, so the mark also covers what the run published before its commit.
+        let mut changed: Vec<&str> = resp
+            .events
+            .iter()
+            .filter(|(_, name, _, by_verb)| !*by_verb && matches!(name.as_str(), "onCreate" | "onChange"))
+            .map(|(topic, ..)| topic.as_str())
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        for path in changed {
+            self.inner.replace_pending_replay_floor(path);
+        }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {
             ctx.record_ran_produces(resp.ran_produces.clone());

@@ -313,7 +313,12 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
   its object is never replayed, even to a subscriber who can read the object now. That change is any edit of
   the object's `$policy` (set, changed, removed, or present at creation), a reown of the object, or either of
-  those on an ancestor whose policy governs it under inheritance. The host cannot tell a narrowing from a
+  those on an ancestor whose policy governs it under inheritance. So is a committed write that changes a
+  property the object's own `$policy.read` names with a `prop:` matcher: a new value, a removal with a `null`
+  member, or creating the property again. A write that restates the value, a property no matcher names, a
+  matcher only in `write` or `delete`, and the same-named property of a descendant record nothing (a matcher
+  reads the members of the object whose policy it is, so the change to an ancestor anchor's property is what
+  cuts its descendants). The host cannot tell a narrowing from a
   widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
   without `missed` (the count would include events the subscriber never had), then the events after the
   change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as

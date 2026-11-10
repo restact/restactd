@@ -48,7 +48,10 @@ before authentication. Handlers are split per concern over the shared `AppState`
 
 - `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization
   floor of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's
-  `(epoch, high-water)`, in the same write; a subscribe replays only events after the cursor and after the
+  `(epoch, high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with `prop:`
+  (`ReadProps` compares the values around the write; an isolation worker stores `pending`, which parses as no mark
+  and so withholds everything, and the parent swaps it for a real mark after the run, by compare-and-set under the
+  object's lock, for each object the run's `onCreate`/`onChange` events name); a subscribe replays only events after the cursor and after the
   highest floor on the object and the ancestors its governance walk reads (`Executor::replay_floor`, which
   shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a marked anchor writes a tombstone
   key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads the tombstone at every path

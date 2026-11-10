@@ -37,6 +37,39 @@ pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     if e == epoch { seq } else { boot_seq }
 }
 
+/// The stored value of every property the object's own `$policy.read` names with a `prop:` matcher, taken
+/// before a write. A matcher resolves against the object's own members only, so these values are all that
+/// can change who may read it through a property (ADR-0158 D11). A `write` or `delete` matcher decides who
+/// may write, not who may read, and is not named here.
+pub(crate) struct ReadProps(Vec<(String, Option<serde_json::Value>)>);
+
+impl ReadProps {
+    pub(crate) fn of(attrs: &Attrs) -> Self {
+        let Some(raw) = attrs.get("$policy").and_then(|v| v.as_str()) else { return Self(Vec::new()) };
+        let Ok(rec) = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw) else { return Self(Vec::new()) };
+        let mut names: Vec<String> = rec
+            .read
+            .iter()
+            .filter_map(|t| match crate::policy::Subject::parse(t) {
+                crate::policy::Subject::Prop(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        Self(names.into_iter().map(|n| { let v = attrs.get(&n).cloned(); (n, v) }).collect())
+    }
+
+    /// Whether the committed map holds a different value (or none, or a new one) for any of them.
+    pub(crate) fn changed_in(&self, after: &Attrs) -> bool {
+        self.0.iter().any(|(n, v)| after.get(n) != v.as_ref())
+    }
+}
+
+/// What a worker's commit stores for a change the parent must date: above every retained event, since it
+/// does not parse as a mark (ADR-0158 D11).
+pub(crate) const PENDING: &str = "pending";
+
 /// Where a replay starts: after the cursor and after every floor term (ADR-0158 D8). The authorization
 /// floor is one term; the deletion floor of ADR-0156 adds its own here, so both bound one replay.
 pub(crate) fn replay_start(cursor: u64, floors: &[u64]) -> u64 {
