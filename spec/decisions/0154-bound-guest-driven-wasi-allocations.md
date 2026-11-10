@@ -43,8 +43,8 @@ specification's number. 10,000 handles is far above what a verb uses and bounds 
 hundred KiB. The poll list has its own setting, defaulting to the handle default: borrowed pollables are not
 charged against the store's handle count, so a list can legitimately exceed a lowered handle cap. The
 table-element cap defaults to 100,000 and also sizes the pooling allocator's table slots; a component
-whose largest table exceeds it is refused at instantiation (a `500` trap), so a value below what the
-JavaScript and Python runners declare (about 709 and 980 elements) fails every call in that tier.
+whose tables together exceed it fails to instantiate, so a value below what the
+JavaScript and Python runners declare (about 770 and 1,020 elements in all, measured) fails every call in that tier.
 
 The stream and poll shadows replace the stock functions on the `wasmtime-wasi` interface version
 the linker pins, so a wasmtime upgrade that moves the WASI version must move the literal; the tests

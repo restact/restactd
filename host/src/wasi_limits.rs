@@ -106,7 +106,7 @@ impl WasiLimits {
     }
 
     /// The `(variable, value)` pairs a parent hands an isolation worker, which parses them with
-    /// [`from_env`](Self::from_env).
+    /// [`for_worker`](Self::for_worker).
     pub(crate) fn as_env(&self) -> [(&'static str, String); 6] {
         [
             (RANDOM_VAR, self.random_bytes.to_string()),

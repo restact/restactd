@@ -282,6 +282,53 @@ fn write_method_wasm(method: &str, n: u32) -> Vec<u8> {
     )
 }
 
+/// `[method]output-stream.<method>` for the zero-fill forms (`write-zeroes`, `blocking-write-zeroes-and-flush`):
+/// `(self, len: u64) -> result<_, stream-error>` on stdout; the output is the result discriminant (0 = ok).
+fn write_zeroes_wasm(method: &str, n: u64) -> Vec<u8> {
+    component(
+        &r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.{method}" (func (param "self" (borrow $os)) (param "len" u64) (result (result (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))"#
+        .replace("{method}", method),
+        &r#"(core func $get (canon lower (func $so "get-stdout")))
+  (core func $wr (canon lower (func $s "[method]output-stream.{method}") (memory (core memory $libc "memory"))))"#
+        .replace("{method}", method),
+        r#"(import "h" "get" (func $get (result i32)))
+    (import "h" "wr" (func $wr (param i32 i64 i32)))"#,
+        &format!("call $get i64.const {n} i32.const 64 call $wr i32.const 64 i32.load local.set $h"),
+        r#"(with "h" (instance (export "get" (func $get)) (export "wr" (func $wr))))"#,
+    )
+}
+
+/// The zero-fill forms are held to the same settings as their byte-list siblings, not the stock permit.
+#[test]
+fn lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above() {
+    let exec = limited(|l| {
+        l.stream_write_bytes = 1000;
+        l.blocking_write_bytes = 100;
+    });
+    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"), 0);
+    assert_refused(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1001)), "write-zeroes of 1001 at a cap of 1000");
+    let m = "blocking-write-zeroes-and-flush";
+    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm(m, 100)), "blocking zero-fill of 100 at a cap of 100"), 0);
+    assert_refused(invoke(&exec, &write_zeroes_wasm(m, 101)), "blocking zero-fill of 101 at a cap of 100");
+    // At the defaults the same requests are served, so the setting is what refused them.
+    let dflt = in_process();
+    assert_eq!(served_len(invoke(&dflt, &write_zeroes_wasm("write-zeroes", 1001)), "default write-zeroes of 1001"), 0);
+    assert_eq!(served_len(invoke(&dflt, &write_zeroes_wasm(m, 101)), "default blocking zero-fill of 101"), 0);
+}
+
 /// restact#1094: a write beyond the permit `check-write` advertises (64 KiB for the discarding sink) is an
 /// error under WASI; the stock sink ignores the permit and copies whatever the guest lifted.
 #[test]
