@@ -644,6 +644,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cross-process object-write locks need their stripe seed: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
+    );
+    std::process::exit(1);
+}
+
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
 /// [`FileLockCoordinator`] when this process shares object writes with other processes
 /// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
@@ -690,6 +704,7 @@ fn select_fs_coordinator(
                     );
                     Arc::new(c)
                 }
+                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
                 Err(e) => fatal_cross_process_locks(&e),
             }
         }

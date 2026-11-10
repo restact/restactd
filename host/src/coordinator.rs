@@ -301,11 +301,28 @@ pub(crate) const LOCK_SUBDIR: &str = "locks";
 /// The stripe-seed file inside [`LOCK_SUBDIR`].
 const STRIPE_SEED_FILE: &str = "stripe.key";
 
+/// A missing or invalid stripe seed, kept distinct so boot can give the seed's own remedy.
+#[derive(Debug)]
+pub(crate) struct StripeSeedError(String);
+
+impl std::fmt::Display for StripeSeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StripeSeedError {}
+
+/// Whether `e` came from [`seed_error`].
+pub(crate) fn is_seed_error(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<StripeSeedError>())
+}
+
 fn seed_error(data_dir: &Path, why: &str) -> io::Error {
-    io::Error::other(format!(
+    io::Error::other(StripeSeedError(format!(
         "cannot load the lock-stripe seed {}: {why}",
         FileLockCoordinator::stripe_seed_path(data_dir).display()
-    ))
+    )))
 }
 
 /// Acquire an exclusive advisory lock on `f`, blocking until it is available.

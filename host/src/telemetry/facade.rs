@@ -1631,7 +1631,7 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// this target is OPERATOR-supplied env (e.g. `RESTACT_DATA_DIR`,
 /// `RESTACT_OBJECT_BINDING`, `RESTACT_OIDC_JWKS_URL`) or host/library error
 /// text — `sqlx`'s connection error, or an `io::Error` (including the
-/// lock-establishment failure, whose message `FileLockCoordinator::open`
+/// lock-establishment failure, whose message `FileLockCoordinator::open_server`
 /// builds around the operator's own lock-dir path, `coordinator.rs:331-336`
 /// — NOT a `Display` of `FileLockCoordinator` itself; n-6)
 /// — never guest- or caller-authored bytes, so rule 8 never applies to
