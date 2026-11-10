@@ -2319,7 +2319,7 @@ impl HostState {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)?
                 {
                     d.inherit_checked.insert(name.clone());
                     if let Some(hv) = found {
@@ -4843,7 +4843,7 @@ fn try_load_object_snapshot(
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
                     inherited.insert(p.name.clone(), (hv.0, hv.1));
                 }
             }
