@@ -658,6 +658,47 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
+    // ADR-0158 (restactd#1278): replay stops at an authorization change. Events published before the
+    // latest change to the object's `$policy` are never replayed to a resuming subscriber, who gets one
+    // `gap` without `missed` instead. The principal stays able to read throughout, so the cut is the
+    // host's floor, not an access refusal. Needs the server to auto-publish `onChange`, so the targeted
+    // invalidation token gates it too.
+    if gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "object-policy")
+        && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "targeted-invalidation")
+    {
+        r.run("OPT/EVENT-REPLAY-AUTHZ-FLOOR", Level::Optional("event-subscriptions"), |c| {
+            let topic = evt_topic(c, "confevtf")?;
+            let json = [("content-type", "application/json")];
+            let put = |body: &[u8]| status(&c.send("PUT", &format!("/v1/{topic}"), &json, Some(body))?, 204);
+            // Two onChange events before the change; the first frame's id is the resume cursor.
+            let before = evt_stream(c, &topic, &[], |fs| fs.iter().filter(|f| f.event == "onChange").count() >= 2, || {
+                put(br#"{"k":"a"}"#)?;
+                put(br#"{"k":"b"}"#)
+            })?;
+            let first = before.first().and_then(|f| f.id.clone()).ok_or("the first frame carries no id, so a resume cursor cannot be formed")?;
+            let old_ids: Vec<String> = before.iter().filter(|f| f.event == "onChange").filter_map(|f| f.id.clone()).collect();
+            if old_ids.len() < 2 {
+                return Err(format!("{UNAVAILABLE}the server delivered fewer than two onChange events"));
+            }
+            put(br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#)?;
+            put(br#"{"k":"c"}"#)?;
+            let frames = c.sse_frames(&format!("/v1/{topic}"), &[("last-event-id", first.as_str())], Duration::from_secs(10), || {}, |fs| fs.iter().any(|f| f.event == "onChange" && f.data.contains("\"c\"")) || fs.iter().filter(|f| f.event == "onChange").count() >= 3)?;
+            if let Some(f) = frames.iter().find(|f| f.id.as_ref().is_some_and(|i| old_ids.contains(i))) {
+                return Err(format!("an event published before the policy change was replayed ('{}', id {:?})", f.event, f.id));
+            }
+            let gap = frames.iter().find(|f| f.event == "gap").ok_or("a resume that lost events to the policy change got no gap frame")?;
+            let v: serde_json::Value = serde_json::from_str(&gap.data).map_err(|e| e.to_string())?;
+            if v.get("missed").is_some() {
+                return Err(format!("the gap must carry no 'missed' (withheld events are not counted): {}", gap.data));
+            }
+            if !frames.iter().any(|f| f.event == "onChange") {
+                return Err("the events after the change did not arrive".into());
+            }
+            Ok(())
+        });
+    }
+
     // Draft §Publishing events ("The publisher"): the route travels as an escaped JSON string,
     // never pasted into the payload. A route whose object path holds `"` and `\` would break
     // out of the string or add a second `kind` if it were pasted.

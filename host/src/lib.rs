@@ -197,6 +197,8 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
 mod multi_node_mem_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;

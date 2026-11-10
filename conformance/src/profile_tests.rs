@@ -332,6 +332,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-PUBLISHER-ESCAPE",
     "OPT/EVENT-PUBLISHER-SSE",
     "OPT/EVENT-PUBLISHER-VERB-SSE",
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
     "OPT/HOOK-NO-FAIL-TRIGGER",
@@ -724,7 +725,11 @@ fn the_limit_checks_are_core_limits() {
 
 /// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
 /// The section is the feature token the check is gated on in `main.rs`.
-const RESTACTD_ROWS: [(&str, &str); 2] = [("OPT/ADMIN-RESET-01", "admin-reset"), ("OPT/OPS-LIST-01", "operations-listing")];
+const RESTACTD_ROWS: [(&str, &str); 3] = [
+    ("OPT/ADMIN-RESET-01", "admin-reset"),
+    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
+    ("OPT/OPS-LIST-01", "operations-listing"),
+];
 
 #[test]
 fn the_restactd_document_has_the_slug_restactd() {

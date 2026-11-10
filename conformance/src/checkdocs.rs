@@ -301,6 +301,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";

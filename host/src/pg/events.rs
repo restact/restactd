@@ -1870,6 +1870,33 @@ mod tests {
         .await;
     }
 
+    // ---- ADR-0158 D2: the authorization mark's high-water -------------------------------------------------
+
+    /// The bus mark on PostgreSQL is the `event_log` sequence's high-water (`last_value`, 0 when never called),
+    /// the same on every node, never `max(seq)` of the table: a number allocated by an append still in flight
+    /// sits above every committed row. Fails to compile until `EventBus::replay_mark` exists.
+    /// Kills: a mark read from `max(seq)`; a mark of 0 on a fresh sequence read as 1; a per-node epoch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_mark_is_the_sequence_high_water_with_a_constant_epoch() {
+        scratch(|url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            let (bus_a, bus_b) = (EventBus::new(), EventBus::new());
+            bus_a.set_transport(a.event_transport.clone());
+            bus_b.set_transport(b.event_transport.clone());
+            let (epoch_a, fresh) = bus_a.replay_mark().expect("a transport-backed bus has a mark");
+            assert_eq!(fresh, 0, "the sequence has never been called");
+            assert_eq!(bus_b.replay_mark().map(|m| m.0), Some(epoch_a.clone()), "the epoch is the same on every node");
+            let published = bus_a.publish("pgev/mark", "e", "{}").seq;
+            assert_eq!(bus_a.replay_mark(), Some((epoch_a.clone(), published)));
+            assert_eq!(bus_b.replay_mark(), Some((epoch_a.clone(), published)), "another node reads the cluster's high-water, not its own counter");
+            // A number allocated and never committed (a rolled-back append) still bounds every later event.
+            let mut c = conn(&url).await;
+            let burned: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("nextval");
+            assert_eq!(bus_a.replay_mark(), Some((epoch_a, burned as u64)), "the mark is an upper bound on every allocated seq, committed or not");
+        })
+        .await;
+    }
+
     // ---- pure -------------------------------------------------------------------------------------------
 
     /// The missed-count of a resume: its own topic's mark (bounded by the rows trimmed) plus the span below the

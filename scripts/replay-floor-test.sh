@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+# Event replay stops at an authorization change (ADR-0158, restactd#1278).
+#
+# A reader who is revoked and re-granted must not replay what was published while they were out, and
+# every authority change the host controls counts: the object's own `$policy`, a governing ancestor's
+# `$policy` (changed, created or removed on the way), and a reown, online or offline. Under HS256 auth,
+# once in-process and once under RESTACT_ISOLATION=process, each case asserts:
+#   (1) the #78 scenario: a cursor resume (Last-Event-ID and ?after=) gets no event from the window,
+#       exactly one `gap` frame with no `missed`, then the events after the restore; a cursorless
+#       subscribe starts after the change with no gap;
+#   (2) the inherited cases: an anchor's policy change, an intermediate ancestor's policy created and
+#       removed;
+#   (3) an online reown (POST /admin/reown) cuts replay the same way;
+#   (4) the mark is invisible: it appears in no body, listing, meta facet or verb read, and neither a
+#       PUT nor a verb can write it;
+#   (5) a change the object does not depend on cuts nothing;
+#   (6) with RESTACT_DURABLE_EVENTS=1 a mark written before a restart still withholds the persisted
+#       events after it, an offline `restactd reown` on the stopped data directory does too, and a mark
+#       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+JA='Content-Type: application/json'
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-replay-floor.log"
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d - wanted $w, got $c"; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d - '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+has()  { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2* in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; esac; }
+lacks(){ case "$3" in *"$2"*) bad "$1 - '$2' must not appear in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; *) ok "$1";; esac; }
+
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+AH="Authorization: Bearer $(mint alice)"
+BH="Authorization: Bearer $(mint bob)"
+CH="Authorization: Bearer $(mint carol)"
+OH="Authorization: Bearer $(mint op)"
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+# start_host [KEY=VAL...] - a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
+start_host() {
+  stop_host
+  if [ "${KEEP_DATA:-}" != 1 ]; then
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-replay-floor.XXXXXX")"
+  fi
+  # ADR-0113: an authenticated host defaults to strict binding; these fixtures use absent objects, so pin implicit.
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op \
+    RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
+}
+
+# ---- helpers ----------------------------------------------------------------------------------
+
+pol() { # <inherit 0|1> <read matcher>... -> a `$policy` body
+  local inh="$1" r='' m; shift
+  for m in "$@"; do r="$r\"$m\","; done
+  printf '{"$policy":{%s"read":[%s],"write":["owner"],"delete":["owner"]}}' "$([ "$inh" = 1 ] && printf '"inherit":true,')" "${r%,}"
+}
+put() { # <header> <path> <body> -> http code
+  curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X PUT -H "$JA" -d "$3" "$B/v1/$2"
+}
+# pub <header> <topic> <marker>: a verb publishes {"m": marker} on topic (the deployed rfp/{id}:pub).
+pub() {
+  curl -gs -o /dev/null -w '%{http_code}' -H "$1" -X POST -H "$JA" \
+    -d "$(printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}"}' "$2" "$3")" "$B/v1/rfp/1:pub"
+}
+# sse <header> <topic> <cursor|-> <hdr|after>: the frames a subscriber gets in 3 s (the stream stays open).
+sse() {
+  local args=(-gsN --max-time 3 -H "$1" -H 'Accept: text/event-stream') uri="$B/v1/$2"
+  if [ "$3" != - ]; then
+    if [ "$4" = after ]; then uri="$uri?after=$3"; else args+=(-H "Last-Event-ID: $3"); fi
+  fi
+  curl "${args[@]}" "$uri" 2>/dev/null || true
+}
+# idof <stream text> <marker>: the id of the frame whose data holds marker.
+idof() { printf '%s' "$1" | awk -v m="$2" 'BEGIN{RS="";FS="\n"} index($0,m){for(i=1;i<=NF;i++) if($i ~ /^id: /){sub(/^id: /,"",$i); print $i; exit}}'; }
+# pubid <header> <topic> <marker>: publish as the owner and return the event's id (read back before any later change).
+pubid() { pub "$1" "$2" "$3" >/dev/null; idof "$(sse "$1" "$2" - hdr)" "$3"; }
+gaps()  { printf '%s' "$1" | grep -c '^event: gap'; }
+gap_has_missed() { printf '%s' "$1" | awk 'BEGIN{RS=""} /^event: gap/ && /missed/{f=1} END{exit !f}'; }
+max_frame_id_below() { # <stream> <bound>: ok when no frame id is <= bound
+  printf '%s' "$1" | awk -v b="$2" '/^id: /{ if ($2+0 <= b+0) bad=1 } END{exit bad}'
+}
+
+# resume <label> <stream> <sentinel> <secret>... : the replay assertions of ADR-0158 D1/D6.
+resume() {
+  local l="$1" out="$2" sent="$3" s; shift 3
+  has "$l the event after the change arrives (the stream is live)" "$sent" "$out"
+  for s in "$@"; do lacks "$l the pre-change event $s is not replayed" "$s" "$out"; done
+  [ "$(gaps "$out")" = 1 ] && ok "$l exactly one gap frame" || bad "$l wanted one gap frame, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  gap_has_missed "$out" && bad "$l the gap names no count (withheld events must not be counted)" || ok "$l the gap carries no missed"
+}
+
+matrix() {
+  local p="$1" t out e0 e1 last x a m mx o other
+  say "[$p] deploy the publisher verb"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+
+  say "[$p] (1) the #78 scenario: narrow, publish, restore, resume"
+  t="$p/r1"
+  code "[$p] alice creates $t readable by bob" 201 "-H" "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  pubid "$AH" "$t" E0 >/dev/null
+  e1="$(pubid "$AH" "$t" E1-before)"
+  [ -n "$e1" ] && ok "[$p] the cursor event has an id ($e1)" || bad "[$p] no id for the cursor event"
+  code "[$p] alice narrows to owner" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  pub "$AH" "$t" E2-hidden-while-out >/dev/null
+  last="$(pubid "$AH" "$t" E2b-hidden-while-out)"
+  code "[$p] alice restores bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  pub "$AH" "$t" E3-after >/dev/null
+  out="$(sse "$BH" "$t" "$e1" hdr)"
+  resume "[$p] Last-Event-ID" "$out" E3-after E2-hidden-while-out E2b-hidden-while-out
+  max_frame_id_below "$(printf '%s' "$out" | grep -v '^id: $')" "$last" && ok "[$p] nothing at or below the floor" || bad "[$p] a frame at or below $last was replayed"
+  out="$(sse "$BH" "$t" "$e1" after)"
+  resume "[$p] ?after=" "$out" E3-after E2-hidden-while-out E2b-hidden-while-out
+  out="$(sse "$BH" "$t" - hdr)"
+  has "[$p] a fresh subscribe gets the live tail" E3-after "$out"
+  lacks "[$p] a fresh subscribe replays nothing from before the change" E2-hidden-while-out "$out"
+  lacks "[$p] ...nor the earlier history" E1-before "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] a fresh subscribe gets no gap" || bad "[$p] a fresh subscribe got a gap"
+
+  say "[$p] (2) inherited: an anchor's change, an intermediate policy created and removed"
+  a="$p/a"; x="$p/a/x"; m="$p/a/m"; mx="$p/a/m/x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+  code "[$p] child $x (no policy)" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  e0="$(pubid "$AH" "$x" I0)"; pub "$AH" "$x" I1-secret >/dev/null
+  code "[$p] alice changes the anchor's policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob sub:carol)" "$B/v1/$a"
+  pub "$AH" "$x" I3-after >/dev/null
+  resume "[$p] anchor change" "$(sse "$BH" "$x" "$e0" hdr)" I3-after I1-secret
+  # a change the object does not depend on cuts nothing
+  e0="$(pubid "$AH" "$x" J0)"; pub "$AH" "$x" J1-kept >/dev/null
+  other="$p/other"
+  code "[$p] an unrelated anchor $other" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner)" "$B/v1/$other"
+  code "[$p] ...changes its policy" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$other"
+  pub "$AH" "$x" J2 >/dev/null
+  out="$(sse "$BH" "$x" "$e0" hdr)"
+  has "[$p] an unrelated change withholds nothing" J1-kept "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and sends no gap" || bad "[$p] an unrelated change produced a gap"
+
+  code "[$p] $mx under the anchor" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$mx"
+  e0="$(pubid "$AH" "$mx" M0)"; pub "$AH" "$mx" M1-secret >/dev/null
+  code "[$p] alice creates a policy on the intermediate $m" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$m"
+  pub "$AH" "$mx" M2-after >/dev/null
+  resume "[$p] intermediate created" "$(sse "$BH" "$mx" "$e0" hdr)" M2-after M1-secret
+  e0="$(pubid "$AH" "$mx" M3)"; pub "$AH" "$mx" M4-secret >/dev/null
+  code "[$p] alice removes the intermediate policy" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$m"
+  pub "$AH" "$mx" M5-after >/dev/null
+  resume "[$p] intermediate removed" "$(sse "$BH" "$mx" "$e0" hdr)" M5-after M4-secret
+
+  say "[$p] (3) online reown cuts replay"
+  o="$p/ro"
+  code "[$p] alice creates $o readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$o"
+  e0="$(pubid "$AH" "$o" R0)"; pub "$AH" "$o" R1-secret >/dev/null
+  code "[$p] the operator reowns $o to carol" 200 -H "$OH" -X POST -H "$JA" -d "{\"from\":\"alice\",\"to\":\"carol\",\"path\":\"$o\",\"subtree\":false,\"dryRun\":false}" "$B/admin/reown"
+  pub "$CH" "$o" R3-after >/dev/null
+  resume "[$p] reown" "$(sse "$BH" "$o" "$e0" hdr)" R3-after R1-secret
+  out="$(sse "$BH" "$o" - hdr)"
+  has "[$p] a fresh subscribe after the reown" R3-after "$out"
+  lacks "[$p] ...replays nothing from before it" R1-secret "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and gets no gap" || bad "[$p] a fresh subscribe got a gap"
+
+  say "[$p] (4) the mark is invisible and unwritable (the cargo test proves it exists)"
+  for u in "$t" "$t?meta=policy" "$t?meta=provenance" "?prefix=$p/"; do
+    nbody "[$p] GET /v1/$u shows no mark" replay-floor -H "$AH" "$B/v1/$u"
+  done
+  code "[$p] a PUT naming \$replay-floor is 400" 400 -H "$AH" -X PUT -H "$JA" -d '{"$replay-floor":"x:0"}' "$B/v1/$t"
+  code "[$p] deploy $p/{id}:inspect" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var r={}; try{ r.shape=JSON.stringify(obj.shape()); }catch(e){ r.shape="ERR"; } try{ r.get=String(obj.get("$replay-floor")); }catch(e){ r.get="ERR"; } try{ obj.set("$replay-floor","x:0"); r.set="WROTE"; }catch(e){ r.set="REFUSED"; } return JSON.stringify(r); }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:inspect&kind=action&object=allow&lang=text/javascript&$WALL"
+  out="$(curl -gs -H "$AH" -X POST -d x "$B/v1/$t:inspect")"
+  lacks "[$p] a verb's get/shape reveal no mark" replay-floor "$out"
+  has "[$p] a verb's set of the mark is refused" REFUSED "$out"
+}
+
+durable_cases() {
+  local p="$1" env="$2" t e1 out ctl cursor old
+  say "[$p] (6) a durable log: a mark survives a restart and withholds the persisted events"
+  start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/d1"; ctl="$p/dctl"
+  code "[$p] create $t" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  code "[$p] create the control $ctl (never changed)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$ctl"
+  e1="$(pubid "$AH" "$t" D1)"; cursor="$(pubid "$AH" "$ctl" C1)"; pub "$AH" "$ctl" C2-kept >/dev/null
+  code "[$p] alice narrows" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  pub "$AH" "$t" D2-secret >/dev/null
+  code "[$p] alice restores" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  out="$(sse "$BH" "$ctl" "$cursor" hdr)"
+  has "[$p] control: the durable log replays after a restart (the log is live)" C2-kept "$out"
+  pub "$AH" "$t" D3-after >/dev/null
+  resume "[$p] after the restart" "$(sse "$BH" "$t" "$e1" hdr)" D3-after D2-secret
+
+  say "[$p] (6) an offline restactd reown on the stopped data dir withholds the earlier events"
+  e1="$(pubid "$AH" "$t" D4)"; pub "$AH" "$t" D5-secret >/dev/null
+  stop_host
+  if RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd reown --from alice --to carol --path "$t" --no-secrets --yes >>"$LOG" 2>&1; then ok "[$p] offline reown ran"; else bad "[$p] offline reown failed (see $LOG)"; return; fi
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  pub "$CH" "$t" D6-after >/dev/null
+  resume "[$p] after the offline reown" "$(sse "$BH" "$t" "$e1" hdr)" D6-after D5-secret
+
+  say "[$p] (6) without a durable log a restart is a new epoch: an old mark never withholds new events"
+  start_host $env || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/n1"; old="$p/noise"
+  code "[$p] create the noise topic" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$old"
+  for i in 1 2 3 4 5 6 7 8; do pub "$AH" "$old" "noise$i" >/dev/null; done
+  code "[$p] create $t with a policy (a mark at a high seq)" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  KEEP_DATA=1 start_host $env || return
+  pub "$AH" "$t" N1-new >/dev/null
+  out="$(sse "$BH" "$t" - hdr)"
+  has "[$p] an event published after the restart is replayed (the old mark is another epoch)" N1-new "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap from a stale-epoch mark"
+}
+
+say "Build host"
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ ! -f "$JS_RUNNER" ]; then
+  [ "${RESTACT_REQUIRE_JS:-}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is not built (scripts/build-js-runner.sh)"; exit 2; }
+  echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
+fi
+: >"$LOG"
+
+say "In-process"
+start_host || exit 1
+matrix inproc
+durable_cases inprocd ""
+
+say "Under process isolation"
+start_host RESTACT_ISOLATION=process || exit 1
+matrix isolation
+durable_cases isolationd "RESTACT_ISOLATION=process"
+
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1
