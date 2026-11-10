@@ -1626,20 +1626,67 @@ async fn function_get_etag_and_conditional_304_and_query_input() {
     let (s, _, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::NOT_MODIFIED);
 
-    // Query `?input=` carries the body for a browser GET; a present body wins.
+    // Query `?input=` carries the input for a browser GET.
     let (s, b) = get(&st, "/v1/text:wc?input=count%20a%20b%20c").await;
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains('3'));
+}
+
+/// A function request with both `?input=` and content is ambiguous under a URL-keyed cache: it is
+/// refused `400 invalid-input` and the verb does not run (draft, Verb invocation).
+async fn assert_both_inputs_refused(st: &Arc<AppState>, uri: &str, body: &[u8], what: &str) {
     let req = Request::builder()
         .method("GET")
-        .uri("/v1/text:wc?input=count%20a%20b%20c")
+        .uri(uri)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    let b = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
+    assert!(b.contains("invalid-input"), "{what}: restact_code: {b}");
+}
+
+#[tokio::test]
+async fn function_get_with_input_param_and_body_is_400() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=text:wc&kind=function", &demo).await;
+    assert_both_inputs_refused(&st, "/v1/text:wc?input=count%20a%20b%20c", b"count a b", "both").await;
+    // "whatever its value": an empty `input=` still conflicts with content.
+    assert_both_inputs_refused(&st, "/v1/text:wc?input=", b"count a b", "empty input value").await;
+    // Each input alone is still served (the refusal is for the pair only).
+    let (s, _) = get(&st, "/v1/text:wc?input=count%20a%20b").await;
+    assert_eq!(s, StatusCode::OK);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/text:wc")
         .body(Body::from(&b"count a b"[..]))
         .unwrap();
-    let (_, _, b) = send(&st, req).await;
-    assert!(
-        String::from_utf8_lossy(&b).contains('2'),
-        "body should beat query"
-    );
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn function_get_with_both_inputs_does_not_run_the_verb() {
+    // The refusal precedes execution: a conflicting request that would trap the verb gets 400,
+    // not the verb's own failure status.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=text:boom&kind=function", &demo).await;
+    assert_both_inputs_refused(&st, "/v1/text:boom?input=loop", b"loop", "would-loop verb").await;
+}
+
+#[tokio::test]
+async fn accessor_get_and_list_with_input_param_and_body_is_400() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=accg:get&kind=function", &demo).await;
+    deploy_demo(&st, "verb=accl:list&kind=function", &demo).await;
+    assert_both_inputs_refused(&st, "/v1/accg?input=echo%20a", b"echo b", "get accessor").await;
+    assert_both_inputs_refused(&st, "/v1/accl?input=echo%20a", b"echo b", "list accessor").await;
+    // Each input alone still dispatches.
+    let (s, b) = get(&st, "/v1/accg?input=echo%20a").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 }
 
 #[tokio::test]

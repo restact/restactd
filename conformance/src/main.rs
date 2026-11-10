@@ -1651,9 +1651,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/QINPUT-02", Must, |c| {
-        // A present body wins over `?input=` (the query is a fallback, not an override).
+        // Both `?input=` and content is ambiguous under a URL-keyed cache: refused, verb not run.
         let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
-        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
     // the `restact-delegated` aud value. A server that does not advertise the feature owning
@@ -1732,7 +1732,40 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
         let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
-        status(&b, 200).and_then(|_| contains(&b.body, "4")).map_err(|e| format!("accessor GET: a body beats ?input=: {e}"))
+        status(&b, 400)
+            .and_then(|_| contains(&b.body, "invalid-input"))
+            .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
+    });
+
+    // Preconditions on a function's output are a plain requirement (RFC 9110 13, draft Verb
+    // invocation), whether or not `conditional-requests` is advertised, so these are `Must`.
+    fn fn_preconditions(c: &Client, path: &str) -> Result<(), String> {
+        let g = c.send("GET", path, &[], None).and_then(|r| status(&r, 200).map(|_| r))?;
+        if let Some(tag) = g.etag.clone() {
+            let r = c.send("GET", path, &[("if-none-match", &tag)], None)?;
+            status(&r, 304).map_err(|e| format!("If-None-Match with the returned tag {tag}: {e}"))?;
+        }
+        let r = c.send("GET", path, &[("if-none-match", "*")], None)?;
+        status(&r, 304).map_err(|e| format!("If-None-Match: *: {e}"))?;
+        let r = c.send("GET", path, &[("if-match", "\"stale-tag\"")], None)?;
+        status(&r, 412).map_err(|e| format!("If-Match with a stale tag: {e}"))?;
+        // The failed precondition changed nothing observable: the same output is served again.
+        let again = c.send("GET", path, &[], None)?;
+        status(&again, 200)?;
+        if again.body != g.body || again.etag != g.etag {
+            return Err("a 412 function GET changed the function's observable output".into());
+        }
+        Ok(())
+    }
+    r.run("CORE/FNCOND-01", Must, |c| fn_preconditions(c, "/v1/conf:wc?input=alpha%20beta%20gamma"));
+    r.run("OPT/FNCOND-ACCESSOR-01", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/v1/confqc", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send("POST", "/v1/modules?verb=confqc:get&kind=function", &[("content-type", "application/wasm")], Some(&wc))?;
+        if dep.status != 201 {
+            return Err(format!("{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}", dep.status, truncate(&dep.body)));
+        }
+        fn_preconditions(c, "/v1/confqc?input=alpha%20beta%20gamma")
     });
 
     // Hook names (#1092 item 3): `on` + an ASCII uppercase letter names a hook, and a server
@@ -2760,6 +2793,54 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
+    });
+
+    // Required features (draft, Deployment profile): `requires` names the feature tokens a verb
+    // needs, reflected as `requiresFeatures` and omitted when none. An unadvertised token is 501
+    // naming it, a malformed list is 400, and either deploys nothing. The advertised token used is
+    // `verb-reference-deployment`, which this check's own gate guarantees.
+    r.run("OPT/REQUIRES-01", Optional("verb-reference-deployment"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let tok = "verb-reference-deployment";
+        let declared = |c: &Client, route: &str| -> Result<Option<Vec<String>>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+                .ok_or_else(|| format!("{route} is missing from discovery"))?;
+            Ok(entry.get("verb").and_then(|d| d.get("requiresFeatures")).and_then(|a| a.as_array()).map(|a| {
+                a.iter().filter_map(|t| t.as_str().map(String::from)).collect()
+            }))
+        };
+        status(&c.send("POST", &format!("/v1/modules?verb=confreq:v&kind=function&requires={tok}"), &ct, Some(&wc))?, 201)
+            .map_err(|e| format!("`requires` with an advertised token: {e}"))?;
+        if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
+            return Err(format!("discovery must reflect requiresFeatures [{tok}], got {:?}", declared(c, "confreq:v")?));
+        }
+        let put = c.send("PUT", "/v1/confreq:v/code", &ct, Some(&wc))?;
+        if !(200..300).contains(&put.status) {
+            return Err(format!("PUT :code returned {}", put.status));
+        }
+        if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
+            return Err("a code-only replacement must preserve requiresFeatures".into());
+        }
+        status(&c.send("POST", "/v1/modules?verb=confreq:v&kind=function&requires=", &ct, Some(&wc))?, 201)
+            .map_err(|e| format!("an empty `requires` declares none: {e}"))?;
+        if let Some(got) = declared(c, "confreq:v")? {
+            return Err(format!("requiresFeatures must be omitted when none is declared, got {got:?}"));
+        }
+        let nope = "x-conformance-no-such-feature";
+        let r501 = c.send("POST", &format!("/v1/modules?verb=confreq:no&kind=function&requires={tok},{nope}"), &ct, Some(&wc))?;
+        status(&r501, 501).and_then(|_| contains(&r501.body, nope)).map_err(|e| format!("an unadvertised token: {e}"))?;
+        status(&c.send("GET", "/v1/confreq:no/meta", &[], None)?, 404).map_err(|e| format!("a refused deploy must deploy nothing: {e}"))?;
+        for bad in [format!("{tok},,{tok}"), format!(",{tok}"), "not%20a%20token".to_string()] {
+            let r = c.send("POST", &format!("/v1/modules?verb=confreq:bad&kind=function&requires={bad}"), &ct, Some(&wc))?;
+            status(&r, 400).and_then(|_| contains(&r.body, "invalid-input")).map_err(|e| format!("requires={bad}: {e}"))?;
+        }
+        Ok(())
     });
 
     // Verb schemas (ADR-0137): declared `input_schema`/`output_schema` are reflected unchanged in

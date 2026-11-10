@@ -278,6 +278,10 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+mod requires_features_1159_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
