@@ -299,6 +299,10 @@ mod strict_deploy_params_1153_tests;
 #[cfg(test)]
 mod http_verb_deploy_tests;
 
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+mod http_verb_off_switch_tests;
+
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 mod requires_features_1159_tests;
