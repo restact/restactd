@@ -154,8 +154,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RestactAsyncAccepted" }
-        "408": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
 
   # ---- A verb referenced from the reusable components.x-restact-verbs map. ----
   /v1/docs/{id}:archive:

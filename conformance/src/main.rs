@@ -279,7 +279,7 @@ fn fixture_opt(var: &str) -> Option<Vec<u8>> {
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
-/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
+/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 504s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
@@ -830,7 +830,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     };
     // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
-    // limit ends in 408 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
+    // limit ends in 504 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
     deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
@@ -890,7 +890,7 @@ fn setup(c: &Client) -> Option<String> {
             std::process::exit(2);
         }
     }
-    // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
+    // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
     // before the compute budget (429).
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
@@ -1621,13 +1621,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
     });
     // A runaway callee ends the whole tree: `429 cpu-budget` where the server enforces a compute
-    // limit, else `408 timeout` at the tree's wall-clock deadline (draft §Composition).
+    // limit, else `504 timeout` at the tree's wall-clock deadline (draft §Composition).
     r.run("OPT/COMP-04", Optional("composition"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other loop"))?;
         match r.status {
             429 => contains(&r.body, "cpu-budget"),
-            408 => contains(&r.body, "timeout"),
-            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 408 timeout, got {s}: {}", truncate(&r.body))),
+            504 => contains(&r.body, "timeout"),
+            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 504 timeout, got {s}: {}", truncate(&r.body))),
         }
     });
 
@@ -3171,11 +3171,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
-    // Wall-clock timeout → 408 (completing the limit triad with 429/507).
+    // Wall-clock timeout → 504 (completing the limit triad with 429/507).
     // Draft §Limits.
     r.run("CORE/LIM-04", Must, |c| {
         let r = c.send("POST", "/v1/conf:slow", &[], Some(b"loop"))?;
-        status(&r, 408).and_then(|_| contains(&r.body, "timeout"))
+        status(&r, 504).and_then(|_| contains(&r.body, "timeout"))
     });
 
     // Composition depth bound → 508 (distinct from the cycle path). Draft
@@ -7588,7 +7588,7 @@ mod tests {
         assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
         let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
         let comp = &comp[..comp.find("});").expect("the check ends")];
-        assert!(comp.contains("408 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 408 timeout and 429 cpu-budget");
+        assert!(comp.contains("504 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget");
     }
 
     /// restact#582: no two checks share an id.
